@@ -995,7 +995,8 @@ async fn wrap_up_timed_out(
             // conversation holds — read here, not guessed at dispatch.
             let stored = crate::session::store().get_provider(&entry.agent_id).await;
             let mut params = entry.params;
-            ProviderSelection::resolve(&params.model, stored.as_ref()).pin(&mut params);
+            ProviderSelection::resolve(params.slot, &params.model, stored.as_ref())
+                .pin(&mut params);
             prepared.push(WrapUpPrepared { params, history });
         }
     }

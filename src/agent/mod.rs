@@ -383,6 +383,7 @@ pub(crate) fn chat_request(
         messages,
         tools: tool_specs,
         model,
+        slot: crate::config::ModelSlot::of(role),
         max_tokens: Some(crate::DEFAULT_MAX_TOKENS),
         reasoning_effort,
         provider: None,
@@ -2146,6 +2147,7 @@ impl Agent {
     pub(crate) async fn adopt_session_provider(&mut self) {
         if let Some(stored) = self.session.provider().cloned() {
             self.provider = crate::providers::selection::ProviderSelection::resolve(
+                crate::config::ModelSlot::of(self.role),
                 &stored.model,
                 Some(&stored),
             );
@@ -3999,11 +4001,12 @@ mod tests {
         let mut agent = make_agent(vec![]);
         agent.agent_id = "provider-first-turn".into();
         let model = crate::config::CONFIG.role_model(agent.role);
+        let slot = crate::config::ModelSlot::of(agent.role);
         selection::clear_outages(&model);
-        let expected = selection::pick(&model)
+        let expected = selection::pick(slot, &model)
             .expect("the default routing pins the default chat model to a provider");
 
-        agent.provider = selection::ProviderSelection::resolve(&model, None);
+        agent.provider = selection::ProviderSelection::resolve(slot, &model, None);
         assert_eq!(agent.provider.slug(), Some(expected.as_str()));
         agent.persist_provider().await;
         assert_eq!(

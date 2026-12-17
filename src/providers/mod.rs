@@ -4,8 +4,8 @@
 //! [`chat_scoped`] is the single outbound chat boundary: every retry loop goes through it, so it is
 //! also where provider availability is learned — a provider-side failure starts that provider's
 //! outage clock and a success clears it ([`selection`]). Which provider a call goes to is decided
-//! by [`selection`] too: the product owns the per-model priority list and holds one provider per
-//! conversation instead of handing the router an ordered preference to walk.
+//! by [`selection`] too: the product owns the per-slot, per-model priority list and holds one
+//! provider per conversation instead of handing the router an ordered preference to walk.
 
 pub(crate) mod compatible;
 pub(crate) mod error_class;
@@ -30,6 +30,7 @@ pub(crate) fn test_request(
         messages,
         tools,
         model: "test".to_string(),
+        slot: crate::config::ModelSlot::Worker,
         max_tokens: None,
         reasoning_effort: None,
         provider: None,

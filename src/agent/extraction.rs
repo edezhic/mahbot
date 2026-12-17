@@ -296,6 +296,7 @@ mod tests {
             messages: vec![],
             tools: None,
             model: "test-model".to_string(),
+            slot: crate::config::ModelSlot::Worker,
             max_tokens: None,
             reasoning_effort: None,
             provider: None,

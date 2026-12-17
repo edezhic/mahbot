@@ -1284,6 +1284,8 @@ mod tests {
         overridden.model_routings = vec![crate::config::ModelRouting {
             model: crate::config::DEFAULT_IMAGE_GEN_MODEL.to_string(),
             provider_order: Some("custom/host".to_string()),
+            manager_provider_order: None,
+            worker_provider_order: None,
         }];
         crate::config::CONFIG.swap(overridden);
         assert_eq!(

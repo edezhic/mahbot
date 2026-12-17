@@ -21,15 +21,21 @@ crate::columns! {
     MODEL_ROUTING_COLUMNS [MR] {
         MODEL          => "model",
         PROVIDER_ORDER => "provider_order",
+        MANAGER_ORDER  => "manager_provider_order",
+        WORKER_ORDER   => "worker_provider_order",
     }
 }
 
 fn model_routing_from_row(row: &db::Row) -> Result<ModelRouting, ::turso::Error> {
     let model = row.get::<String>(COL_MR_MODEL)?;
     let provider_order = row.get::<Option<String>>(COL_MR_PROVIDER_ORDER)?;
+    let manager_provider_order = row.get::<Option<String>>(COL_MR_MANAGER_ORDER)?;
+    let worker_provider_order = row.get::<Option<String>>(COL_MR_WORKER_ORDER)?;
     Ok(ModelRouting {
         model,
         provider_order,
+        manager_provider_order,
+        worker_provider_order,
     })
 }
 
@@ -56,7 +62,23 @@ const INSERT_MODEL_ROUTING_SQL: &str = "INSERT INTO config_model_routing (model,
      VALUES (?1, ?2) \
      ON CONFLICT(model) DO NOTHING";
 
-const DELETE_MODEL_ROUTING_SQL: &str = "DELETE FROM config_model_routing WHERE model = ?1";
+const UPDATE_MANAGER_ROUTING_SQL: &str =
+    "UPDATE config_model_routing SET manager_provider_order = ?1 WHERE model = ?2";
+
+const INSERT_MANAGER_ROUTING_SQL: &str = "INSERT INTO config_model_routing \
+     (model, manager_provider_order) VALUES (?1, ?2) \
+     ON CONFLICT(model) DO NOTHING";
+
+const UPDATE_WORKER_ROUTING_SQL: &str =
+    "UPDATE config_model_routing SET worker_provider_order = ?1 WHERE model = ?2";
+
+const INSERT_WORKER_ROUTING_SQL: &str = "INSERT INTO config_model_routing \
+     (model, worker_provider_order) VALUES (?1, ?2) \
+     ON CONFLICT(model) DO NOTHING";
+
+const DELETE_EMPTY_MODEL_ROUTING_SQL: &str = "DELETE FROM config_model_routing WHERE model = ?1 \
+     AND provider_order IS NULL AND manager_provider_order IS NULL \
+     AND worker_provider_order IS NULL";
 
 impl ConfigStore {
     pub async fn set_kv(&self, key: &str, value: &str) -> Result<()> {
@@ -141,27 +163,64 @@ impl ConfigStore {
         .await
     }
 
-    // Per-field autosave persists each row on its own (UPSERT, or DELETE once the order is `None`:
-    // an all-None row is no override).
+    // Per-field autosave persists each list on its own (UPSERT, or NULL once cleared: an all-NULL
+    // row is deleted).
 
-    /// UPSERT a single `config_model_routing` row, or DELETE it when `provider_order` is `None`.
+    /// UPSERT the shared model-level list, or clear it when `provider_order` is `None`.
     pub async fn save_model_routing(
         &self,
         model: &str,
         provider_order: Option<&str>,
     ) -> Result<()> {
-        if provider_order.is_none() {
+        self.save_routing_field(
+            model,
+            UPDATE_MODEL_ROUTING_SQL,
+            INSERT_MODEL_ROUTING_SQL,
+            provider_order,
+        )
+        .await
+    }
+
+    /// UPSERT one slot's list for `model`, or clear it when `order` is `None`.
+    pub async fn save_slot_routing(
+        &self,
+        slot: crate::config::ModelSlot,
+        model: &str,
+        order: Option<&str>,
+    ) -> Result<()> {
+        let (update, insert) = match slot {
+            crate::config::ModelSlot::Manager => {
+                (UPDATE_MANAGER_ROUTING_SQL, INSERT_MANAGER_ROUTING_SQL)
+            }
+            crate::config::ModelSlot::Worker => {
+                (UPDATE_WORKER_ROUTING_SQL, INSERT_WORKER_ROUTING_SQL)
+            }
+        };
+        self.save_routing_field(model, update, insert, order).await
+    }
+
+    async fn save_routing_field(
+        &self,
+        model: &str,
+        update_sql: &str,
+        insert_sql: &str,
+        order: Option<&str>,
+    ) -> Result<()> {
+        if let Some(order) = order {
             self.conn
-                .execute(DELETE_MODEL_ROUTING_SQL, db::params![model])
+                .upsert_row(
+                    update_sql,
+                    || db::params![order, model],
+                    insert_sql,
+                    db::params![model, order],
+                )
                 .await?;
         } else {
             self.conn
-                .upsert_row(
-                    UPDATE_MODEL_ROUTING_SQL,
-                    || db::params![provider_order, model],
-                    INSERT_MODEL_ROUTING_SQL,
-                    db::params![model, provider_order],
-                )
+                .execute(update_sql, db::params![None::<String>, model])
+                .await?;
+            self.conn
+                .execute(DELETE_EMPTY_MODEL_ROUTING_SQL, db::params![model])
                 .await?;
         }
         Ok(())

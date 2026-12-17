@@ -96,11 +96,13 @@ fn synthesis_request(
         material,
     );
     let derived = crate::agent::role_chat_params(role);
-    let provider = crate::providers::selection::pick(&derived.model);
+    let slot = crate::config::ModelSlot::of(role);
+    let provider = crate::providers::selection::pick(slot, &derived.model);
     ChatRequest {
         messages: vec![ChatMessage::system(&system), ChatMessage::user(&user)],
         tools: None,
         model: derived.model,
+        slot,
         max_tokens: Some(PIPELINE_GROUPING_MAX_TOKENS),
         reasoning_effort: derived.reasoning_effort,
         provider,

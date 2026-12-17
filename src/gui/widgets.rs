@@ -90,7 +90,7 @@ fn editor_field_style(border_color: Color) -> impl Fn(&iced::Theme) -> container
 #[expect(clippy::too_many_arguments)] // shared preamble: 8 config args by design
 fn editor_field<'a, M: 'a>(
     buffer: &'a super::editor_widget::EditorBuffer,
-    placeholder: &'a str,
+    placeholder: impl Into<std::borrow::Cow<'a, str>>,
     enter: super::editor_widget::EnterBehavior,
     masked: bool,
     border_color: Color,
@@ -122,7 +122,7 @@ fn editor_field<'a, M: 'a>(
 #[must_use]
 pub fn single_line_editor<'a, M: 'a>(
     buffer: &'a super::editor_widget::EditorBuffer,
-    placeholder: &'a str,
+    placeholder: impl Into<std::borrow::Cow<'a, str>>,
     submit_on_enter: bool,
     width: Length,
     id: Option<iced::widget::Id>,

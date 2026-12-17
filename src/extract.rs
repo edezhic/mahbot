@@ -197,10 +197,19 @@ pub(crate) async fn transform(
     };
     match recorded {
         Some(stored) => {
-            request.model = stored.model;
-            request.provider = Some(stored.provider);
+            request.model.clone_from(&stored.model);
+            // Re-validated against the slot's current list: a removed provider falls back like any
+            // other selection.
+            crate::providers::selection::ProviderSelection::resolve(
+                request.slot,
+                &request.model,
+                Some(&stored),
+            )
+            .pin(&mut request);
         }
-        None => request.provider = crate::providers::selection::pick(&request.model),
+        None => {
+            request.provider = crate::providers::selection::pick(request.slot, &request.model);
+        }
     }
     request.meta = Some(crate::ChatRequestMeta {
         purpose: PURPOSE,
@@ -646,21 +655,26 @@ mod tests {
     /// The transformation runs on the step's recorded model and provider; a conversation with
     /// nothing recorded falls back to the role's model.
     #[tokio::test]
-    #[serial_test::serial(provider, drain)]
+    #[serial_test::serial(config_persist, provider, drain)]
     async fn the_transformation_runs_on_the_steps_recorded_model_and_provider() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(r#"{"a":"one"}"#)
+                .ok(r#"{"a":"two"}"#),
+        );
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
         let conversation =
             crate::address::AgentAddress::worker_branch("schema_model".to_owned()).id();
         let mut launch = crate::util::test::launch(crate::Role::Worker, &conversation);
         launch.identifier = Some("schema_model".to_string());
         crate::util::test::save_test_launch_on_branch(&mut launch, &conversation).await;
+        let model = "extract/step-model";
         let stored = crate::providers::selection::StoredProvider {
-            model: "step-model".to_string(),
+            model: model.to_string(),
             provider: "step-provider".to_string(),
         };
         assert!(
@@ -677,12 +691,29 @@ mod tests {
             conversation: Some(&conversation),
             parent: None,
         };
+        let order = crate::config::test_slot_routing_order(
+            crate::config::ModelSlot::Worker,
+            model,
+            "step-provider, fallback",
+        );
         assert_eq!(
             answer_as_json(Some(&schema), &step, "the answer").await,
             r#"{"a":"one"}"#.to_string()
         );
+        drop(order);
+        // A slot list that no longer names the stored provider falls back to the slot's list.
+        let _order = crate::config::test_slot_routing_order(
+            crate::config::ModelSlot::Worker,
+            model,
+            "fallback",
+        );
+        assert_eq!(
+            answer_as_json(Some(&schema), &step, "the answer").await,
+            r#"{"a":"two"}"#.to_string()
+        );
         let sent = fake.sent.lock().unwrap();
-        assert_eq!(sent[0].model, "step-model");
+        assert_eq!(sent[0].model, model);
         assert_eq!(sent[0].provider.as_deref(), Some("step-provider"));
+        assert_eq!(sent[1].provider.as_deref(), Some("fallback"));
     }
 }

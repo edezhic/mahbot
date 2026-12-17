@@ -108,7 +108,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
     // The worker model slot, with no command-line way to another.
     let mut request = crate::agent::chat_request(Role::Worker, None, messages);
     let mut selection =
-        crate::providers::selection::ProviderSelection::resolve(&request.model, None);
+        crate::providers::selection::ProviderSelection::resolve(request.slot, &request.model, None);
     request.meta = Some(crate::ChatRequestMeta {
         purpose: OPERATION,
         agent_id: format!("ask_{}", crate::generate_suffix()),

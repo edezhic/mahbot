@@ -17,6 +17,7 @@ use crate::config::{
     CONFIG_KEY_TELEGRAM_API_HASH, CONFIG_KEY_TELEGRAM_API_ID, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_TELEGRAM_LOCAL_SERVER, CONFIG_KEY_TTS_ENABLED, CONFIG_KEY_VIDEO_MODEL,
     CONFIG_KEY_VOICE_ENABLED, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
+    ModelSlot,
 };
 use anyhow::{anyhow, bail};
 
@@ -39,9 +40,10 @@ pub(crate) fn about() -> &'static str {
     include_str!("../README.md")
 }
 
-/// The one setting form whose suffix is not fixed: a model's provider priority, recognised by
-/// prefix.
+/// The setting forms whose suffix is not fixed: a model's provider priority, recognised by prefix.
 const PROVIDER_ORDER_PREFIX: &str = "provider_order:";
+const MANAGER_PROVIDER_ORDER_PREFIX: &str = "manager_provider_order:";
+const WORKER_PROVIDER_ORDER_PREFIX: &str = "worker_provider_order:";
 
 /// Every setting this surface serves, one variant each: the name is the stored key, and the
 /// read-back is an exhaustive match, so a new variant cannot be left undescribed. The declaration
@@ -184,18 +186,56 @@ pub(crate) fn autolaunch_hint(mask: Option<crate::autostart::Mask>) -> String {
     }
 }
 
-/// The routing form's model, when `name` is that form. The bare word yields `Some("")`, so the
-/// caller's own "needs a model" message answers it.
-fn order_model(name: &str) -> Option<&str> {
-    name.strip_prefix(PROVIDER_ORDER_PREFIX)
-        .or_else(|| (name == PROVIDER_ORDER_PREFIX.trim_end_matches(':')).then_some(""))
+/// Which provider priority list a setting name addresses: the shared model-level list, or one
+/// slot's own list.
+#[derive(Clone, Copy)]
+enum OrderTarget {
+    Model,
+    Slot(ModelSlot),
 }
 
-fn provider_order_usage() -> String {
+/// The routing form's target and model, when `name` is one. A bare word yields an empty model, so
+/// the caller's own "needs a model" message answers it. Splitting at the first colon after the
+/// prefix keeps model ids containing a colon working.
+fn order_setting(name: &str) -> Option<(OrderTarget, &str)> {
+    for (prefix, target) in [
+        (PROVIDER_ORDER_PREFIX, OrderTarget::Model),
+        (
+            MANAGER_PROVIDER_ORDER_PREFIX,
+            OrderTarget::Slot(ModelSlot::Manager),
+        ),
+        (
+            WORKER_PROVIDER_ORDER_PREFIX,
+            OrderTarget::Slot(ModelSlot::Worker),
+        ),
+    ] {
+        if let Some(model) = name.strip_prefix(prefix) {
+            return Some((target, model));
+        }
+        if name == prefix.trim_end_matches(':') {
+            return Some((target, ""));
+        }
+    }
+    None
+}
+
+fn order_prefix(target: OrderTarget) -> &'static str {
+    match target {
+        OrderTarget::Model => PROVIDER_ORDER_PREFIX,
+        OrderTarget::Slot(ModelSlot::Manager) => MANAGER_PROVIDER_ORDER_PREFIX,
+        OrderTarget::Slot(ModelSlot::Worker) => WORKER_PROVIDER_ORDER_PREFIX,
+    }
+}
+
+fn provider_order_usage(target: OrderTarget) -> String {
+    let prefix = order_prefix(target);
+    let example = match target {
+        OrderTarget::Model => CONFIG.manager_model(),
+        OrderTarget::Slot(slot) => CONFIG.slot_model(slot),
+    };
     format!(
-        "usage: `provider_order` needs a model — `provider_order:<model>`, e.g. \
-         `provider_order:{}`",
-        CONFIG.manager_model()
+        "usage: `{}` needs a model — `{prefix}<model>`, e.g. `{prefix}{example}`",
+        prefix.trim_end_matches(':'),
     )
 }
 
@@ -209,10 +249,14 @@ fn read_back_line(name: &str, description: &str) -> String {
 pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     let name = name.trim();
     let config = CONFIG.snapshot();
-    if let Some(model) = order_model(name) {
+    if let Some((target, model)) = order_setting(name) {
         let model = model.trim();
-        anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage());
-        return whole_read(name, read_back_line(name, &effective_order(&config, model)));
+        anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage(target));
+        let answer = match target {
+            OrderTarget::Model => effective_order(&config, model),
+            OrderTarget::Slot(slot) => slot_order_answer(&config, slot, model),
+        };
+        return whole_read(name, read_back_line(name, &answer));
     }
     let setting = Setting::parse(name).ok_or_else(|| unknown_setting(name))?;
     whole_read(
@@ -226,19 +270,12 @@ pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     )
 }
 
-pub(crate) fn routing_slots(config: &ConfigData) -> std::collections::BTreeSet<String> {
-    [
-        crate::config::resolve_or(
-            config.manager_model.clone(),
-            crate::config::DEFAULT_MANAGER_MODEL,
-        ),
-        crate::config::resolve_or(
-            config.worker_model.clone(),
-            crate::config::DEFAULT_WORKER_MODEL,
-        ),
-    ]
-    .into_iter()
-    .collect()
+/// The distinct models the two slots run, for the summary's model-level routing lines.
+fn routing_slots(config: &ConfigData) -> std::collections::BTreeSet<String> {
+    ModelSlot::ALL
+        .into_iter()
+        .map(|slot| config.slot_model(slot))
+        .collect()
 }
 
 /// Every non-secret setting's effective value, one line each, credentials named in a closing line.
@@ -266,6 +303,14 @@ async fn summary(config: &ConfigData) -> String {
         );
         let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
     }
+    for slot in ModelSlot::ALL {
+        let model = config.slot_model(slot);
+        let line = read_back_line(
+            &format!("{}{model}", order_prefix(OrderTarget::Slot(slot))),
+            &slot_order_answer(config, slot, &model),
+        );
+        let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
+    }
     let secrets: Vec<&str> = Setting::all()
         .filter(|setting| setting.is_secret())
         .map(Setting::name)
@@ -285,13 +330,11 @@ const ROUTING_INERT: &str = " (inert for chat — a custom chat endpoint uses no
 
 /// A model's provider priority as the product uses it: the saved row, else the built-in list.
 fn effective_order(config: &ConfigData, model: &str) -> String {
-    let stored = config
-        .model_routings
-        .iter()
-        .find(|row| row.model == model)
-        .and_then(|row| row.provider_order.clone())
-        .unwrap_or_default();
-    order_answer(config, model, &stored)
+    order_answer(
+        config,
+        model,
+        config.shared_order(model).unwrap_or_default(),
+    )
 }
 
 /// The order a routing row prints once `value` is stored; `""` clears the row, so the product's own
@@ -304,10 +347,30 @@ fn order_answer(config: &ConfigData, model: &str, value: &str) -> String {
             None => NO_BUILT_IN_ORDER.to_string(),
         },
     };
+    with_routing_inert(config, order)
+}
+
+fn with_routing_inert(config: &ConfigData, order: String) -> String {
     if crate::config::is_custom_endpoint(&crate::config::effective_chat_endpoint(config)) {
         format!("{order}{ROUTING_INERT}")
     } else {
         order
+    }
+}
+
+/// The sentence a slot with no own list prints: names the shared fallback.
+fn slot_fallback_answer(config: &ConfigData, model: &str) -> String {
+    format!(
+        "no override — falls back to {}",
+        effective_order(config, model)
+    )
+}
+
+/// A slot's stored list, or the shared fallback when it has none.
+fn slot_order_answer(config: &ConfigData, slot: ModelSlot, model: &str) -> String {
+    match config.slot_order(slot, model) {
+        Some(order) => with_routing_inert(config, order.to_string()),
+        None => slot_fallback_answer(config, model),
     }
 }
 
@@ -584,24 +647,51 @@ fn resolved(stored: Option<&str>, fallback: &str) -> String {
 pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
     let name = name.trim();
     let value = value.trim();
-    let answer = if let Some(model) = order_model(name) {
+    let answer = if let Some((target, model)) = order_setting(name) {
         let model = model.trim();
-        anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage());
-        // The answer is measured before the write, with the inert sentence a custom chat endpoint
-        // appends.
-        let planned = routing_answer(
-            name,
-            value.is_empty(),
-            &order_answer(&CONFIG.snapshot(), model, value),
-        );
-        ensure_answer_fits(name, planned.len())?;
-        let stored = crate::config::persist_settled_routing_order(model, value).await?;
-        // The effective order, not the row: a cleared row falls back to the product's own order.
-        routing_answer(
-            name,
-            stored.is_empty(),
-            &effective_order(&CONFIG.snapshot(), model),
-        )
+        anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage(target));
+        let clearing = crate::config::settled_order(value).is_none();
+        match target {
+            OrderTarget::Model => {
+                // The answer is measured before the write, with the inert sentence a custom chat
+                // endpoint appends.
+                let planned = routing_answer(
+                    name,
+                    clearing,
+                    &order_answer(&CONFIG.snapshot(), model, if clearing { "" } else { value }),
+                );
+                ensure_answer_fits(name, planned.len())?;
+                let stored = crate::config::persist_settled_routing_order(model, value).await?;
+                // The effective order, not the row: a cleared row falls back to the product's own
+                // order.
+                routing_answer(
+                    name,
+                    stored.is_empty(),
+                    &effective_order(&CONFIG.snapshot(), model),
+                )
+            }
+            OrderTarget::Slot(slot) => {
+                // The answer is measured before the write: a stored list answers as itself, a
+                // cleared one falls back to the shared/model default.
+                let planned_order = {
+                    let config = CONFIG.snapshot();
+                    if clearing {
+                        slot_fallback_answer(&config, model)
+                    } else {
+                        with_routing_inert(&config, value.to_string())
+                    }
+                };
+                let planned = routing_answer(name, clearing, &planned_order);
+                ensure_answer_fits(name, planned.len())?;
+                let stored =
+                    crate::config::persist_settled_slot_routing_order(slot, model, value).await?;
+                routing_answer(
+                    name,
+                    stored.is_empty(),
+                    &slot_order_answer(&CONFIG.snapshot(), slot, model),
+                )
+            }
+        }
     } else {
         Setting::parse(name)
             .ok_or_else(|| unknown_setting(name))?
@@ -1046,5 +1136,105 @@ mod tests {
         crate::config::persist_settled_string_field(CONFIG_KEY_MANAGER_MODEL, "")
             .await
             .expect("settle the slot");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn slot_provider_priority_is_read_set_and_cleared_per_slot() {
+        crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let model = "settings/slot-model";
+        crate::config::persist_settled_routing_order(model, "shared")
+            .await
+            .expect("store the shared list");
+        let manager = format!("manager_provider_order:{model}");
+        let worker = format!("worker_provider_order:{model}");
+
+        let answer = get(&manager).await.expect("read manager slot");
+        assert!(answer.contains("no override"), "{answer}");
+        assert!(
+            answer.contains("shared"),
+            "names the shared fallback: {answer}"
+        );
+
+        set(&manager, "manager-a, manager-b")
+            .await
+            .expect("set manager slot");
+        assert_eq!(
+            get(&manager).await.expect("read back"),
+            format!("{manager} = manager-a, manager-b")
+        );
+        assert!(
+            get(&worker)
+                .await
+                .expect("read worker slot")
+                .contains("no override"),
+            "the other slot keeps its own state"
+        );
+        assert_eq!(
+            get(&format!("provider_order:{model}"))
+                .await
+                .expect("shared read"),
+            format!("provider_order:{model} = shared"),
+            "the shared row is untouched"
+        );
+
+        let cleared = set(&manager, "").await.expect("clear manager slot");
+        assert!(
+            cleared.contains("cleared") && cleared.contains("shared"),
+            "{cleared}"
+        );
+
+        set(&worker, " , ").await.expect("zero slugs clears");
+        assert!(
+            get(&worker)
+                .await
+                .expect("read worker")
+                .contains("no override")
+        );
+
+        let refused = set("manager_provider_order", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("needs a model"), "{refused}");
+
+        let (_, parsed_model) = order_setting("manager_provider_order:vendor/model:x")
+            .expect("a model id with a colon parses");
+        assert_eq!(parsed_model, "vendor/model:x");
+
+        let listing = list().await;
+        let manager_model = CONFIG.manager_model();
+        let worker_model = CONFIG.worker_model();
+        assert!(listing.contains(&format!("manager_provider_order:{manager_model} = ")));
+        assert!(listing.contains(&format!("worker_provider_order:{worker_model} = ")));
+
+        crate::config::persist_settled_routing_order(model, "")
+            .await
+            .expect("clean the test row");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn slot_order_length_check_measures_the_value_being_written() {
+        crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let model = "settings/length-model";
+        let name = format!("manager_provider_order:{model}");
+
+        let refused = set(&name, &"p".repeat(MAX_READ_BACK_BYTES))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("cannot be stored"), "{refused}");
+        assert!(
+            get(&name).await.expect("read").contains("no override"),
+            "the refused list never lands"
+        );
+
+        let near = "p".repeat(MAX_READ_BACK_BYTES - name.len() - " = ".len());
+        set(&name, &near).await.expect("a near-limit list fits");
+        set(&name, "").await.expect("clearing it fits");
+        assert!(get(&name).await.expect("read").contains("no override"));
     }
 }

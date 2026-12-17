@@ -8,7 +8,10 @@
 //! Routing: `config_model_routing` row → [`default_model_routing`], the model's provider **priority
 //! list**, not a preference handed to the router — the product pins one entry per conversation and
 //! leaves it only after that provider has been unavailable for five minutes
-//! ([`crate::providers::selection`]); an empty field resolves to the whole built-in list.
+//! ([`crate::providers::selection`]); an empty field resolves to the whole built-in list. A model
+//! slot's own list on the same row (`manager_provider_order` / `worker_provider_order`) replaces the
+//! shared list for that slot while it names a provider slug, else the shared list and built-in
+//! default answer.
 //!
 //! `provider_endpoint` is honored for chat at runtime and falls back to OpenRouter when unset;
 //! `provider_endpoint_key` is its own optional key and is **only** ever sent to it. Media always
@@ -52,11 +55,54 @@ pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
 /// The video-generation model used unless another is configured.
 pub(crate) const DEFAULT_VIDEO_MODEL: &str = "google/gemini-omni-1.2-flash";
 
+/// The two chat model slots: every role draws its model and provider priority from one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ModelSlot {
+    Manager,
+    Worker,
+}
+
+impl ModelSlot {
+    pub const ALL: [Self; 2] = [Self::Manager, Self::Worker];
+
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Manager => "manager",
+            Self::Worker => "worker",
+        }
+    }
+
+    /// The slot a settings key or field id names; the inverse of [`Self::as_str`].
+    #[must_use]
+    pub fn parse(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|slot| slot.as_str() == name)
+    }
+
+    /// The slot a role belongs to: the Manager group uses the manager slot, every other role the
+    /// worker slot.
+    #[must_use]
+    pub const fn of(role: Role) -> Self {
+        match role {
+            Role::Manager
+            | Role::Assistant
+            | Role::Discovery
+            | Role::Engineer
+            | Role::Maintainer => Self::Manager,
+            _ => Self::Worker,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRouting {
     pub model: String,
     /// Comma-separated provider slugs, highest priority first; never a preference to walk.
     pub provider_order: Option<String>,
+    /// The manager slot's own list for this model; replaces `provider_order` while non-empty.
+    pub manager_provider_order: Option<String>,
+    /// The worker slot's own list for this model; replaces `provider_order` while non-empty.
+    pub worker_provider_order: Option<String>,
 }
 
 impl ModelRouting {
@@ -74,11 +120,54 @@ impl ModelRouting {
             let mut new = ModelRouting {
                 model,
                 provider_order: None,
+                manager_provider_order: None,
+                worker_provider_order: None,
             };
             set_field(&mut new);
             routings.push(new);
         }
     }
+
+    #[must_use]
+    pub(crate) fn slot_order(&self, slot: ModelSlot) -> Option<&str> {
+        match slot {
+            ModelSlot::Manager => self.manager_provider_order.as_deref(),
+            ModelSlot::Worker => self.worker_provider_order.as_deref(),
+        }
+    }
+
+    pub(crate) fn slot_order_mut(&mut self, slot: ModelSlot) -> &mut Option<String> {
+        match slot {
+            ModelSlot::Manager => &mut self.manager_provider_order,
+            ModelSlot::Worker => &mut self.worker_provider_order,
+        }
+    }
+
+    /// Whether any of the three lists is stored; an all-`None` row is no override.
+    #[must_use]
+    pub(crate) fn has_order(&self) -> bool {
+        self.provider_order.is_some()
+            || self.manager_provider_order.is_some()
+            || self.worker_provider_order.is_some()
+    }
+}
+
+/// The provider slugs an order names; empty entries are dropped, so a trailing comma is harmless.
+#[must_use]
+pub(crate) fn parse_provider_order(order: &str) -> Vec<String> {
+    order
+        .split(',')
+        .map(str::trim)
+        .filter(|slug| !slug.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// The stored form of a written priority list: `None` when it names no provider slug, so a
+/// comma-only value clears the row.
+#[must_use]
+pub(crate) fn settled_order(order: &str) -> Option<String> {
+    trimmed_or_none(order).filter(|value| !parse_provider_order(value).is_empty())
 }
 
 /// All runtime-configurable fields, protected by an [`RwLock`] in [`ConfigReload`]. Adding a
@@ -263,6 +352,8 @@ impl ConfigData {
     fn normalize_entries(&mut self) {
         for mr in &mut self.model_routings {
             mr.provider_order = non_empty(mr.provider_order.take());
+            mr.manager_provider_order = non_empty(mr.manager_provider_order.take());
+            mr.worker_provider_order = non_empty(mr.worker_provider_order.take());
         }
     }
 
@@ -274,6 +365,81 @@ impl ConfigData {
         self.normalize_entries();
         self.model_routings.sort_by(|a, b| a.model.cmp(&b.model));
     }
+
+    /// The model a slot runs.
+    #[must_use]
+    pub fn slot_model(&self, slot: ModelSlot) -> String {
+        match slot {
+            ModelSlot::Manager => resolve_or(self.manager_model.clone(), DEFAULT_MANAGER_MODEL),
+            ModelSlot::Worker => resolve_or(self.worker_model.clone(), DEFAULT_WORKER_MODEL),
+        }
+    }
+
+    /// The stored routing row for `model`, if any.
+    #[must_use]
+    pub(crate) fn routing_row(&self, model: &str) -> Option<&ModelRouting> {
+        self.model_routings.iter().find(|mr| mr.model == model)
+    }
+
+    /// The slot's own stored list for `model`, if it names at least one provider slug.
+    #[must_use]
+    pub(crate) fn slot_order(&self, slot: ModelSlot, model: &str) -> Option<&str> {
+        self.routing_row(model)
+            .and_then(|row| row.slot_order(slot))
+            .filter(|order| !parse_provider_order(order).is_empty())
+    }
+
+    /// The shared model-level list for `model`, if it names at least one provider slug.
+    #[must_use]
+    pub(crate) fn shared_order(&self, model: &str) -> Option<&str> {
+        self.routing_row(model)
+            .and_then(|row| row.provider_order.as_deref())
+            .filter(|order| !parse_provider_order(order).is_empty())
+    }
+
+    /// The effective list and where it comes from: the slot's own list for `model` (a non-empty one
+    /// replaces the shared list, never merges with it), else the model-level list, else the
+    /// built-in default.
+    fn resolve_order(&self, slot: ModelSlot, model: &str) -> (Option<&str>, ProviderOrderSource) {
+        if let Some(order) = self.slot_order(slot, model) {
+            (Some(order), ProviderOrderSource::Slot)
+        } else if let Some(order) = self.shared_order(model) {
+            (Some(order), ProviderOrderSource::Shared)
+        } else if let Some(order) = default_model_routing(model) {
+            (Some(order), ProviderOrderSource::BuiltIn)
+        } else {
+            (None, ProviderOrderSource::Unpinned)
+        }
+    }
+
+    /// The effective priority list for a slot's request; see [`Self::resolve_order`].
+    #[must_use]
+    pub(crate) fn provider_order_for(&self, slot: ModelSlot, model: &str) -> Option<String> {
+        self.resolve_order(slot, model).0.map(str::to_string)
+    }
+
+    /// Where a slot's effective priority list comes from; see [`Self::resolve_order`].
+    #[must_use]
+    pub(crate) fn provider_order_source(
+        &self,
+        slot: ModelSlot,
+        model: &str,
+    ) -> ProviderOrderSource {
+        self.resolve_order(slot, model).1
+    }
+}
+
+/// Where a slot's effective priority list comes from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderOrderSource {
+    /// The slot's own list for its model.
+    Slot,
+    /// The shared model-level list for the slot's model.
+    Shared,
+    /// The product's built-in list for the slot's model.
+    BuiltIn,
+    /// No list: OpenRouter's default routing.
+    Unpinned,
 }
 
 /// Trim, and `None` when empty or whitespace-only. The canonical primitive.
@@ -471,17 +637,22 @@ impl ConfigReload {
         guard.set_string_field(key, value)
     }
 
-    /// Find-or-push in memory; `None` `provider_order` removes the row, mirroring the persistence
-    /// path.
-    fn set_model_routing_row(&self, model: &str, provider_order: Option<String>) {
+    /// Update one routing row in memory; a row with no list left is removed, mirroring the
+    /// persistence path.
+    fn set_model_routing_field(&self, model: &str, set_field: impl FnOnce(&mut ModelRouting)) {
         let mut guard = self.inner.write().unwrap_poison();
-        if provider_order.is_none() {
-            guard.model_routings.retain(|mr| mr.model != model);
-        } else {
-            ModelRouting::upsert(&mut guard.model_routings, model, |mr| {
-                mr.provider_order = provider_order;
-            });
-        }
+        ModelRouting::upsert(&mut guard.model_routings, model, set_field);
+        guard.model_routings.retain(ModelRouting::has_order);
+    }
+
+    /// Set the shared model-level list; `None` clears only that field.
+    fn set_model_routing_row(&self, model: &str, provider_order: Option<String>) {
+        self.set_model_routing_field(model, |mr| mr.provider_order = provider_order);
+    }
+
+    /// Set one slot's list for `model`; `None` clears only that slot's field.
+    fn set_slot_routing_row(&self, slot: ModelSlot, model: &str, order: Option<String>) {
+        self.set_model_routing_field(model, |mr| *mr.slot_order_mut(slot) = order);
     }
 
     /// The raw stored row; `None` lets the settings page tell "no override" from "cleared".
@@ -494,31 +665,45 @@ impl ConfigReload {
             .cloned()
     }
 
-    /// The effective routing: the stored priority list wins, else [`default_model_routing`].
+    /// The effective model-level routing: the stored list wins, else [`default_model_routing`].
     #[must_use]
     pub(crate) fn model_routing(&self, model: &str) -> ModelRouting {
         // No stored order → the model's built-in list; see `default_model_routing`.
         let provider_order = self
             .model_routing_by_key(model)
             .and_then(|mr| mr.provider_order)
+            .filter(|order| !parse_provider_order(order).is_empty())
             .or_else(|| default_model_routing(model).map(str::to_string));
         ModelRouting {
             model: model.to_string(),
             provider_order,
+            manager_provider_order: None,
+            worker_provider_order: None,
         }
+    }
+
+    /// The slot's own stored list for `model`; see [`ConfigData::slot_order`].
+    #[must_use]
+    pub(crate) fn slot_order(&self, slot: ModelSlot, model: &str) -> Option<String> {
+        self.read().slot_order(slot, model).map(str::to_string)
+    }
+
+    /// The effective priority list for a slot's request; see [`ConfigData::provider_order_for`].
+    #[must_use]
+    pub(crate) fn provider_order_for(&self, slot: ModelSlot, model: &str) -> Option<String> {
+        self.read().provider_order_for(slot, model)
+    }
+
+    /// The model a slot runs.
+    #[must_use]
+    pub fn slot_model(&self, slot: ModelSlot) -> String {
+        self.read().slot_model(slot)
     }
 
     /// The Manager group uses the manager slot, every other role the worker slot.
     #[must_use]
     pub fn role_model(&self, role: Role) -> String {
-        match role {
-            Role::Manager
-            | Role::Assistant
-            | Role::Discovery
-            | Role::Engineer
-            | Role::Maintainer => self.manager_model(),
-            _ => self.worker_model(),
-        }
+        self.slot_model(ModelSlot::of(role))
     }
 }
 
@@ -972,18 +1157,36 @@ async fn probe_validate_write(key: &str, trimmed: &str) -> Result<ConfigData> {
     Ok(probe)
 }
 
-/// Persist a settled provider priority list (`""` clears it), returning the canonical value.
+/// Persist a settled provider priority list (`""` or a zero-slug value clears it), returning the
+/// canonical value.
 pub async fn persist_settled_routing_order(model: &str, order: &str) -> Result<String> {
     let _guard = persist_lock().lock().await;
-    let order = trimmed_or_none(order);
+    let order = settled_order(order);
     save_routing_row(model, order).await
 }
 
-/// Write a single routing row (UPSERT or DELETE-if-empty) and mirror it into CONFIG.
+/// Write the shared model-level list (UPSERT or clear) and mirror it into CONFIG.
 async fn save_routing_row(model: &str, order: Option<String>) -> Result<String> {
     let store = crate::config_db::store();
     store.save_model_routing(model, order.as_deref()).await?;
     CONFIG.set_model_routing_row(model, order.clone());
+    Ok(order.unwrap_or_default())
+}
+
+/// Persist a slot's provider priority list (`""` or a zero-slug value clears it), returning the
+/// canonical value.
+pub async fn persist_settled_slot_routing_order(
+    slot: ModelSlot,
+    model: &str,
+    order: &str,
+) -> Result<String> {
+    let _guard = persist_lock().lock().await;
+    let order = settled_order(order);
+    let store = crate::config_db::store();
+    store
+        .save_slot_routing(slot, model, order.as_deref())
+        .await?;
+    CONFIG.set_slot_routing_row(slot, model, order.clone());
     Ok(order.unwrap_or_default())
 }
 
@@ -1004,6 +1207,29 @@ pub(crate) struct TestRoutingOrder(String);
 impl Drop for TestRoutingOrder {
     fn drop(&mut self) {
         CONFIG.set_model_routing_row(&self.0, None);
+    }
+}
+
+/// A test's slot-specific provider priority list, cleared when the guard drops; see
+/// [`test_routing_order`].
+#[cfg(test)]
+pub(crate) fn test_slot_routing_order(
+    slot: ModelSlot,
+    model: &str,
+    order: &str,
+) -> TestSlotRoutingOrder {
+    CONFIG.set_slot_routing_row(slot, model, Some(order.to_string()));
+    TestSlotRoutingOrder(slot, model.to_string())
+}
+
+/// Restores a test model's slot list on drop; see [`test_slot_routing_order`].
+#[cfg(test)]
+pub(crate) struct TestSlotRoutingOrder(ModelSlot, String);
+
+#[cfg(test)]
+impl Drop for TestSlotRoutingOrder {
+    fn drop(&mut self) {
+        CONFIG.set_slot_routing_row(self.0, &self.1, None);
     }
 }
 
@@ -1243,6 +1469,133 @@ mod tests {
                 .as_deref(),
             Some(OLD_DEFAULT_MANAGER_MODELS[0]),
             "a custom endpoint's model is untouched"
+        );
+    }
+
+    /// Resolution order: slot list for the slot's current model → shared model-level list →
+    /// built-in default. A slot list replaces, never merges.
+    #[test]
+    fn slot_routing_resolves_override_then_shared_then_builtin() {
+        let model = "vendor/model";
+        let mut config = ConfigData {
+            model_routings: vec![ModelRouting {
+                model: model.to_string(),
+                provider_order: Some("shared-a, shared-b".to_string()),
+                manager_provider_order: Some("manager-only".to_string()),
+                worker_provider_order: None,
+            }],
+            ..ConfigData::STRUCT_FIELDS_DEFAULT
+        };
+        assert_eq!(
+            config
+                .provider_order_for(ModelSlot::Manager, model)
+                .as_deref(),
+            Some("manager-only"),
+            "the slot's own list replaces the shared list"
+        );
+        assert_eq!(
+            config.provider_order_source(ModelSlot::Manager, model),
+            ProviderOrderSource::Slot
+        );
+        assert_eq!(
+            config
+                .provider_order_for(ModelSlot::Worker, model)
+                .as_deref(),
+            Some("shared-a, shared-b"),
+            "a slot without its own list falls back to the shared row"
+        );
+        assert_eq!(
+            config.provider_order_source(ModelSlot::Worker, model),
+            ProviderOrderSource::Shared
+        );
+
+        config.model_routings[0].manager_provider_order = Some(" , ".to_string());
+        assert_eq!(
+            config
+                .provider_order_for(ModelSlot::Manager, model)
+                .as_deref(),
+            Some("shared-a, shared-b"),
+            "a zero-slug slot value falls back to the shared row"
+        );
+
+        config.model_routings[0].provider_order = Some(" , ".to_string());
+        assert_eq!(
+            config.provider_order_for(ModelSlot::Worker, model),
+            None,
+            "a zero-slug shared value is no list at all"
+        );
+        assert_eq!(
+            config.provider_order_source(ModelSlot::Worker, model),
+            ProviderOrderSource::Unpinned
+        );
+        assert_eq!(
+            config
+                .provider_order_for(ModelSlot::Worker, DEFAULT_CHAT_MODEL)
+                .as_deref(),
+            default_model_routing(DEFAULT_CHAT_MODEL),
+            "a zero-slug shared value falls to the built-in default"
+        );
+        assert_eq!(
+            config.provider_order_source(ModelSlot::Worker, DEFAULT_CHAT_MODEL),
+            ProviderOrderSource::BuiltIn
+        );
+
+        config.model_routings[0].provider_order = None;
+        assert_eq!(
+            config.provider_order_for(ModelSlot::Worker, model),
+            None,
+            "no shared list and no built-in default leaves the request unpinned"
+        );
+        assert_eq!(ModelSlot::parse("manager"), Some(ModelSlot::Manager));
+        assert_eq!(ModelSlot::parse("worker"), Some(ModelSlot::Worker));
+        assert_eq!(ModelSlot::parse("other"), None);
+    }
+
+    /// Slot lists persist beside the shared list: clearing one leaves the others, and an all-null
+    /// row is deleted.
+    #[tokio::test]
+    async fn slot_routing_rows_persist_independently() {
+        let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
+        let model = "vendor/slot-model";
+        store
+            .save_model_routing(model, Some("shared"))
+            .await
+            .unwrap();
+        store
+            .save_slot_routing(ModelSlot::Manager, model, Some("manager"))
+            .await
+            .unwrap();
+        store
+            .save_slot_routing(ModelSlot::Worker, model, Some("worker"))
+            .await
+            .unwrap();
+        assert_eq!(
+            store.get_all_model_routings().await.unwrap(),
+            vec![ModelRouting {
+                model: model.to_string(),
+                provider_order: Some("shared".into()),
+                manager_provider_order: Some("manager".into()),
+                worker_provider_order: Some("worker".into()),
+            }]
+        );
+
+        store
+            .save_slot_routing(ModelSlot::Manager, model, None)
+            .await
+            .unwrap();
+        let rows = store.get_all_model_routings().await.unwrap();
+        assert_eq!(rows[0].manager_provider_order, None);
+        assert_eq!(rows[0].provider_order.as_deref(), Some("shared"));
+        assert_eq!(rows[0].worker_provider_order.as_deref(), Some("worker"));
+
+        store.save_model_routing(model, None).await.unwrap();
+        store
+            .save_slot_routing(ModelSlot::Worker, model, None)
+            .await
+            .unwrap();
+        assert!(
+            store.get_all_model_routings().await.unwrap().is_empty(),
+            "an all-null row is deleted"
         );
     }
 

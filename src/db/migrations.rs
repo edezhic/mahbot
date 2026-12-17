@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`108`.
+//! `102`–`109`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,10 +44,11 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`108` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`109` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
-//!   per-user and list-shaped media model settings with one global model each. Next id: `109`.
+//!   per-user and list-shaped media model settings with one global model each; `109` adds the
+//!   per-slot provider priority columns to `config_model_routing`. Next id: `110`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -732,7 +733,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`108`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`109`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -765,6 +766,8 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// - `107` deletes the session-pin rows (`agents` rows without a job) and drops their partial index.
 /// - `108` drops the retired image/video model lists and per-user model columns, and seeds the two
 ///   global media model settings with their defaults when absent.
+/// - `109` adds the manager-side and worker-side provider priority columns to
+///   `config_model_routing`; existing rows keep the shared fallback.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -910,6 +913,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "108",
         target: TargetDb::Core,
         body: MigrationBody::Rust(single_media_models),
+    },
+    Migration {
+        id: "109",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_slot_provider_orders),
     },
 ];
 
@@ -1165,6 +1173,31 @@ fn add_role_snapshots(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
 async fn run_add_role_snapshots(conn: &Connection) -> anyhow::Result<()> {
     add_column_if_missing(conn, "agents", "role_name", "TEXT").await?;
     add_column_if_missing(conn, "ticket_comments", "role_name", "TEXT").await
+}
+
+fn add_slot_provider_orders(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_slot_provider_orders(conn))
+}
+
+/// Entry `109`: per-slot provider priority lists on the routing row — the manager-side and
+/// worker-side roles' own lists for a model, replacing the shared `provider_order` while non-empty.
+/// NULL keeps today's shared fallback; guarded by [`add_column_if_missing`], so the body is
+/// idempotent.
+async fn run_add_slot_provider_orders(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(
+        conn,
+        "config_model_routing",
+        "manager_provider_order",
+        "TEXT",
+    )
+    .await?;
+    add_column_if_missing(
+        conn,
+        "config_model_routing",
+        "worker_provider_order",
+        "TEXT",
+    )
+    .await
 }
 
 fn add_session_metadata_provider(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -3448,7 +3481,15 @@ mod tests {
             ],
         ),
         ("config_kv", &["key", "value"]),
-        ("config_model_routing", &["model", "provider_order"]),
+        (
+            "config_model_routing",
+            &[
+                "model",
+                "provider_order",
+                "manager_provider_order",
+                "worker_provider_order",
+            ],
+        ),
         ("custom_roles", &["name", "prompt", "tools", "behavior"]),
         (
             "editor_tabs",
@@ -3811,8 +3852,9 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "106", "107", "108", "24", "79", "80", "81", "82",
-                "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "104", "106", "107", "108", "109", "24", "79", "80", "81",
+                "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98",
+                "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -3935,6 +3977,60 @@ mod tests {
             !index_defs(&conn).await.contains_key("idx_agents_anchor"),
             "a re-run keeps the index dropped"
         );
+    }
+
+    /// Entry `109`: per-slot provider lists are added to the routing row without disturbing the
+    /// existing shared list, and a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_109_adds_slot_provider_orders_and_keeps_existing_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(tmp.path(), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open core");
+        let before_109: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 109))
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_109)
+            .await
+            .expect("seed the pre-109 catalog");
+        conn.execute(
+            "INSERT INTO config_model_routing (model, provider_order) \
+             VALUES ('vendor/model', 'shared')",
+            (),
+        )
+        .await
+        .unwrap();
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("entry 109 applies");
+        assert!(
+            column_exists(&conn, "config_model_routing", "manager_provider_order")
+                .await
+                .unwrap()
+        );
+        assert!(
+            column_exists(&conn, "config_model_routing", "worker_provider_order")
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            model_routing_orders(&conn).await,
+            vec![("vendor/model".to_string(), "shared".to_string())],
+            "the existing shared list survives the migration"
+        );
+
+        conn.execute("DELETE FROM schema_migrations WHERE id = '109'", ())
+            .await
+            .unwrap();
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("a re-run is a no-op");
     }
 
     /// Model → provider order for every routing row, ordered by model.

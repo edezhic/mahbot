@@ -11,10 +11,9 @@ use crate::config::{
     CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
     CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN, CONFIG_KEY_TTS_ENABLED,
     CONFIG_KEY_VIDEO_MODEL, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
-    ModelRouting,
+    ModelRouting, ModelSlot, ProviderOrderSource,
 };
 use crate::custom_role::{CustomRole, CustomRoleBehavior};
-use crate::settings::routing_slots;
 use crate::telegram_bot_api::{self, Health, Mode};
 use crate::tools::custom::ToolListing;
 use crate::users::telegram;
@@ -135,8 +134,8 @@ pub enum SettingsMessage {
         value: String,
     },
     /// A settled field to persist: `field` is the canonical id (`config:<key>`,
-    /// `routing_order:<model>`), `generation` the counter captured at staging. A mismatch makes the
-    /// settle stale, so out-of-order writes cannot land.
+    /// `routing_order:<slot>:<model>`), `generation` the counter captured at staging. A mismatch
+    /// makes the settle stale, so out-of-order writes cannot land.
     ConfigFieldSettled {
         field: String,
         value: String,
@@ -156,6 +155,7 @@ pub enum SettingsMessage {
     /// OpenRouter.
     CustomEndpointToggle(bool),
     ModelRoutingOrder {
+        slot: ModelSlot,
         model: String,
         action: EditorAction,
     },
@@ -270,12 +270,34 @@ const TEXT_INPUT_KEYS: &[&str] = &[
 
 const IMMEDIATE_KEYS: &[&str] = &[CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE];
 
-fn routing_order_of(config: &ConfigData, model: &str) -> Option<String> {
-    config
-        .model_routings
-        .iter()
-        .find(|mr| mr.model == model)
-        .and_then(|mr| mr.provider_order.clone())
+fn routing_field(slot: ModelSlot, model: &str) -> String {
+    format!("routing_order:{}:{model}", slot.as_str())
+}
+
+/// The slot and model a routing editor field id names; model ids containing a colon stay whole.
+fn parse_routing_field(field: &str) -> Option<(ModelSlot, &str)> {
+    let (slot, model) = field.strip_prefix("routing_order:")?.split_once(':')?;
+    Some((ModelSlot::parse(slot)?, model))
+}
+
+fn slot_label(slot: ModelSlot) -> &'static str {
+    match slot {
+        ModelSlot::Manager => "Manager-side roles",
+        ModelSlot::Worker => "Worker-side roles",
+    }
+}
+
+fn slot_effective_order(config: &ConfigData, slot: ModelSlot, model: &str) -> String {
+    config.provider_order_for(slot, model).unwrap_or_default()
+}
+
+fn slot_order_source(config: &ConfigData, slot: ModelSlot, model: &str) -> &'static str {
+    match config.provider_order_source(slot, model) {
+        ProviderOrderSource::Slot => "slot-specific",
+        ProviderOrderSource::Shared => "inherited from the shared model-level setting",
+        ProviderOrderSource::BuiltIn => "inherited from the built-in default",
+        ProviderOrderSource::Unpinned => "no list — OpenRouter's default routing",
+    }
 }
 
 pub struct SettingsState {
@@ -453,13 +475,18 @@ impl SettingsState {
         self.resync_routing_editors();
     }
 
-    /// Re-sync the routing-order editors for the two routable slots (manager + worker) that
-    /// [`Self::routing_group`] renders: create a missing one, and correct one created before the
-    /// config was read. The saved order is the display's only source.
+    /// Re-sync the routing-order editors for the two model slots that [`Self::routing_group`]
+    /// renders: create a missing one, and correct one created before the config was read. The
+    /// saved slot list is the display's only source.
     fn resync_routing_editors(&mut self) {
-        for model in routing_slots(&self.config) {
-            let field = format!("routing_order:{model}");
-            let value = routing_order_of(&self.config, &model).unwrap_or_default();
+        for slot in ModelSlot::ALL {
+            let model = self.config.slot_model(slot);
+            let field = routing_field(slot, &model);
+            let value = self
+                .config
+                .slot_order(slot, &model)
+                .unwrap_or_default()
+                .to_string();
             self.field_editors
                 .entry(field)
                 .and_modify(|e| {
@@ -618,8 +645,8 @@ impl SettingsState {
         if let Some(key) = field.strip_prefix("config:") {
             return self.config.get_string_field(key).map(String::from);
         }
-        if let Some(model) = field.strip_prefix("routing_order:") {
-            return routing_order_of(&self.config, model);
+        if let Some((slot, model)) = parse_routing_field(field) {
+            return self.config.slot_order(slot, model).map(str::to_string);
         }
         None
     }
@@ -668,14 +695,11 @@ impl SettingsState {
     }
 
     fn sync_field(&mut self, field: &str, value: Option<&str>) {
-        if let Some(model) = field.strip_prefix("routing_order:") {
-            let order = value.and_then(crate::config::trimmed_or_none).or_else(|| {
-                crate::config::CONFIG
-                    .model_routing_by_key(model)
-                    .and_then(|mr| mr.provider_order)
-            });
+        if let Some((slot, model)) = parse_routing_field(field) {
+            let order = crate::config::settled_order(value.unwrap_or_default())
+                .or_else(|| CONFIG.slot_order(slot, model));
             ModelRouting::upsert(&mut self.config.model_routings, model, |row| {
-                row.provider_order = order;
+                *row.slot_order_mut(slot) = order;
             });
             self.drop_routing_row_if_cleared(model);
             return;
@@ -702,7 +726,7 @@ impl SettingsState {
         if crate::config::CONFIG.model_routing_by_key(model).is_none() {
             self.config
                 .model_routings
-                .retain(|mr| mr.model != model || mr.provider_order.is_some());
+                .retain(|mr| mr.model != model || mr.has_order());
         }
     }
 
@@ -864,20 +888,26 @@ impl SettingsState {
                 self.resync_field_editor(key_field);
                 self.settle_now(endpoint_field, String::new())
             }
-            SettingsMessage::ModelRoutingOrder { model, action } => {
+            SettingsMessage::ModelRoutingOrder {
+                slot,
+                model,
+                action,
+            } => {
                 if let Some(task) = super::common::focus_navigation_task(&action) {
                     return task;
                 }
-                let field = format!("routing_order:{model}");
+                let field = routing_field(slot, &model);
                 self.field_errors.remove(&field);
                 let submit = matches!(action, EditorAction::Submit);
                 let (order, changed) = self.apply_field_action(&field, action);
                 if changed || submit {
                     // Stage in the snapshot so the row renders the typed order before the persist.
-                    let order_opt = Some(order.clone()).filter(|s| !s.is_empty());
-                    ModelRouting::upsert(&mut self.config.model_routings, model, |mr| {
-                        mr.provider_order = order_opt;
+                    let order_opt = Some(order.clone())
+                        .filter(|s| !crate::config::parse_provider_order(s).is_empty());
+                    ModelRouting::upsert(&mut self.config.model_routings, &model, |mr| {
+                        *mr.slot_order_mut(slot) = order_opt;
                     });
+                    self.config.model_routings.retain(ModelRouting::has_order);
                 }
                 if submit {
                     self.settle_now(&field, order)
@@ -2916,7 +2946,9 @@ impl SettingsState {
                         "MahBot holds one provider for a conversation and leaves it only once that \
                          provider has been unavailable for {window}, then takes the first available \
                          one from the top of this list. Comma-separated provider slugs, highest \
-                         priority first.",
+                         priority first. Each model slot has its own list for its current model; \
+                         clearing a row falls back to the shared model-level setting, then the \
+                         built-in default.",
                     ))
                     .size(theme::TEXT_11)
                     .color(theme::TEXT_FAINT),
@@ -3515,25 +3547,33 @@ impl SettingsState {
         .into()
     }
 
-    /// The provider priority rows: the saved list per routable model slot. None while a custom chat
-    /// endpoint is in use.
+    /// The provider priority rows: one per model slot (manager-side, worker-side), even when both
+    /// slots run the same model. None while a custom chat endpoint is in use.
     fn routing_group(&self) -> Option<Element<'_, SettingsMessage>> {
         if self.custom_endpoint_active_ui() {
             return None;
         }
 
-        let rows: Vec<Element<'_, SettingsMessage>> = routing_slots(&self.config)
+        let rows: Vec<Element<'_, SettingsMessage>> = ModelSlot::ALL
             .into_iter()
-            .map(|model| {
-                let field = format!("routing_order:{model}");
+            .map(|slot| {
+                let model = self.config.slot_model(slot);
+                let field = routing_field(slot, &model);
                 let order_model = model.clone();
                 let order_submit = SettingsMessage::ConfigFieldSettleNow {
                     field: field.clone(),
                 };
                 let order_error = self.field_errors.get(&field).map(String::as_str);
+                let effective = slot_effective_order(&self.config, slot, &model);
+                let source = slot_order_source(&self.config, slot, &model);
+                let effective_line = if effective.is_empty() {
+                    format!("Effective: none — {source}")
+                } else {
+                    format!("Effective: {effective} — {source}")
+                };
                 let order_input: Element<'_, SettingsMessage> = widgets::single_line_editor(
                     &self.field_editor(&field).buffer,
-                    crate::config::default_model_routing(&model).unwrap_or(""),
+                    effective.clone(),
                     true,
                     Length::Fill,
                     Some(Id::from(field.clone())),
@@ -3542,6 +3582,7 @@ impl SettingsState {
                             order_submit.clone()
                         } else {
                             SettingsMessage::ModelRoutingOrder {
+                                slot,
                                 model: order_model.clone(),
                                 action,
                             }
@@ -3550,11 +3591,14 @@ impl SettingsState {
                 );
 
                 let row = column![
-                    text(model)
+                    text(format!("{} · {model}", slot_label(slot)))
                         .size(theme::TEXT_12)
                         .width(Length::Fill)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     order_input,
+                    text(effective_line)
+                        .size(theme::TEXT_10)
+                        .color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(theme::SPACE_2);
 
@@ -3819,7 +3863,7 @@ fn delete_confirm_button<'a>(
 }
 
 /// Dispatch a settled field to its persistence function, keyed by `config:<key>` or
-/// `routing_order:<model>`.
+/// `routing_order:<slot>:<model>`.
 async fn persist_settled_field(
     field: &str,
     value: &str,
@@ -3827,8 +3871,8 @@ async fn persist_settled_field(
     if let Some(key) = field.strip_prefix("config:") {
         return crate::config::persist_settled_string_field(key, value).await;
     }
-    if let Some(model) = field.strip_prefix("routing_order:") {
-        let value = crate::config::persist_settled_routing_order(model, value).await?;
+    if let Some((slot, model)) = parse_routing_field(field) {
+        let value = crate::config::persist_settled_slot_routing_order(slot, model, value).await?;
         return Ok(crate::config::PersistOutcome {
             value,
             warning: None,
@@ -4134,7 +4178,7 @@ mod tests {
 
         close(&mut state);
         let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
-            field: "routing_order:vendor/model".into(),
+            field: "routing_order:manager:vendor/model".into(),
             generation: 0,
             result: Err("refused".into()),
         });
@@ -4162,5 +4206,69 @@ mod tests {
             "the reopened popup carries the inline error"
         );
         let _ = state.models_dialog(); // must not panic
+    }
+
+    /// Both slots get their own provider-priority row even when they share a model, showing the
+    /// stored slot list or the inherited fallback.
+    #[test]
+    fn same_model_slots_get_separate_provider_priority_editors() {
+        let mut state = SettingsState::new();
+        state.config.manager_model = Some("vendor/same".into());
+        state.config.worker_model = Some("vendor/same".into());
+        state.config.model_routings = vec![ModelRouting {
+            model: "vendor/same".into(),
+            provider_order: Some("shared".into()),
+            manager_provider_order: Some("manager-first".into()),
+            worker_provider_order: None,
+        }];
+        state.resync_routing_editors();
+
+        let manager_field = routing_field(ModelSlot::Manager, "vendor/same");
+        let worker_field = routing_field(ModelSlot::Worker, "vendor/same");
+        assert_ne!(manager_field, worker_field);
+        assert_eq!(state.field_editor(&manager_field).text(), "manager-first");
+        assert_eq!(state.field_editor(&worker_field).text(), "");
+
+        assert_eq!(
+            slot_effective_order(&state.config, ModelSlot::Manager, "vendor/same"),
+            "manager-first"
+        );
+        assert_eq!(
+            slot_effective_order(&state.config, ModelSlot::Worker, "vendor/same"),
+            "shared"
+        );
+        assert_eq!(
+            slot_order_source(&state.config, ModelSlot::Manager, "vendor/same"),
+            "slot-specific"
+        );
+        assert_eq!(
+            slot_order_source(&state.config, ModelSlot::Worker, "vendor/same"),
+            "inherited from the shared model-level setting"
+        );
+        assert_eq!(
+            parse_routing_field("routing_order:worker:vendor/model:x"),
+            Some((ModelSlot::Worker, "vendor/model:x"))
+        );
+    }
+
+    #[test]
+    fn a_zero_slug_shared_order_is_no_list_for_either_slot() {
+        let config = ConfigData {
+            model_routings: vec![ModelRouting {
+                model: "vendor/same".into(),
+                provider_order: Some(" , ".into()),
+                manager_provider_order: None,
+                worker_provider_order: None,
+            }],
+            ..ConfigData::STRUCT_FIELDS_DEFAULT
+        };
+        assert_eq!(
+            slot_effective_order(&config, ModelSlot::Worker, "vendor/same"),
+            ""
+        );
+        assert_eq!(
+            slot_order_source(&config, ModelSlot::Worker, "vendor/same"),
+            "no list — OpenRouter's default routing"
+        );
     }
 }

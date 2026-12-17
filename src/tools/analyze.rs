@@ -941,8 +941,9 @@ async fn consolidate_findings(
         format!("# Original Question\n\n{analyze}\n\n# Agent Claims (id-numbered)\n\n{material}");
 
     let derived = crate::agent::role_chat_params(Role::Analyst);
+    let slot = crate::config::ModelSlot::of(Role::Analyst);
     // The consolidation call has no conversation behind it, so it chooses from the top of the list.
-    let provider = crate::providers::selection::pick(&derived.model);
+    let provider = crate::providers::selection::pick(slot, &derived.model);
     let system = format!(
         "{}\n\n{}",
         load_prompt("synthesis/analyst.md"),
@@ -954,6 +955,7 @@ async fn consolidate_findings(
         &system,
         &user,
         derived.model,
+        slot,
         derived.reasoning_effort,
         provider,
         Some(DEFAULT_MAX_TOKENS),

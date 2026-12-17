@@ -20,7 +20,7 @@ Bracketed fields are the ones the action reads.
   up. Static text, so it needs no running instance.
 - `get` (`setting`) — one setting's effective value, whole.
 - `list` — every setting summarised, credentials left out, `provider_order` for the two slot models
-  only.
+  plus each slot's own `manager_provider_order` / `worker_provider_order` row.
 - `set` (`setting`, `value`) — change one setting, answering what it did. The provider's credential
   and endpoint go through `setup`: the answer is the value, then its report; neither is cleared here,
   and the endpoint's own key is refused alone, naming `setup`.
@@ -80,9 +80,22 @@ to every account; the other four require it.
 - `image_gen_model`, `video_model` — the model that generates pictures and clips; empty means the
   built-in default, which `get` reports. An image model the catalogue lacks or lists as text-only
   is refused (an unreachable catalogue passes silently); a video model is taken as given.
-- `provider_order:<model>` — that model's provider priority, comma-separated; empty means the
-  product's own order. Inert for chat under a custom chat endpoint (a media model's order keeps
-  applying — media always talks to OpenRouter), and `get` says so.
+- `provider_order:<model>` — the shared model-level provider priority, comma-separated; empty means
+  the product's own order. It is the fallback for both model slots. Inert for chat under a custom
+  chat endpoint (a media model's order keeps applying — media always talks to OpenRouter), and `get`
+  says so.
+- `manager_provider_order:<model>`, `worker_provider_order:<model>` — a model slot's own provider
+  priority for that model, comma-separated; empty (or a value with no provider slugs) clears the
+  override. The manager-side roles (Manager, Assistant, Discovery, Engineer, Maintainer) use the
+  manager list and the worker-side roles (Analyst, Worker, QA, Reviewer, Sanitation, custom roles)
+  use the worker list, so the two slots can use different providers even on the same model. A
+  non-empty slot list replaces the shared list, never merges with it. Resolution for a request is:
+  the slot's own list for the slot's current model → the shared `provider_order:<model>` → the
+  built-in default. A slot list applies only to the model it was set for: changing the slot's model
+  keeps the old entry and resolves the new model through the shared/built-in routing until a list
+  is set for that slot and model. `get` returns the stored slot-specific value (empty means no
+  override); the model-level list and provider availability stay keyed by model, so with slots
+  sharing a model an outage seen by one slot affects the other.
 - `web_search_provider` — `deepseek`, `exa`, `auto` (or `automatic`), or empty for automatic. `get`
   names the backends text and picture search really use, and says when there is no search tool.
 - `deepseek_key`, `exa_key` — the search backends' keys. Secrets.

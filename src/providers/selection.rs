@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
-use crate::config::{CONFIG, is_default_endpoint};
+use crate::config::{CONFIG, ModelSlot, is_default_endpoint, parse_provider_order};
 use crate::util::UnwrapPoison;
 
 /// How long a provider must keep failing before a conversation may leave it.
@@ -37,15 +37,15 @@ pub(crate) struct ProviderSelection {
 }
 
 impl ProviderSelection {
-    /// Resolve for `model`, keeping `current` while it serves and its outage is young.
+    /// Resolve for `model` in `slot`, keeping `current` while it serves and its outage is young.
     #[must_use]
-    pub(crate) fn resolve(model: &str, current: Option<&StoredProvider>) -> Self {
-        Self::resolve_with(model, candidates(model), current)
+    pub(crate) fn resolve(slot: ModelSlot, model: &str, current: Option<&StoredProvider>) -> Self {
+        Self::resolve_with(model, candidates(slot, model), current)
     }
 
-    /// Re-resolve for `model`; a model change re-selects.
-    pub(crate) fn refresh(&mut self, model: &str) {
-        *self = Self::resolve(model, self.stored().as_ref());
+    /// Re-resolve for `model` in `slot`; a model change re-selects.
+    pub(crate) fn refresh(&mut self, slot: ModelSlot, model: &str) {
+        *self = Self::resolve(slot, model, self.stored().as_ref());
     }
 
     /// [`Self::resolve`] with the list supplied, for isolated tests.
@@ -81,9 +81,9 @@ impl ProviderSelection {
         self.provider.as_deref()
     }
 
-    /// Re-resolve for the request's model and pin the request there.
+    /// Re-resolve for the request's slot and model and pin the request there.
     pub(crate) fn apply(&mut self, request: &mut crate::ChatRequest) {
-        self.refresh(&request.model);
+        self.refresh(request.slot, &request.model);
         self.pin(request);
     }
 
@@ -124,17 +124,17 @@ impl ProviderSelection {
     }
 }
 
-/// For a one-off call with no conversation: the first available from the top.
+/// For a one-off call with no conversation: the first available from the top of the slot's list.
 #[must_use]
-pub(crate) fn pick(model: &str) -> Option<String> {
-    preferred(model, &candidates(model))
+pub(crate) fn pick(slot: ModelSlot, model: &str) -> Option<String> {
+    preferred(model, &candidates(slot, model))
 }
 
 /// The same rule for a ladder that owns no selection (extraction, grouping): moves `request` off
 /// its provider once that provider's outage has outlasted [`MOVE_AFTER`], `true` when it now
 /// carries another.
 pub(crate) fn retarget(request: &mut crate::ChatRequest) -> bool {
-    let candidates = candidates(&request.model);
+    let candidates = candidates(request.slot, &request.model);
     retarget_with(request, &candidates)
 }
 
@@ -150,40 +150,34 @@ fn retarget_with(request: &mut crate::ChatRequest, candidates: &[String]) -> boo
     true
 }
 
-/// The priority list for `model`, highest first; empty when the product does not pin.
+/// The priority list for `model` in `slot`, highest first; empty when the product does not pin.
 #[must_use]
-fn candidates(model: &str) -> Vec<String> {
+fn candidates(slot: ModelSlot, model: &str) -> Vec<String> {
     // An OpenRouter concept: a custom endpoint serves whatever its operator configured.
     if !is_default_endpoint(&CONFIG.provider_endpoint()) {
         return Vec::new();
     }
-    priority_list(model)
+    slot_priority_list(slot, model)
 }
 
 /// The first entry of the model's list — a stored override first, else the model's built-in pin. A
 /// media call has no ladder to re-route on, so a refusal is reported; media always targets
-/// OpenRouter, so the chat endpoint is ignored.
+/// OpenRouter, so the chat endpoint is ignored. Media pins stay model-keyed, never per slot.
 #[must_use]
 pub(crate) fn media_pin(model: &str) -> Option<String> {
-    priority_list(model).into_iter().next()
-}
-
-/// The model's effective priority list, without the chat endpoint's guard.
-fn priority_list(model: &str) -> Vec<String> {
     CONFIG
         .model_routing(model)
         .provider_order
-        .map_or_else(Vec::new, |order| parse_priority_list(&order))
+        .map_or_else(Vec::new, |order| parse_provider_order(&order))
+        .into_iter()
+        .next()
 }
 
-/// The list as slugs; empty entries are dropped, so a trailing comma is harmless.
-fn parse_priority_list(order: &str) -> Vec<String> {
-    order
-        .split(',')
-        .map(str::trim)
-        .filter(|slug| !slug.is_empty())
-        .map(str::to_string)
-        .collect()
+/// A slot's effective priority list, without the chat endpoint's guard.
+fn slot_priority_list(slot: ModelSlot, model: &str) -> Vec<String> {
+    CONFIG
+        .provider_order_for(slot, model)
+        .map_or_else(Vec::new, |order| parse_provider_order(&order))
 }
 
 /// The first candidate with no outage on record, else the top entry.
@@ -423,5 +417,62 @@ mod tests {
             Some("first"),
             "re-selection walks the list from the top, not from the entry after the lost one"
         );
+    }
+
+    /// The manager and worker slots resolve their own lists for the same model, and clearing a
+    /// slot's list falls back to the shared model-level row.
+    #[test]
+    #[serial_test::serial(config_persist)]
+    fn slots_resolve_their_own_lists_for_the_same_model() {
+        let model = "selection/slot-split";
+        let _shared = crate::config::test_routing_order(model, "shared");
+        {
+            let _manager = crate::config::test_slot_routing_order(
+                ModelSlot::Manager,
+                model,
+                "manager-a, manager-b",
+            );
+            let _worker =
+                crate::config::test_slot_routing_order(ModelSlot::Worker, model, "worker-a");
+
+            assert_eq!(
+                pick(ModelSlot::Manager, model).as_deref(),
+                Some("manager-a")
+            );
+            assert_eq!(pick(ModelSlot::Worker, model).as_deref(), Some("worker-a"));
+
+            let mut manager_request = crate::providers::test_request(vec![], None);
+            manager_request.model = model.to_string();
+            manager_request.slot = ModelSlot::Manager;
+            ProviderSelection::resolve(ModelSlot::Manager, model, None).apply(&mut manager_request);
+            assert_eq!(manager_request.provider.as_deref(), Some("manager-a"));
+
+            let mut worker_request = crate::providers::test_request(vec![], None);
+            worker_request.model = model.to_string();
+            worker_request.slot = ModelSlot::Worker;
+            ProviderSelection::resolve(ModelSlot::Worker, model, None).apply(&mut worker_request);
+            assert_eq!(worker_request.provider.as_deref(), Some("worker-a"));
+        }
+        assert_eq!(pick(ModelSlot::Manager, model).as_deref(), Some("shared"));
+        assert_eq!(pick(ModelSlot::Worker, model).as_deref(), Some("shared"));
+    }
+
+    /// A slot list stored for one model is not applied to another; switching back restores it. A
+    /// slot value that parses to zero slugs falls back to the shared row.
+    #[test]
+    #[serial_test::serial(config_persist)]
+    fn a_slot_list_applies_only_to_its_own_model() {
+        let old = "selection/slot-old";
+        let new = "selection/slot-new";
+        let _manager = crate::config::test_slot_routing_order(ModelSlot::Manager, old, "old-first");
+        let _shared = crate::config::test_routing_order(new, "new-shared");
+        assert_eq!(pick(ModelSlot::Manager, old).as_deref(), Some("old-first"));
+        assert_eq!(pick(ModelSlot::Manager, new).as_deref(), Some("new-shared"));
+        assert_eq!(pick(ModelSlot::Manager, old).as_deref(), Some("old-first"));
+
+        let blank = "selection/slot-blank";
+        let _blank = crate::config::test_slot_routing_order(ModelSlot::Manager, blank, " , ");
+        let _blank_shared = crate::config::test_routing_order(blank, "shared");
+        assert_eq!(pick(ModelSlot::Manager, blank).as_deref(), Some("shared"));
     }
 }

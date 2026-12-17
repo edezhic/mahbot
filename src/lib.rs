@@ -1264,6 +1264,8 @@ pub(crate) struct ChatRequest {
     pub messages: Vec<ChatMessage>,
     pub tools: Option<Vec<ToolSpec>>,
     pub model: String,
+    /// The chat model slot `model` came from; selects the slot's provider priority list.
+    pub slot: crate::config::ModelSlot,
     /// Sent as `max_tokens`; omitted when `None` (provider defaults apply).
     pub max_tokens: Option<u32>,
     /// Sent as `reasoning_effort` (xhigh, high, medium, low, minimal); omitted when `None`.
