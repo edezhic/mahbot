@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`107`.
+//! `102`–`108`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,9 +44,10 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`107` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`108` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
-//!   facts; `107` deletes the session-pin rows and their partial index. Next id: `108`.
+//!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
+//!   per-user and list-shaped media model settings with one global model each. Next id: `109`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -341,8 +342,6 @@ CREATE TABLE IF NOT EXISTS editor_tabs (
 CREATE TABLE IF NOT EXISTS users (
     name                TEXT PRIMARY KEY,
     selected_workspace  TEXT,
-    image_gen_model     TEXT,
-    video_model         TEXT,
     granted_tools       TEXT,
     memory_inventory_day TEXT
 );
@@ -733,7 +732,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`107`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`108`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -764,6 +763,8 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 ///   branch launches from pending envelopes, job snapshots and session metadata (internal rounds
 ///   get no record), points carriers at it and drops the duplicated columns.
 /// - `107` deletes the session-pin rows (`agents` rows without a job) and drops their partial index.
+/// - `108` drops the retired image/video model lists and per-user model columns, and seeds the two
+///   global media model settings with their defaults when absent.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -904,6 +905,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "107",
         target: TargetDb::Core,
         body: MigrationBody::Sql(DROP_SESSION_PIN_ROWS),
+    },
+    Migration {
+        id: "108",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(single_media_models),
     },
 ];
 
@@ -1176,21 +1182,22 @@ async fn run_add_session_metadata_provider(conn: &Connection) -> anyhow::Result<
     add_column_if_missing(conn, "session_metadata", "provider_model", "TEXT").await
 }
 
+/// The retired image/video model list keys and shipped lists entries `82`/`83` wrote, frozen as
+/// history so later config changes never alter what a historical entry did.
+const RETIRED_IMAGE_GEN_MODELS_KEY: &str = "image_gen_models";
+const RETIRED_VIDEO_MODELS_KEY: &str = "video_models";
+const HISTORICAL_IMAGE_GEN_MODELS: &str =
+    "google/gemini-nano-banana-3\nmicrosoft/mai-image-2.7\nopenai/gpt-image-2.6-sunburst";
+const HISTORICAL_VIDEO_MODELS: &str = "google/gemini-omni-1.2-flash\nminimax/hailuo-3";
+
 /// Entries `82` and `83`: bring every installation to the shipped image/video model lists,
 /// discarding hand-edited ones — intended, because otherwise the new defaults never reach an
-/// existing install. `DO UPDATE` reaches installs with no `config_kv` row for either key, and the
-/// fresh-install seed writes the same constants. Entry `83` re-runs the body because the shipped
-/// video list changed after `82` was recorded.
+/// existing install. `DO UPDATE` reaches installs with no `config_kv` row for either key. Entry
+/// `83` re-runs the body because the shipped video list changed after `82` was recorded.
 async fn run_set_media_model_lists(conn: &Connection) -> anyhow::Result<()> {
     for (key, list) in [
-        (
-            crate::config::CONFIG_KEY_IMAGE_GEN_MODELS,
-            crate::config::SHIPPED_IMAGE_GEN_MODELS,
-        ),
-        (
-            crate::config::CONFIG_KEY_VIDEO_MODELS,
-            crate::config::SHIPPED_VIDEO_MODELS,
-        ),
+        (RETIRED_IMAGE_GEN_MODELS_KEY, HISTORICAL_IMAGE_GEN_MODELS),
+        (RETIRED_VIDEO_MODELS_KEY, HISTORICAL_VIDEO_MODELS),
     ] {
         conn.execute(
             "INSERT INTO config_kv (key, value) VALUES (?1, ?2) \
@@ -1206,8 +1213,10 @@ fn set_media_model_lists(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>>
     Box::pin(run_set_media_model_lists(conn))
 }
 
-/// Entry `95`: the image-generation model the shipped list no longer offers.
+/// Entry `95`: the image-generation model the shipped list no longer offers, and the successor the
+/// list named then.
 const RETIRED_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-2.1";
+const HISTORICAL_IMAGE_GEN_SUCCESSOR: &str = "google/gemini-nano-banana-3";
 
 fn retire_image_gen_model(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_retire_image_gen_model(conn))
@@ -1217,11 +1226,11 @@ fn retire_image_gen_model(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>
 /// surfaces that can name it — the owner-edited picker list, every account's stored pick, and the
 /// per-model routing table. The picker list is free text, so only the exact id is replaced and the
 /// successor joins the front when absent; the row is written only when it changed. An account pick
-/// is rewritten in place, so the ordinary model-change notice reports the switch. The routing row
-/// keyed by the retired id goes.
+/// is rewritten in place when the column still exists (a fresh store's baseline no longer declares
+/// it). The routing row keyed by the retired id goes.
 async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
-    let successor = crate::config::DEFAULT_IMAGE_GEN_MODEL;
-    let key = crate::config::CONFIG_KEY_IMAGE_GEN_MODELS;
+    let successor = HISTORICAL_IMAGE_GEN_SUCCESSOR;
+    let key = RETIRED_IMAGE_GEN_MODELS_KEY;
     let rows = conn
         .query("SELECT value FROM config_kv WHERE key = ?1", params![key])
         .await
@@ -1230,7 +1239,11 @@ async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
         let stored = row
             .get::<String>(0)
             .context("Failed to read config_kv.value")?;
-        let mut models = crate::config::parse_newline_list(&stored);
+        let mut models: Vec<String> = stored
+            .split('\n')
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
         for model in &mut models {
             if model == RETIRED_IMAGE_GEN_MODEL {
                 *model = successor.to_string();
@@ -1250,12 +1263,14 @@ async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
         }
     }
 
-    conn.execute(
-        "UPDATE users SET image_gen_model = ?1 WHERE trim(image_gen_model) = ?2",
-        params![successor, RETIRED_IMAGE_GEN_MODEL],
-    )
-    .await
-    .context("Failed to move a stored image-generation pick onto its successor")?;
+    if column_exists(conn, "users", "image_gen_model").await? {
+        conn.execute(
+            "UPDATE users SET image_gen_model = ?1 WHERE trim(image_gen_model) = ?2",
+            params![successor, RETIRED_IMAGE_GEN_MODEL],
+        )
+        .await
+        .context("Failed to move a stored image-generation pick onto its successor")?;
+    }
 
     conn.execute(
         "DELETE FROM config_model_routing WHERE model = ?1",
@@ -1264,6 +1279,42 @@ async fn run_retire_image_gen_model(conn: &Connection) -> anyhow::Result<()> {
     .await
     .context("Failed to drop the retired image-generation model's routing row")?;
     Ok(())
+}
+
+/// Entry `108`: drop the retired image/video model lists and per-user model columns, and seed the
+/// two global media model settings with their defaults when absent. Idempotent: existing global
+/// values are never overwritten.
+async fn run_single_media_models(conn: &Connection) -> anyhow::Result<()> {
+    conn.execute(
+        "DELETE FROM config_kv WHERE key IN (?1, ?2)",
+        params![RETIRED_IMAGE_GEN_MODELS_KEY, RETIRED_VIDEO_MODELS_KEY],
+    )
+    .await
+    .context("Failed to drop the retired media model lists")?;
+    drop_column_if_exists(conn, "users", "image_gen_model").await?;
+    drop_column_if_exists(conn, "users", "video_model").await?;
+    for (key, model) in [
+        (
+            crate::config::CONFIG_KEY_IMAGE_GEN_MODEL,
+            crate::config::DEFAULT_IMAGE_GEN_MODEL,
+        ),
+        (
+            crate::config::CONFIG_KEY_VIDEO_MODEL,
+            crate::config::DEFAULT_VIDEO_MODEL,
+        ),
+    ] {
+        conn.execute(
+            "INSERT INTO config_kv (key, value) VALUES (?1, ?2) ON CONFLICT (key) DO NOTHING",
+            params![key, model],
+        )
+        .await
+        .context("Failed to seed a global media model setting")?;
+    }
+    Ok(())
+}
+
+fn single_media_models(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_single_media_models(conn))
 }
 
 fn drop_default_chat_model_routing(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -3628,8 +3679,6 @@ mod tests {
             &[
                 "name",
                 "selected_workspace",
-                "image_gen_model",
-                "video_model",
                 "granted_tools",
                 "memory_inventory_day",
             ],
@@ -3762,12 +3811,34 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "106", "107", "24", "79", "80", "81", "82", "83", "85",
-                "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "104", "106", "107", "108", "24", "79", "80", "81", "82",
+                "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
              transcription seed absent"
+        );
+        let rows = config_kv_rows(&conn).await;
+        for (key, model) in [
+            (
+                crate::config::CONFIG_KEY_IMAGE_GEN_MODEL,
+                crate::config::DEFAULT_IMAGE_GEN_MODEL,
+            ),
+            (
+                crate::config::CONFIG_KEY_VIDEO_MODEL,
+                crate::config::DEFAULT_VIDEO_MODEL,
+            ),
+        ] {
+            assert!(
+                rows.iter().any(|(k, v)| k == key && v == model),
+                "a fresh store carries the global media model `{key}`"
+            );
+        }
+        assert!(
+            rows.iter()
+                .all(|(key, _)| key != RETIRED_IMAGE_GEN_MODELS_KEY
+                    && key != RETIRED_VIDEO_MODELS_KEY),
+            "a fresh store carries no retired media model list"
         );
     }
 
@@ -4931,66 +5002,94 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         );
     }
 
-    /// Entry `82` puts every install on the shipped image/video model lists: a hand-edited list is
-    /// overwritten by design.
+    /// Entry `108` drops the retired model lists and per-user model columns, seeds the two global
+    /// model settings to their defaults, keeps an existing global value, and re-runs as a no-op.
     #[tokio::test]
-    async fn set_media_model_lists_overwrites_hand_edited_lists() {
-        let image_key = crate::config::CONFIG_KEY_IMAGE_GEN_MODELS;
-        let video_key = crate::config::CONFIG_KEY_VIDEO_MODELS;
-        let shipped = vec![
-            (
-                image_key.to_string(),
-                crate::config::SHIPPED_IMAGE_GEN_MODELS.to_string(),
-            ),
-            (
-                video_key.to_string(),
-                crate::config::SHIPPED_VIDEO_MODELS.to_string(),
-            ),
-        ];
-        let lists = |rows: Vec<(String, String)>| {
-            rows.into_iter()
-                .filter(|(key, _)| key == image_key || key == video_key)
-                .collect::<Vec<_>>()
-        };
-
+    async fn single_media_models_drops_lists_and_columns_and_seeds_defaults() {
         let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(tmp.path())
-            .await
-            .expect("fresh store");
-        assert_eq!(
-            lists(config_kv_rows(&conn).await),
-            shipped,
-            "a fresh store must run the catalog onto the shipped lists"
-        );
-
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
         conn.execute(
-            "UPDATE config_kv SET value = 'hand/pick' WHERE key IN (?1, ?2)",
-            params![image_key, video_key],
+            "INSERT INTO config_kv (key, value) VALUES (?1, 'hand/pick'), (?2, 'hand/clip')",
+            params![RETIRED_IMAGE_GEN_MODELS_KEY, RETIRED_VIDEO_MODELS_KEY],
         )
         .await
         .unwrap();
-        run_set_media_model_lists(&conn)
-            .await
-            .expect("re-run entry 82");
-        assert_eq!(
-            lists(config_kv_rows(&conn).await),
-            shipped,
-            "a hand-edited list is replaced, otherwise the new defaults never reach the install"
-        );
-
         conn.execute(
-            "DELETE FROM config_kv WHERE key IN (?1, ?2)",
-            params![image_key, video_key],
+            "INSERT INTO users (name, image_gen_model, video_model) VALUES ('alice', 'a/img', 'a/vid')",
+            (),
         )
         .await
         .unwrap();
-        run_set_media_model_lists(&conn)
+
+        run_migrations(&conn, TargetDb::Core)
             .await
-            .expect("re-run entry 82 with no rows");
-        assert_eq!(
-            lists(config_kv_rows(&conn).await),
-            shipped,
-            "an install predating the rows must receive them too"
+            .expect("upgrade the store");
+
+        let rows = config_kv_rows(&conn).await;
+        assert!(
+            rows.iter()
+                .all(|(key, _)| key != RETIRED_IMAGE_GEN_MODELS_KEY
+                    && key != RETIRED_VIDEO_MODELS_KEY),
+            "the retired model lists are dropped"
+        );
+        for (key, model) in [
+            (
+                crate::config::CONFIG_KEY_IMAGE_GEN_MODEL,
+                crate::config::DEFAULT_IMAGE_GEN_MODEL,
+            ),
+            (
+                crate::config::CONFIG_KEY_VIDEO_MODEL,
+                crate::config::DEFAULT_VIDEO_MODEL,
+            ),
+        ] {
+            assert!(
+                rows.iter().any(|(k, v)| k == key && v == model),
+                "the global media model `{key}` is seeded with its default"
+            );
+        }
+        assert!(
+            !column_exists(&conn, "users", "image_gen_model")
+                .await
+                .unwrap(),
+            "the per-user image model column is dropped"
+        );
+        assert!(
+            !column_exists(&conn, "users", "video_model").await.unwrap(),
+            "the per-user video model column is dropped"
+        );
+
+        conn.execute(
+            "UPDATE config_kv SET value = 'acme/pick' WHERE key = ?1",
+            params![crate::config::CONFIG_KEY_IMAGE_GEN_MODEL],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO config_kv (key, value) VALUES (?1, 'old')",
+            params![RETIRED_IMAGE_GEN_MODELS_KEY],
+        )
+        .await
+        .unwrap();
+        run_single_media_models(&conn)
+            .await
+            .expect("re-run entry 108");
+        let rows = config_kv_rows(&conn).await;
+        assert!(
+            rows.iter().any(
+                |(key, value)| key == crate::config::CONFIG_KEY_IMAGE_GEN_MODEL
+                    && value == "acme/pick"
+            ),
+            "an existing global value is never overwritten"
+        );
+        assert!(
+            rows.iter()
+                .all(|(key, _)| key != RETIRED_IMAGE_GEN_MODELS_KEY),
+            "a re-added list key is dropped again"
         );
     }
 

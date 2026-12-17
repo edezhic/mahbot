@@ -1,8 +1,10 @@
 //! Rendering of the `<active-models-opts>` block from the live image/video catalogs, plus the
 //! persisted snapshot used for mid-session change detection.
 //!
-//! Only typed catalog fields render, never raw model strings. An unavailable catalog omits only its
-//! own section (fail-open, static schema applies); video editing nuances render regardless.
+//! The models are the one global image model and the one global video model; an account's tool
+//! grants still gate which sides render. Only typed catalog fields render, never raw model strings.
+//! An unavailable catalog omits only its own section (fail-open, static schema applies); video
+//! editing nuances render regardless.
 
 use std::fmt::Write;
 
@@ -20,16 +22,18 @@ pub(crate) struct ModelSnapshot {
 }
 
 impl ModelSnapshot {
-    /// The account's active models, for the sides it holds a tool for; the rest have no baseline.
-    pub(crate) async fn from_user(user_name: &str, account: &AccountTools) -> Self {
+    /// The account's active models — the configured global image and video models — for the sides
+    /// it holds a tool for; the rest have no baseline.
+    #[must_use]
+    pub(crate) fn for_account(account: &AccountTools) -> Self {
         Self {
             image: if account.holds(ModelKind::Image.tool()) {
-                Some(crate::users::resolve_image_gen_model(user_name).await)
+                Some(crate::config::CONFIG.image_gen_model())
             } else {
                 None
             },
             video: if account.holds(ModelKind::Video.tool()) {
-                Some(crate::users::resolve_video_model(user_name).await)
+                Some(crate::config::CONFIG.video_model())
             } else {
                 None
             },
@@ -82,16 +86,13 @@ impl ModelKind {
     }
 }
 
-/// Render the full block for `user_name`, or `None` when no section renders. The image side renders
+/// Render the full block for `account`, or `None` when no section renders. The image side renders
 /// only when the account holds `image_gen`, the video side only for `video_gen`, so a model the
 /// account cannot use never enters the block; an unavailable catalog suppresses only its own
 /// section. The returned snapshot records exactly which ids were rendered; the persisted baseline
 /// must never be re-derived from the live resolution.
-pub(crate) async fn render_block(
-    user_name: &str,
-    account: &AccountTools,
-) -> Option<(String, ModelSnapshot)> {
-    let current = ModelSnapshot::from_user(user_name, account).await;
+pub(crate) async fn render_block(account: &AccountTools) -> Option<(String, ModelSnapshot)> {
+    let current = ModelSnapshot::for_account(account);
     let (image, video) = tokio::join!(
         render_side(ModelKind::Image, current.image.as_deref()),
         render_side(ModelKind::Video, current.video.as_deref()),
@@ -265,35 +266,20 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(active_models, config_persist)]
     async fn a_snapshot_covers_only_the_sides_the_account_holds() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
-        let user = "snapshot_grant_guest";
-        let store = crate::users::store();
-        store
-            .add_user(user)
-            .await
-            .expect("create the guest account");
-        store
-            .set_image_gen_model(user, "image-a")
-            .await
-            .expect("store the image pick");
-        store
-            .set_video_model(user, "video-a")
-            .await
-            .expect("store the video pick");
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let _ = crate::config::CONFIG.set_string_field("image_gen_model", "image-a");
+        let _ = crate::config::CONFIG.set_string_field("video_model", "video-a");
 
-        let ungranted = ModelSnapshot::from_user(user, &AccountTools::default()).await;
+        let ungranted = ModelSnapshot::for_account(&AccountTools::default());
         assert!(
             ungranted.image.is_none() && ungranted.video.is_none(),
             "an ungranted guest has no baseline for either side: {ungranted:?}"
         );
 
-        let image_only = ModelSnapshot::from_user(
-            user,
-            &AccountTools::new(false, vec!["image_gen".to_string()]),
-        )
-        .await;
+        let image_only =
+            ModelSnapshot::for_account(&AccountTools::new(false, vec!["image_gen".to_string()]));
         assert_eq!(
             image_only.image.as_deref(),
             Some("image-a"),
@@ -304,11 +290,8 @@ mod tests {
             "the ungranted video side stays out: {image_only:?}"
         );
 
-        let video_only = ModelSnapshot::from_user(
-            user,
-            &AccountTools::new(false, vec!["video_gen".to_string()]),
-        )
-        .await;
+        let video_only =
+            ModelSnapshot::for_account(&AccountTools::new(false, vec!["video_gen".to_string()]));
         assert!(
             video_only.image.is_none(),
             "the ungranted image side stays out: {video_only:?}"
@@ -319,7 +302,7 @@ mod tests {
             "a granted `video_gen` gives the video side its baseline"
         );
 
-        let admin = ModelSnapshot::from_user(user, &AccountTools::admin()).await;
+        let admin = ModelSnapshot::for_account(&AccountTools::admin());
         assert_eq!(
             admin.image.as_deref(),
             Some("image-a"),
@@ -332,7 +315,7 @@ mod tests {
         );
 
         assert!(
-            render_block(user, &AccountTools::default()).await.is_none(),
+            render_block(&AccountTools::default()).await.is_none(),
             "no side renders, so there is no block and no baseline to fire a change line from"
         );
     }

@@ -256,17 +256,7 @@ impl Session {
                 snapshot: new_snapshot,
                 activity,
                 mut unreadable_lines,
-            } = Self::turn_blocks(
-                agent_id,
-                msg,
-                ws,
-                role,
-                user_name,
-                &self.account,
-                is_new,
-                turn_first,
-            )
-            .await;
+            } = Self::turn_blocks(agent_id, msg, ws, role, &self.account, is_new, turn_first).await;
             let turn_id = self.current_turn_id();
             for line in &mut unreadable_lines {
                 line.turn_id = Some(turn_id.clone());
@@ -819,7 +809,7 @@ impl Session {
         let mut snapshot = ModelSnapshot::default();
         if matches!(role, Role::Assistant)
             && let Some((block, rendered)) =
-                crate::tools::active_models::render_block(user_name, account).await
+                crate::tools::active_models::render_block(account).await
         {
             msgs.push(ChatMessage::system(block));
             snapshot = rendered;
@@ -964,13 +954,11 @@ impl Session {
     /// The message one turn writes with the blocks it carries, from the top: the activity note, the
     /// personal-workspace report, an unreadable-message note and, nearest the user's text, a later
     /// Assistant turn's machine change-info. Only a turn's first message carries them.
-    #[expect(clippy::too_many_arguments)]
     async fn turn_blocks(
         agent_id: &str,
         msg: &str,
         ws: &Workspace,
         role: &Role,
-        user_name: &str,
         account: &AccountTools,
         is_new: bool,
         turn_first: bool,
@@ -983,7 +971,7 @@ impl Session {
         }
         let unreadable = super::unreadable::drain(agent_id);
         let (content, snapshot) = if !is_new && matches!(role, Role::Assistant) {
-            Self::prepend_model_change(agent_id, msg, user_name, account).await
+            Self::prepend_model_change(agent_id, msg, account).await
         } else {
             (msg.to_string(), None)
         };
@@ -1009,7 +997,6 @@ impl Session {
     async fn prepend_model_change(
         agent_id: &str,
         msg: &str,
-        user_name: &str,
         account: &AccountTools,
     ) -> (String, Option<ModelSnapshot>) {
         let Some(previous) = crate::session::store()
@@ -1019,7 +1006,7 @@ impl Session {
         else {
             return (msg.to_string(), None);
         };
-        let current = ModelSnapshot::from_user(user_name, account).await;
+        let current = ModelSnapshot::for_account(account);
 
         let mut advanced = previous.clone();
         let mut changed = Vec::new();
@@ -1361,10 +1348,10 @@ mod tests {
     /// Mid-session change detection: switching image AND video models against a persisted baseline
     /// fires one change-info per model and does not re-fire once advanced.
     #[tokio::test]
-    #[serial_test::serial(active_models)]
+    #[serial_test::serial(active_models, config_persist)]
     async fn prepend_model_change_detects_switch_and_refreshes_baseline() {
-        let user = "test_assistant_change_user";
         crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
         // Empty-catalog seeds: both lookups return a fresh empty catalog with no network fetch, so
         // the change path exercises the change-only fallback hermetically, and the caches stay
         // Fresh.
@@ -1376,30 +1363,18 @@ mod tests {
         )));
         let agent_id = "test_assistant_change";
 
-        crate::users::store()
-            .set_image_gen_model(user, "model-a")
-            .await
-            .expect("set image model");
-        crate::users::store()
-            .set_video_model(user, "video-a")
-            .await
-            .expect("set video model");
-        let baseline = ModelSnapshot::from_user(user, &AccountTools::admin()).await;
+        let _ = crate::config::CONFIG.set_string_field("image_gen_model", "model-a");
+        let _ = crate::config::CONFIG.set_string_field("video_model", "video-a");
+        let baseline = ModelSnapshot::for_account(&AccountTools::admin());
         crate::session::store()
             .set_active_models(agent_id, Some(&baseline.to_json()))
             .await
             .expect("baseline persisted");
 
-        crate::users::store()
-            .set_image_gen_model(user, "model-b")
-            .await
-            .expect("set image model");
-        crate::users::store()
-            .set_video_model(user, "video-b")
-            .await
-            .expect("set video model");
+        let _ = crate::config::CONFIG.set_string_field("image_gen_model", "model-b");
+        let _ = crate::config::CONFIG.set_string_field("video_model", "video-b");
         let (out, new_snapshot) =
-            Session::prepend_model_change(agent_id, "hello", user, &AccountTools::admin()).await;
+            Session::prepend_model_change(agent_id, "hello", &AccountTools::admin()).await;
         assert!(
             out.starts_with(
                 "<model-change>Active image model changed from model-a to model-b.</model-change>\n\
@@ -1416,14 +1391,13 @@ mod tests {
             .await
             .expect("baseline advanced");
         let (out, snapshot) =
-            Session::prepend_model_change(agent_id, "again", user, &AccountTools::admin()).await;
+            Session::prepend_model_change(agent_id, "again", &AccountTools::admin()).await;
         assert_eq!(out, "again");
         assert!(snapshot.is_none());
 
         let (out, snapshot) = Session::prepend_model_change(
             "test_assistant_no_baseline",
             "hello",
-            "no_such_user",
             &AccountTools::admin(),
         )
         .await;

@@ -1,5 +1,5 @@
-//! Telegram: the Bot API transport (long polling, update decoding, send and edit in Telegram's HTML
-//! subset, media up/down), the burst collector and the rich-message flattening.
+//! Telegram: the Bot API transport (long polling, update decoding, send in Telegram's HTML subset,
+//! media up/down), the burst collector and the rich-message flattening.
 //!
 //! Everything the transport needs from the product is handed over in one [`ChannelServices`], so it
 //! reaches no product behaviour directly. What stays here is Telegram's own — wire facts, command
@@ -20,16 +20,15 @@ use commands::is_control_message;
 
 use crate::channels::contract::media_target::{self, MarkerTarget, MediaTarget};
 use crate::channels::contract::{
-    Accounts, Button, Capabilities, Channel, ChannelMessage, ChannelServices, CredentialOwner,
-    DELIVERABLE_IMAGE_EXTENSIONS, GenerationKind, IntakeJournal, Keyboard, MEDIA_MARKER_RE,
-    MediaMarkerKind, MenuCommand, MessageOrigin, Operations, OutboundHttp, RECORDED_PATH_MAX_CHARS,
-    RefusedMarker, RelayMode, ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage,
-    SendOutcome, SenderIdentity, Staging, UnwrapPoison, canonical_or_self, decode_html_entities,
-    escape_html, has_extension, is_http_url, is_video_extension, name_stem, neutralized_name,
-    normalize_reply_text, parse_media_marker, push_escaped, strip_verbatim_prefix, truncate,
-    truncate_bytes, video_extension, with_block_in_place,
+    Accounts, Capabilities, Channel, ChannelMessage, ChannelServices, CredentialOwner,
+    DELIVERABLE_IMAGE_EXTENSIONS, IntakeJournal, MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand,
+    Operations, OutboundHttp, RECORDED_PATH_MAX_CHARS, RefusedMarker, RelayMode, ReplyReference,
+    SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage, SendOutcome, SenderIdentity, Staging,
+    UnwrapPoison, canonical_or_self, decode_html_entities, escape_html, has_extension, is_http_url,
+    is_video_extension, name_stem, neutralized_name, normalize_reply_text, parse_media_marker,
+    push_escaped, strip_verbatim_prefix, truncate, truncate_bytes, video_extension,
+    with_block_in_place,
 };
-use crate::channels::telegram::commands::ACTION_PREFIX;
 use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
@@ -52,9 +51,12 @@ const MAX_ATTACHMENT_FILENAME_BYTES: usize = 180;
 /// Per-media-request timeout: a 50 MB upload outlasts the client's minute, yet a stall still ends.
 const MEDIA_TRANSFER_TIMEOUT: Duration = Duration::from_mins(5);
 
-const CLEAR_COMMAND_DESC: &str = "Reset your session";
-const IMAGE_MODELS_COMMAND_DESC: &str = "Select image generation model";
-const VIDEO_MODELS_COMMAND_DESC: &str = "Select video model";
+/// Backoff for retrying the default command-menu clear: bounded attempts, capped delay, so a dead
+/// endpoint stays quiet.
+const MENU_RETRY_ATTEMPTS: u32 = 4;
+const MENU_RETRY_INITIAL: Duration = Duration::from_secs(2);
+const MENU_RETRY_MAX: Duration = Duration::from_secs(60);
+
 const BOARD_COMMAND_DESC: &str = "List tickets from all workspaces";
 const ARCHIVE_COMMAND_DESC: &str = "Archive done & cancelled tickets (all workspaces)";
 const UPDATE_COMMAND_DESC: &str = "Update MahBot to the latest version";
@@ -214,7 +216,7 @@ struct MessageContext {
 }
 
 impl MessageContext {
-    fn into_channel_message(self, content: String, cq_id: Option<String>) -> ChannelMessage {
+    fn into_channel_message(self, content: String) -> ChannelMessage {
         let content = match self.forward_prefix {
             Some(prefix) => format!("{prefix}{content}"),
             None => content,
@@ -226,23 +228,13 @@ impl MessageContext {
         message.forwarded = self.forwarded;
         // A file above the cloud's download limit came through the local server, so keep it.
         message.attachment_limit = Some(TELEGRAM_MAX_FILE_DOWNLOAD_BYTES);
-        message.origin = (!self.chat_id.is_empty()).then(|| {
-            let mut origin = MessageOrigin::conversation(self.chat_id);
-            if self.message_id != 0 {
-                origin = origin.message(self.message_id);
-            }
-            match cq_id {
-                Some(cq_id) => origin.interaction(cq_id),
-                None => origin,
-            }
-        });
         message
     }
 
     /// The message for a downloaded attachment, recording the staging directory enrichment may
     /// touch.
     fn into_attachment_message(self, content: String, staging_dir: String) -> ChannelMessage {
-        let mut message = self.into_channel_message(content, None);
+        let mut message = self.into_channel_message(content);
         message.attachment_dirs = vec![staging_dir];
         message
     }
@@ -311,7 +303,7 @@ fn compose_message(
             Some(file)
         }
         (Some(reading), None) => {
-            let mut msg = ctx.into_channel_message(reading.content, None);
+            let mut msg = ctx.into_channel_message(reading.content);
             msg.rich = reading.article;
             Some(msg)
         }
@@ -1608,8 +1600,9 @@ fn download_failure_reason(error: &anyhow::Error, limits: TransferLimits) -> Str
 enum ChatMenuState {
     /// Last successfully registered command payload (`None` = never registered).
     Registered(Option<String>),
-    /// A refresh is already in flight — skip until it completes.
-    InFlight,
+    /// One refresh owns the chat's menu; `dirty` marks another refresh that arrived meanwhile, so
+    /// the owner runs once more with the newest menu.
+    InFlight { dirty: bool },
 }
 
 pub struct TelegramChannel {
@@ -2018,15 +2011,12 @@ impl TelegramChannel {
         }
     }
 
-    /// Dismiss the loading spinner, with a toast when `text` is given. Errors are logged, so a user
-    /// is never stuck on an infinite spinner.
-    pub async fn answer_callback_query(&self, callback_query_id: &str, text: Option<&str>) {
-        let mut body = serde_json::json!({
+    /// Dismiss the loading spinner. Errors are logged, so a user is never stuck on an infinite
+    /// spinner.
+    async fn answer_callback_query(&self, callback_query_id: &str) {
+        let body = serde_json::json!({
             "callback_query_id": callback_query_id,
         });
-        if let Some(txt) = text {
-            body["text"] = serde_json::Value::String(txt.to_string());
-        }
         if let Err((status, error)) = self
             .post_telegram_json("answerCallbackQuery", body, "answerCallbackQuery error")
             .await
@@ -2050,13 +2040,9 @@ impl TelegramChannel {
         let Some(msg) = cq.get("message") else {
             return Ok(None);
         };
-        let callback_query_id = cq
-            .get("id")
-            .and_then(serde_json::Value::as_str)
-            .map(String::from);
 
-        // Auth is clicker-based (cq.from), never msg author; chat_id/message_id identify the
-        // pressed keyboard's message so handlers can edit it in place.
+        // Auth is clicker-based (cq.from), never msg author; chat_id/message_id locate the pressed
+        // message.
         let Some((user_name, chat_id, reply_target)) =
             resolve_authorized_sender(self.services.accounts.as_ref(), cq, msg).await?
         else {
@@ -2081,9 +2067,7 @@ impl TelegramChannel {
             forwarded: false,
             update_date: None,
         };
-        Ok(Some(
-            ctx.into_channel_message(data.to_string(), callback_query_id),
-        ))
+        Ok(Some(ctx.into_channel_message(data.to_string())))
     }
 
     fn extract_update_message_target(update: &serde_json::Value) -> Option<(String, i64)> {
@@ -2168,75 +2152,67 @@ impl TelegramChannel {
         self.cancel.cancel();
     }
 
+    /// Clear the bot's default command menu and refresh every known chat's per-chat menu, in a
+    /// task of its own so a menu that cannot be published never holds the poll loop. The task
+    /// stops with the channel's cancellation.
+    fn refresh_command_menus(&self) {
+        let client = self.http_client().clone();
+        let delete_url = self.api_url("deleteMyCommands");
+        let api_base = self.api_base.clone();
+        let bot_token = self.bot_token.clone();
+        let cache = std::sync::Arc::clone(&self.menu_cache);
+        let cancel = std::sync::Arc::clone(&self.cancel);
+        let services = self.services.clone();
+        tokio::spawn(async move {
+            let default_clear = clear_default_menu(&client, &delete_url, &cancel);
+            let chat_refresh = async {
+                let mut chat_ids = HashSet::new();
+                for address in services.accounts.known_addresses(NAME).await {
+                    let (chat_id, _) = parse_recipient(&address);
+                    chat_ids.insert(chat_id.to_string());
+                }
+                for chat_id in chat_ids {
+                    if cancel.is_cancelled() {
+                        break;
+                    }
+                    refresh_chat_menu(
+                        &services, &client, &api_base, &bot_token, &cache, &chat_id, &cancel,
+                    )
+                    .await;
+                }
+            };
+            tokio::join!(default_clear, chat_refresh);
+        });
+    }
+
     /// Spawn a per-user command-menu refresh after every outbound message. Fire-and-forget and
     /// fail-open.
     fn spawn_menu_refresh(&self, chat_id: &str) {
         {
-            let cache = self.menu_cache.lock().unwrap_poison();
-            if matches!(cache.get(chat_id), Some(ChatMenuState::InFlight)) {
+            let mut cache = self.menu_cache.lock().unwrap_poison();
+            if let Some(ChatMenuState::InFlight { .. }) = cache.get(chat_id) {
+                cache.insert(chat_id.to_string(), ChatMenuState::InFlight { dirty: true });
                 return;
             }
         }
-
         let bot_token = self.bot_token.clone();
         let api_base = self.api_base.clone();
         let http_client = self.http_client.clone();
         let cache = std::sync::Arc::clone(&self.menu_cache);
+        let cancel = std::sync::Arc::clone(&self.cancel);
         let services = self.services.clone();
         let chat_id = chat_id.to_string();
         tokio::spawn(async move {
-            let Some(user_name) = services.accounts.resolve_address(NAME, &chat_id).await else {
-                return;
-            };
-            let entries = user_command_entries(&services, &user_name).await;
-            let payload = serde_json::json!({
-                "commands": entries
-                    .iter()
-                    .map(|(cmd, desc)| serde_json::json!({ "command": cmd, "description": desc }))
-                    .collect::<Vec<_>>(),
-            });
-            let payload_str = payload.to_string();
-
-            let should_send = {
-                let mut cache = cache.lock().unwrap_poison();
-                match cache.get(&chat_id) {
-                    Some(ChatMenuState::Registered(last))
-                        if last.as_deref() == Some(&payload_str) =>
-                    {
-                        false
-                    }
-                    Some(ChatMenuState::InFlight) => false,
-                    _ => {
-                        cache.insert(chat_id.clone(), ChatMenuState::InFlight);
-                        true
-                    }
-                }
-            };
-            if !should_send {
-                return;
-            }
-
-            let url = bot_api_url(&api_base, &bot_token, "setMyCommands");
-            let body = serde_json::json!({
-                "scope": {
-                    "type": "chat",
-                    "chat_id": chat_id.parse::<i64>().map_or_else(
-                        |_| serde_json::Value::String(chat_id.clone()),
-                        serde_json::Value::from,
-                    ),
-                },
-                "commands": payload["commands"].clone(),
-            });
-            let ok = post_set_my_commands(&http_client, &url, &body).await;
-            let mut cache = cache.lock().unwrap_poison();
-            cache.insert(
-                chat_id,
-                if ok {
-                    ChatMenuState::Registered(Some(payload_str))
-                } else {
-                    ChatMenuState::Registered(None)
-                },
-            );
+            refresh_chat_menu(
+                &services,
+                &http_client,
+                &api_base,
+                &bot_token,
+                &cache,
+                &chat_id,
+                &cancel,
+            )
+            .await;
         });
     }
 
@@ -2578,13 +2554,10 @@ impl TelegramChannel {
         content: String,
     ) -> ChannelMessage {
         let (_, thread_id) = parse_recipient(&ctx.reply_target);
-        if let Err(e) = self
-            .send_text_chunks(notice, &ctx.chat_id, thread_id, None)
-            .await
-        {
+        if let Err(e) = self.send_text_chunks(notice, &ctx.chat_id, thread_id).await {
             tracing::warn!(%notice, "Failed to send refusal notice: {e}");
         }
-        ctx.into_channel_message(content, None)
+        ctx.into_channel_message(content)
     }
 
     /// What Telegram says about a forwarded message.
@@ -2649,14 +2622,13 @@ impl TelegramChannel {
         }
     }
 
-    async fn send_message_get_id(
+    async fn send_single_message(
         &self,
         chat_id: &str,
         thread_id: Option<&str>,
         text: &str,
         parse_mode: Option<&str>,
-        reply_markup: Option<serde_json::Value>,
-    ) -> Result<Option<i64>, (reqwest::StatusCode, String)> {
+    ) -> Result<(), (reqwest::StatusCode, String)> {
         let mut body = serde_json::json!({
             "chat_id": chat_id,
             "text": text,
@@ -2665,43 +2637,10 @@ impl TelegramChannel {
             body["parse_mode"] = serde_json::Value::String(mode.to_string());
         }
         set_thread_id_on_json(&mut body, thread_id);
-        if let Some(markup) = reply_markup {
-            body["reply_markup"] = markup;
-        }
         // Telegram attaches a web-page preview to the first URL unless disabled: Bot API 7.0
         // replaced `disable_web_page_preview` with `link_preview_options.is_disabled`.
         body["link_preview_options"] = serde_json::json!({ "is_disabled": true });
-
-        let resp = self
-            .post_telegram_json("sendMessage", body, "sendMessage error")
-            .await?;
-
-        let status = resp.status();
-        // A 2xx body without a parseable message_id is still a delivered message: the shared send
-        // path only checks the status.
-        let id = match resp.json::<serde_json::Value>().await {
-            Ok(body) => body["result"]["message_id"].as_i64(),
-            Err(e) => {
-                tracing::warn!(
-                    status = ?status,
-                    error = %e,
-                    "sendMessage: unparseable response body — treating as delivered"
-                );
-                None
-            }
-        };
-        Ok(id)
-    }
-
-    async fn send_single_message(
-        &self,
-        chat_id: &str,
-        thread_id: Option<&str>,
-        text: &str,
-        parse_mode: Option<&str>,
-        reply_markup: Option<serde_json::Value>,
-    ) -> Result<(), (reqwest::StatusCode, String)> {
-        self.send_message_get_id(chat_id, thread_id, text, parse_mode, reply_markup)
+        self.post_telegram_json("sendMessage", body, "sendMessage error")
             .await
             .map(|_| ())
     }
@@ -2711,7 +2650,6 @@ impl TelegramChannel {
         message: &str,
         chat_id: &str,
         thread_id: Option<&str>,
-        reply_markup: Option<serde_json::Value>,
     ) -> anyhow::Result<()> {
         // Convert Markdown to Telegram HTML once, then split.
         let html = to_telegram_html(message);
@@ -2720,20 +2658,8 @@ impl TelegramChannel {
         for (index, chunk) in chunks.iter().enumerate() {
             let text = wrap_chunk(chunk, index, chunks.len());
 
-            let chunk_reply_markup = if index == chunks.len() - 1 {
-                reply_markup.clone()
-            } else {
-                None
-            };
-
             if let Err((html_status, html_err)) = self
-                .send_single_message(
-                    chat_id,
-                    thread_id,
-                    &text,
-                    Some("HTML"),
-                    chunk_reply_markup.clone(),
-                )
+                .send_single_message(chat_id, thread_id, &text, Some("HTML"))
                 .await
             {
                 tracing::info!(
@@ -2741,7 +2667,7 @@ impl TelegramChannel {
                     "Telegram sendMessage with HTML parse_mode failed; retrying without parse_mode"
                 );
                 let clean_text = strip_html_tags(&text);
-                self.send_single_message(chat_id, thread_id, &clean_text, None, chunk_reply_markup)
+                self.send_single_message(chat_id, thread_id, &clean_text, None)
                     .await
                     .map_err(|(plain_status, plain_err)| {
                         anyhow::anyhow!(
@@ -2756,85 +2682,6 @@ impl TelegramChannel {
         }
 
         Ok(())
-    }
-
-    pub async fn edit_reply_markup(
-        &self,
-        chat_id: &str,
-        message_id: i64,
-        reply_markup: &serde_json::Value,
-    ) -> anyhow::Result<()> {
-        self.post_telegram_json(
-            "editMessageReplyMarkup",
-            serde_json::json!({
-                "chat_id": chat_id,
-                "message_id": message_id,
-                "reply_markup": reply_markup,
-            }),
-            "editMessageReplyMarkup error",
-        )
-        .await
-        .map(|_| ())
-        .map_err(|(status, desc)| {
-            anyhow::anyhow!("editMessageReplyMarkup failed ({status}): {desc}")
-        })
-    }
-
-    /// Replace a sent message's text in place, keeping its keyboard unless `reply_markup` replaces
-    /// it. The text is rendered as a send is, so an edit never shows markup raw.
-    pub async fn edit_message_text(
-        &self,
-        chat_id: &str,
-        message_id: i64,
-        text: &str,
-        reply_markup: Option<&serde_json::Value>,
-    ) -> anyhow::Result<()> {
-        let html = to_telegram_html(text);
-        match self
-            .edit_message_text_once(chat_id, message_id, &html, Some("HTML"), reply_markup)
-            .await
-        {
-            Ok(()) => Ok(()),
-            Err((html_status, html_err)) => {
-                tracing::info!(
-                    status = ?html_status,
-                    "Telegram editMessageText with HTML parse_mode failed; retrying without parse_mode"
-                );
-                let clean_text = strip_html_tags(&html);
-                self.edit_message_text_once(chat_id, message_id, &clean_text, None, reply_markup)
-                    .await
-                    .map_err(|(plain_status, plain_err)| {
-                        anyhow::anyhow!(
-                            "editMessageText failed (html {html_status}: {html_err}; plain {plain_status}: {plain_err})"
-                        )
-                    })
-            }
-        }
-    }
-
-    async fn edit_message_text_once(
-        &self,
-        chat_id: &str,
-        message_id: i64,
-        text: &str,
-        parse_mode: Option<&str>,
-        reply_markup: Option<&serde_json::Value>,
-    ) -> Result<(), (reqwest::StatusCode, String)> {
-        let mut body = serde_json::json!({
-            "chat_id": chat_id,
-            "message_id": message_id,
-            "text": text,
-            "link_preview_options": { "is_disabled": true },
-        });
-        if let Some(mode) = parse_mode {
-            body["parse_mode"] = serde_json::Value::String(mode.to_string());
-        }
-        if let Some(markup) = reply_markup {
-            body["reply_markup"] = markup.clone();
-        }
-        self.post_telegram_json("editMessageText", body, "editMessageText error")
-            .await
-            .map(|_| ())
     }
 
     async fn send_attachment(
@@ -3472,7 +3319,6 @@ impl TelegramChannel {
                 self.services.operations.unreadable_notice(),
                 chat_id,
                 thread_id,
-                None,
             )
             .await
         {
@@ -3493,7 +3339,7 @@ impl TelegramChannel {
     ) {
         let (chat_id, thread_id) = parse_recipient(&msg.reply_target);
         if let Err(err) = self
-            .send_text_chunks(UNACTED_CONTROL_NOTICE, chat_id, thread_id, None)
+            .send_text_chunks(UNACTED_CONTROL_NOTICE, chat_id, thread_id)
             .await
         {
             tracing::warn!(%err, "Telegram: could not report an unacted command to its user");
@@ -3515,13 +3361,11 @@ impl TelegramChannel {
     ) -> bool {
         let cq = &update["callback_query"];
         let cq_id = cq["id"].as_str().map(ToString::to_string);
-        let cq_data = cq["data"].as_str().unwrap_or("");
 
         if origin == BatchOrigin::Fresh
-            && !cq_data.starts_with(ACTION_PREFIX)
             && let Some(ref id) = cq_id
         {
-            self.answer_callback_query(id, None).await;
+            self.answer_callback_query(id).await;
         }
 
         // A press with nothing to hand on is settled here and never comes back.
@@ -3535,10 +3379,6 @@ impl TelegramChannel {
         let Some(msg) = Self::take_parsed(update_id, parsed) else {
             return true;
         };
-        if origin == BatchOrigin::Stale {
-            self.refuse_unacted_control(intake, &msg).await;
-            return true;
-        }
         tx.send(msg).await.is_ok()
     }
 
@@ -3813,9 +3653,9 @@ enum PollPlacement {
     /// An album's first member: parse every listed update (this one first) and merge them.
     Album(Vec<usize>),
     Skip,
-    /// A button press, handled as control input. It carries the message its button sits on, which
-    /// is why it is placed apart: reading that message here would put an album photo into its album
-    /// twice.
+    /// A button press, delivered as ordinary message content. It carries the message its button
+    /// sits on, which is why it is placed apart: reading that message here would put an album photo
+    /// into its album twice.
     Callback,
 }
 
@@ -3883,12 +3723,7 @@ impl Channel for TelegramChannel {
 
         if attachments.is_empty() && refusals.is_empty() {
             return self
-                .send_text_chunks(
-                    content,
-                    chat_id,
-                    thread_id,
-                    reply_markup_of(message.keyboard.as_ref()),
-                )
+                .send_text_chunks(content, chat_id, thread_id)
                 .await
                 .map(|()| SendOutcome::default())
                 .map_err(SendFailure::new);
@@ -3899,12 +3734,7 @@ impl Channel for TelegramChannel {
         let mut delivered = false;
         if !text_without_markers.is_empty() {
             if let Err(error) = self
-                .send_text_chunks(
-                    &text_without_markers,
-                    chat_id,
-                    thread_id,
-                    reply_markup_of(message.keyboard.as_ref()),
-                )
+                .send_text_chunks(&text_without_markers, chat_id, thread_id)
                 .await
             {
                 return Err(SendFailure::new(error).refused(refusals));
@@ -3932,10 +3762,7 @@ impl Channel for TelegramChannel {
                     }
                     None => media_target::marker_refusal(&name, ATTACHMENT_UPLOAD_FAILED_REASON),
                 };
-                if let Err(notice_err) = self
-                    .send_text_chunks(&notice, chat_id, thread_id, None)
-                    .await
-                {
+                if let Err(notice_err) = self.send_text_chunks(&notice, chat_id, thread_id).await {
                     tracing::warn!(
                         error = %notice_err,
                         "Telegram: failed to report attachment failure to the user"
@@ -3955,17 +3782,7 @@ impl Channel for TelegramChannel {
 
     async fn handle_control(&self, message: &ChannelMessage) -> bool {
         match commands::control_input(message) {
-            // Spawned, so a slow catalog validation in `set_image_model` never holds the caller's
-            // dispatch loop.
-            Some(commands::ControlInput::Action(decoded)) => {
-                tokio::spawn(commands::handle_action_callback(
-                    message.clone(),
-                    decoded,
-                    self.services.clone(),
-                ));
-                true
-            }
-            Some(commands::ControlInput::Command(command)) => {
+            Some(command) => {
                 commands::handle_bot_command(message, command, &self.services).await;
                 true
             }
@@ -3974,18 +3791,6 @@ impl Channel for TelegramChannel {
     }
 
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-        // The bot's global command menu, published in a task of its own so a menu that cannot be
-        // published never holds the poll loop.
-        let (client, url) = (self.http_client().clone(), self.api_url("setMyCommands"));
-        tokio::spawn(async move {
-            let body = serde_json::json!({
-                "commands": [
-                    {"command": "clear", "description": CLEAR_COMMAND_DESC},
-                ]
-            });
-            post_set_my_commands(&client, &url, &body).await;
-        });
-
         let frame = ListenerFrame::enter(&self.listener_running, &self.listener_stopped);
         // A listener starting inside a wind-down takes nothing on: an event fetched now would only
         // have to be held until the next start.
@@ -4000,6 +3805,7 @@ impl Channel for TelegramChannel {
         let Some(slot) = self.open_intake().await else {
             return Ok(());
         };
+        self.refresh_command_menus();
 
         tracing::debug!("Startup handshake succeeded; entering main long-poll loop.");
 
@@ -4121,39 +3927,6 @@ impl Channel for TelegramChannel {
         Ok(!self.running())
     }
 
-    /// Replace a delivered message: its keyboard, its text, or both.
-    async fn edit(&self, origin: &MessageOrigin, message: &SendMessage) -> anyhow::Result<()> {
-        let Some(message_id) = origin.message else {
-            return Ok(());
-        };
-        let markup = reply_markup_of(message.keyboard.as_ref());
-        if message.content.is_empty() {
-            // The picker's case: the text stays, only the keyboard is replaced.
-            let Some(markup) = markup else {
-                return Ok(());
-            };
-            return self
-                .edit_reply_markup(&origin.conversation, message_id, &markup)
-                .await;
-        }
-        self.edit_message_text(
-            &origin.conversation,
-            message_id,
-            &message.content,
-            markup.as_ref(),
-        )
-        .await
-    }
-
-    async fn answer(&self, origin: &MessageOrigin, text: Option<String>) -> anyhow::Result<()> {
-        let Some(interaction) = &origin.interaction else {
-            return Ok(());
-        };
-        self.answer_callback_query(interaction, text.as_deref())
-            .await;
-        Ok(())
-    }
-
     async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
         let url = self.api_url("sendChatAction");
         let (chat_id, thread_id) = parse_recipient(recipient);
@@ -4167,16 +3940,164 @@ impl Channel for TelegramChannel {
     }
 }
 
-/// POST a `setMyCommands` request: `true` on success, a logged warning and `false` on failure, so
-/// callers reset their change detection and retry.
-async fn post_set_my_commands(
+/// Clear the bot's default command menu, retrying with capped backoff for a bounded number of
+/// attempts, so a transient failure cannot leave a stale default menu behind and a permanent one
+/// stops asking.
+async fn clear_default_menu(
     client: &reqwest::Client,
-    url: &str,
-    body: &serde_json::Value,
+    delete_url: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let body = serde_json::json!({ "scope": { "type": "default" } });
+    let mut backoff = MENU_RETRY_INITIAL;
+    for attempt in 0..MENU_RETRY_ATTEMPTS {
+        let ok = tokio::select! {
+            () = cancel.cancelled() => return,
+            ok = post_my_commands(client, delete_url, &body) => ok,
+        };
+        if ok {
+            return;
+        }
+        if attempt + 1 == MENU_RETRY_ATTEMPTS {
+            break;
+        }
+        tokio::select! {
+            () = cancel.cancelled() => return,
+            () = tokio::time::sleep(backoff) => {}
+        }
+        backoff = (backoff * 2).min(MENU_RETRY_MAX);
+    }
+    tracing::warn!(
+        attempts = MENU_RETRY_ATTEMPTS,
+        "Telegram default command menu could not be cleared; giving up until the next start"
+    );
+}
+
+/// Claim a chat's menu slot for `payload`: `false` when the payload is already registered or
+/// another refresh owns the slot (marked dirty so the owner runs once more), `true` when this
+/// caller owns the send.
+fn claim_chat_menu(
+    cache: &std::sync::Mutex<HashMap<String, ChatMenuState>>,
+    chat_id: &str,
+    payload: &str,
 ) -> bool {
+    let mut cache = cache.lock().unwrap_poison();
+    match cache.get(chat_id) {
+        Some(ChatMenuState::Registered(last)) if last.as_deref() == Some(payload) => false,
+        Some(ChatMenuState::InFlight { .. }) => {
+            cache.insert(chat_id.to_string(), ChatMenuState::InFlight { dirty: true });
+            false
+        }
+        _ => {
+            cache.insert(
+                chat_id.to_string(),
+                ChatMenuState::InFlight { dirty: false },
+            );
+            true
+        }
+    }
+}
+
+/// Finish an owned send: `true` when a refresh arrived meanwhile (the caller keeps the slot for
+/// one more pass), `false` once the slot settles to the registered payload.
+fn finish_chat_menu(
+    cache: &std::sync::Mutex<HashMap<String, ChatMenuState>>,
+    chat_id: &str,
+    payload: String,
+    ok: bool,
+) -> bool {
+    let mut cache = cache.lock().unwrap_poison();
+    if matches!(
+        cache.get(chat_id),
+        Some(ChatMenuState::InFlight { dirty: true })
+    ) {
+        cache.insert(
+            chat_id.to_string(),
+            ChatMenuState::InFlight { dirty: false },
+        );
+        true
+    } else {
+        cache.insert(
+            chat_id.to_string(),
+            if ok {
+                ChatMenuState::Registered(Some(payload))
+            } else {
+                ChatMenuState::Registered(None)
+            },
+        );
+        false
+    }
+}
+
+/// Refresh one chat's per-user command menu; a cache hit or a request already in flight coalesces
+/// (with one more pass for the newest state), and every failure is logged and fail-open.
+async fn refresh_chat_menu(
+    services: &ChannelServices,
+    http_client: &reqwest::Client,
+    api_base: &str,
+    bot_token: &str,
+    cache: &std::sync::Arc<std::sync::Mutex<HashMap<String, ChatMenuState>>>,
+    chat_id: &str,
+    cancel: &tokio_util::sync::CancellationToken,
+) {
+    let Some(user_name) = services.accounts.resolve_address(NAME, chat_id).await else {
+        return;
+    };
+    let mut owns = false;
+    loop {
+        let entries = user_command_entries(services, &user_name).await;
+        let scope = serde_json::json!({
+            "type": "chat",
+            "chat_id": chat_id.parse::<i64>().map_or_else(
+                |_| serde_json::Value::String(chat_id.to_string()),
+                serde_json::Value::from,
+            ),
+        });
+        // An empty menu is cleared rather than set: a Bot API that rejects an empty command list
+        // would otherwise leave the chat's old menu in place.
+        let (url, body) = if entries.is_empty() {
+            (
+                bot_api_url(api_base, bot_token, "deleteMyCommands"),
+                serde_json::json!({ "scope": scope }),
+            )
+        } else {
+            (
+                bot_api_url(api_base, bot_token, "setMyCommands"),
+                serde_json::json!({
+                    "scope": scope,
+                    "commands": entries
+                        .iter()
+                        .map(|(cmd, desc)| serde_json::json!({ "command": cmd, "description": desc }))
+                        .collect::<Vec<_>>(),
+                }),
+            )
+        };
+        let payload_str = body.to_string();
+
+        if !owns && !claim_chat_menu(cache, chat_id, &payload_str) {
+            return;
+        }
+
+        let ok = tokio::select! {
+            () = cancel.cancelled() => {
+                cache.lock().unwrap_poison().remove(chat_id);
+                return;
+            }
+            ok = post_my_commands(http_client, &url, &body) => ok,
+        };
+        if !finish_chat_menu(cache, chat_id, payload_str, ok) {
+            return;
+        }
+        owns = true;
+    }
+}
+
+/// POST a Bot API command-menu request: `true` on success, a logged warning and `false` on
+/// failure, so callers reset their change detection and retry.
+async fn post_my_commands(client: &reqwest::Client, url: &str, body: &serde_json::Value) -> bool {
     match client.post(url).json(body).send().await {
         Ok(resp) if resp.status().is_success() => {
-            tracing::debug!("Telegram bot commands registered successfully");
+            tracing::debug!("Telegram bot command menu request succeeded");
             true
         }
         Ok(resp) => {
@@ -4185,12 +4106,12 @@ async fn post_set_my_commands(
             tracing::warn!(
                 status = %status,
                 body = %body,
-                "Telegram setMyCommands returned unsuccessful status"
+                "Telegram command menu request returned unsuccessful status"
             );
             false
         }
         Err(e) => {
-            tracing::warn!(error = %e, "Failed to call Telegram setMyCommands");
+            tracing::warn!(error = %e, "Failed to call Telegram command menu API");
             false
         }
     }
@@ -4212,70 +4133,8 @@ pub async fn user_command_entries(
             MenuCommand::Board => ("board".to_string(), BOARD_COMMAND_DESC.to_string()),
             MenuCommand::Archive => ("archive".to_string(), ARCHIVE_COMMAND_DESC.to_string()),
             MenuCommand::Update => ("update".to_string(), UPDATE_COMMAND_DESC.to_string()),
-            MenuCommand::ImageModels => (
-                "image_models".to_string(),
-                IMAGE_MODELS_COMMAND_DESC.to_string(),
-            ),
-            MenuCommand::VideoModels => (
-                "video_models".to_string(),
-                VIDEO_MODELS_COMMAND_DESC.to_string(),
-            ),
-            MenuCommand::Clear => ("clear".to_string(), CLEAR_COMMAND_DESC.to_string()),
         })
         .collect()
-}
-
-#[must_use]
-pub async fn build_models_keyboard(
-    services: &ChannelServices,
-    kind: GenerationKind,
-    user_name: &str,
-) -> Keyboard {
-    let active = services
-        .operations
-        .active_media_model(user_name, kind)
-        .await;
-    let mut models = services.operations.media_models(kind);
-    let action_prefix = match kind {
-        GenerationKind::Image => format!("{ACTION_PREFIX}set_image_model"),
-        GenerationKind::Video => format!("{ACTION_PREFIX}set_video_model"),
-    };
-    // Merged in when the rendered list omits it, so the ✓ unambiguously shows the active model.
-    if !models.iter().any(|m| m == &active) {
-        models.push(active.clone());
-    }
-    let rows = models
-        .iter()
-        .map(|model| {
-            let label = if model == &active {
-                format!("\u{2713} {model}")
-            } else {
-                model.clone()
-            };
-            vec![Button::action(label, format!("{action_prefix}|{model}"))]
-        })
-        .collect();
-    Keyboard::new(rows)
-}
-
-fn reply_markup_of(keyboard: Option<&Keyboard>) -> Option<serde_json::Value> {
-    let keyboard = keyboard?;
-    let rows: Vec<Vec<serde_json::Value>> = keyboard
-        .rows
-        .iter()
-        .map(|row| {
-            row.iter()
-                .map(|button| match (&button.url, &button.payload) {
-                    (Some(url), _) => serde_json::json!({ "text": button.label, "url": url }),
-                    (None, Some(payload)) => {
-                        serde_json::json!({ "text": button.label, "callback_data": payload })
-                    }
-                    (None, None) => serde_json::json!({ "text": button.label }),
-                })
-                .collect()
-        })
-        .collect();
-    Some(serde_json::json!({ "inline_keyboard": rows }))
 }
 
 #[cfg(test)]

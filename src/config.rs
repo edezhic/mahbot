@@ -47,21 +47,10 @@ const OLD_DEFAULT_WORKER_MODELS: &[&str] = &[
     "deepseek/deepseek-v4-flash-vision-exp",
     "deepseek/deepseek-v4-flash-0731",
 ];
-/// Used by every account with no explicit pick; it must be in [`SHIPPED_IMAGE_GEN_MODELS`].
+/// The image-generation model used unless another is configured.
 pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
-/// Used by every account with no explicit pick; every default must be in [`SHIPPED_VIDEO_MODELS`].
+/// The video-generation model used unless another is configured.
 pub(crate) const DEFAULT_VIDEO_MODEL: &str = "google/gemini-omni-1.2-flash";
-
-/// The shipped image-generation list, in picker order; migrations `82`/`83` rewrite it, hand-edited
-/// lists included, so replacing an id here reaches an existing install only through a new catalog
-/// entry of its own. Every model here has a provider pin ([`built_in_model_routing`]).
-pub(crate) const SHIPPED_IMAGE_GEN_MODELS: &str =
-    "google/gemini-nano-banana-3\nmicrosoft/mai-image-2.7\nopenai/gpt-image-2.6-sunburst";
-
-/// The shipped video-generation list, in picker order; its first entry is the default.
-/// `minimax/hailuo-3` stays so an account that already picked it keeps it, and every model here
-/// has a provider pin of its own ([`built_in_model_routing`]).
-pub(crate) const SHIPPED_VIDEO_MODELS: &str = "google/gemini-omni-1.2-flash\nminimax/hailuo-3";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRouting {
@@ -107,10 +96,10 @@ pub struct ConfigData {
     pub manager_model: Option<String>,
     /// Model slot for all worker roles (Analyst, Worker, QA, Reviewer, Sanitation).
     pub worker_model: Option<String>,
-    /// Newline-separated picker list of image models.
-    pub image_gen_models: Option<String>,
-    /// Newline-separated picker list of video models.
-    pub video_models: Option<String>,
+    /// The model that generates pictures; empty falls back to [`DEFAULT_IMAGE_GEN_MODEL`].
+    pub image_gen_model: Option<String>,
+    /// The model that generates clips; empty falls back to [`DEFAULT_VIDEO_MODEL`].
+    pub video_model: Option<String>,
     /// DeepSeek platform API key (`api.deepseek.com`) for web search, not the OpenRouter one.
     pub deepseek_key: Option<String>,
     pub exa_key: Option<String>,
@@ -243,42 +232,6 @@ macro_rules! string_config_fields {
             resolve_or(self.read().$field.clone(), $default)
         }
     };
-
-// list_or(default = <const>): Vec<String> from a newline-separated list; `, raw` also emits
-// `<field>_raw`, the stored list with no default injected.
-    (@accessor $field:ident list_or(default = $default:expr)) => {
-        string_config_fields!(@list_accessor $field, $default);
-    };
-    (@accessor $field:ident list_or(default = $default:expr, raw)) => {
-        string_config_fields!(@list_accessor $field, $default);
-        string_config_fields!(@raw_accessor $field);
-    };
-
-    (@list_accessor $field:ident, $default:expr) => {
-        #[doc = concat!(
-            "Returns the list of available `", stringify!($field), "`.",
-            "\n\nIf unset or the parsed newline-separated list is empty,",
-            " falls back to a built-in default."
-        )]
-        #[must_use]
-        pub fn $field(&self) -> Vec<String> {
-            let guard = self.read();
-            resolve_list_or(guard.$field.as_deref(), $default)
-        }
-    };
-
-    (@raw_accessor $field:ident) => {
-        ::paste::paste! {
-            #[doc = concat!(
-                "Returns the `", stringify!($field), "` list exactly as configured",
-                " (empty when unset), with no default injected."
-            )]
-            #[must_use]
-            pub fn [<$field _raw>](&self) -> Vec<String> {
-                parse_newline_list(self.read().$field.as_deref().unwrap_or_default())
-            }
-        }
-    };
 }
 
 string_config_fields! {
@@ -287,8 +240,8 @@ string_config_fields! {
     provider_endpoint_key [non_empty],
     manager_model [or(DEFAULT_MANAGER_MODEL)],
     worker_model [or(DEFAULT_WORKER_MODEL)],
-    image_gen_models [list_or(default = DEFAULT_IMAGE_GEN_MODEL, raw)],
-    video_models [list_or(default = DEFAULT_VIDEO_MODEL)],
+    image_gen_model [or(DEFAULT_IMAGE_GEN_MODEL)],
+    video_model [or(DEFAULT_VIDEO_MODEL)],
     deepseek_key [non_empty],
     exa_key [non_empty],
     web_search_provider [non_empty],
@@ -334,15 +287,6 @@ pub(crate) fn trimmed_or_none(s: &str) -> Option<String> {
     }
 }
 
-/// Newline-separated string into non-empty, trimmed entries.
-#[must_use]
-pub(crate) fn parse_newline_list(s: &str) -> Vec<String> {
-    s.split('\n')
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .collect()
-}
-
 /// Empty or whitespace-only becomes `None`; the value is trimmed.
 #[must_use]
 fn non_empty(val: Option<String>) -> Option<String> {
@@ -367,18 +311,6 @@ pub(crate) fn flag_opt_in(val: Option<&str>) -> bool {
 #[must_use]
 pub(crate) fn resolve_or(val: Option<String>, fallback: &str) -> String {
     non_empty(val).unwrap_or(fallback.to_string())
-}
-
-/// Parsed non-empty lines of `list_field`, else `[default_value]`.
-#[must_use]
-fn resolve_list_or(list_field: Option<&str>, default_value: &str) -> Vec<String> {
-    if let Some(raw) = list_field {
-        let parsed = parse_newline_list(raw);
-        if !parsed.is_empty() {
-            return parsed;
-        }
-    }
-    vec![default_value.to_string()]
 }
 
 /// Normalize an endpoint URL for comparison: trim, lowercase scheme and host, strip trailing
@@ -706,10 +638,9 @@ async fn seed_default_routing_row(
     Ok(())
 }
 
-/// Seed the rows a fresh install must show: the image/video generation model lists (the GUI reads
-/// the raw snapshot fields) and, for a default slot whose model has no built-in list, its routing
-/// row. `fresh` is the pre-open discriminator from [`load_or_init`]: nothing is written to an
-/// existing database.
+/// Seed the rows a fresh install must show: for a default slot whose model has no built-in list,
+/// its routing row. `fresh` is the pre-open discriminator from [`load_or_init`]: nothing is
+/// written to an existing database.
 async fn seed_fresh_install_defaults(
     fresh: bool,
     store: &crate::config_db::ConfigStore,
@@ -717,19 +648,10 @@ async fn seed_fresh_install_defaults(
     if !fresh {
         return Ok(());
     }
-    store
-        .set_kv(CONFIG_KEY_IMAGE_GEN_MODELS, SHIPPED_IMAGE_GEN_MODELS)
-        .await?;
-    store
-        .set_kv(CONFIG_KEY_VIDEO_MODELS, SHIPPED_VIDEO_MODELS)
-        .await?;
-    // Only the manager/worker slots are seeded: the selection is per-user.
     for default_model in [DEFAULT_MANAGER_MODEL, DEFAULT_WORKER_MODEL] {
         seed_default_routing_row(store, default_model).await?;
     }
-    tracing::info!(
-        "Fresh config database: seeded fresh-install defaults (image/video generation model sets)"
-    );
+    tracing::info!("Fresh config database: seeded fresh-install defaults (model routing rows)");
     Ok(())
 }
 
@@ -839,8 +761,16 @@ pub(crate) fn warmup_warning(endpoint: &str, error: &anyhow::Error) -> String {
 
 /// Persist one settled field; `key` must be one of [`ConfigData`]'s own or a namespaced slot.
 pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<PersistOutcome> {
-    let _guard = persist_lock().lock().await;
     let trimmed = value.trim().to_string();
+
+    // Every surface that can change the image model saves through here; the catalogue check fails
+    // open when unreachable, and an empty value restores the default. It runs before the persist
+    // lock so a catalogue refresh cannot hold other settings saves up.
+    if key == CONFIG_KEY_IMAGE_GEN_MODEL && !trimmed.is_empty() {
+        crate::tools::media_catalog::image::validate_image_model(&trimmed).await?;
+    }
+
+    let _guard = persist_lock().lock().await;
 
     // Defense in depth: no control renders for this key, but refuse it structurally anyway.
     if key == CONFIG_KEY_WAKE_WORD_TEMPLATES {
@@ -853,10 +783,6 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
     let canonical = trimmed_or_none(&trimmed).unwrap_or_default();
 
     match key {
-        // The active image model is per-user and is NOT re-validated here: the catalog is
-        // endpoint-keyed, so validating it against a new endpoint could deadlock a switch to a
-        // disjoint catalog. Picker taps validate against the default endpoint instead, so a switch
-        // is two independently valid steps — endpoint first, then model.
         CONFIG_KEY_PROVIDER_ENDPOINT => {
             let probe = probe_validate_write(key, &trimmed).await?;
 
@@ -1181,45 +1107,17 @@ mod tests {
         }
     }
 
-    /// The shipped media lists, the picker defaults and the coded pins move together: a default
-    /// outside its list is un-pickable, and a pin with no listed model is a stale entry.
+    /// Both default media models resolve to a hand-checked provider pin, and every pin resolves to
+    /// itself.
     #[test]
-    fn shipped_media_lists_defaults_and_pins_move_together() {
-        // Picker order: the default first.
-        let image_models: Vec<&str> = SHIPPED_IMAGE_GEN_MODELS.lines().collect();
-        assert_eq!(
-            image_models,
-            [
-                DEFAULT_IMAGE_GEN_MODEL,
-                "microsoft/mai-image-2.7",
-                "openai/gpt-image-2.6-sunburst"
-            ],
-            "the shipped image list is the default followed by the picks behind it"
-        );
-        // `minimax/hailuo-3` stays behind the default so an account that already picked it keeps
-        // it.
-        let video_models: Vec<&str> = SHIPPED_VIDEO_MODELS.lines().collect();
-        assert_eq!(
-            video_models,
-            [DEFAULT_VIDEO_MODEL, "minimax/hailuo-3"],
-            "the shipped video list is the default followed by the pick it replaces"
-        );
-        let shipped: Vec<&str> = image_models
-            .iter()
-            .copied()
-            .chain(video_models.iter().copied())
-            .collect();
-        for model in &shipped {
+    fn default_media_models_resolve_to_their_hand_checked_provider_pins() {
+        for model in [DEFAULT_IMAGE_GEN_MODEL, DEFAULT_VIDEO_MODEL] {
             assert!(
                 built_in_model_routing(model).is_some(),
-                "shipped media model `{model}` needs a pinned provider"
+                "default media model `{model}` needs a pinned provider"
             );
         }
         for (model, pin) in MEDIA_MODEL_ROUTINGS {
-            assert!(
-                shipped.contains(model),
-                "`{model}` has a pin but is in no shipped list"
-            );
             assert_eq!(
                 default_model_routing(model),
                 Some(*pin),

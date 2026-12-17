@@ -225,6 +225,46 @@ mod tests {
         );
     }
 
+    /// A text-only model is refused on the single-value image-model save path and nothing is
+    /// written; the video model stays free-form.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn test_image_model_save_rejects_a_text_only_catalog_model() {
+        crate::util::test::init_test_stores().await;
+        let store = crate::config_db::store();
+        let _ = store
+            .delete_kv(crate::config::CONFIG_KEY_IMAGE_GEN_MODEL)
+            .await;
+        crate::tools::media_catalog::image::seed_cache(Some(std::sync::Arc::new(
+            crate::tools::media_catalog::image::parse_catalog(&serde_json::json!({
+                "data": [ { "id": "text/model",
+                            "architecture": { "output_modalities": ["text"] } } ]
+            }))
+            .expect("text-only fixture"),
+        )));
+
+        let err = crate::config::persist_settled_string_field(
+            crate::config::CONFIG_KEY_IMAGE_GEN_MODEL,
+            "text/model",
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("does not list image output"),
+            "a text-only model is refused: {err}"
+        );
+        assert!(
+            store
+                .get_kv(crate::config::CONFIG_KEY_IMAGE_GEN_MODEL)
+                .await
+                .unwrap()
+                .is_none(),
+            "a rejected image model must not be written"
+        );
+
+        crate::tools::media_catalog::image::seed_cache(None);
+    }
+
     /// A refused provider choice changes nothing: the endpoint is validated before the first row.
     #[tokio::test]
     #[serial_test::serial(config_persist)]

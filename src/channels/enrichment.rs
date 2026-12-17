@@ -987,7 +987,6 @@ pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::MessageOrigin;
     use base64::Engine as _;
     use base64::engine::general_purpose::STANDARD;
 
@@ -998,16 +997,12 @@ mod tests {
         let mut message = ChannelMessage::new("test", "test", content);
         message.reply_target = "test".into();
         message.workspace = "test".into();
-        message.origin = Some(MessageOrigin::conversation(TEST_CHAT_ID));
         message
     }
 
-    /// The origin id is the first, as an album merge keeps the first; every id gets a staging dir.
+    /// Every id gets a staging dir.
     fn inbound_album_msg(message_ids: &[i64], content: &str) -> ChannelMessage {
         let mut message = test_msg(content);
-        message.origin = message_ids
-            .first()
-            .map(|id| MessageOrigin::conversation(TEST_CHAT_ID).message(*id));
         message.attachment_dirs = message_ids
             .iter()
             .map(|id| crate::staging::dir_name(TEST_CHAT_ID, *id))

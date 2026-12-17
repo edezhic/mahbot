@@ -12,10 +12,10 @@
 //! identical to the shipped file.
 use crate::config::{
     CONFIG, CONFIG_KEY_AUTOLAUNCH, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY,
-    CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODELS, CONFIG_KEY_MANAGER_MODEL,
+    CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODEL, CONFIG_KEY_MANAGER_MODEL,
     CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY, CONFIG_KEY_PROVIDER_KEY,
     CONFIG_KEY_TELEGRAM_API_HASH, CONFIG_KEY_TELEGRAM_API_ID, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
-    CONFIG_KEY_TELEGRAM_LOCAL_SERVER, CONFIG_KEY_TTS_ENABLED, CONFIG_KEY_VIDEO_MODELS,
+    CONFIG_KEY_TELEGRAM_LOCAL_SERVER, CONFIG_KEY_TTS_ENABLED, CONFIG_KEY_VIDEO_MODEL,
     CONFIG_KEY_VOICE_ENABLED, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
 };
 use anyhow::{anyhow, bail};
@@ -53,8 +53,8 @@ pub(crate) enum Setting {
     ProviderEndpointKey,
     ManagerModel,
     WorkerModel,
-    ImageGenModels,
-    VideoModels,
+    ImageGenModel,
+    VideoModel,
     WebSearchProvider,
     DeepseekKey,
     ExaKey,
@@ -83,8 +83,8 @@ impl Setting {
             Self::ProviderEndpointKey => CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
             Self::ManagerModel => CONFIG_KEY_MANAGER_MODEL,
             Self::WorkerModel => CONFIG_KEY_WORKER_MODEL,
-            Self::ImageGenModels => CONFIG_KEY_IMAGE_GEN_MODELS,
-            Self::VideoModels => CONFIG_KEY_VIDEO_MODELS,
+            Self::ImageGenModel => CONFIG_KEY_IMAGE_GEN_MODEL,
+            Self::VideoModel => CONFIG_KEY_VIDEO_MODEL,
             Self::WebSearchProvider => CONFIG_KEY_WEB_SEARCH_PROVIDER,
             Self::DeepseekKey => CONFIG_KEY_DEEPSEEK_KEY,
             Self::ExaKey => CONFIG_KEY_EXA_KEY,
@@ -242,8 +242,7 @@ pub(crate) fn routing_slots(config: &ConfigData) -> std::collections::BTreeSet<S
 }
 
 /// Every non-secret setting's effective value, one line each, credentials named in a closing line.
-/// A summary: a catalogue is its count and first few models, and no line runs past
-/// [`SUMMARY_LINE_BYTES`].
+/// A summary: no line runs past [`SUMMARY_LINE_BYTES`].
 pub(crate) async fn list() -> String {
     summary(&CONFIG.snapshot()).await
 }
@@ -326,7 +325,7 @@ enum Detail {
     /// One setting's value in full. `probe` also pays for the OS reads only a single-setting read
     /// needs.
     Full { probe: bool },
-    /// One line of [`list`]: a catalogue is its count and first few models.
+    /// One line of [`list`]: the value clipped to [`SUMMARY_LINE_BYTES`].
     Summary,
 }
 
@@ -334,10 +333,6 @@ impl Detail {
     /// One setting's value in full, without the OS reads — what a write answers with.
     const SETTLED: Self = Self::Full { probe: false };
 }
-
-const SUMMARY_MODELS: usize = 4;
-
-const SUMMARY_MODEL_BYTES: usize = 40;
 
 /// The longest line [`list`] prints for one setting, in bytes — the unit the tool-output budget
 /// uses, so [`crate::util::cut_bytes`] holds the bound and the whole summary arrives uncut.
@@ -414,15 +409,13 @@ impl Setting {
                 config.worker_model.as_deref(),
                 crate::config::DEFAULT_WORKER_MODEL,
             ),
-            Self::ImageGenModels => catalogue_line(
-                config.image_gen_models.as_deref(),
+            Self::ImageGenModel => resolved(
+                config.image_gen_model.as_deref(),
                 crate::config::DEFAULT_IMAGE_GEN_MODEL,
-                detail,
             ),
-            Self::VideoModels => catalogue_line(
-                config.video_models.as_deref(),
+            Self::VideoModel => resolved(
+                config.video_model.as_deref(),
                 crate::config::DEFAULT_VIDEO_MODEL,
-                detail,
             ),
             Self::WebSearchProvider => describe_search(config),
             Self::DeepseekKey => mask(config.deepseek_key.as_deref()),
@@ -586,33 +579,6 @@ fn resolved(stored: Option<&str>, fallback: &str) -> String {
     }
 }
 
-fn catalogue_line(stored: Option<&str>, fallback: &str, detail: Detail) -> String {
-    let Some(models) = stored
-        .map(crate::config::parse_newline_list)
-        .filter(|models| !models.is_empty())
-    else {
-        return format!("{fallback} (default)");
-    };
-    if matches!(detail, Detail::Full { .. }) {
-        return models.join(", ");
-    }
-    let shown: Vec<String> = models
-        .iter()
-        .take(SUMMARY_MODELS)
-        .map(|model| crate::util::cut_bytes(model, SUMMARY_MODEL_BYTES))
-        .collect();
-    let mut line = format!(
-        "{} model{}: {}",
-        models.len(),
-        if models.len() == 1 { "" } else { "s" },
-        shown.join(", ")
-    );
-    if models.len() > shown.len() {
-        line.push_str(", …");
-    }
-    line
-}
-
 /// Set one setting and report what it did; the change lands at once. A value whose read-back would
 /// not fit one whole answer is refused before anything is written.
 pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
@@ -683,8 +649,6 @@ impl Setting {
             Self::TelegramApiId | Self::TelegramApiHash => {
                 set_telegram_credential(self, value).await
             }
-            Self::ImageGenModels => set_catalogue(self, value, true).await,
-            Self::VideoModels => set_catalogue(self, value, false).await,
             Self::WebSearchProvider => set_search_provider(value).await,
             Self::TelegramLocalServer => set_local_mode(value).await,
             Self::VoiceEnabled => set_switch(self, value, apply_voice_toggle).await,
@@ -710,61 +674,6 @@ async fn settled_line(setting: Setting) -> String {
 async fn set_stored_string(setting: Setting, value: &str) -> anyhow::Result<String> {
     crate::config::persist_settled_string_field(setting.name(), value).await?;
     Ok(settled_line(setting).await)
-}
-
-/// How many models a catalogue takes, and how long one name may be: a model-driven `set` could
-/// otherwise store an arbitrarily long row.
-const MAX_CATALOGUE_ENTRIES: usize = 32;
-const MAX_MODEL_NAME_CHARS: usize = 128;
-
-/// A media catalogue: newline- or comma-separated model names; empty restores the default. Image
-/// models are checked against the catalogue and one it does not hold is REFUSED, but the check
-/// fails open, so an outage never blocks a save. Video models are a free list.
-async fn set_catalogue(setting: Setting, value: &str, validate: bool) -> anyhow::Result<String> {
-    let name = setting.name();
-    let models: Vec<String> = value
-        .split(['\n', ','])
-        .map(str::trim)
-        .filter(|model| !model.is_empty())
-        .map(str::to_string)
-        .collect();
-    anyhow::ensure!(
-        models.len() <= MAX_CATALOGUE_ENTRIES,
-        "usage: `{name}` takes at most {MAX_CATALOGUE_ENTRIES} models — got {} (see the \
-         `reference` action)",
-        models.len()
-    );
-    if let Some(long) = models
-        .iter()
-        .find(|model| model.chars().count() > MAX_MODEL_NAME_CHARS)
-    {
-        bail!(
-            "usage: `{name}` takes model names of at most {MAX_MODEL_NAME_CHARS} characters — \
-             '{}' is {} (see the `reference` action)",
-            crate::util::truncate(long, 24),
-            long.chars().count()
-        );
-    }
-    // The answer joins with `, `, and so does `get`, so the bound is measured on what both print.
-    let joined = models.join(", ");
-    ensure_reads_back_whole(name, &joined)?;
-    if validate {
-        for model in &models {
-            crate::tools::media_catalog::image::validate_image_model(model).await?;
-        }
-    }
-    let stored = models.join("\n");
-    crate::config::persist_settled_string_field(name, &stored).await?;
-    let effective = crate::config::parse_newline_list(&stored);
-    Ok(if effective.is_empty() {
-        // A cleared catalogue is not an empty answer: report the default now in use.
-        format!(
-            "{name} cleared — the default model is in use: {}",
-            settled_description(setting).await
-        )
-    } else {
-        settled_line(setting).await
-    })
 }
 
 /// A local Telegram Bot API server's credential: shape-checked before the row is written; an empty
@@ -1054,14 +963,13 @@ mod tests {
             4,
             "the widest character is what this test needs"
         );
-        let model = wide.repeat(MAX_MODEL_NAME_CHARS);
-        let catalogue = vec![model; MAX_CATALOGUE_ENTRIES].join("\n");
+        let long = wide.repeat(128);
         let config = ConfigData {
-            image_gen_models: Some(catalogue.clone()),
-            video_models: Some(catalogue),
-            manager_model: Some(wide.repeat(MAX_MODEL_NAME_CHARS * 4)),
-            worker_model: Some(format!("{}w", wide.repeat(MAX_MODEL_NAME_CHARS * 4))),
-            provider_endpoint: Some(wide.repeat(MAX_MODEL_NAME_CHARS * 4)),
+            image_gen_model: Some(long.clone()),
+            video_model: Some(format!("{long}w")),
+            manager_model: Some(long.clone()),
+            worker_model: Some(format!("{long}w")),
+            provider_endpoint: Some(long),
             ..ConfigData::STRUCT_FIELDS_DEFAULT
         };
 
@@ -1083,30 +991,17 @@ mod tests {
                 line.len()
             );
         }
-
-        let line = listing
-            .lines()
-            .find(|line| line.starts_with("image_gen_models = "))
-            .expect("the summary names the image catalogue");
-        assert!(
-            line.contains(&format!("{MAX_CATALOGUE_ENTRIES} models: ")),
-            "a catalogue is its count: {line}"
-        );
-        assert!(
-            line.contains(wide),
-            "and the first few models, clipped on a character boundary: {line}"
-        );
-        assert!(line.contains('…'), "and marks the rest as left out: {line}");
-
-        let single = summary(&ConfigData {
-            image_gen_models: Some("acme/image".to_string()),
-            ..ConfigData::STRUCT_FIELDS_DEFAULT
-        })
-        .await;
-        assert!(
-            single.contains("image_gen_models = 1 model: acme/image"),
-            "a one-entry catalogue reads in the singular: {single}"
-        );
+        for key in ["image_gen_model", "video_model"] {
+            let line = listing
+                .lines()
+                .find(|line| line.starts_with(&format!("{key} = ")))
+                .expect("the summary names the media model setting");
+            assert!(
+                line.contains(wide),
+                "the value is clipped on a character boundary: {line}"
+            );
+            assert!(line.contains('…'), "and marks the rest as left out: {line}");
+        }
     }
 
     #[tokio::test]
@@ -1117,7 +1012,7 @@ mod tests {
         set("manager_model", "").await.expect("settle the slot");
 
         let long = "😀".repeat(MAX_READ_BACK_BYTES / 4);
-        for name in ["manager_model", "video_models"] {
+        for name in ["manager_model", "video_model"] {
             let refused = set(name, &long).await.unwrap_err().to_string();
             assert!(
                 refused.contains("cannot be stored") && refused.contains("`reference` action"),

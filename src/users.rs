@@ -372,20 +372,6 @@ impl UserStore {
         Ok(())
     }
 
-    pub async fn set_image_gen_model(&self, name: &str, model: &str) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        upsert_user_column(&tx, name, "image_gen_model", Some(model)).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn set_video_model(&self, name: &str, model: &str) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        upsert_user_column(&tx, name, "video_model", Some(model)).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
     /// The local day (`YYYY-MM-DD`) of the last nightly memory inventory ask, if any.
     pub(crate) async fn memory_inventory_day(&self, name: &str) -> Result<Option<String>> {
         self.user_column("memory_inventory_day", name).await
@@ -762,32 +748,6 @@ pub(crate) async fn ensure_personal_workspace(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub async fn resolve_image_gen_model(user_name: &str) -> String {
-    resolve_user_model_column(user_name, "image_gen_model")
-        .await
-        .unwrap_or_else(|| crate::config::DEFAULT_IMAGE_GEN_MODEL.to_string())
-}
-
-pub async fn resolve_video_model(user_name: &str) -> String {
-    resolve_user_model_column(user_name, "video_model")
-        .await
-        .unwrap_or_else(|| crate::config::DEFAULT_VIDEO_MODEL.to_string())
-}
-
-/// A single-column SELECT: a per-tool-call hot path. `None` on a missing user, an unset column or a
-/// DB error, which is logged and fails open to the default.
-async fn resolve_user_model_column(user_name: &str, column: &str) -> Option<String> {
-    match store().user_column(column, user_name).await {
-        Ok(value) => value
-            .map(|m| m.trim().to_string())
-            .filter(|m| !m.is_empty()),
-        Err(e) => {
-            tracing::warn!(user_name, column, error = %e, "user model lookup failed; using default");
-            None
-        }
-    }
-}
-
 /// The account's admin-aware selected workspace name — the single resolution primitive, shared by
 /// routing and the GUI.
 ///
@@ -1000,6 +960,33 @@ pub async fn resolve_user_by_reply_target(channel: &str, target: &str) -> Option
             tracing::warn!(error = %e, ?channel, ?target, "Failed to resolve user by reply target");
             None
         })
+}
+
+/// Every non-empty reply target bound on `channel`, for a transport refreshing what it registered
+/// server-side for its chats; a failed read is logged and answers empty.
+pub async fn list_reply_targets(channel: &str) -> Vec<String> {
+    let Some(store) = USER_STORE.get() else {
+        return Vec::new();
+    };
+    match store
+        .conn
+        .query(
+            "SELECT DISTINCT reply_target FROM user_channels \
+             WHERE channel = ?1 AND reply_target IS NOT NULL",
+            db::params![channel],
+        )
+        .await
+    {
+        Ok(rows) => rows
+            .into_iter()
+            .filter_map(|row| row.get::<String>(0).ok())
+            .filter(|target| !target.trim().is_empty())
+            .collect(),
+        Err(e) => {
+            warn!(error = %e, channel, "Failed to list channel reply targets");
+            Vec::new()
+        }
+    }
 }
 
 /// Exactly when the name is the admin's AND `store` holds its row. A failed read is reported, so a

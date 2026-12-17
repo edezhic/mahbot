@@ -1410,7 +1410,7 @@ mod tests {
     #[test]
     fn failure_feedback_bounds_the_argument_preview_it_shows() {
         let tool = "image_gen";
-        let fault = "Image generation failed: no configured image model served the request.";
+        let fault = "Image generation failed: no picture was produced.";
         let args = serde_json::json!({ "prompt": "生成".repeat(600) });
         let args_str = args.to_string();
         assert!(args_str.len() > TOOL_FAILURE_ARGS_PREVIEW_BYTES);

@@ -10,16 +10,14 @@
 //! transport *constructs* has a constructor (or `Default`, where an empty value means something),
 //! while [`ChannelServices`] is only ever handed over whole — the product builds the one instance,
 //! so it needs none until the package split makes a field-by-field literal impossible. The
-//! fieldless enums are closed sets on purpose — the relay modes, the generation kinds, the marker
-//! kinds the grammar's pattern is generated from, the commands an account is offered — so a new
-//! variant is a compile error at every match rather than a case a transport silently misses.
+//! fieldless enums are closed sets on purpose — the relay modes, the marker kinds the grammar's
+//! pattern is generated from, the commands an account is offered — so a new variant is a compile
+//! error at every match rather than a case a transport silently misses.
 //!
-//! No transport's wire shape appears here: a channel names *where* a message lives with
-//! [`MessageOrigin`], stamps [`ChannelMessage::sent_at`] rather than carrying the Bot API's
-//! `update_date`, answers interactions through [`Channel::answer`] and attaches a [`Keyboard`]
-//! rather than raw inline-keyboard JSON. The control plane is the same split: a channel answers
-//! its own commands and button payloads through [`Channel::handle_control`], so what a command *is*
-//! stays the transport's and what it *means* stays the product's ([`Operations`]).
+//! No transport's wire shape appears here: a channel stamps [`ChannelMessage::sent_at`] rather
+//! than carrying the Bot API's `update_date`. The control plane is the same split: a channel
+//! answers its own commands through [`Channel::handle_control`], so what a command *is* stays the
+//! transport's and what it *means* stays the product's ([`Operations`]).
 //!
 //! The services a channel is handed are here too, and arrive in one [`ChannelServices`] when the
 //! channel is built — never looked up by the channel itself. The credential claim
@@ -49,57 +47,17 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
-/// What a channel can do beyond carrying text; every operation defaults to a no-op, so a caller
-/// asks before it uses one.
+/// What a channel can do beyond carrying text; a caller asks before it uses one.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Capabilities {
     pub typing: bool,
-    pub edit: bool,
-    /// Answering an interaction after the fact — dismissing the spinner a button press left.
-    pub interactions: bool,
 }
 
 impl Capabilities {
     #[must_use]
     pub const fn all() -> Self {
-        Self {
-            typing: true,
-            edit: true,
-            interactions: true,
-        }
-    }
-}
-
-/// Where a message lives in its channel; empty where a channel cannot address one in place.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct MessageOrigin {
-    pub conversation: String,
-    pub message: Option<i64>,
-    pub interaction: Option<String>,
-}
-
-impl MessageOrigin {
-    #[must_use]
-    pub fn conversation(conversation: impl Into<String>) -> Self {
-        Self {
-            conversation: conversation.into(),
-            message: None,
-            interaction: None,
-        }
-    }
-
-    #[must_use]
-    pub fn message(mut self, message: i64) -> Self {
-        self.message = Some(message);
-        self
-    }
-
-    #[must_use]
-    pub fn interaction(mut self, interaction: impl Into<String>) -> Self {
-        self.interaction = Some(interaction.into());
-        self
+        Self { typing: true }
     }
 }
 
@@ -162,7 +120,6 @@ pub struct ChannelMessage {
     pub rich: bool,
     /// `content` leads with a voice transcript; the dispatch log names it without its content.
     pub dictated: bool,
-    pub origin: Option<MessageOrigin>,
     /// The ledger entries this message stands for, settled once it reaches the pipeline.
     pub intake: Vec<i64>,
 }
@@ -212,18 +169,14 @@ pub enum MenuCommand {
     Board,
     Archive,
     Update,
-    ImageModels,
-    VideoModels,
-    Clear,
 }
 
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SendMessage {
-    /// The body; empty keeps the delivered text only on [`Channel::edit`], else sends media alone.
+    /// The body; empty sends media alone.
     pub content: String,
     pub recipient: String,
-    pub keyboard: Option<Keyboard>,
     /// Workspace roots anchoring outbound media markers: a relative marker names a file in the
     /// first root that has it, and `[FILE:]` delivery is confined to these roots; empty = nothing
     /// deliverable.
@@ -236,62 +189,14 @@ impl SendMessage {
         Self {
             content: content.into(),
             recipient: recipient.into(),
-            keyboard: None,
             file_roots: Vec::new(),
         }
-    }
-
-    #[must_use]
-    pub fn keyboard(mut self, keyboard: Keyboard) -> Self {
-        self.keyboard = Some(keyboard);
-        self
     }
 
     #[must_use]
     pub fn file_roots(mut self, file_roots: Vec<PathBuf>) -> Self {
         self.file_roots = file_roots;
         self
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Keyboard {
-    pub rows: Vec<Vec<Button>>,
-}
-
-impl Keyboard {
-    #[must_use]
-    pub fn new(rows: Vec<Vec<Button>>) -> Self {
-        Self { rows }
-    }
-}
-
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct Button {
-    pub label: String,
-    pub payload: Option<String>,
-    pub url: Option<String>,
-}
-
-impl Button {
-    #[must_use]
-    pub fn action(label: impl Into<String>, payload: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            payload: Some(payload.into()),
-            url: None,
-        }
-    }
-
-    #[must_use]
-    pub fn link(label: impl Into<String>, url: impl Into<String>) -> Self {
-        Self {
-            label: label.into(),
-            payload: None,
-            url: Some(url.into()),
-        }
     }
 }
 
@@ -507,12 +412,6 @@ pub trait OutboundHttp: Send + Sync {
     async fn error_body(&self, response: reqwest::Response, context: &str) -> String;
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GenerationKind {
-    Image,
-    Video,
-}
-
 /// The credential the channel that owns it reads, as the product stores it.
 pub trait ChannelCredential: Send + Sync {
     fn value(&self) -> Option<String>;
@@ -535,10 +434,14 @@ pub trait Accounts: Send + Sync {
 
     /// Which of the channel's commands the product offers `user_name`, in menu order.
     async fn command_menu(&self, user_name: &str) -> Vec<MenuCommand>;
+
+    /// Every address the product has bound on `channel`, for a transport refreshing what it
+    /// registered server-side for its chats.
+    async fn known_addresses(&self, channel: &str) -> Vec<String>;
 }
 
 /// The product's answers to the channel's control plane: the board and archive, a conversation's
-/// session, the update flow, the model pickers and the Issues view.
+/// session, the update flow and the Issues view.
 ///
 /// A method that answers a person returns the text already worded — the channel never decides what
 /// a person is told — while a method that acts returns nothing and does its own delivery.
@@ -557,23 +460,6 @@ pub trait Operations: Send + Sync {
 
     async fn request_update(&self, message: &ChannelMessage);
 
-    /// The models the product offers for one kind of produced media, in display order.
-    fn media_models(&self, kind: GenerationKind) -> Vec<String>;
-
-    async fn active_media_model(&self, user_name: &str, kind: GenerationKind) -> String;
-
-    /// The refusal when `user_name` may not pick a model of `kind`, or `None` when they may: it
-    /// follows the same grant the tool catalogue and the model block read.
-    async fn media_model_refusal(&self, user_name: &str, kind: GenerationKind) -> Option<String>;
-
-    /// Record `user_name`'s choice for one kind of produced media.
-    async fn set_media_model(
-        &self,
-        user_name: &str,
-        kind: GenerationKind,
-        model: &str,
-    ) -> Result<String, String>;
-
     /// Record a refused media marker in the Issues view, attributed to the workspace `path` belongs
     /// to among `roots`; `written` is the target as the refusal quotes it, `reason` why it failed.
     fn record_refused_marker(&self, written: &str, reason: &str, path: &Path, roots: &[PathBuf]);
@@ -587,25 +473,6 @@ pub trait Outbound: Send + Sync {
     async fn send(&self, channel: &str, message: &SendMessage) -> anyhow::Result<()>;
 
     async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()>;
-
-    fn can_edit(&self, channel: &str) -> bool;
-
-    async fn edit(
-        &self,
-        channel: &str,
-        origin: &MessageOrigin,
-        message: &SendMessage,
-    ) -> anyhow::Result<()>;
-
-    /// Whether the channel named `channel` can answer an interaction after the fact.
-    fn can_answer(&self, channel: &str) -> bool;
-
-    async fn answer(
-        &self,
-        channel: &str,
-        origin: &MessageOrigin,
-        text: Option<String>,
-    ) -> anyhow::Result<()>;
 }
 
 /// The product's wind-down, as a channel observes it: the channel asks, never decides.
@@ -761,9 +628,7 @@ pub trait Channel: Send + Sync {
     async fn listen(&self, tx: tokio::sync::mpsc::Sender<ChannelMessage>) -> anyhow::Result<()>;
 
     /// Answer `message` here when it is this channel's own control input, `true` when it was dealt
-    /// with, `false` for content the agent must see. The channel decides whether the answer is
-    /// awaited in place (a command, ordered against what follows) or runs in a task of its own (an
-    /// action that must not hold the caller).
+    /// with, `false` for content the agent must see.
     async fn handle_control(&self, _message: &ChannelMessage) -> bool {
         false
     }
@@ -786,17 +651,6 @@ pub trait Channel: Send + Sync {
     }
 
     async fn start_typing(&self, _recipient: &str) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Replace a message already delivered; an empty [`SendMessage::content`] keeps the text and
-    /// replaces only the buttons.
-    async fn edit(&self, _origin: &MessageOrigin, _message: &SendMessage) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    /// Answer the interaction a message carries, dismissing whatever the channel shows until then.
-    async fn answer(&self, _origin: &MessageOrigin, _text: Option<String>) -> anyhow::Result<()> {
         Ok(())
     }
 

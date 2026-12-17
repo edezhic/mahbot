@@ -11,12 +11,10 @@
 //! so the bundle can be built before the boot has anything to give.
 
 use crate::channels::{
-    Accounts, BurstRecord, ChannelCredential, ChannelMessage, ChannelServices, GenerationKind,
-    IntakeJournal, IntakeLedger, LocalRelay, MenuCommand, MessageOrigin, Operations, Outbound,
-    OutboundHttp, SendMessage, SenderIdentity, Staging, WindDown,
+    Accounts, BurstRecord, ChannelCredential, ChannelMessage, ChannelServices, IntakeJournal,
+    IntakeLedger, LocalRelay, MenuCommand, Operations, Outbound, OutboundHttp, SendMessage,
+    SenderIdentity, Staging, WindDown,
 };
-use crate::tools::active_models::ModelKind;
-use crate::tools::custom::AccountTools;
 use crate::util::{RECORDED_PATH_MAX_CHARS, UnwrapPoison, truncate};
 use async_trait::async_trait;
 use std::path::{Path, PathBuf};
@@ -230,44 +228,20 @@ impl Accounts for ProductAccounts {
     }
 
     async fn command_menu(&self, user_name: &str) -> Vec<MenuCommand> {
-        let account = AccountTools::of(user_name).await;
-        let mut menu = Vec::new();
-        if account.is_admin() {
-            menu.push(MenuCommand::Board);
-            menu.push(MenuCommand::Archive);
-            // `/update` is global, offered only when the shared cache confirms one.
-            if crate::self_update::should_show_update(crate::self_update::update_availability()) {
-                menu.push(MenuCommand::Update);
-            }
+        if !crate::users::is_admin(user_name).await {
+            return Vec::new();
         }
-        // A picker follows its tool: no grant, no choice offered.
-        if account.holds(media_tool(GenerationKind::Image)) {
-            menu.push(MenuCommand::ImageModels);
+        let mut menu = vec![MenuCommand::Board, MenuCommand::Archive];
+        // `/update` is global, offered only when the shared cache confirms one.
+        if crate::self_update::should_show_update(crate::self_update::update_availability()) {
+            menu.push(MenuCommand::Update);
         }
-        if account.holds(media_tool(GenerationKind::Video)) {
-            menu.push(MenuCommand::VideoModels);
-        }
-        menu.push(MenuCommand::Clear);
         menu
     }
-}
 
-fn media_tool(kind: GenerationKind) -> &'static str {
-    match kind {
-        GenerationKind::Image => ModelKind::Image.tool(),
-        GenerationKind::Video => ModelKind::Video.tool(),
+    async fn known_addresses(&self, channel: &str) -> Vec<String> {
+        crate::users::list_reply_targets(channel).await
     }
-}
-
-/// The refusal when `user_name` may not pick a model of `kind`.
-async fn media_pick_refusal(user_name: &str, kind: GenerationKind) -> Option<String> {
-    let account = AccountTools::of(user_name).await;
-    let capability = match kind {
-        GenerationKind::Image => "image generation",
-        GenerationKind::Video => "video generation",
-    };
-    (!account.holds(media_tool(kind)))
-        .then(|| format!("This command needs {capability}, which is not granted to your account."))
 }
 
 /// The control plane's answers.
@@ -349,63 +323,6 @@ impl Operations for ProductOperations {
         crate::self_update::handle_update_command(message).await;
     }
 
-    fn media_models(&self, kind: GenerationKind) -> Vec<String> {
-        match kind {
-            GenerationKind::Image => crate::config::CONFIG.image_gen_models(),
-            GenerationKind::Video => crate::config::CONFIG.video_models(),
-        }
-    }
-
-    async fn active_media_model(&self, user_name: &str, kind: GenerationKind) -> String {
-        match kind {
-            GenerationKind::Image => crate::users::resolve_image_gen_model(user_name).await,
-            GenerationKind::Video => crate::users::resolve_video_model(user_name).await,
-        }
-    }
-
-    async fn media_model_refusal(&self, user_name: &str, kind: GenerationKind) -> Option<String> {
-        media_pick_refusal(user_name, kind).await
-    }
-
-    async fn set_media_model(
-        &self,
-        user_name: &str,
-        kind: GenerationKind,
-        model: &str,
-    ) -> Result<String, String> {
-        if let Some(refusal) = media_pick_refusal(user_name, kind).await {
-            return Err(refusal);
-        }
-        let display_name = match kind {
-            GenerationKind::Image => "Image generation",
-            GenerationKind::Video => "Video",
-        };
-        if model.is_empty() {
-            tracing::warn!(display_name, "{display_name} action with empty payload");
-            return Err("No model specified.".to_string());
-        }
-        if kind == GenerationKind::Image
-            && let Err(e) = crate::tools::media_catalog::image::validate_image_model(model).await
-        {
-            return Err(format!("Invalid image model: {e}"));
-        }
-        let store = crate::users::store();
-        if !store.user_exists(user_name).await.unwrap_or(false) {
-            return Err("User is not registered.".to_string());
-        }
-        let result = match kind {
-            GenerationKind::Image => store.set_image_gen_model(user_name, model).await,
-            GenerationKind::Video => store.set_video_model(user_name, model).await,
-        };
-        match result {
-            Ok(()) => Ok(format!("{display_name} model set to: {model}")),
-            Err(e) => {
-                tracing::error!(user_name, error = %e, "Failed to save per-user model");
-                Err(format!("Failed to save model: {e}"))
-            }
-        }
-    }
-
     fn record_refused_marker(&self, written: &str, reason: &str, path: &Path, roots: &[PathBuf]) {
         crate::logs::record_warn_row(
             MARKER_ISSUE_TARGET,
@@ -461,42 +378,6 @@ impl Outbound for ProductOutbound {
     async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
         crate::channels::reply_to(message, content).await
     }
-
-    fn can_edit(&self, channel: &str) -> bool {
-        crate::channels::channel_registry()
-            .get_or_last(channel)
-            .is_some_and(|registered| registered.capabilities().edit)
-    }
-
-    async fn edit(
-        &self,
-        channel: &str,
-        origin: &MessageOrigin,
-        message: &SendMessage,
-    ) -> anyhow::Result<()> {
-        let Some(registered) = crate::channels::channel_registry().get_or_last(channel) else {
-            anyhow::bail!("the {channel} channel is not registered");
-        };
-        registered.edit(origin, message).await
-    }
-
-    fn can_answer(&self, channel: &str) -> bool {
-        crate::channels::channel_registry()
-            .get_or_last(channel)
-            .is_some_and(|registered| registered.capabilities().interactions)
-    }
-
-    async fn answer(
-        &self,
-        channel: &str,
-        origin: &MessageOrigin,
-        text: Option<String>,
-    ) -> anyhow::Result<()> {
-        let Some(registered) = crate::channels::channel_registry().get_or_last(channel) else {
-            anyhow::bail!("the {channel} channel is not registered");
-        };
-        registered.answer(origin, text).await
-    }
 }
 
 /// The product's wind-down.
@@ -541,77 +422,33 @@ mod tests {
         }
     }
 
-    /// A picker is offered only to an account whose grant holds its tool; the command's own check
-    /// reads the same predicate.
+    /// The menu offers only admin commands: a guest gets none, and the admin gets the two
+    /// all-workspace commands plus `/update` when one is available — never a model picker or
+    /// `/clear`.
     #[tokio::test]
-    async fn a_model_picker_is_offered_only_to_an_account_holding_its_tool() {
+    async fn the_menu_offers_only_admin_commands() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_test_stores().await;
-        let store = crate::users::store();
-        for (user, grant) in [
-            ("picker_guest_none", None),
-            ("picker_guest_image", Some("image_gen")),
-            ("picker_guest_video", Some("video_gen")),
-        ] {
-            store
-                .add_user(user)
-                .await
-                .expect("the picker guest account is seeded");
-            if let Some(grant) = grant {
-                store
-                    .add_grant(user, grant)
-                    .await
-                    .expect("the picker guest's grant is recorded");
-            }
-        }
+        crate::users::store()
+            .add_user("menu_guest")
+            .await
+            .expect("the guest account is seeded");
 
-        let menu = |user: &'static str| async move { ProductAccounts.command_menu(user).await };
-        for (user, image, video) in [
-            (crate::users::ADMIN_USER_NAME, true, true),
-            ("picker_guest_none", false, false),
-            ("picker_guest_image", true, false),
-            ("picker_guest_video", false, true),
-        ] {
-            let offered = menu(user).await;
-            assert_eq!(
-                offered.contains(&MenuCommand::ImageModels),
-                image,
-                "{user}: the image picker follows `image_gen`"
-            );
-            assert_eq!(
-                offered.contains(&MenuCommand::VideoModels),
-                video,
-                "{user}: the video picker follows `video_gen`"
-            );
-            assert_eq!(
-                offered.last(),
-                Some(&MenuCommand::Clear),
-                "{user}: the menu still ends with /clear"
-            );
-        }
+        assert!(
+            ProductAccounts.command_menu("menu_guest").await.is_empty(),
+            "a guest is offered no menu"
+        );
 
-        // The command and the button it opens answer alike: one grant decides both.
-        for (user, kind, refused) in [
-            ("picker_guest_none", GenerationKind::Image, true),
-            ("picker_guest_none", GenerationKind::Video, true),
-            ("picker_guest_image", GenerationKind::Image, false),
-            ("picker_guest_video", GenerationKind::Video, false),
-        ] {
-            assert_eq!(
-                ProductOperations
-                    .media_model_refusal(user, kind)
-                    .await
-                    .is_some(),
-                refused,
-                "{user}: the command follows the grant"
-            );
-            if refused {
-                let err = ProductOperations
-                    .set_media_model(user, kind, "picker-model")
-                    .await
-                    .expect_err("a picker without its tool must not store a model");
-                assert!(err.contains("not granted"), "{user}: {err}");
-            }
+        let mut expected = vec![MenuCommand::Board, MenuCommand::Archive];
+        if crate::self_update::should_show_update(crate::self_update::update_availability()) {
+            expected.push(MenuCommand::Update);
         }
+        assert_eq!(
+            ProductAccounts
+                .command_menu(crate::users::ADMIN_USER_NAME)
+                .await,
+            expected,
+            "the admin menu is exactly the all-workspace commands"
+        );
     }
 }

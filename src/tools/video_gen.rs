@@ -845,8 +845,7 @@ impl VideoGenTool {
         args: serde_json::Value,
     ) -> anyhow::Result<(String, std::path::PathBuf)> {
         let request = Request::parse(&args)?;
-        let user_name = crate::agent::tool_user_name();
-        let model = crate::users::resolve_video_model(&user_name).await;
+        let model = crate::config::CONFIG.video_model();
         let spec = classify_model(&model);
         request.validate(spec)?;
 

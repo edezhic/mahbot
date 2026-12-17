@@ -1924,7 +1924,7 @@ const VIDEO_DURATION_FLAG: Flag = Flag {
     arg: "duration",
     kind: FlagKind::Number,
     purpose: "The clip's length in seconds — a new clip's, or an edit's; the values the \
-              account's own model takes are the ones it takes",
+              active video model takes are the ones it takes",
 };
 
 const VIDEO_RESOLUTION_FLAG: Flag = Flag {

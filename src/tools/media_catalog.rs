@@ -141,8 +141,8 @@ pub mod image {
         CATALOG.seed(&endpoint, catalog);
     }
 
-    /// Appended by the account's own-model paths only; the same text reaches the desktop picker,
-    /// the chat model setter, the image-gen check and the settings route.
+    /// Appended to every image-model refusal; the same text reaches the image model setting and
+    /// the image-gen check.
     const IMAGE_MODEL_REMEDIATION: &str = " Set an image-capable model and retry.";
 
     /// Reject a model that declares text-only output.
@@ -156,10 +156,10 @@ pub mod image {
         Ok(())
     }
 
-    /// The single validation entry point for the GUI picker, the chat model setter and the
-    /// image-gen check; a cached hit answers with no network, and a membership miss forces one
-    /// cooldown-bounded refresh ([`Catalog::refresh_for_miss`]). `Ok(None)` means unavailable;
-    /// `Err` means confirmed absent or text-only.
+    /// The single validation entry point for the image model setting and the image-gen check; a
+    /// cached hit answers with no network, and a membership miss forces one cooldown-bounded
+    /// refresh ([`Catalog::refresh_for_miss`]). `Ok(None)` means unavailable; `Err` means
+    /// confirmed absent or text-only.
     pub(crate) async fn resolve_image_model(
         endpoint: &str,
         model: &str,
@@ -196,7 +196,7 @@ pub mod image {
         }
     }
 
-    /// Write-time validation for the chat model commands and the GUI picker; an outage passes.
+    /// Write-time validation for the image model setting; an outage passes.
     pub async fn validate_image_model(model: &str) -> anyhow::Result<()> {
         resolve_image_model(crate::config::DEFAULT_PROVIDER_ENDPOINT, model)
             .await

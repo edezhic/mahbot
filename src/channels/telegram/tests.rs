@@ -885,7 +885,7 @@ async fn an_article_formatted_message_is_read_as_text() {
 #[tokio::test]
 async fn an_article_is_never_control_input() {
     let ch = test_channel().await;
-    for first_line in ["/clear", "__act__set_model|x", "!hello"] {
+    for first_line in ["/clear", "!hello"] {
         let update = test_update(&[(
             "message",
             serde_json::json!({
@@ -1156,7 +1156,7 @@ async fn only_an_unreadable_event_keeps_its_body() {
 fn test_callback_query(overrides: &[(&str, serde_json::Value)]) -> serde_json::Value {
     let mut cq = serde_json::json!({
         "id": "12345",
-        "data": "set_model|test-model",
+        "data": "callback-data",
         "from": { "id": 555, "username": "alice" },
         "message": {
             "message_id": 100,
@@ -1172,7 +1172,7 @@ fn test_callback_query(overrides: &[(&str, serde_json::Value)]) -> serde_json::V
 }
 
 /// What a callback query narrows on: absent/null data or message, and a sender nothing authorizes,
-/// are refused — an empty-string data and a null interaction id stay valid.
+/// are refused — an empty-string data stays valid, and callback data becomes the message content.
 #[tokio::test]
 async fn parse_callback_query_narrows_only_on_absent_inputs() {
     let ch = test_channel().await;
@@ -1193,23 +1193,17 @@ async fn parse_callback_query_narrows_only_on_absent_inputs() {
         );
     }
 
-    // Regression pair: the `?` guard rejects absent/null data but not an empty string, and a
-    // null/absent interaction id stays valid as `None` — unlike missing data.
+    // Regression pair: the `?` guard rejects absent/null data but not an empty string, and a null
+    // id stays valid — unlike missing data.
     let accepted = [
-        (
-            "empty-string data",
-            [("data", serde_json::json!(""))],
-            "",
-            Some("12345"),
-        ),
+        ("empty-string data", [("data", serde_json::json!(""))], ""),
         (
             "null id",
             [("id", serde_json::Value::Null)],
-            "set_model|test-model",
-            None,
+            "callback-data",
         ),
     ];
-    for (name, overrides, content, cq_id) in &accepted {
+    for (name, overrides, content) in &accepted {
         let cq = test_callback_query(overrides);
         let msg = ch
             .parse_callback_query(&cq)
@@ -1217,11 +1211,6 @@ async fn parse_callback_query_narrows_only_on_absent_inputs() {
             .expect("parse the query")
             .unwrap_or_else(|| panic!("case {name}: expected a valid message"));
         assert_eq!(msg.content, *content, "case {name}");
-        assert_eq!(
-            msg.origin.as_ref().and_then(|o| o.interaction.as_deref()),
-            *cq_id,
-            "case {name}"
-        );
     }
 }
 
@@ -1453,12 +1442,10 @@ fn album_members_merge_into_one_message() {
     let first_chat = "-100";
     let second_chat = "-200";
     let mut first = test_msg("alice", "", "telegram", "chat");
-    first.origin = Some(MessageOrigin::conversation(first_chat).message(41));
     first.content = "a".into();
     first.attachment_dirs = vec![test_staging().dir_name(first_chat, 41)];
     first.intake = vec![7];
     let mut second = test_msg("bob", "", "telegram", "other");
-    second.origin = Some(MessageOrigin::conversation(second_chat).message(42));
     second.content = "b".into();
     second.attachment_dirs = vec![
         test_staging().dir_name(second_chat, 42),
@@ -1651,63 +1638,6 @@ async fn sends_to_multiple_telegram_bindings() {
     assert!(recipients.contains(&"unique_multi_b"));
 }
 
-/// Both model pickers carry model buttons only — one row per model, the account's active model
-/// marked with ✓ — so a row that is not a model is a regression: clearing a session is `/clear`'s
-/// job, not a selection menu's.
-#[tokio::test]
-async fn the_model_pickers_carry_model_buttons_only() {
-    crate::util::test::init_test_stores().await;
-    let user = "picker_only_user";
-    crate::users::store()
-        .set_image_gen_model(user, "acme/picker-own")
-        .await
-        .expect("the account's own image model is set");
-
-    for (kind, active, action_prefix) in [
-        (
-            GenerationKind::Image,
-            crate::users::resolve_image_gen_model(user).await,
-            "__act__set_image_model|",
-        ),
-        (
-            GenerationKind::Video,
-            crate::users::resolve_video_model(user).await,
-            "__act__set_video_model|",
-        ),
-    ] {
-        let keyboard = build_models_keyboard(
-            &crate::channels::product::services(NAME, cloud_relay()),
-            kind,
-            user,
-        )
-        .await;
-
-        let mut marked: Vec<String> = Vec::new();
-        for row in &keyboard.rows {
-            assert_eq!(row.len(), 1, "each model sits on its own row");
-            let button = &row[0];
-            let payload = button.payload.as_deref().expect("a callback payload");
-            let model = payload
-                .strip_prefix(action_prefix)
-                .expect("the picker's own action");
-            let label = button
-                .label
-                .strip_prefix("\u{2713} ")
-                .unwrap_or(&button.label);
-            assert_eq!(label, model, "a row is labelled with its model");
-            if label != button.label {
-                marked.push(model.to_string());
-            }
-        }
-
-        assert_eq!(
-            marked,
-            vec![active],
-            "exactly the active model carries the ✓"
-        );
-    }
-}
-
 // The intake's guarantee — an event the platform handed over is never lost and is taken up exactly
 // once — is checked against a fake Bot API: a listener on a local endpoint
 // (`TelegramChannel::for_test`), scripted `getUpdates` batches, and a store of this check's own.
@@ -1742,6 +1672,7 @@ struct FakeState {
     sent_targets: Mutex<Vec<String>>,
     files: Mutex<HashMap<String, FakeFile>>,
     transfers: Mutex<(usize, usize)>,
+    menu_delay: Mutex<Duration>,
 }
 
 struct ServedRequest {
@@ -1788,6 +1719,7 @@ impl FakeTelegram {
             sent_targets: Mutex::new(Vec::new()),
             files: Mutex::new(HashMap::new()),
             transfers: Mutex::new((0, 0)),
+            menu_delay: Mutex::new(Duration::ZERO),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let accept = std::thread::spawn({
@@ -1821,6 +1753,9 @@ impl FakeTelegram {
             stop,
             accept: Some(accept),
         }
+    }
+    fn set_menu_delay(&self, delay: Duration) {
+        *self.state.menu_delay.lock().expect("fake menu delay lock") = delay;
     }
 
     pub(crate) fn push_batch(&self, token: &str, updates: Vec<serde_json::Value>) {
@@ -2001,7 +1936,17 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
             }),
         ),
         "getFile" => serve_get_file(&mut stream, state, &request),
-        "setMessageReaction" | "answerCallbackQuery" | "setMyCommands" | "sendChatAction" => {
+        "setMessageReaction" | "answerCallbackQuery" | "sendChatAction" => {
+            respond(
+                &mut stream,
+                &serde_json::json!({ "ok": true, "result": true }),
+            );
+        }
+        "setMyCommands" | "deleteMyCommands" => {
+            let delay = *state.menu_delay.lock().expect("fake menu delay lock");
+            if !delay.is_zero() {
+                std::thread::sleep(delay);
+            }
             respond(
                 &mut stream,
                 &serde_json::json!({ "ok": true, "result": true }),
@@ -3362,7 +3307,6 @@ struct RecordingOperations {
     /// [`test_operations`] keeps.
     calls: Option<std::sync::Mutex<Vec<String>>>,
     reply: &'static str,
-    media_model_refusal: Option<&'static str>,
 }
 
 impl RecordingOperations {
@@ -3370,14 +3314,12 @@ impl RecordingOperations {
         Self {
             calls: Some(std::sync::Mutex::new(Vec::new())),
             reply,
-            media_model_refusal: None,
         }
     }
 
     const SILENT: Self = Self {
         calls: None,
         reply: "",
-        media_model_refusal: None,
     };
 
     fn record(&self, call: String) {
@@ -3418,29 +3360,6 @@ impl crate::channels::Operations for RecordingOperations {
 
     async fn request_update(&self, message: &ChannelMessage) {
         self.record(format!("update:{}", message.user_name));
-    }
-
-    fn media_models(&self, _kind: GenerationKind) -> Vec<String> {
-        Vec::new()
-    }
-
-    async fn active_media_model(&self, _user_name: &str, _kind: GenerationKind) -> String {
-        String::new()
-    }
-
-    async fn media_model_refusal(&self, user_name: &str, kind: GenerationKind) -> Option<String> {
-        self.record(format!("granted:{user_name}:{kind:?}"));
-        self.media_model_refusal.map(str::to_string)
-    }
-
-    async fn set_media_model(
-        &self,
-        user_name: &str,
-        _kind: GenerationKind,
-        model: &str,
-    ) -> Result<String, String> {
-        self.record(format!("model:{user_name}:{model}"));
-        Ok(String::new())
     }
 
     fn record_refused_marker(
@@ -3506,6 +3425,45 @@ impl crate::channels::Accounts for RecordingAccounts {
     async fn command_menu(&self, _user_name: &str) -> Vec<MenuCommand> {
         Vec::new()
     }
+
+    async fn known_addresses(&self, _channel: &str) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+/// Two known chats: one granted a command, one with an empty menu.
+struct MenuAccounts;
+
+#[async_trait::async_trait]
+impl crate::channels::Accounts for MenuAccounts {
+    async fn resolve_sender(
+        &self,
+        _channel: &str,
+        _sender: &SenderIdentity,
+        _address: &str,
+    ) -> anyhow::Result<Option<String>> {
+        Ok(None)
+    }
+
+    async fn resolve_address(&self, _channel: &str, address: &str) -> Option<String> {
+        match address {
+            "111" => Some("alice".to_string()),
+            "222" => Some("guest".to_string()),
+            _ => None,
+        }
+    }
+
+    async fn command_menu(&self, user_name: &str) -> Vec<MenuCommand> {
+        if user_name == "alice" {
+            vec![MenuCommand::Board]
+        } else {
+            Vec::new()
+        }
+    }
+
+    async fn known_addresses(&self, _channel: &str) -> Vec<String> {
+        vec!["111".to_string(), "222".to_string()]
+    }
 }
 
 #[derive(Default)]
@@ -3530,32 +3488,6 @@ impl crate::channels::Outbound for RecordingOutbound {
             .lock()
             .unwrap()
             .push((message.channel.clone(), content.to_string()));
-        Ok(())
-    }
-
-    fn can_edit(&self, _channel: &str) -> bool {
-        false
-    }
-
-    async fn edit(
-        &self,
-        _channel: &str,
-        _origin: &crate::channels::MessageOrigin,
-        _message: &SendMessage,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-
-    fn can_answer(&self, _channel: &str) -> bool {
-        false
-    }
-
-    async fn answer(
-        &self,
-        _channel: &str,
-        _origin: &crate::channels::MessageOrigin,
-        _text: Option<String>,
-    ) -> anyhow::Result<()> {
         Ok(())
     }
 }
@@ -3645,44 +3577,9 @@ async fn control_commands_hand_every_decision_to_the_product() {
     assert_eq!(outbound.replies().len(), 2);
 }
 
-/// A model picker is refused, not opened, for an account that does not hold its tool — the same
-/// grant the agent's catalogue reads — and the refusal names the capability rather than the tool.
-#[tokio::test]
-async fn a_model_picker_is_refused_without_its_tool() {
-    use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
-
-    let refusal = "This command needs image generation, which is not granted to your account.";
-    let operations = Arc::new(RecordingOperations {
-        media_model_refusal: Some(refusal),
-        ..RecordingOperations::answering("unused")
-    });
-    let outbound = Arc::new(RecordingOutbound::default());
-    let services = recording_services(operations.clone(), outbound.clone());
-
-    for (command, kind) in [
-        (BotCommand::ImageModels, GenerationKind::Image),
-        (BotCommand::VideoModels, GenerationKind::Video),
-    ] {
-        let msg = telegram_msg("alice", "/models");
-        handle_bot_command(&msg, command, &services).await;
-        assert!(
-            operations
-                .calls()
-                .iter()
-                .any(|call| call == &format!("granted:alice:{kind:?}")),
-            "{command:?} must ask the product whether its tool is granted"
-        );
-        assert_eq!(
-            outbound.replies().last().cloned(),
-            Some((NAME.to_string(), refusal.to_string())),
-            "{command:?} must send the product's refusal verbatim"
-        );
-    }
-}
-
 /// The channel answers its own control plane through the interface: a command is handled and
-/// awaited, a button action is handled in a task of its own, and everything else — ordinary
-/// content, a rich message, a bare button press — is left to the agent.
+/// awaited, and everything else — ordinary content, a rich message, a stale button payload — is
+/// left to the agent.
 #[tokio::test]
 async fn the_channel_answers_only_its_own_control_input() {
     let operations = Arc::new(RecordingOperations::answering("the product's answer"));
@@ -3705,32 +3602,162 @@ async fn the_channel_answers_only_its_own_control_input() {
         "a command is answered on the channel it arrived on"
     );
 
-    // An action payload is answered in a task of its own, so a slow model write never holds the
-    // caller's dispatch loop.
-    let mut action = telegram_msg("alice", "__act__set_image_model|the-model");
-    action.origin = Some(
-        MessageOrigin::conversation("chat")
-            .message(7)
-            .interaction("1"),
-    );
-    assert!(channel.handle_control(&action).await);
-    until("the spawned action reaches the product", || async {
-        operations
-            .calls()
-            .iter()
-            .any(|call| call == "model:alice:the-model")
-    })
-    .await;
-
     let mut rich = telegram_msg("alice", "/clear");
     rich.rich = true;
-    let mut press = telegram_msg("alice", "anything");
-    press.origin = Some(MessageOrigin::conversation("chat").interaction("1"));
-    for message in [rich, press, telegram_msg("alice", "hello")] {
+    for message in [rich, telegram_msg("alice", "hello")] {
         assert!(
             !channel.handle_control(&message).await,
             "{:?} is not control input and must reach the agent",
             message.content
+        );
+    }
+}
+
+/// Startup clears the default menu and refreshes every known chat: a granted account gets its
+/// menu, an empty one is cleared with a chat-scoped delete rather than an empty command list.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(drain)]
+async fn startup_clears_the_default_menu_and_refreshes_known_chats() {
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    fake.push_batch("token-a", Vec::new());
+    let (store, _dir) = test_store().await;
+    let mut services = test_services(&store, &fake.base, None);
+    services.accounts = Arc::new(MenuAccounts);
+    let telegram = TelegramChannel::for_test("token-a".into(), fake.base.clone(), services)
+        .with_windows(check_windows());
+
+    let (tx, _rx) = tokio::sync::mpsc::channel(8);
+    let listener = tokio::spawn(async move {
+        let _ = telegram.listen(tx).await;
+    });
+
+    until("startup clears both menus", || async {
+        fake.count("deleteMyCommands") >= 2 && fake.count("setMyCommands") >= 1
+    })
+    .await;
+
+    let deletes: Vec<serde_json::Value> = fake
+        .bodies("deleteMyCommands")
+        .iter()
+        .map(|body| serde_json::from_slice(body).expect("deleteMyCommands body"))
+        .collect();
+    assert!(
+        deletes
+            .iter()
+            .any(|body| body["scope"]["type"] == "default"),
+        "the default scope must be cleared: {deletes:?}"
+    );
+    assert!(
+        deletes
+            .iter()
+            .any(|body| { body["scope"]["type"] == "chat" && body["scope"]["chat_id"] == 222 }),
+        "an account with no menu is cleared in its own scope: {deletes:?}"
+    );
+
+    let sets: Vec<serde_json::Value> = fake
+        .bodies("setMyCommands")
+        .iter()
+        .map(|body| serde_json::from_slice(body).expect("setMyCommands body"))
+        .collect();
+    assert_eq!(
+        sets.len(),
+        1,
+        "only the granted account gets a menu: {sets:?}"
+    );
+    assert_eq!(sets[0]["scope"]["chat_id"], 111);
+    assert_eq!(sets[0]["commands"][0]["command"], "board");
+
+    listener.abort();
+}
+
+/// An overlapping refresh for the same chat is coalesced into one rerun by the owner, and the
+/// slot settles afterwards instead of wedging.
+#[tokio::test]
+async fn an_overlapping_menu_refresh_runs_once_more_instead_of_wedging() {
+    crate::util::http::install_crypto_provider();
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    fake.set_menu_delay(Duration::from_millis(200));
+    let mut services = recording_services(
+        Arc::new(RecordingOperations::SILENT),
+        Arc::new(RecordingOutbound::default()),
+    );
+    services.accounts = Arc::new(MenuAccounts);
+    let client = reqwest::Client::new();
+    let cache = Arc::new(std::sync::Mutex::new(HashMap::new()));
+    let cancel = tokio_util::sync::CancellationToken::new();
+
+    let first = {
+        let services = services.clone();
+        let client = client.clone();
+        let cache = Arc::clone(&cache);
+        let cancel = cancel.clone();
+        let api_base = fake.base.clone();
+        tokio::spawn(async move {
+            refresh_chat_menu(
+                &services, &client, &api_base, "token-a", &cache, "111", &cancel,
+            )
+            .await;
+        })
+    };
+    until("the first menu request reaches the API", || async {
+        fake.count("setMyCommands") == 1
+    })
+    .await;
+    refresh_chat_menu(
+        &services, &client, &fake.base, "token-a", &cache, "111", &cancel,
+    )
+    .await;
+    first.await.expect("the first refresh task");
+
+    assert_eq!(
+        fake.count("setMyCommands"),
+        2,
+        "the in-flight refresh reruns once with the newest menu"
+    );
+    assert!(
+        matches!(
+            cache.lock().unwrap().get("111"),
+            Some(ChatMenuState::Registered(Some(_)))
+        ),
+        "the slot settles instead of staying in flight"
+    );
+    refresh_chat_menu(
+        &services, &client, &fake.base, "token-a", &cache, "111", &cancel,
+    )
+    .await;
+    assert_eq!(
+        fake.count("setMyCommands"),
+        2,
+        "an unchanged menu is a cache hit"
+    );
+}
+
+/// `/start` lists the account's menu commands and never advertises `/clear` or the removed
+/// pickers; `/clear` still works when typed.
+#[tokio::test]
+async fn start_welcome_lists_the_menu_commands_without_clear() {
+    use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
+
+    let outbound = Arc::new(RecordingOutbound::default());
+    let mut services = recording_services(Arc::new(RecordingOperations::SILENT), outbound.clone());
+    services.accounts = Arc::new(MenuAccounts);
+
+    handle_bot_command(
+        &telegram_msg("alice", "/start"),
+        BotCommand::Start,
+        &services,
+    )
+    .await;
+    let replies = outbound.replies();
+    let (_, text) = replies.last().expect("the welcome reply");
+    assert!(
+        text.contains("/board"),
+        "the account's menu is listed: {text}"
+    );
+    for gone in ["/clear", "/image_models", "/video_models"] {
+        assert!(
+            !text.contains(gone),
+            "{gone} must not be advertised: {text}"
         );
     }
 }

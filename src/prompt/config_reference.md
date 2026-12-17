@@ -77,10 +77,9 @@ to every account; the other four require it.
   endpoint settles back.
 - `manager_model`, `worker_model` — the model slot for the manager-side roles and for workers; empty
   means the built-in default, which `get` reports.
-- `image_gen_models`, `video_models` — catalogues of model names, newline- or comma-separated, at
-  most 32, each name at most 128 characters; empty means the default model, which `get` reports. An
-  image model the catalogue lacks or lists as text-only is refused (an unreachable catalogue passes
-  silently); video models are taken as given.
+- `image_gen_model`, `video_model` — the model that generates pictures and clips; empty means the
+  built-in default, which `get` reports. An image model the catalogue lacks or lists as text-only
+  is refused (an unreachable catalogue passes silently); a video model is taken as given.
 - `provider_order:<model>` — that model's provider priority, comma-separated; empty means the
   product's own order. Inert for chat under a custom chat endpoint (a media model's order keeps
   applying — media always talks to OpenRouter), and `get` says so.

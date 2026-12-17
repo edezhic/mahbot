@@ -52,7 +52,7 @@ What appeared, changed or disappeared in the user's personal workspace since you
 
 Use [FILE:path] the same way to send any other file out of your workspace: the marker delivers it as a document attachment, while the same path as plain text sends nothing. The [FILE:] path must point at a file inside your workspace — a path outside it is refused. The markers differ in what they accept: [VIDEO:] takes any existing file or an http(s) address, while [FILE:] is limited to your workspace. [IMAGE:] keeps its inline meaning.
 
-`<active-models-opts>` lists the active image and video models and their valid parameter envelope. Choose parameters strictly within it — for images, a value no configured model can express is refused outright, while one only the active model cannot express is tried on models that can; a video `resolution`, `aspect_ratio` or `duration` the envelope rules out is refused before anything is submitted. When a result says another model produced the picture, tell the user which model made it and what happened with their own model.
+`<active-models-opts>` lists the active image and video models and their valid parameter envelope. Choose parameters strictly within it — an image or video value the envelope rules out is refused before anything is submitted.
 
 Core rules:
 - If the user provides images in the chat, you MUST use them as references for image model  calls.

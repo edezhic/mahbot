@@ -5,23 +5,21 @@ use crate::Workspace;
 use crate::audio::output::Unplayable;
 use crate::config::CONFIG_KEY_VOICE_ENABLED;
 use crate::config::{
-    CONFIG, CONFIG_FIELD_AUTOUPDATE, CONFIG_FIELD_IMAGE_GEN_MODELS, CONFIG_FIELD_PROVIDER_ENDPOINT,
-    CONFIG_FIELD_PROVIDER_ENDPOINT_KEY, CONFIG_FIELD_VIDEO_MODELS,
-    CONFIG_FIELD_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY,
-    CONFIG_KEY_EXA_KEY, CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT,
-    CONFIG_KEY_PROVIDER_ENDPOINT_KEY, CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
-    CONFIG_KEY_TTS_ENABLED, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
+    CONFIG, CONFIG_FIELD_AUTOUPDATE, CONFIG_FIELD_IMAGE_GEN_MODEL, CONFIG_FIELD_PROVIDER_ENDPOINT,
+    CONFIG_FIELD_PROVIDER_ENDPOINT_KEY, CONFIG_FIELD_VIDEO_MODEL, CONFIG_FIELD_WEB_SEARCH_PROVIDER,
+    CONFIG_KEY_AUTOUPDATE, CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_IMAGE_GEN_MODEL,
+    CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
+    CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN, CONFIG_KEY_TTS_ENABLED,
+    CONFIG_KEY_VIDEO_MODEL, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
     ModelRouting,
 };
 use crate::custom_role::{CustomRole, CustomRoleBehavior};
 use crate::settings::routing_slots;
 use crate::telegram_bot_api::{self, Health, Mode};
 use crate::tools::custom::ToolListing;
-use crate::tools::media_catalog::image::validate_image_model;
 use crate::users::telegram;
 use crate::util::model_state::ModelState;
 use crate::workspace_profile::MAX_CRITERIA_BYTES;
-use strum::EnumCount;
 
 use iced::widget::Text;
 use iced::widget::text::IntoFragment;
@@ -47,22 +45,6 @@ use super::users;
 use super::widgets;
 use super::workspaces;
 
-fn parse_models(raw: Option<&str>) -> Vec<String> {
-    raw.map_or_else(Vec::new, crate::config::parse_newline_list)
-}
-
-fn add_model_to_list(input: &mut SingleLineEditorState, list: &mut Option<String>) {
-    let model = input.text().trim().to_string();
-    if !model.is_empty() {
-        let mut models = parse_models(list.as_deref());
-        if !models.contains(&model) {
-            models.push(model);
-            *list = Some(models.join("\n"));
-        }
-        input.clear();
-    }
-}
-
 fn apply_simple_editor_action(
     editor: &mut SingleLineEditorState,
     action: EditorAction,
@@ -72,100 +54,6 @@ fn apply_simple_editor_action(
     }
     editor.apply_action(action);
     Task::none()
-}
-
-fn remove_model_from_list(model: &str, list: &mut Option<String>) {
-    let mut models = parse_models(list.as_deref());
-    models.retain(|m| m != model);
-    *list = if models.is_empty() {
-        None
-    } else {
-        Some(models.join("\n"))
-    };
-}
-
-fn model_entry_row(target: ModelPickerTarget, model: String) -> Element<'static, SettingsMessage> {
-    let mut entry = row![
-        text(model.clone())
-            .size(theme::TEXT_12)
-            .width(Length::Fill)
-            .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
-    ];
-    entry = entry
-        .push(Space::new().width(theme::SPACE_4))
-        .push(widgets::compact_x_button(
-            theme::TEXT_SECONDARY,
-            theme::TEXT_12,
-            theme::SPACE_6,
-            Some(SettingsMessage::ModelPicker {
-                target,
-                action: ModelPickerAction::RemoveModel(model),
-            }),
-            None,
-        ));
-    entry.align_y(Alignment::Center).width(Length::Fill).into()
-}
-
-fn model_picker_list<'a>(
-    target: ModelPickerTarget,
-    models_field: Option<&'a str>,
-    add_input: &'a SingleLineEditorState,
-    add_placeholder: &'static str,
-    error: Option<&'a str>,
-) -> Element<'a, SettingsMessage> {
-    let on_add_input = move |action| SettingsMessage::ModelPicker {
-        target,
-        action: ModelPickerAction::AddInput(action),
-    };
-    let on_add = SettingsMessage::ModelPicker {
-        target,
-        action: ModelPickerAction::AddModel,
-    };
-    let models = parse_models(models_field);
-
-    let items: Vec<Element<'a, SettingsMessage>> = if models.is_empty() {
-        vec![
-            text("No models configured yet.")
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-        ]
-    } else {
-        models
-            .iter()
-            .map(|model| model_entry_row(target, model.clone()))
-            .collect()
-    };
-
-    let add_row = row![
-        widgets::single_line_editor(
-            &add_input.buffer,
-            add_placeholder,
-            false, // Enter adds nothing here; the Add button drives the mutation.
-            Length::Fill,
-            Some(Id::from(format!("model_picker:{}", target.idx()))),
-            on_add_input,
-        ),
-        Space::new().width(theme::SPACE_4),
-        button(text("Add").size(theme::TEXT_11))
-            .padding(theme::PAD_4)
-            .style(theme::button_secondary)
-            .on_press(on_add),
-    ]
-    .align_y(Alignment::Center);
-
-    let mut col = column![
-        Column::from_iter(items).spacing(theme::SPACE_2),
-        Space::new().height(4),
-        add_row,
-    ];
-
-    if let Some(err) = error {
-        col = col.push(Space::new().height(2));
-        col = col.push(inline_error(err, 0.0));
-    }
-
-    col.into()
 }
 
 fn mode_name(mode: Mode) -> &'static str {
@@ -215,51 +103,12 @@ fn telegram_escape(status: &telegram_bot_api::Status) -> bool {
     status.target == Mode::Local && status.last_error.is_some()
 }
 
-#[derive(Debug, Clone, Copy, Hash, Eq, PartialEq, EnumCount)]
-pub enum ModelPickerTarget {
-    ImageGen,
-    Video,
-}
-
-impl ModelPickerTarget {
-    fn idx(self) -> usize {
-        match self {
-            ModelPickerTarget::ImageGen => 0,
-            ModelPickerTarget::Video => 1,
-        }
-    }
-}
-
-#[derive(Debug, Clone)]
-pub enum ModelPickerAction {
-    AddInput(EditorAction),
-    AddModel,
-    RemoveModel(String),
-}
-
-fn picker_list_field<'a>(
-    t: &'a ModelPickerTarget,
-    config: &'a mut ConfigData,
-) -> &'a mut Option<String> {
-    match t {
-        ModelPickerTarget::ImageGen => &mut config.image_gen_models,
-        ModelPickerTarget::Video => &mut config.video_models,
-    }
-}
-
-fn picker_list_key(t: ModelPickerTarget) -> &'static str {
-    match t {
-        ModelPickerTarget::ImageGen => CONFIG_FIELD_IMAGE_GEN_MODELS,
-        ModelPickerTarget::Video => CONFIG_FIELD_VIDEO_MODELS,
-    }
-}
-
 /// Whether a field belongs to the Models popup: a failed save reopens it.
 fn is_model_setting_field(field: &str) -> bool {
     field.starts_with("routing_order:")
         || matches!(
             field,
-            CONFIG_FIELD_IMAGE_GEN_MODELS | CONFIG_FIELD_VIDEO_MODELS
+            CONFIG_FIELD_IMAGE_GEN_MODEL | CONFIG_FIELD_VIDEO_MODEL
         )
         || matches!(
             field.strip_prefix("config:"),
@@ -371,16 +220,6 @@ pub enum SettingsMessage {
     OpenModelsPopup,
     /// Close the Models popup — not a cancel: text inside its settle window keeps saving.
     CloseModelsPopup,
-    ModelPicker {
-        target: ModelPickerTarget,
-        action: ModelPickerAction,
-    },
-    /// Result of an async model-picker add, validated against the catalog before it lands.
-    ModelPickerAddResult {
-        target: ModelPickerTarget,
-        model: String,
-        ok: Result<(), String>,
-    },
     VoiceToggle(bool),
     /// The voice toggle's persist result: `voice_toggle_gen` drops a superseded reply.
     VoiceToggleResult(u64, Result<(), String>),
@@ -425,6 +264,8 @@ const TEXT_INPUT_KEYS: &[&str] = &[
     CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_MANAGER_MODEL,
     CONFIG_KEY_WORKER_MODEL,
+    CONFIG_KEY_IMAGE_GEN_MODEL,
+    CONFIG_KEY_VIDEO_MODEL,
 ];
 
 const IMMEDIATE_KEYS: &[&str] = &[CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_AUTOUPDATE];
@@ -503,8 +344,6 @@ pub struct SettingsState {
     /// The MCP connection whose Remove was clicked once: the second click is the confirmation.
     mcp_remove_target: Option<String>,
 
-    model_picker_inputs: [SingleLineEditorState; ModelPickerTarget::COUNT],
-
     /// Generation counter for voice toggles: bumped before each one, so stale results drop.
     voice_toggle_gen: u64,
 
@@ -562,7 +401,6 @@ impl SettingsState {
             custom_tools_state: custom_tools::CustomToolsState::new(),
             custom_roles_state: custom_roles::CustomRolesState::new(),
             mcp_remove_target: None,
-            model_picker_inputs: std::array::from_fn(|_| SingleLineEditorState::new("")),
             voice_toggle_gen: 0,
             tts_toggle_gen: 0,
         };
@@ -882,20 +720,9 @@ impl SettingsState {
         matches!(
             field,
             CONFIG_FIELD_WEB_SEARCH_PROVIDER
-                | CONFIG_FIELD_IMAGE_GEN_MODELS
-                | CONFIG_FIELD_VIDEO_MODELS
                 | CONFIG_FIELD_PROVIDER_ENDPOINT
                 | CONFIG_FIELD_AUTOUPDATE
         )
-    }
-
-    fn persist_picker_list(&mut self, target: ModelPickerTarget) -> Task<SettingsMessage> {
-        let field = picker_list_key(target);
-        let value = picker_list_field(&target, &mut self.config)
-            .clone()
-            .unwrap_or_default();
-        self.field_errors.remove(field);
-        self.settle_now(field, value)
     }
 
     #[expect(clippy::too_many_lines)]
@@ -1450,71 +1277,6 @@ impl SettingsState {
                 }
                 Task::none()
             }
-
-            SettingsMessage::ModelPicker { target, action } => {
-                match (target, action) {
-                    (t, ModelPickerAction::AddInput(action)) => {
-                        apply_simple_editor_action(&mut self.model_picker_inputs[t.idx()], action)
-                    }
-                    (t, ModelPickerAction::AddModel) => match t {
-                        // Image-gen additions are validated against the catalog (fail-open when
-                        // unavailable); the input is kept on rejection.
-                        ModelPickerTarget::ImageGen => {
-                            let model = self.model_picker_inputs[t.idx()].text().trim().to_string();
-                            if model.is_empty() {
-                                return Task::none();
-                            }
-                            Task::perform(
-                                async move {
-                                    let ok = validate_image_model(&model)
-                                        .await
-                                        .map_err(|e| e.to_string());
-                                    (model, ok)
-                                },
-                                |(model, ok)| SettingsMessage::ModelPickerAddResult {
-                                    target: ModelPickerTarget::ImageGen,
-                                    model,
-                                    ok,
-                                },
-                            )
-                        }
-                        ModelPickerTarget::Video => {
-                            let models = picker_list_field(&t, &mut self.config);
-                            add_model_to_list(&mut self.model_picker_inputs[t.idx()], models);
-                            self.persist_picker_list(t)
-                        }
-                    },
-                    (t, ModelPickerAction::RemoveModel(model)) => {
-                        let models = picker_list_field(&t, &mut self.config);
-                        remove_model_from_list(&model, models);
-                        self.persist_picker_list(t)
-                    }
-                }
-            }
-
-            SettingsMessage::ModelPickerAddResult { target, model, ok } => match ok {
-                Ok(()) => {
-                    // Append directly — never via the input buffer, which may hold newer text.
-                    let models = picker_list_field(&target, &mut self.config);
-                    let mut list = parse_models(models.as_deref());
-                    if !list.contains(&model) {
-                        list.push(model.clone());
-                        *models = Some(list.join("\n"));
-                    }
-                    // Clear the input only when it still holds the added model; newer typing stays.
-                    if self.model_picker_inputs[target.idx()].text().trim() == model {
-                        self.model_picker_inputs[target.idx()].clear();
-                    }
-                    self.persist_picker_list(target)
-                }
-                Err(e) => {
-                    let key = picker_list_key(target);
-                    self.field_errors
-                        .insert(key.to_string(), format!("Model `{model}` rejected: {e}"));
-                    self.models_popup_open = true;
-                    Task::none()
-                }
-            },
 
             SettingsMessage::OpenModelsPopup => {
                 self.models_popup_open = true;
@@ -2969,12 +2731,12 @@ impl SettingsState {
         &'a self,
         placeholder: &'static str,
         key: &'static str,
-        role_hint: &'static str,
+        label: &'static str,
     ) -> Element<'a, SettingsMessage> {
         let field = format!("config:{key}");
         let error = self.field_errors.get(&field).map(String::as_str);
         let mut col = column![
-            inline_label(role_hint, 0.0, theme::TEXT_SECONDARY),
+            inline_label(label, 0.0, theme::TEXT_SECONDARY),
             self.config_text_editor(placeholder, key),
         ]
         .spacing(theme::SPACE_2);
@@ -3165,26 +2927,18 @@ impl SettingsState {
         body.push(Space::new().height(12))
             .push(widgets::section_subheading("Image Generation"))
             .push(Space::new().height(2))
-            .push(model_picker_list(
-                ModelPickerTarget::ImageGen,
-                self.config.image_gen_models.as_deref(),
-                &self.model_picker_inputs[ModelPickerTarget::ImageGen.idx()],
-                "model name (e.g. google/gemini-nano-banana-...)",
-                self.field_errors
-                    .get(CONFIG_FIELD_IMAGE_GEN_MODELS)
-                    .map(String::as_str),
+            .push(self.config_model_slot_field(
+                crate::config::DEFAULT_IMAGE_GEN_MODEL,
+                CONFIG_KEY_IMAGE_GEN_MODEL,
+                "Image generation model",
             ))
             .push(Space::new().height(12))
             .push(widgets::section_subheading("Video Generation"))
             .push(Space::new().height(2))
-            .push(model_picker_list(
-                ModelPickerTarget::Video,
-                self.config.video_models.as_deref(),
-                &self.model_picker_inputs[ModelPickerTarget::Video.idx()],
-                "model name (e.g. google/gemini-omni-...)",
-                self.field_errors
-                    .get(CONFIG_FIELD_VIDEO_MODELS)
-                    .map(String::as_str),
+            .push(self.config_model_slot_field(
+                crate::config::DEFAULT_VIDEO_MODEL,
+                CONFIG_KEY_VIDEO_MODEL,
+                "Video generation model",
             ))
     }
 
@@ -4303,6 +4057,21 @@ mod tests {
 
     /// Every config key rendered here must be a real config field (`TEXT_INPUT_KEYS ∪
     /// IMMEDIATE_KEYS ⊆ ConfigData::string_fields()`), or it stages forever.
+    /// The media models are single editable fields in the Models popup, never lists.
+    #[test]
+    fn media_models_are_single_model_settings() {
+        for (key, field) in [
+            (CONFIG_KEY_IMAGE_GEN_MODEL, CONFIG_FIELD_IMAGE_GEN_MODEL),
+            (CONFIG_KEY_VIDEO_MODEL, CONFIG_FIELD_VIDEO_MODEL),
+        ] {
+            assert!(TEXT_INPUT_KEYS.contains(&key));
+            assert!(is_model_setting_field(field));
+        }
+        for retired in ["image_gen_models", "video_models"] {
+            assert!(!TEXT_INPUT_KEYS.contains(&retired));
+        }
+    }
+
     #[test]
     fn settings_config_keys_are_real_config_fields() {
         let known: Vec<&'static str> = ConfigData::STRUCT_FIELDS_DEFAULT
@@ -4375,14 +4144,23 @@ mod tests {
         );
 
         close(&mut state);
-        let _ = state.update(SettingsMessage::ModelPickerAddResult {
-            target: ModelPickerTarget::ImageGen,
-            model: "vendor/text-only".into(),
-            ok: Err("no image output".into()),
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: format!("config:{CONFIG_KEY_IMAGE_GEN_MODEL}"),
+            generation: 0,
+            result: Err("refused".into()),
         });
         assert!(
             state.models_popup_open,
-            "a rejected added model reopens the popup"
+            "a failed image-model save reopens the popup"
         );
+        assert_eq!(
+            state
+                .field_errors
+                .get(&format!("config:{CONFIG_KEY_IMAGE_GEN_MODEL}"))
+                .map(String::as_str),
+            Some("refused"),
+            "the reopened popup carries the inline error"
+        );
+        let _ = state.models_dialog(); // must not panic
     }
 }

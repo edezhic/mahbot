@@ -69,7 +69,7 @@ what the `./` in `./@yourname` is for.
 Everything else stays reachable from the same terminal, against the running service.
 `mahbot config` reads and writes the settings — `get` one whole, `list` them summarised, `set` one
 by name — covering the provider and its endpoint, the manager and worker model slots, the image
-and video catalogues and their per-model provider routing, web search, the Telegram bot
+and video models and their per-model provider routing, web search, the Telegram bot
 including its local Bot API mode, the audio switches, auto-update and start-at-login; it also
 manages the accounts, their tool grants and the custom roles. `mahbot config reference`
 prints every action and every setting name in full. `mahbot workspace` does the same for the
