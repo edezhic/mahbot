@@ -50,7 +50,7 @@ iced_anim = "0.3"
 
 # Speech engines and models, exact-pinned: one release carries the model set, the transcription
 # behaviour and the family crates, and the docs and memory ceiling are written against it.
-mahbot-inference = "=0.3.0"
+mahbot-inference = "=0.4.0"
 # Microphone capture via the platform host API. The ALSA bindings come from the vendored
 # `alsa-sys` shim below, so a Linux build needs no ALSA headers.
 cpal = "0.18"

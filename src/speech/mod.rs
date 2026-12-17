@@ -48,16 +48,20 @@ pub(crate) fn warn_transcription_failure(context: &str, error: &anyhow::Error) {
     }
 }
 
-/// The transcription switches the inference crate reads, and the value the product ships each with;
-/// the names are the crate's own, so a rename is a review item.
-const SHIPPED_SWITCHES: [(&str, &str); 3] = [
+/// The speech switches the inference crate reads and the value the product ships each with: the
+/// three A/B arms that choose the shipped transcription path and the processor vector level, which
+/// reaches every speech graph compile. The names are the crate's own, so a rename is a review item;
+/// the engine's other switches stay at their defaults, and its `RLX_*` arms stay as inherited.
+const SHIPPED_SWITCHES: [(&str, &str); 4] = [
     ("MAHBOT_LANES", "1"),
     ("MAHBOT_HOST_F16", "1"),
     ("MAHBOT_LANGUAGE", "1"),
+    ("MAHBOT_VECTOR_LEVEL", "full"),
 ];
 
-/// Pin [`SHIPPED_SWITCHES`] into the process environment, so how the product transcribes is its own
-/// choice rather than what the service inherited — the crate refuses a switch it cannot read.
+/// Pin [`SHIPPED_SWITCHES`] into the process environment, so those choices are the product's rather
+/// than what the service inherited — the crate refuses a value it cannot read. Switches the product
+/// does not pin keep the engine's default unless the environment sets them.
 ///
 /// Called from `main` before any thread exists; a child sees the values.
 pub fn pin_environment() {

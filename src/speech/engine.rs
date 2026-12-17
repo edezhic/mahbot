@@ -11,8 +11,8 @@
 //!
 //! Pieces are cut at a five-second pause, a recording is held to the one language most of its
 //! pieces named, and the decode is batched across lanes by default, which costs [`LANE_BATCH_MIB`]
-//! for the process's life. [`crate::speech::pin_environment`] fixes the three switches the engine
-//! reads.
+//! for the process's life; pieces of a rung share a prompt pass, which leaves a prompt-graph arena
+//! per rung behind. [`crate::speech::pin_environment`] fixes the switches the engine reads.
 
 use crate::util::UnwrapPoison;
 use crate::util::model_state::ModelState;
@@ -83,14 +83,34 @@ impl std::fmt::Display for Unreadable {
 
 impl std::error::Error for Unreadable {}
 
-/// The resident-set ceiling an input is refused against: the engine's default less the lane batch
-/// such a process keeps resident. The input never counts the batch, so subtracting it makes the
-/// figure bound the process.
-const CEILING_MIB: u64 = mahbot_inference::guard::DEFAULT_MAX_RSS_MIB - LANE_BATCH_MIB;
+/// The resident-set ceiling an input is refused against: the engine's default less the
+/// recognition state a process keeps resident beside the input. That is the lane batch
+/// ([`LANE_BATCH_MIB`]) and the prompt-sharing arenas the engine builds: the fixed group transient
+/// ([`PROMPT_SHARE_MIB`]) plus one prompt-graph arena per rung that batches
+/// ([`PROMPT_ARENA_MIB`] × [`PROMPT_RUNGS`]), which the platform never returns once freed. The
+/// input never counts any of them, so subtracting them makes the figure bound the process.
+const CEILING_MIB: u64 = mahbot_inference::guard::DEFAULT_MAX_RSS_MIB
+    - LANE_BATCH_MIB
+    - PROMPT_SHARE_MIB
+    - PROMPT_ARENA_MIB * PROMPT_RUNGS;
 
 /// The lane batch's share of [`CEILING_MIB`]: six key/value planes at the shipped capacity and the
 /// lane graph's own arena. Only the process-wide clear gives it back.
 const LANE_BATCH_MIB: u64 = 225;
+
+/// The fixed prompt group's share of [`CEILING_MIB`]: four pieces' key/value rows (18–22 MiB each
+/// by rung) held until the last of them has been decoded.
+const PROMPT_SHARE_MIB: u64 = 90;
+
+/// One rung's prompt-graph arena in [`CEILING_MIB`]: the group's working copy of its key/value
+/// rows and activations, never returned once freed. The largest measured across the cut ladder at
+/// the lane route's six pieces is 235 MiB at the longest rung (the declared-language re-read
+/// carries four pieces and stays below it); rounded up.
+const PROMPT_ARENA_MIB: u64 = 240;
+
+/// The rungs the recognition cut ladder can put a piece on; each one that batches leaves a
+/// prompt-graph arena behind.
+const PROMPT_RUNGS: u64 = mahbot_inference::transcribe::FRAME_RUNGS.len() as u64;
 
 /// The listening tier: the pair and the window listener over it, the only recognition state kept
 /// resident while the wake word is enabled.

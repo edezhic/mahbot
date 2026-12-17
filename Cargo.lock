@@ -4092,9 +4092,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-inference"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8619e94f34338ada4e84e3a664242f58a0ced38a9e6c3f8c24d1e50be1e269"
+checksum = "f3ea69fb4e569ae1e07459ca1122393fb38dd3c86a77552635fb9c19562226e3"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4115,9 +4115,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-compile"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ae33c6a1ccebb44b13561af872fe38a6ca6428199183696b81467e215da76ab7"
+checksum = "8c8538e431739c449b1840749507c14df111f867bb9d1f3f4e47ace384745d42"
 dependencies = [
  "mahbot-rlx-fusion",
  "mahbot-rlx-ir",
@@ -4125,9 +4125,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-cpu"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0d9d03552c320121aea80ced2148b7af5697189eb774bbcd308b7100b71af2e"
+checksum = "de7f703eb74a8d832a5c16d760b9d3de671e799dd3f01bd323353d3a43057797"
 dependencies = [
  "half",
  "libc",
@@ -4147,9 +4147,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-driver"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9cabe8e76783b0d9844c8a7df04ef433aaabe646f4d9013a75683a536df372fc"
+checksum = "e954be1eaa4f39d6f98397d4defbb39cf1cf7ecf768e50e30cd6db29bb2bb774"
 dependencies = [
  "half",
  "mahbot-rlx-ir",
@@ -4157,15 +4157,18 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-fastmath"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fb81eb5dbc37bb5f5c9546daee8d50e8bd31a5197916a6a967e7941e9debe580"
+checksum = "7809abfefce620a46187e3e2757fd1eddf7d9e0bf79fde0ed70cb462c899db0b"
+dependencies = [
+ "mahbot-rlx-ir",
+]
 
 [[package]]
 name = "mahbot-rlx-flow"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "779987a35cd3c18e57b10d48ed5350caddf3dbc3caff0660b375f9f7f1ebe992"
+checksum = "f369f2ffd32a096b924acf9f2c93b470abb48bf6676d9820bbf9620361b20577"
 dependencies = [
  "anyhow",
  "half",
@@ -4174,9 +4177,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-fusion"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "712f82c2a6a05aec04b48fb05749e9a45fc13fe921a3d3ae59b905e453027ff1"
+checksum = "1f686c48869de61c4f76cbf4393e1145ab1e3fba0a6aec546ab2cc657a1b4ecf"
 dependencies = [
  "mahbot-rlx-ir",
  "mahbot-rlx-pocketfft",
@@ -4184,9 +4187,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-gguf"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fd95940d4014f033b26d0cb3e4b90b94fa98d22c9647e06430996bd4de80948a"
+checksum = "f2c61a56fcbcd5263c173fc07b3e27b7951a5553bdcd6caf35917dcffaf96914"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -4199,15 +4202,15 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-gpu-dispatch"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a7afaaab36b833ce8d38b3c69290ba8acc8d46ecef32a70a289fac8d9598d9cd"
+checksum = "e408d8548ef34b3c6793315bbafbf183e6981e15305b34164f455ca582711853"
 
 [[package]]
 name = "mahbot-rlx-gpu-host"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6f32f8695fcac419b33e99869d0f9f59296ba37595912f087c923407f71500a2"
+checksum = "1f95b8098743a115e876cfb51f93db55f39f693e9939c538536260355e28d2f4"
 dependencies = [
  "bytemuck",
  "half",
@@ -4219,12 +4222,13 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-ir"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d744d5eec247ce7ca883a444b8f596c6a6f7fd19be457a28618179a0ab8b9218"
+checksum = "a65a76ea4e1dd3fef26a05998ab029d5b4bbc978e82898353c562d349baf43d9"
 dependencies = [
  "aes 0.9.4",
  "bincode",
+ "half",
  "serde",
  "serde_json",
  "smallvec",
@@ -4232,21 +4236,21 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-libm"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "88b71d809c487990ce333191cb2b28c814122f83b4f2e23bfcb1b80104ad6274"
+checksum = "9e9dd3a15556948702bfd6655f517444b5301f2ee65924cd2c5703b134e00f18"
 
 [[package]]
 name = "mahbot-rlx-linux-ref"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4581acbde1bd15756dc845a74c520cd322c3c7bf4f9b15950d660e392e50e05f"
+checksum = "775b83d6fd4371604155574015c810f87e0018d5ea4b7473225a49b1ff337e61"
 
 [[package]]
 name = "mahbot-rlx-mlx-io"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c47cfcffd80f1c611fe14dbfedfc07682fe38ceb2a67253605d272787a21202"
+checksum = "edc57e098fe3db947077d785e61ceac63ac2398ba54a9cf303f6d3685ca0ce0e"
 dependencies = [
  "anyhow",
  "half",
@@ -4256,19 +4260,20 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-pocketfft"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0b701acac2762b01005723bf6505724795fed39d879897224436ac0180866efd"
+checksum = "2a473438b081a5535be74e887b3bfe02e4cbff3300f91a91a8f34a8e99c0dfbf"
 dependencies = [
+ "mahbot-rlx-ir",
  "mahbot-rlx-libm",
  "mahbot-rlx-linux-ref",
 ]
 
 [[package]]
 name = "mahbot-rlx-runtime"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ac77b4c51aa88a438530b7d2d1ed8cedbc5940782aff35216b9ba898599ff41c"
+checksum = "14106e39db028e2111c339a66d11db54326eea8a2020fd4fefd6e91ebec8154d"
 dependencies = [
  "half",
  "mahbot-rlx-compile",
@@ -4282,18 +4287,18 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlx-unfuse"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "856910c1ef81c9b53d4159a5e10a2b8b33cfa685d5734aec63fc0045e886e1bf"
+checksum = "fde5119d1c6676d202052d140f965e3d6ac81f152555c9cb2af05c13b7d679e9"
 dependencies = [
  "mahbot-rlx-ir",
 ]
 
 [[package]]
 name = "mahbot-rlx-wgpu"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "29a1145eb164bdf0a83ef0892298ff8cdffeb47233519175593e5daaf8654ba7"
+checksum = "d4cd009dacef505b552bb1438c0a4b72edd6d10e51cef30f00d125cbf9d6b910"
 dependencies = [
  "bytemuck",
  "half",
@@ -4314,9 +4319,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-rlxsl"
-version = "0.3.0"
+version = "0.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dddf53291d2306197da285eb9368eeadd9e015c469707bb895aba5622f168b69"
+checksum = "1ab67d8b71f5b82efb61d13e6f0af2b9d5a87d016e78031d99b9a21f4190fdcd"
 dependencies = [
  "mahbot-rlx-ir",
 ]
