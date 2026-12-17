@@ -42,6 +42,9 @@ pub(crate) mod git;
 pub mod session;
 // The account row, its channel bindings, and the per-channel policy for a binding.
 pub mod users;
+// The recursive walk of a personal workspace's `notes/` files, shared by the context listing and
+// the nightly inventory trigger.
+pub(crate) mod personal_notes;
 // Workspace records, discovery and analysis, and the editor's open tabs.
 pub mod workspace;
 // The per-workspace profile: who staffs the staffable stages, what verification judges by.
@@ -159,8 +162,8 @@ pub mod config;
 pub mod disk_notice;
 // A guest assistant's report of a capability its user needed and the guest toolset lacks.
 pub(crate) mod guest_report;
-// The nightly memory inventory: an assistant past the tidy trigger is asked to organise its memory
-// before the render ceiling cuts it.
+// The nightly memory inventory: an assistant whose memory or notes pass the tidy trigger is asked
+// to review and organise them.
 pub mod memory_inventory;
 // Asking the OS not to throttle a daemon whose window is never visible.
 pub mod power;

@@ -875,8 +875,8 @@ impl Session {
             msgs.push(ChatMessage::system(skills::skills_to_prompt(&skills, ws)));
         }
         // Assistant sessions carry the automation snapshot, the personal folder's shape, the
-        // managed workspace list (admin only), the custom-tool catalogue and the custom-role
-        // listing (admin only) — snapshot at session start.
+        // notes listing, the managed workspace list (admin only), the custom-tool catalogue and
+        // the custom-role listing (admin only) — snapshot at session start.
         if matches!(role, Role::Assistant) {
             let mcp_scope = if is_admin {
                 crate::mcp::McpScope::All
@@ -884,7 +884,7 @@ impl Session {
                 crate::mcp::McpScope::Granted(account.mcp_connections())
             };
             let (
-                (automations, workspaces, personal_files, custom_roles),
+                (automations, workspaces, personal_files, personal_notes, custom_roles),
                 custom_tools,
                 mcp_servers,
             ) = tokio::join!(
@@ -897,6 +897,7 @@ impl Session {
                 &automations,
                 &workspaces,
                 personal_files.as_deref(),
+                personal_notes.as_deref(),
                 &custom_roles,
                 &custom_tools,
             ) {
@@ -1094,6 +1095,7 @@ async fn fetch_assistant_context(
     Vec<Automation>,
     Vec<(Workspace, Option<String>)>,
     Option<String>,
+    Option<String>,
     Vec<CustomRole>,
 ) {
     let automations = async {
@@ -1142,6 +1144,7 @@ async fn fetch_assistant_context(
         automations,
         workspaces,
         fetch_personal_files(user_name),
+        fetch_personal_notes(user_name),
         custom_roles
     )
 }
@@ -1171,13 +1174,14 @@ fn rule_blocks(role: Role, is_admin: bool) -> Vec<ChatMessage> {
 }
 
 /// Compose the Assistant-only system-prompt blocks from pre-fetched data. Pure and fail-open: a
-/// block is omitted when its content is empty. Order: automations → personal files → workspaces →
-/// custom tools → custom roles.
+/// block is omitted when its content is empty. Order: automations → personal files → personal
+/// notes → workspaces → custom tools → custom roles.
 fn assistant_context_blocks(
     is_admin: bool,
     automations: &[Automation],
     workspaces: &[(Workspace, Option<String>)],
     personal_files: Option<&str>,
+    personal_notes: Option<&str>,
     custom_roles: &[CustomRole],
     custom_tools: &str,
 ) -> Vec<String> {
@@ -1192,6 +1196,12 @@ fn assistant_context_blocks(
         blocks.push(substitute(
             &load_prompt("context/personal_files.md"),
             &[("{{folders}}", lines)],
+        ));
+    }
+    if let Some(lines) = personal_notes {
+        blocks.push(substitute(
+            &load_prompt("context/personal_notes.md"),
+            &[("{{notes}}", lines)],
         ));
     }
     if is_admin && let Some(lines) = render_workspace_lines(workspaces) {
@@ -1307,6 +1317,19 @@ async fn fetch_personal_files(user_name: &str) -> Option<String> {
     .flatten()
 }
 
+/// The session-start `<personal-notes>` listing of the user's notes (workspace-relative paths with
+/// local `YYYY-MM-DD` dates, newest first). `None` when there are no notes or it cannot be walked.
+async fn fetch_personal_notes(user_name: &str) -> Option<String> {
+    if !crate::users::is_valid_personal_user_name(user_name) {
+        return None;
+    }
+    let root = crate::users::personal_workspace_path(user_name);
+    tokio::task::spawn_blocking(move || crate::personal_notes::listing(&root))
+        .await
+        .ok()
+        .flatten()
+}
+
 /// The discovered workspace summary the working role reads; `None` when none exists.
 async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String> {
     if matches!(role, Role::Custom) {
@@ -1321,6 +1344,31 @@ async fn lookup_workspace_context(ws: &Workspace, role: &Role) -> Option<String>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn assistant_context_blocks_renders_personal_notes_independently() {
+        let blocks = assistant_context_blocks(
+            false,
+            &[],
+            &[],
+            None,
+            Some("- notes/topic.md — 2026-03-10"),
+            &[],
+            "",
+        );
+        assert_eq!(blocks.len(), 1);
+        assert!(blocks[0].contains("<personal-notes>"), "{}", blocks[0]);
+        assert!(
+            blocks[0].contains("- notes/topic.md — 2026-03-10"),
+            "{}",
+            blocks[0]
+        );
+        assert!(
+            !blocks[0].contains("<workspace-structure>"),
+            "{}",
+            blocks[0]
+        );
+    }
 
     #[test]
     fn only_an_own_launch_advances_the_branch_pointer() {

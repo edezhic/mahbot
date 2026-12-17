@@ -1,5 +1,6 @@
-//! Nightly memory inventory: ask each account's Assistant to tidy a memory file grown past the tidy
-//! trigger — well below the ceiling where the render starts cutting it.
+//! Nightly memory inventory: ask each account's Assistant to tidy a memory file or notes folder
+//! that has grown past its tidy trigger — memory well below the ceiling where the render starts
+//! cutting it, notes past the file-count threshold.
 //!
 //! At most one ask per account per local day, recorded BEFORE the ask so a crash cannot ask twice.
 
@@ -20,6 +21,30 @@ const TURN_START_WAIT: Duration = Duration::from_secs(30);
 const TURN_WAIT: Duration = Duration::from_mins(10);
 
 const TURN_POLL: Duration = Duration::from_secs(5);
+
+/// Why the nightly inventory reminder fired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Reason {
+    Memory,
+    Notes,
+    Both,
+}
+
+impl Reason {
+    /// Memory is due past [`crate::prompt::MEMORY_TIDY_TRIGGER_CHARS`] characters, notes past
+    /// [`crate::personal_notes::NOTES_TIDY_TRIGGER_FILES`] files.
+    fn due(memory: &str, note_files: usize) -> Option<Self> {
+        match (
+            crate::prompt::memory_tidy_due(memory),
+            crate::personal_notes::tidy_due(note_files),
+        ) {
+            (true, true) => Some(Self::Both),
+            (true, false) => Some(Self::Memory),
+            (false, true) => Some(Self::Notes),
+            (false, false) => None,
+        }
+    }
+}
 
 pub async fn run_memory_inventory_loop() {
     loop {
@@ -61,13 +86,15 @@ async fn inventory_pass() {
             continue;
         }
 
-        let Some(memory) = read_memory(&user).await else {
+        let memory = read_memory(&user).await;
+        let memory = memory.trim();
+        let root = crate::users::personal_workspace_path(&user);
+        let note_files = tokio::task::spawn_blocking(move || crate::personal_notes::count(&root))
+            .await
+            .unwrap_or(0);
+        let Some(reason) = Reason::due(memory, note_files) else {
             continue;
         };
-        let memory = memory.trim();
-        if !crate::prompt::memory_tidy_due(memory) {
-            continue;
-        }
 
         if let Err(e) = store.set_memory_inventory_day(&user, &today).await {
             warn!(user = %user, error = %e, "Memory inventory: failed to record the day — not asking");
@@ -78,31 +105,41 @@ async fn inventory_pass() {
         info!(
             user = %user,
             chars = memory.chars().count(),
-            "Memory inventory: asking the assistant to tidy its memory"
+            note_files,
+            "Memory inventory: asking the assistant to tidy its memory and notes"
         );
-        crate::agent::message_router::post_assistant_notice(&agent_id, &user, notice(memory));
+        crate::agent::message_router::post_assistant_notice(
+            &agent_id,
+            &user,
+            notice(memory, note_files, reason),
+        );
         if !wait_for_turn(&agent_id).await {
             return;
         }
     }
 }
 
-async fn read_memory(user: &str) -> Option<String> {
+/// Missing or unreadable `MEMORY.md` is empty, so a notes-driven reminder still fires.
+async fn read_memory(user: &str) -> String {
     let path = crate::users::personal_workspace_path(user).join(crate::prompt::MEMORY_FILE);
-    tokio::fs::read_to_string(path).await.ok()
+    tokio::fs::read_to_string(path).await.unwrap_or_default()
 }
 
-/// The notice for a memory that renders as `memory`: the asset's sections are the whole opening,
-/// the past-ceiling opening and the shared body.
-fn notice(memory: &str) -> String {
+/// The notice for `reason`, trimmed `memory` and `note_files`: the asset's sections are the
+/// memory-whole opening, memory-cut opening, notes-only opening, both-whole opening, both-cut
+/// opening and the shared body.
+fn notice(memory: &str, note_files: usize, reason: Reason) -> String {
     let memory = memory.trim();
     let sections = crate::prompt::load_prompt_sections("memory_inventory_notice.md");
-    let opening = if crate::prompt::memory_renders_whole(memory) {
-        sections.first()
-    } else {
-        sections.get(1)
+    let opening_index = match (reason, crate::prompt::memory_renders_whole(memory)) {
+        (Reason::Memory, true) => 0,
+        (Reason::Memory, false) => 1,
+        (Reason::Notes, _) => 2,
+        (Reason::Both, true) => 3,
+        (Reason::Both, false) => 4,
     };
-    let body = sections.get(2);
+    let opening = sections.get(opening_index);
+    let body = sections.get(5);
     crate::prompt::substitute(
         &format!(
             "{}\n\n{}",
@@ -115,6 +152,7 @@ fn notice(memory: &str) -> String {
                 "{{ceiling_chars}}",
                 &crate::prompt::MAX_MEMORY_FILE_CHARS.to_string(),
             ),
+            ("{{note_count}}", &note_files.to_string()),
         ],
     )
 }
@@ -153,21 +191,69 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_trigger_fires_on_either_condition() {
+        let at = "a".repeat(crate::prompt::MEMORY_TIDY_TRIGGER_CHARS);
+        let over = "a".repeat(crate::prompt::MEMORY_TIDY_TRIGGER_CHARS + 1);
+        assert_eq!(Reason::due(&at, 10), None);
+        assert_eq!(Reason::due(&over, 10), Some(Reason::Memory));
+        assert_eq!(Reason::due(&at, 11), Some(Reason::Notes));
+        assert_eq!(Reason::due(&over, 11), Some(Reason::Both));
+        assert_eq!(Reason::due("", 10), None);
+    }
+
+    #[test]
     fn the_notice_tells_the_truth_for_each_regime() {
-        let whole = notice(&"a".repeat(15_000));
+        let whole = notice(&"a".repeat(15_000), 0, Reason::Memory);
         assert!(whole.contains("15000 characters"), "{whole}");
         assert!(whole.contains("still reaches you whole"), "{whole}");
         assert!(whole.contains("20000"), "{whole}");
+        assert!(whole.contains("memory has grown"), "{whole}");
         assert!(!whole.contains("only its first"), "{whole}");
 
         // The render's own boundary: 20,000 still whole, 20,001 cut.
-        assert!(notice(&"a".repeat(20_000)).contains("still reaches you whole"));
-        assert!(notice(&"a".repeat(20_001)).contains("only its first 20000"));
+        assert!(notice(&"a".repeat(20_000), 0, Reason::Memory).contains("still reaches you whole"));
+        assert!(notice(&"a".repeat(20_001), 0, Reason::Memory).contains("only its first 20000"));
 
-        let cut = notice(&"a".repeat(25_000));
+        let cut = notice(&"a".repeat(25_000), 0, Reason::Memory);
         assert!(cut.contains("25000 characters"), "{cut}");
         assert!(cut.contains("only its first 20000"), "{cut}");
         assert!(cut.contains("`read`"), "{cut}");
         assert!(!cut.contains("still reaches you whole"), "{cut}");
+    }
+
+    #[test]
+    fn a_notes_only_notice_does_not_assume_memory_exists() {
+        let notes = notice("", 11, Reason::Notes);
+        assert!(notes.contains("11"), "{notes}");
+        assert!(notes.contains("notes/"), "{notes}");
+        assert!(notes.contains("too many notes"), "{notes}");
+        assert!(notes.contains("review what is still relevant"), "{notes}");
+        assert!(notes.contains("no target length"), "{notes}");
+        assert!(notes.contains("call `sleep`"), "{notes}");
+        assert!(!notes.contains("memory file holds"), "{notes}");
+        assert!(!notes.contains("MEMORY.md"), "{notes}");
+    }
+
+    #[test]
+    fn a_both_notice_names_both_triggers() {
+        let both = notice(&"a".repeat(15_000), 12, Reason::Both);
+        assert!(both.contains("15000 characters"), "{both}");
+        assert!(both.contains("still reaches you whole"), "{both}");
+        assert!(both.contains("12"), "{both}");
+        assert!(both.contains("memory has grown"), "{both}");
+        assert!(both.contains("too many notes"), "{both}");
+
+        let cut = notice(&"a".repeat(20_001), 12, Reason::Both);
+        assert!(cut.contains("only its first 20000"), "{cut}");
+        assert!(cut.contains("memory has grown"), "{cut}");
+        assert!(cut.contains("too many notes"), "{cut}");
+    }
+
+    #[test]
+    fn the_body_is_shared_and_ends_with_sleep() {
+        let body = notice(&"a".repeat(15_000), 0, Reason::Memory);
+        assert!(body.contains("no target length"), "{body}");
+        assert!(body.contains("call `sleep`"), "{body}");
+        assert!(body.ends_with("</memory-inventory-notice>"), "{body}");
     }
 }

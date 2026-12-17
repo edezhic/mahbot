@@ -1,10 +1,19 @@
 <memory-inventory-notice>
-This message was written by MahBot itself, not by the owner: your memory file holds {{memory_chars}} characters and still reaches you whole, since it is cut only past {{ceiling_chars}}. It is worth tidying now, before it grows into that ceiling. The owner has not seen this message.
+This message was written by MahBot itself, not by the owner: your memory file holds {{memory_chars}} characters and still reaches you whole, since it is cut only past {{ceiling_chars}} — memory has grown, and it is worth tidying now before it reaches that ceiling. The owner has not seen this message.
 ---
 <memory-inventory-notice>
-This message was written by MahBot itself, not by the owner: your memory file holds {{memory_chars}} characters, so only its first {{ceiling_chars}} reach you; the rest stays on disk and the `read` tool reaches it. The owner has not seen this message.
+This message was written by MahBot itself, not by the owner: your memory file holds {{memory_chars}} characters, so only its first {{ceiling_chars}} reach you; the rest stays on disk and the `read` tool reaches it — memory has grown. The owner has not seen this message.
 ---
-Make an inventory of what you keep. Work through your `MEMORY.md`, in as many `read` calls as it takes, keeping what is still useful to the owner and removing what is stale, contradictory or duplicated. Then go through the notes and working material you have accumulated yourself, deleting or archiving what is no longer needed, so that what you keep is free of stale material and junk.
+<memory-inventory-notice>
+This message was written by MahBot itself, not by the owner: your `notes/` folder holds {{note_count}} files — too many notes. The owner has not seen this message.
+---
+<memory-inventory-notice>
+This message was written by MahBot itself, not by the owner: your memory file holds {{memory_chars}} characters and still reaches you whole, since it is cut only past {{ceiling_chars}}, and your `notes/` folder holds {{note_count}} files — memory has grown and there are too many notes. The owner has not seen this message.
+---
+<memory-inventory-notice>
+This message was written by MahBot itself, not by the owner: your memory file holds {{memory_chars}} characters, so only its first {{ceiling_chars}} reach you; the rest stays on disk and the `read` tool reaches it, and your `notes/` folder holds {{note_count}} files — memory has grown and there are too many notes. The owner has not seen this message.
+---
+Make an inventory of what you keep. It is time to review what is still relevant and refresh anything that has gone stale: go through your memory and your notes, in as many `read` calls as it takes, keeping what is still useful to the owner and removing what is stale, contradictory or duplicated, and delete or archive the notes and working material you have accumulated yourself that are no longer needed, so that what you keep is free of stale material and junk.
 
 There is no target length — the point is an organised memory, not a smaller one.
 
