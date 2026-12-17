@@ -992,15 +992,18 @@ async fn working_tree_churn(repo_path: &Path) -> anyhow::Result<i64> {
     Ok(snapshot.stats.added + snapshot.stats.removed)
 }
 
-/// Compute the reviewer count: churn calibrates the band (1 below
+/// Compute the reviewer count: churn calibrates the band (1 up to
 /// [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_LOW_CHURN`] changed lines, 2 below
 /// [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_HIGH_CHURN`], `MAX_REVIEWERS` from there),
-/// the priority floor applies on top, and unmeasurable churn falls back to the ceiling.
+/// the priority floor applies on top, and unmeasurable churn falls back to
+/// [`crate::pipeline::verdict::DEFAULT_REVIEW_COUNT_UNMEASURABLE`].
 ///
 /// Always between one reviewer and the ceiling: an empty cohort would be indistinguishable from the
 /// identical-content skip, which the *plan* decides.
 pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) -> usize {
-    use crate::pipeline::verdict::{MAX_REVIEWERS, review_agent_count, review_base_from_signals};
+    use crate::pipeline::verdict::{
+        DEFAULT_REVIEW_COUNT_UNMEASURABLE, review_agent_count, review_base_from_signals,
+    };
 
     let base = match working_tree_churn(repo_path).await {
         Ok(total) => {
@@ -1017,9 +1020,9 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
             warn!(
                 ticket = %ticket.id,
                 error = %e,
-                "Could not compute working-tree churn — reviewer base defaults to the ceiling",
+                "Could not compute working-tree churn — reviewer base defaults to {DEFAULT_REVIEW_COUNT_UNMEASURABLE}",
             );
-            MAX_REVIEWERS
+            DEFAULT_REVIEW_COUNT_UNMEASURABLE
         }
     };
     review_agent_count(base, ticket.priority)
@@ -1344,6 +1347,63 @@ mod tests {
                 .map(|json| Profile::from_json(&json).expect("a readable record")),
             Some(live),
             "a fresh round records the live profile"
+        );
+    }
+
+    /// Reviewer count scales with changed lines: 1 up to 2000, 2 below 10000, 3 from there.
+    #[test]
+    fn review_count_scales_with_change_volume() {
+        use crate::pipeline::verdict::{review_agent_count, review_base_from_signals};
+
+        for (churn, expected) in [
+            (0, 1),
+            (2000, 1),
+            (2001, 2),
+            (9999, 2),
+            (10000, 3),
+            (50000, 3),
+        ] {
+            assert_eq!(
+                review_base_from_signals(churn),
+                expected,
+                "churn {churn} calibrates to {expected} reviewer(s)"
+            );
+        }
+        assert_eq!(
+            review_agent_count(1, 0),
+            2,
+            "P0 keeps the two-reviewer floor"
+        );
+        assert_eq!(
+            review_agent_count(1, 1),
+            1,
+            "a non-P0 ticket keeps the band"
+        );
+        assert_eq!(
+            review_agent_count(3, 0),
+            3,
+            "the floor never exceeds the ceiling"
+        );
+    }
+
+    /// Unmeasurable churn falls back to 2 reviewers, not the ceiling.
+    #[tokio::test]
+    async fn unmeasurable_churn_falls_back_to_two_reviewers() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut ticket =
+            crate::util::test::TicketFixture::new("unmeasurable_churn", TicketPhase::Verification)
+                .build();
+        ticket.priority = 1;
+        assert_eq!(
+            compute_reviewer_count(&ticket, dir.path()).await,
+            2,
+            "a non-git folder has no measurable churn and gets 2 reviewers"
+        );
+        ticket.priority = 0;
+        assert_eq!(
+            compute_reviewer_count(&ticket, dir.path()).await,
+            2,
+            "the P0 floor still applies to the 2-reviewer fallback"
         );
     }
 }

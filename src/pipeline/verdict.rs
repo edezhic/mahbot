@@ -24,8 +24,10 @@ use super::raw_response_dump_section;
 
 /// The reviewer ceiling: a round's calibration never dispatches more reviewers than this.
 pub(crate) const MAX_REVIEWERS: usize = 3;
-pub(crate) const DEFAULT_REVIEW_COUNT_LOW_CHURN: i64 = 500;
-pub(crate) const DEFAULT_REVIEW_COUNT_HIGH_CHURN: i64 = 3000;
+pub(crate) const DEFAULT_REVIEW_COUNT_LOW_CHURN: i64 = 2000;
+pub(crate) const DEFAULT_REVIEW_COUNT_HIGH_CHURN: i64 = 10000;
+/// Reviewer base when working-tree churn cannot be measured at all.
+pub(crate) const DEFAULT_REVIEW_COUNT_UNMEASURABLE: usize = 2;
 
 /// One valid verdict from a parallel round, unified across the score-based verification round and
 /// the score-less analysis. The data is OWNED so the round can be split away from `base_results`.

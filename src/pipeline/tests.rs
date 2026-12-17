@@ -869,7 +869,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
         .set_status(&ws.name, &WorkspaceStatus::Ready)
         .await
         .unwrap();
-    // Not a git repo: the 3 reviewer-base fallback plus the functional tester.
+    // Not a git repo: the 2 reviewer-base fallback plus the functional tester.
     let id = make_ticket(store, &ws, "PauseVerification", TicketPhase::Verification).await;
     let job_id = crate::generate_id();
     spawn_phase_job(
@@ -917,7 +917,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
             .unwrap();
         assert_eq!(
             roster.len(),
-            4,
+            3,
             "the pause-freeze must preserve the interrupted round's roster (not clear it)",
         );
         assert!(
@@ -934,7 +934,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
         .await
         .unwrap();
     {
-        let fake = fake_clean_participants(4);
+        let fake = fake_clean_participants(3);
         let _seam = crate::util::test::install_retry_seam(fake);
         super::verification::run(
             std::sync::Arc::new(expect_ticket(store, &id).await),
