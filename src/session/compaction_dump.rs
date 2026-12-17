@@ -11,10 +11,6 @@ use std::path::{Path, PathBuf};
 
 use crate::{ChatMessage, ChatRole, Role};
 
-/// The dump directory, inside the role-appropriate root. `personal_changes::is_skipped` prunes it
-/// at any depth, so the session-start picture, the change report and ripgrep never see it.
-const DUMP_DIR_NAME: &str = ".compaction";
-
 /// Dump the messages this compaction deletes — their only copy once the persist removes them.
 /// Fail-open: any failure logs and returns `None`, so a dump failure never blocks compaction.
 pub(crate) async fn dump_deleted_messages(
@@ -110,7 +106,7 @@ fn render_dump(messages: &[&ChatMessage]) -> String {
     out.trim_end().to_string()
 }
 
-/// The Assistant gets `<personal_workspace>/.compaction`, the one location both audiences' read
+/// The Assistant gets `<personal_workspace>/compactions`, the one location both audiences' read
 /// tools can open; every other role gets `<agent_temp_dir>/compaction`. Deliberately not the
 /// `spill_*` shape, since a dump outlives its run. `user_name` is validated
 /// ([`crate::users::is_valid_personal_user_name`]) and `None` when it fails or the directory cannot
@@ -120,7 +116,7 @@ async fn dump_dir(role: &Role, user_name: &str) -> Option<PathBuf> {
         if !crate::users::is_valid_personal_user_name(user_name) {
             return None;
         }
-        crate::users::personal_workspace_path(user_name).join(DUMP_DIR_NAME)
+        crate::users::personal_workspace_path(user_name).join(crate::users::COMPACTIONS_DIR)
     } else {
         crate::tools::shell::agent_temp_dir()?.join("compaction")
     };
@@ -201,5 +197,31 @@ mod tests {
             let contents: Vec<&str> = deleted.iter().map(|m| m.content.as_str()).collect();
             assert_eq!(contents, *expected, "one message per retained occurrence");
         }
+    }
+
+    /// The Assistant's dump lands in the non-hidden top-level `compactions/` folder of its personal
+    /// workspace, created only when a dump is actually written.
+    #[tokio::test]
+    async fn assistant_dumps_go_to_the_compactions_folder() {
+        let user = format!("compaction-dump-test-{}", std::process::id());
+        let workspace = crate::users::personal_workspace_path(&user);
+        let _ = std::fs::remove_dir_all(&workspace);
+        let history = vec![
+            ChatMessage::system("sys"),
+            ChatMessage::user("old user"),
+            ChatMessage::assistant("old answer"),
+        ];
+
+        let dump = dump_deleted_messages("agent-a", &history, &[], &Role::Assistant, &user)
+            .await
+            .expect("a dump is written");
+
+        assert_eq!(
+            dump.parent(),
+            Some(workspace.join(crate::users::COMPACTIONS_DIR).as_path())
+        );
+        assert!(dump.exists());
+        assert!(!workspace.join(".compaction").exists());
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

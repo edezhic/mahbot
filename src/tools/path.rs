@@ -477,9 +477,9 @@ pub(crate) fn is_path_under_roots(path: &Path, roots: &[PathBuf]) -> bool {
         .any(|root| crate::util::is_within(&normalized, root))
 }
 
-/// Directories the product keeps to itself at any depth: `.git`, the compaction store, the
-/// HyperFrames state, the secret store.
-const CLOSED_DIRS: &[&str] = &[".git", ".compaction", ".hyperframes", ".secrets"];
+/// Directories the product keeps to itself at any depth: `.git`, the HyperFrames state, the secret
+/// store.
+const CLOSED_DIRS: &[&str] = &[".git", ".hyperframes", ".secrets"];
 
 /// The custom-tool catalogue's own directory, closed at the top level of a workspace only.
 const CLOSED_TOP_DIR: &str = crate::users::SHARED_DIR;
@@ -1197,6 +1197,14 @@ pub(crate) fn resolve_workspace_relative(
 mod tests {
     use super::*;
     use tempfile::TempDir;
+
+    #[test]
+    fn compaction_dumps_folder_is_not_a_closed_area() {
+        assert_eq!(closed_area(Path::new("compactions/compaction-a.md")), None);
+        assert_eq!(closed_area(Path::new(".compaction/compaction-a.md")), None);
+        assert_eq!(closed_area(Path::new("nested/compactions/x.md")), None);
+        assert_eq!(closed_area(Path::new(".git/config")), Some(".git"));
+    }
 
     #[expect(clippy::too_many_lines)]
     #[test]

@@ -637,6 +637,29 @@ mod tests {
         assert!(!names.contains(&"keep.md".to_string()), "{names:?}");
     }
 
+    /// `compactions/` is ordinary user material to the guest `files` tool: it may delete from it
+    /// and move into it.
+    #[tokio::test]
+    async fn compactions_is_an_ordinary_folder() {
+        let (_dir, root, ws) = setup();
+        std::fs::create_dir_all(root.join("compactions")).unwrap();
+        std::fs::write(root.join("compactions/dump.md"), "dump").unwrap();
+        run(
+            &ws,
+            json!({"operation": "delete", "path": "compactions/dump.md"}),
+        )
+        .await
+        .unwrap();
+        assert!(!root.join("compactions/dump.md").exists());
+        run(
+            &ws,
+            json!({"operation": "move", "path": "notes/old.md", "to": "compactions"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&root, "compactions/old.md"), "old");
+    }
+
     /// The source frame: workspace, memory, product folders, closed areas, symlinks, outside.
     #[tokio::test]
     async fn refusals_cover_the_root_the_memory_the_closed_areas_and_symlinks() {
@@ -672,7 +695,6 @@ mod tests {
         for closed in [
             "shared/tool.ts",
             ".git/config",
-            ".compaction/store.db",
             ".hyperframes/state",
             ".secrets/key",
         ] {

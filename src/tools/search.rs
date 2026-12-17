@@ -1028,4 +1028,62 @@ mod tests {
             "── contents ──\nsrc/b.rs:9:line 9\n"
         );
     }
+
+    /// A compaction dump under `compactions/` is ordinary searchable material in both modes, in
+    /// a git workspace and outside one, with no search exception.
+    #[tokio::test]
+    async fn compaction_dumps_are_found_in_both_modes_and_worktrees() {
+        crate::workspace_index::init_global();
+        for (suffix, git) in [("nongit", false), ("git", true)] {
+            let dir = tempfile::TempDir::new().unwrap();
+            let root = dir.path();
+            if git {
+                crate::util::test::init_git_repo(root);
+            }
+            let dumps = root.join(crate::users::COMPACTIONS_DIR);
+            std::fs::create_dir_all(&dumps).unwrap();
+            std::fs::write(
+                dumps.join("compaction-agent-000-1.md"),
+                "=== user ===\nunmistakable compaction dump marker\n",
+            )
+            .unwrap();
+            let name = format!("compaction_search_{suffix}_{}", std::process::id());
+            let path = root.to_string_lossy().into_owned();
+            let ws = crate::workspace::test_ws_named(&path, &name);
+            let entry = resolve_workspace_engine(&ws).await.expect("engine ready");
+            let picker = entry.picker.clone();
+            tokio::task::spawn_blocking(move || {
+                assert!(
+                    picker.wait_for_indexing_complete(std::time::Duration::from_secs(30)),
+                    "the index should finish building"
+                );
+            })
+            .await
+            .unwrap();
+
+            let fuzzy = SearchTool::fuzzy(&ws, "unmistakable", 20, false, 0)
+                .await
+                .expect("fuzzy search");
+            assert!(
+                fuzzy.contains("compactions/compaction-agent-000-1.md"),
+                "{suffix} fuzzy: {fuzzy}"
+            );
+            let exact = SearchTool::exact(
+                &ws,
+                "unmistakable compaction dump marker",
+                20,
+                false,
+                0,
+                None,
+                None,
+            )
+            .await
+            .expect("exact search");
+            assert!(
+                exact.contains("compactions/compaction-agent-000-1.md"),
+                "{suffix} exact: {exact}"
+            );
+            crate::workspace_index::remove_engine(&name);
+        }
+    }
 }

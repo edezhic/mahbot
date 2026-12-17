@@ -705,6 +705,9 @@ pub(crate) const GENERATED_DIR: &str = "generated";
 pub(crate) const UPLOADS_DIR: &str = "uploads";
 pub(crate) const NOTES_DIR: &str = "notes";
 pub(crate) const ARCHIVE_DIR: &str = "archive";
+/// The Assistant's compaction dumps: non-hidden and open to every tool, hidden only from the
+/// visibility blocks.
+pub(crate) const COMPACTIONS_DIR: &str = "compactions";
 /// The admin's custom-tool catalogue, closed at the top level of a workspace.
 pub(crate) const SHARED_DIR: &str = "shared";
 
@@ -712,7 +715,13 @@ pub(crate) const SHARED_DIR: &str = "shared";
 pub(crate) const SWEPT_MEDIA_DIRS: [&str; 2] = [GENERATED_DIR, UPLOADS_DIR];
 
 /// Top-level folders the product owns at the root of a personal workspace.
-pub(crate) const PRODUCT_DIRS: [&str; 4] = [GENERATED_DIR, UPLOADS_DIR, NOTES_DIR, ARCHIVE_DIR];
+pub(crate) const PRODUCT_DIRS: [&str; 5] = [
+    GENERATED_DIR,
+    UPLOADS_DIR,
+    NOTES_DIR,
+    ARCHIVE_DIR,
+    COMPACTIONS_DIR,
+];
 
 #[must_use]
 pub fn personal_workspace_path(user_name: &str) -> PathBuf {

@@ -31,7 +31,7 @@ The item goes away for good — a folder whole with everything inside it, with n
 
 - Nothing outside your personal workspace: a path that leaves it is refused.
 - The workspace root itself, the root `MEMORY.md`, and the `generated/`, `uploads/` and `archive/` folders as operands — act on what is inside them instead.
-- `.git/`, `.compaction/`, `.hyperframes/`, `.secrets/` (at any depth) and the top-level `shared/` are closed: nothing in them is reachable at all.
+- `.git/`, `.hyperframes/`, `.secrets/` (at any depth) and the top-level `shared/` are closed: nothing in them is reachable at all.
 - Every symlink, in the item's path or in the destination chain — this tool never follows a link.
 - A taken destination name, a folder moved inside itself, and a destination that is already the item's own path.
 - A destination that is missing and cannot be created.

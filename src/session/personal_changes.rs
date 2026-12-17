@@ -87,10 +87,11 @@ fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
 }
 
 /// Whether the walker should skip `entry` and, for a directory, its whole subtree: only what the
-/// product or the OS keeps is pruned (`.git`, `.compaction`, `.DS_Store`); a user's dotfile is the
-/// user's material. The product's own root items (`MEMORY.md`, `generated/`, `uploads/`, `notes/`,
-/// `archive/`) are never watched — `archive/` holds only what the assistant retired. The `shared/`
-/// catalogue ([`is_owner_personal_folder`]) is product material only in the folder that holds it.
+/// product or the OS keeps is pruned (`.git`, `.DS_Store`); a user's dotfile is the user's
+/// material. The product's own root items (`MEMORY.md`, `generated/`, `uploads/`, `notes/`,
+/// `archive/`, `compactions/`) are never watched — `archive/` holds only what the assistant retired
+/// and `compactions/` only its compaction dumps. The `shared/` catalogue
+/// ([`is_owner_personal_folder`]) is product material only in the folder that holds it.
 ///
 /// This predicate and [`Rules`] define the user's material: [`scan`] and
 /// [`personal_folder_picture`] both walk through them. The sibling enumerations
@@ -106,7 +107,7 @@ fn is_skipped(entry: &ignore::DirEntry, owner_folder: bool) -> bool {
     if name == ".DS_Store" {
         return true;
     }
-    if matches!(name, ".git" | ".compaction") && entry.file_type().is_some_and(|t| t.is_dir()) {
+    if name == ".git" && entry.file_type().is_some_and(|t| t.is_dir()) {
         return true;
     }
     if entry.depth() == 1 {
@@ -1205,7 +1206,7 @@ mod tests {
         assert!(!is_owner_personal_folder(root));
         init_git_repo(root);
         for dir in [
-            ".compaction",
+            "compactions",
             "generated",
             "uploads",
             "notes",
@@ -1222,7 +1223,7 @@ mod tests {
         }
         for path in [
             ".git/config",
-            ".compaction/dump.md",
+            "compactions/dump.md",
             "generated/big.bin",
             "uploads/u.png",
             "notes/topic.md",
@@ -1283,7 +1284,7 @@ mod tests {
             "notes",
             "archive",
             ".git",
-            ".compaction",
+            "compactions",
             "MEMORY.md",
             "linked",
             "cache", // an ignored folder is pruned whole by both blocks

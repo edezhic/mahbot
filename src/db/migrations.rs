@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`109`.
+//! `102`–`110`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,11 +44,13 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`109` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`110` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
-//!   per-slot provider priority columns to `config_model_routing`. Next id: `110`.
+//!   per-slot provider priority columns to `config_model_routing`; `110` moves each active
+//!   account's legacy `.compaction/` dumps into its personal workspace's `compactions/` folder.
+//!   Next id: `111`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -82,6 +84,7 @@
 use anyhow::Context;
 use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
 
 use crate::db::{Connection, TxGuard, params};
 
@@ -733,7 +736,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`109`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`110`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -768,6 +771,8 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 ///   global media model settings with their defaults when absent.
 /// - `109` adds the manager-side and worker-side provider priority columns to
 ///   `config_model_routing`; existing rows keep the shared fallback.
+/// - `110` moves each active account's legacy `.compaction/` dumps into its personal workspace's
+///   `compactions/` folder, leaving existing destination files untouched.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -918,6 +923,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "109",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_slot_provider_orders),
+    },
+    Migration {
+        id: "110",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(migrate_compaction_dumps),
     },
 ];
 
@@ -1198,6 +1208,198 @@ async fn run_add_slot_provider_orders(conn: &Connection) -> anyhow::Result<()> {
         "TEXT",
     )
     .await
+}
+
+fn migrate_compaction_dumps(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_migrate_compaction_dumps(conn))
+}
+
+/// The hidden dump folder entry `110` migrates away from.
+const LEGACY_COMPACTION_DIR: &str = ".compaction";
+
+/// Entry `110`: move each active account's legacy `<personal_workspace>/.compaction/` dumps into
+/// the non-hidden `compactions/` folder beside it, creating that folder on the first move and
+/// removing `.compaction/` once empty. Destination files are never overwritten and a symlinked or
+/// non-directory leg is skipped; per-account filesystem failures are logged and skipped, never
+/// failing boot. Idempotent: a second run finds no legacy folder.
+async fn run_migrate_compaction_dumps(conn: &Connection) -> anyhow::Result<()> {
+    migrate_compaction_dumps_under(conn, &crate::users::userspaces_root()).await
+}
+
+/// Account names come from the migration's own connection: boot globals are not initialised yet.
+async fn migrate_compaction_dumps_under(
+    conn: &Connection,
+    userspaces_root: &Path,
+) -> anyhow::Result<()> {
+    let rows = conn
+        .query("SELECT name FROM users", ())
+        .await
+        .context("Failed to read account names for the compaction dump migration")?;
+    for row in rows {
+        let name = row.get::<String>(0)?;
+        move_account_compaction_dumps(userspaces_root, &name).await;
+    }
+    Ok(())
+}
+
+fn compaction_migration_warn(
+    account: &str,
+    action: &str,
+    path: &Path,
+    error: Option<&std::io::Error>,
+) {
+    tracing::warn!(
+        account = %account,
+        path = %path.display(),
+        error = error.map(ToString::to_string),
+        "Compaction dump migration: {action}"
+    );
+}
+
+async fn move_account_compaction_dumps(userspaces_root: &Path, user_name: &str) {
+    if !crate::users::is_valid_personal_user_name(user_name) {
+        compaction_migration_warn(
+            user_name,
+            "skipped an invalid account name",
+            userspaces_root,
+            None,
+        );
+        return;
+    }
+    let workspace = userspaces_root.join(user_name);
+    let old_dir = workspace.join(LEGACY_COMPACTION_DIR);
+    let new_dir = workspace.join(crate::users::COMPACTIONS_DIR);
+    if !tokio::fs::symlink_metadata(&workspace)
+        .await
+        .is_ok_and(|meta| meta.file_type().is_dir())
+    {
+        return;
+    }
+    match tokio::fs::symlink_metadata(&old_dir).await {
+        Ok(meta) if meta.file_type().is_dir() => {}
+        Ok(_) => {
+            compaction_migration_warn(
+                user_name,
+                "skipped a symlinked or non-directory legacy folder",
+                &old_dir,
+                None,
+            );
+            return;
+        }
+        Err(_) => return,
+    }
+    let destination_ready = match tokio::fs::symlink_metadata(&new_dir).await {
+        Ok(meta) if meta.file_type().is_dir() => true,
+        Ok(_) => {
+            compaction_migration_warn(
+                user_name,
+                "skipped a symlinked or non-directory destination folder",
+                &new_dir,
+                None,
+            );
+            return;
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => {
+            compaction_migration_warn(
+                user_name,
+                "failed to inspect the destination folder",
+                &new_dir,
+                Some(&e),
+            );
+            return;
+        }
+    };
+    if move_legacy_compaction_dumps(&old_dir, &new_dir, user_name, destination_ready).await {
+        remove_legacy_compaction_dir(&old_dir, user_name).await;
+    }
+}
+
+async fn remove_legacy_compaction_dir(old_dir: &Path, user_name: &str) {
+    if let Err(e) = tokio::fs::remove_dir(old_dir).await
+        && e.kind() != std::io::ErrorKind::DirectoryNotEmpty
+    {
+        compaction_migration_warn(
+            user_name,
+            "failed to remove the emptied legacy folder",
+            old_dir,
+            Some(&e),
+        );
+    }
+}
+
+/// Move every entry of `old_dir` into `new_dir`, never overwriting an existing destination; `false`
+/// when listing the legacy folder failed.
+async fn move_legacy_compaction_dumps(
+    old_dir: &Path,
+    new_dir: &Path,
+    user_name: &str,
+    mut destination_ready: bool,
+) -> bool {
+    let mut entries = match tokio::fs::read_dir(old_dir).await {
+        Ok(entries) => entries,
+        Err(e) => {
+            compaction_migration_warn(
+                user_name,
+                "failed to read the legacy folder",
+                old_dir,
+                Some(&e),
+            );
+            return false;
+        }
+    };
+    loop {
+        let entry = match entries.next_entry().await {
+            Ok(Some(entry)) => entry,
+            Ok(None) => return true,
+            Err(e) => {
+                compaction_migration_warn(
+                    user_name,
+                    "failed to list the legacy folder",
+                    old_dir,
+                    Some(&e),
+                );
+                return false;
+            }
+        };
+        let destination = new_dir.join(entry.file_name());
+        match tokio::fs::symlink_metadata(&destination).await {
+            Ok(_) => {
+                compaction_migration_warn(
+                    user_name,
+                    "destination already exists, left untouched",
+                    &destination,
+                    None,
+                );
+                continue;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                compaction_migration_warn(
+                    user_name,
+                    "failed to inspect a destination file",
+                    &destination,
+                    Some(&e),
+                );
+                continue;
+            }
+        }
+        if !destination_ready {
+            if let Err(e) = tokio::fs::create_dir_all(new_dir).await {
+                compaction_migration_warn(
+                    user_name,
+                    "failed to create the destination folder",
+                    new_dir,
+                    Some(&e),
+                );
+                return false;
+            }
+            destination_ready = true;
+        }
+        if let Err(e) = tokio::fs::rename(entry.path(), &destination).await {
+            compaction_migration_warn(user_name, "failed to move a dump", &destination, Some(&e));
+        }
+    }
 }
 
 fn add_session_metadata_provider(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -3852,9 +4054,9 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "106", "107", "108", "109", "24", "79", "80", "81",
-                "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98",
-                "99"
+                "100", "102", "103", "104", "106", "107", "108", "109", "110", "24", "79", "80",
+                "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97",
+                "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -6503,5 +6705,118 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
                 .len(),
             launch_rows
         );
+    }
+
+    /// Entry `110`: legacy `.compaction/` dumps move into `compactions/` for active accounts only;
+    /// existing destination files are never overwritten, the emptied legacy folder is removed,
+    /// leftovers stay in place, and a re-run changes nothing.
+    #[tokio::test]
+    async fn entry_110_moves_active_account_dumps_without_overwriting() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let userspaces = tmp.path().join("userspaces");
+        let conn = crate::db::open_consolidated_store(&tmp.path().join("db"))
+            .await
+            .expect("fresh store");
+        conn.execute("INSERT INTO users (name) VALUES ('alice'), ('guest')", ())
+            .await
+            .unwrap();
+
+        let alice = userspaces.join("alice");
+        std::fs::create_dir_all(alice.join(".compaction")).unwrap();
+        std::fs::write(alice.join(".compaction/compaction-a-000-1.md"), "one").unwrap();
+        std::fs::write(alice.join(".compaction/compaction-a-001-2.md"), "two").unwrap();
+
+        let guest = userspaces.join("guest");
+        std::fs::create_dir_all(guest.join("compactions")).unwrap();
+        std::fs::create_dir_all(guest.join(".compaction")).unwrap();
+        std::fs::write(guest.join("compactions/compaction-g-000-1.md"), "existing").unwrap();
+        std::fs::write(guest.join(".compaction/compaction-g-000-1.md"), "legacy").unwrap();
+        std::fs::write(guest.join(".compaction/keep.md"), "keep").unwrap();
+
+        let deleted = userspaces.join("deleted");
+        std::fs::create_dir_all(deleted.join(".compaction")).unwrap();
+        std::fs::write(deleted.join(".compaction/old.md"), "old").unwrap();
+
+        migrate_compaction_dumps_under(&conn, &userspaces)
+            .await
+            .expect("entry 110");
+
+        assert_eq!(
+            std::fs::read_to_string(alice.join("compactions/compaction-a-000-1.md")).unwrap(),
+            "one"
+        );
+        assert_eq!(
+            std::fs::read_to_string(alice.join("compactions/compaction-a-001-2.md")).unwrap(),
+            "two"
+        );
+        assert!(!alice.join(".compaction").exists());
+
+        assert_eq!(
+            std::fs::read_to_string(guest.join("compactions/compaction-g-000-1.md")).unwrap(),
+            "existing"
+        );
+        assert_eq!(
+            std::fs::read_to_string(guest.join("compactions/keep.md")).unwrap(),
+            "keep"
+        );
+        assert_eq!(
+            std::fs::read_to_string(guest.join(".compaction/compaction-g-000-1.md")).unwrap(),
+            "legacy"
+        );
+        assert!(!guest.join(".compaction/keep.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(deleted.join(".compaction/old.md")).unwrap(),
+            "old"
+        );
+        assert!(!deleted.join("compactions").exists());
+
+        migrate_compaction_dumps_under(&conn, &userspaces)
+            .await
+            .expect("a re-run is a no-op");
+        assert_eq!(
+            std::fs::read_to_string(guest.join("compactions/compaction-g-000-1.md")).unwrap(),
+            "existing"
+        );
+        assert!(guest.join(".compaction/compaction-g-000-1.md").exists());
+        assert_eq!(
+            std::fs::read_to_string(deleted.join(".compaction/old.md")).unwrap(),
+            "old"
+        );
+    }
+
+    /// Entry `110`: an invalid account name and a symlinked legacy or destination folder are
+    /// skipped, leaving the linked targets untouched.
+    #[tokio::test]
+    async fn entry_110_skips_invalid_names_and_symlinked_folders() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let userspaces = tmp.path().join("userspaces");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(outside.join("dumped.md"), "outside").unwrap();
+
+        let escaped = tmp.path().join("escape");
+        std::fs::create_dir_all(escaped.join(".compaction")).unwrap();
+        std::fs::write(escaped.join(".compaction/dump.md"), "escaped").unwrap();
+        move_account_compaction_dumps(&userspaces, "../escape").await;
+        assert!(escaped.join(".compaction/dump.md").exists());
+        assert!(!escaped.join("compactions").exists());
+
+        #[cfg(unix)]
+        {
+            let linked_old = userspaces.join("linked_old");
+            std::fs::create_dir_all(&linked_old).unwrap();
+            std::os::unix::fs::symlink(&outside, linked_old.join(".compaction")).unwrap();
+            move_account_compaction_dumps(&userspaces, "linked_old").await;
+            assert!(outside.join("dumped.md").exists());
+            assert!(!linked_old.join("compactions").exists());
+
+            let linked_new = userspaces.join("linked_new");
+            std::fs::create_dir_all(linked_new.join(".compaction")).unwrap();
+            std::fs::write(linked_new.join(".compaction/dump.md"), "legacy").unwrap();
+            std::os::unix::fs::symlink(&outside, linked_new.join("compactions")).unwrap();
+            move_account_compaction_dumps(&userspaces, "linked_new").await;
+            assert!(linked_new.join(".compaction/dump.md").exists());
+            assert!(!outside.join("dump.md").exists());
+        }
     }
 }
