@@ -16,8 +16,8 @@ use serde_json::json;
 
 use crate::Workspace;
 use crate::automations::{
-    AutomationTarget, Entitlement, Trigger, add_automation, format_fire_time, list_automations,
-    remove_automation,
+    AutomationTarget, Entitlement, Schedule, Trigger, add_automation, format_fire_time,
+    list_automations, one_line, remove_automation,
 };
 use crate::tools::Tool;
 use crate::tools::one_action;
@@ -140,14 +140,21 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
         "fire_at".to_string(),
         json!({
             "type": "string",
-            "description": "RFC3339/ISO-8601 absolute fire time in UTC (e.g. 2026-08-28T10:30:00Z). Convert user-provided local times to UTC."
+            "description": "RFC3339/ISO-8601 absolute fire time in UTC (e.g. 2026-08-28T10:30:00Z). Convert user-provided local times to UTC. Exactly one of fire_at, interval_seconds or daily_time must be provided."
         }),
     );
     properties.insert(
         "interval_seconds".to_string(),
         json!({
             "type": "integer",
-            "description": "Periodic interval in seconds (minimum 5). Exactly one of fire_at or interval_seconds must be provided."
+            "description": "Periodic interval in seconds (minimum 5). Exactly one of fire_at, interval_seconds or daily_time must be provided."
+        }),
+    );
+    properties.insert(
+        "daily_time".to_string(),
+        json!({
+            "type": "string",
+            "description": "Daily local time of day in 24-hour HH:MM (e.g. 09:00), fired every day at that time in the host's local timezone. Pass the user's local time as written — do NOT convert it to UTC. Exactly one of fire_at, interval_seconds or daily_time must be provided."
         }),
     );
     properties.insert(
@@ -199,22 +206,40 @@ async fn run_add(args: serde_json::Value) -> Result<String> {
     }
     let ident = identity()?;
     let text = super::get_str(&args, "text")?;
-    let fire_at = super::get_opt_str(&args, "fire_at");
+    let fire_at = super::get_opt_str(&args, "fire_at")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let interval_seconds = super::get_opt_u64(&args, "interval_seconds")?;
+    let daily_time = super::get_opt_str(&args, "daily_time")
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let schedule = match (fire_at, interval_seconds, daily_time) {
+        (Some(fire), None, None) => Schedule::OneShot(fire),
+        (None, Some(interval), None) => Schedule::Periodic(interval),
+        (None, None, Some(time)) => Schedule::Daily(time),
+        _ => anyhow::bail!(
+            "Exactly one of fire_at, interval_seconds or daily_time must be provided: pass fire_at for a one-shot automation, interval_seconds for a periodic one, or daily_time for a daily local time, never more than one"
+        ),
+    };
     let trigger = read_trigger(&ident, &args).await?;
     let target = read_target(&args)?;
     let automation = add_automation(
         &ident.agent_id,
         &ident.user_name,
         text,
-        fire_at,
-        interval_seconds,
+        schedule,
         trigger,
         target,
     )
     .await?;
     let display = format_fire_time(&automation.next_fire_at)?;
-    let mut base = if let Some(interval) = automation.interval_seconds {
+    let mut base = if let Some(time) = &automation.daily_time {
+        format!(
+            "Automation scheduled daily at {time} local time. Next fire at {display}.\nText: {text}"
+        )
+    } else if let Some(interval) = automation.interval_seconds {
         format!(
             "Automation scheduled every {interval} seconds. Next fire at {display}.\nText: {text}"
         )
@@ -386,10 +411,12 @@ async fn run_list() -> Result<String> {
     let mut out = String::new();
     for automation in automations {
         let display = format_fire_time(&automation.next_fire_at)?;
+        let schedule = automation.schedule_label();
+        let text = one_line(&automation.text);
         let _ = write!(
             out,
-            "- {}, {}, {}, next fire: {}",
-            automation.id, automation.kind, automation.text, display
+            "- {}, {schedule}, {text}, next fire: {}",
+            automation.id, display
         );
         if let Some(target) = automation.role_target() {
             let _ = write!(out, ", {target}");
@@ -984,5 +1011,89 @@ mod tests {
             err.contains("missing required argument \"action\""),
             "got: {err}"
         );
+    }
+
+    #[test]
+    fn schema_declares_daily_time() {
+        let schema = AutomationsTool::new().parameters_schema();
+        let description = schema["properties"]["daily_time"]["description"]
+            .as_str()
+            .expect("daily_time description");
+        assert!(description.contains("HH:MM"), "got: {description}");
+        assert!(description.contains("do NOT convert it to UTC"));
+    }
+
+    #[tokio::test]
+    async fn daily_time_arms_lists_and_refuses_bad_combinations() {
+        crate::util::test::init_management_test_stores().await;
+        let user = "daily_guest";
+        let agent = format!("assistant:{user}");
+        let added = run_as(
+            &agent,
+            user,
+            json!({ "action": "add", "text": "morning check", "daily_time": "09:00" }),
+        )
+        .await
+        .expect("daily add");
+        assert!(
+            added.contains("scheduled daily at 09:00 local time"),
+            "got: {added}"
+        );
+        let listed = run_as(&agent, user, json!({ "action": "list" }))
+            .await
+            .expect("list");
+        assert!(listed.contains("daily at 09:00 local"), "got: {listed}");
+
+        let err = run_as(
+            &agent,
+            user,
+            json!({ "action": "add", "text": "bad", "daily_time": "9:00" }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("Invalid daily time"), "got: {err}");
+
+        let err = run_as(
+            &agent,
+            user,
+            json!({
+                "action": "add",
+                "text": "both",
+                "daily_time": "09:00",
+                "fire_at": "2099-01-01T00:00:00Z",
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("Exactly one of fire_at, interval_seconds or daily_time"),
+            "got: {err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn list_flattens_multiline_automation_text_to_one_line() {
+        crate::util::test::init_management_test_stores().await;
+        let user = "flatten_guest";
+        let agent = format!("assistant:{user}");
+        run_as(
+            &agent,
+            user,
+            json!({
+                "action": "add",
+                "text": "first line\n\nsecond   line",
+                "daily_time": "13:00",
+            }),
+        )
+        .await
+        .expect("add");
+        let listed = run_as(&agent, user, json!({ "action": "list" }))
+            .await
+            .expect("list");
+        assert_eq!(listed.lines().count(), 1, "got: {listed}");
+        let line = listed.lines().next().expect("one line");
+        assert!(line.contains("first line second line"), "got: {line}");
     }
 }

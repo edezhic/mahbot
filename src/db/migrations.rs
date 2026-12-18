@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`114`.
+//! `102`–`115`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`114` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`115` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -52,8 +52,9 @@
 //!   account's legacy `.compaction/` dumps into its personal workspace's `compactions/` folder;
 //!   `111` adds the durable inbound acceptance ledger (`inbound_messages`); `112` marks note
 //!   rows on `sessions` (`note`); `113` binds a stage round's task row to its phase job
-//!   (`round_job_id`); `114` adds the permanent daily usage aggregates table (`usage_daily`).
-//!   Next id: `115`.
+//!   (`round_job_id`); `114` adds the permanent daily usage aggregates table (`usage_daily`);
+//!   `115` adds `automations.daily_time` and seeds the admin's three default daily reminders.
+//!   Next id: `116`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -425,6 +426,7 @@ CREATE TABLE IF NOT EXISTS automations (
     kind                TEXT NOT NULL,
     text                TEXT NOT NULL,
     interval_seconds    INTEGER,
+    daily_time          TEXT,
     next_fire_at        TEXT NOT NULL,
     status              TEXT NOT NULL DEFAULT 'active',
     created_at          TEXT NOT NULL,
@@ -790,7 +792,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`114`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`115`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -834,6 +836,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `113` adds `sessions.round_job_id`, binding a pipeline stage's task message to its phase job
 ///   without overloading `pending_job_id` and adopting pre-upgrade task rows.
 /// - `114` creates the permanent daily usage aggregates table (`usage_daily`) in logs.
+/// - `115` adds `automations.daily_time` and seeds the admin's three default daily reminders.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1009,6 +1012,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "114",
         target: TargetDb::Logs,
         body: MigrationBody::Sql(USAGE_DAILY_TABLE),
+    },
+    Migration {
+        id: "115",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_daily_automation_schedule),
     },
 ];
 
@@ -1316,6 +1324,54 @@ async fn backfill_session_notes(conn: &Connection) -> anyhow::Result<()> {
         conn.execute("UPDATE sessions SET note = 1 WHERE id = ?1", params![id])
             .await
             .context("mark a pre-upgrade framed note row")?;
+    }
+    Ok(())
+}
+
+fn add_daily_automation_schedule(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_daily_automation_schedule(conn))
+}
+
+/// Entry `115`: the `daily_time` column plus the admin's three default daily reminders, seeded
+/// once and only for the admin (not guests). Idempotent by fixed id, so a re-run never resurrects
+/// a removed default or duplicates one.
+async fn run_add_daily_automation_schedule(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "automations", "daily_time", "TEXT").await?;
+    let session_id = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+    let now = crate::db::now();
+    for (id, time, period) in [
+        ("default-daily-0900", "09:00", "morning"),
+        ("default-daily-1300", "13:00", "afternoon"),
+        ("default-daily-1800", "18:00", "evening"),
+    ] {
+        let existing = conn
+            .query("SELECT 1 FROM automations WHERE id = ?1", params![id])
+            .await
+            .context("probe a default daily reminder")?;
+        if !existing.is_empty() {
+            continue;
+        }
+        let text = crate::prompt::substitute(
+            &crate::prompt::load_prompt("automation_default_reminder.md"),
+            &[("{{period}}", period)],
+        );
+        let next_fire_at = crate::automations::next_daily_fire(&now, time)?;
+        conn.execute(
+            "INSERT INTO automations \
+             (id, session_id, user_name, kind, text, daily_time, next_fire_at, status, created_at) \
+             VALUES (?1, ?2, ?3, 'daily', ?4, ?5, ?6, 'active', ?7)",
+            params![
+                id,
+                session_id.as_str(),
+                crate::users::ADMIN_USER_NAME,
+                text,
+                time,
+                next_fire_at,
+                now.as_str(),
+            ],
+        )
+        .await
+        .context("seed a default daily reminder")?;
     }
     Ok(())
 }
@@ -3855,6 +3911,7 @@ mod tests {
                 "kind",
                 "text",
                 "interval_seconds",
+                "daily_time",
                 "next_fire_at",
                 "status",
                 "created_at",
@@ -4261,8 +4318,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113",
-                "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94",
-                "95", "96", "97", "98", "99"
+                "115", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92",
+                "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -7271,5 +7328,75 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             Some(custom_job),
             "a custom-role stage session is bound through its address"
         );
+    }
+
+    #[tokio::test]
+    async fn entry_115_seeds_three_admin_daily_reminders_and_is_idempotent() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(tmp.path())
+            .await
+            .expect("fresh consolidated store");
+        let session_id =
+            crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let rows = conn
+            .query(
+                "SELECT id, session_id, user_name, kind, daily_time, text, status \
+                 FROM automations ORDER BY daily_time",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 3, "exactly the three seeded reminders");
+        let expected = [
+            ("default-daily-0900", "09:00", "morning"),
+            ("default-daily-1300", "13:00", "afternoon"),
+            ("default-daily-1800", "18:00", "evening"),
+        ];
+        for (row, (id, time, period)) in rows.iter().zip(expected) {
+            assert_eq!(row.get::<String>(0).unwrap(), id);
+            assert_eq!(row.get::<String>(1).unwrap(), session_id);
+            assert_eq!(row.get::<String>(2).unwrap(), crate::users::ADMIN_USER_NAME);
+            assert_eq!(row.get::<String>(3).unwrap(), "daily");
+            assert_eq!(row.get::<Option<String>>(4).unwrap().as_deref(), Some(time));
+            let text = row.get::<String>(5).unwrap();
+            assert!(text.contains(period), "{id}: {text}");
+            assert_eq!(row.get::<String>(6).unwrap(), "active");
+        }
+
+        conn.execute(
+            "UPDATE automations SET status = 'removed' WHERE id = 'default-daily-1300'",
+            (),
+        )
+        .await
+        .unwrap();
+        run_add_daily_automation_schedule(&conn)
+            .await
+            .expect("re-run entry 115");
+        let count: i64 = conn
+            .query("SELECT COUNT(*) FROM automations", ())
+            .await
+            .unwrap()
+            .first()
+            .map(|row| row.get(0))
+            .transpose()
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            count, 3,
+            "re-run neither duplicates nor resurrects a removed default"
+        );
+        let status: String = conn
+            .query(
+                "SELECT status FROM automations WHERE id = 'default-daily-1300'",
+                (),
+            )
+            .await
+            .unwrap()
+            .first()
+            .map(|row| row.get(0))
+            .transpose()
+            .unwrap()
+            .unwrap();
+        assert_eq!(status, "removed");
     }
 }

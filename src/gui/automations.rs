@@ -315,6 +315,7 @@ mod tests {
             identifier: None,
             workspace: None,
             interval_seconds: None,
+            daily_time: None,
             next_fire_at: String::new(),
             unfinished_attempts: 0,
         }

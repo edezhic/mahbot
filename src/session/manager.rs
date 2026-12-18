@@ -20,7 +20,7 @@ use crate::tools::custom::AccountTools;
 use crate::workspace::WORKSPACES;
 
 use crate::agent::skills;
-use crate::automations::Automation;
+use crate::automations::{Automation, one_line};
 use crate::custom_role::{CUSTOM_ROLES, CustomRole};
 use crate::tools::active_models::{ModelKind, ModelSnapshot};
 use crate::user_activity::Location;
@@ -1246,11 +1246,13 @@ fn render_automation_lines(automations: &[Automation]) -> Option<String> {
     for automation in automations {
         let fire = crate::automations::format_fire_time(&automation.next_fire_at)
             .unwrap_or_else(|_| automation.next_fire_at.clone());
-        let _ = write!(out, "- {}, {}", automation.id, automation.kind);
-        if let Some(interval) = automation.interval_seconds {
-            let _ = write!(out, " (every {interval} seconds)");
-        }
-        let _ = write!(out, ", {}, next fire: {}", automation.text, fire);
+        let schedule = automation.schedule_label();
+        let text = one_line(&automation.text);
+        let _ = write!(
+            out,
+            "- {}, {schedule}, {text}, next fire: {fire}",
+            automation.id
+        );
         if let Some(trigger) = &automation.trigger {
             let _ = write!(out, ", trigger: {}", trigger.render());
         }

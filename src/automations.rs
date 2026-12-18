@@ -10,7 +10,9 @@ use std::time::Duration;
 
 use anyhow::Context as _;
 use anyhow::Result;
-use chrono::{DateTime, Duration as ChronoDuration};
+use chrono::{
+    DateTime, Duration as ChronoDuration, LocalResult, NaiveDateTime, NaiveTime, TimeZone, Utc,
+};
 
 use crate::Workspace;
 use crate::db;
@@ -36,6 +38,7 @@ crate::columns! {
         IDENTIFIER          => "identifier",
         WORKSPACE           => "workspace",
         INTERVAL_SECONDS    => "interval_seconds",
+        DAILY_TIME          => "daily_time",
         NEXT_FIRE_AT        => "next_fire_at",
         UNFINISHED_ATTEMPTS => "unfinished_attempts",
     }
@@ -56,6 +59,8 @@ pub(crate) struct Automation {
     /// the owner's personal folder.
     pub workspace: Option<String>,
     pub interval_seconds: Option<i64>,
+    /// Local `HH:MM` daily time for kind `"daily"`.
+    pub daily_time: Option<String>,
     /// RFC3339 UTC next fire time: the moment the pending occurrence is due for.
     pub next_fire_at: String,
     /// Attempts in a row that did not finish in time; drives the one-time "not producing a result"
@@ -77,6 +82,35 @@ impl Automation {
         }
         Some(out)
     }
+
+    /// The schedule as the listing surfaces show it: the kind, plus the daily local time or periodic
+    /// interval when recorded.
+    pub(crate) fn schedule_label(&self) -> String {
+        if let Some(time) = &self.daily_time {
+            return format!("{} at {time} local", self.kind);
+        }
+        match self.interval_seconds {
+            Some(interval) => format!("{} (every {interval} seconds)", self.kind),
+            None => self.kind.clone(),
+        }
+    }
+}
+
+/// Collapse a text's line breaks and repeated whitespace to single spaces for one-line listings
+/// and notice openings.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// When an automation fires: once at an absolute time, every interval, or daily at a local time.
+#[derive(Debug, Clone)]
+pub(crate) enum Schedule {
+    /// RFC3339/ISO-8601 one-shot fire time (normalized to UTC on arm).
+    OneShot(String),
+    /// Periodic interval in seconds (minimum 5).
+    Periodic(u64),
+    /// Local time of day (`HH:MM`, 24-hour) fired once every day.
+    Daily(String),
 }
 
 /// The custom role an automation is addressed to (none wakes the Assistant, as before).
@@ -171,6 +205,7 @@ fn automation_from_row(row: &db::Row) -> Result<Automation, ::turso::Error> {
         identifier: row.get(COL_AUTOMATION_IDENTIFIER)?,
         workspace: row.get(COL_AUTOMATION_WORKSPACE)?,
         interval_seconds: row.get(COL_AUTOMATION_INTERVAL_SECONDS)?,
+        daily_time: row.get(COL_AUTOMATION_DAILY_TIME)?,
         next_fire_at: row.get(COL_AUTOMATION_NEXT_FIRE_AT)?,
         unfinished_attempts: row.get(COL_AUTOMATION_UNFINISHED_ATTEMPTS)?,
     })
@@ -244,10 +279,11 @@ fn automation_line(automation: &Automation, timing: &Timing) -> String {
         Timing::Missed => "automation_missed.md",
         Timing::Late => "automation_late.md",
     };
+    let text = one_line(&automation.text);
     crate::prompt::substitute(
         &crate::prompt::load_prompt(asset),
         &[
-            ("{{text}}", &automation.text),
+            ("{{text}}", &text),
             ("{{fire_at}}", &automation.next_fire_at),
         ],
     )
@@ -346,8 +382,7 @@ pub(crate) fn owner_automation_session(agent_id: &str, user_name: &str) -> Strin
 
 /// Create a new automation for a session.
 ///
-/// Exactly one of `fire_at` (one-shot, RFC3339 UTC, in the future) or `interval_seconds` (at least
-/// 5 seconds) must be provided, and at most [`MAX_ACTIVE_AUTOMATIONS`] may be active per session.
+/// At most [`MAX_ACTIVE_AUTOMATIONS`] may be active per session.
 ///
 /// `target` addresses the automation to a custom role: administrator only, and its text IS the
 /// role's launch message.
@@ -355,8 +390,7 @@ pub(crate) async fn add_automation(
     session_id: &str,
     user_name: &str,
     text: &str,
-    fire_at: Option<&str>,
-    interval_seconds: Option<u64>,
+    schedule: Schedule,
     trigger: Option<Trigger>,
     target: Option<AutomationTarget>,
 ) -> Result<Automation> {
@@ -379,23 +413,18 @@ pub(crate) async fn add_automation(
         );
     }
 
-    let normalized_fire_at = fire_at
-        .map(|f| {
-            db::parse_utc_timestamp(f)
+    let (kind, interval_secs, daily_time, next_fire_at) = match schedule {
+        Schedule::OneShot(fire) => {
+            let fire = db::parse_utc_timestamp(&fire)
                 .map(|dt| dt.to_rfc3339())
-                .with_context(|| format!("Invalid RFC3339/ISO-8601 fire time: {f} — pass a UTC timestamp like 2026-08-28T10:30:00Z"))
-        })
-        .transpose()?;
-
-    let (kind, interval_secs, next_fire_at) = match (&normalized_fire_at, interval_seconds) {
-        (Some(fire), None) => {
+                .with_context(|| format!("Invalid RFC3339/ISO-8601 fire time: {fire} — pass a UTC timestamp like 2026-08-28T10:30:00Z"))?;
             anyhow::ensure!(
-                db::parse_utc_timestamp(fire)? > db::parse_utc_timestamp(&db::now())?,
+                db::parse_utc_timestamp(&fire)? > db::parse_utc_timestamp(&db::now())?,
                 "Cannot set an automation for a time in the past: pass a future RFC3339/ISO-8601 UTC time (convert the user's local time to UTC)"
             );
-            ("one-shot", None, fire.clone())
+            ("one-shot", None, None, fire)
         }
-        (None, Some(interval)) => {
+        Schedule::Periodic(interval) => {
             anyhow::ensure!(
                 interval >= 5,
                 "Period must be at least 5 seconds: raise `interval_seconds`"
@@ -409,11 +438,14 @@ pub(crate) async fn add_automation(
             let next = start
                 .checked_add_signed(ChronoDuration::seconds(interval_secs))
                 .unwrap_or(DateTime::<chrono::Utc>::MAX_UTC);
-            ("periodic", Some(interval_secs), next.to_rfc3339())
+            ("periodic", Some(interval_secs), None, next.to_rfc3339())
         }
-        _ => anyhow::bail!(
-            "Exactly one of fire_at or interval_seconds must be provided: pass `fire_at` for a one-shot automation or `interval_seconds` for a periodic one, never both"
-        ),
+        Schedule::Daily(raw) => {
+            let time = parse_daily_time(&raw)?;
+            let normalized = time.format("%H:%M").to_string();
+            let next = next_daily_fire(&db::now(), &normalized)?;
+            ("daily", None, Some(normalized), next)
+        }
     };
 
     let rows = store()
@@ -435,8 +467,8 @@ pub(crate) async fn add_automation(
         .conn
         .execute(
             "INSERT INTO automations \
-             (id, session_id, user_name, kind, text, interval_seconds, next_fire_at, status, created_at, trigger, role, identifier, workspace) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'active', ?8, ?9, ?10, ?11, ?12)",
+             (id, session_id, user_name, kind, text, interval_seconds, daily_time, next_fire_at, status, created_at, trigger, role, identifier, workspace) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11, ?12, ?13)",
             db::params![
                 id.clone(),
                 session_id.as_str(),
@@ -444,6 +476,7 @@ pub(crate) async fn add_automation(
                 kind,
                 text,
                 interval_secs,
+                daily_time.clone(),
                 next_fire_at.clone(),
                 created_at.clone(),
                 encoded_trigger.clone(),
@@ -465,6 +498,7 @@ pub(crate) async fn add_automation(
         identifier,
         workspace,
         interval_seconds: interval_secs,
+        daily_time,
         next_fire_at,
         unfinished_attempts: 0,
     })
@@ -765,31 +799,48 @@ async fn deliver_automation_notification(automation: &Automation, content: Strin
 
 /// Advance an automation's stored state past `now`: one-shot → `status='fired'`; periodic →
 /// `next_fire_at` past every missed whole period, so a schedule that waited out retries resumes on
-/// its own grid.
+/// its own grid; daily → the next future local occurrence.
 async fn advance_automation_state(automation: &Automation, now: &str) -> Result<()> {
-    if automation.kind == "one-shot" {
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET status = 'fired', retry_at = NULL, unfinished_attempts = 0 \
-                 WHERE id = ?1 AND status = 'active'",
-                db::params![automation.id.as_str()],
-            )
-            .await?;
-    } else {
-        let next = next_periodic_fire(
-            now,
-            &automation.next_fire_at,
-            periodic_interval(automation)?,
-        )?;
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
-                 WHERE id = ?2 AND status = 'active'",
-                db::params![next, automation.id.as_str()],
-            )
-            .await?;
+    match automation.kind.as_str() {
+        "one-shot" => {
+            store()
+                .conn
+                .execute(
+                    "UPDATE automations SET status = 'fired', retry_at = NULL, unfinished_attempts = 0 \
+                     WHERE id = ?1 AND status = 'active'",
+                    db::params![automation.id.as_str()],
+                )
+                .await?;
+        }
+        "daily" => {
+            let raw_time = automation.daily_time.as_deref().with_context(|| {
+                format!("Daily automation {} has no valid daily_time", automation.id)
+            })?;
+            let next = next_daily_fire(now, raw_time)?;
+            store()
+                .conn
+                .execute(
+                    "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
+                     WHERE id = ?2 AND status = 'active'",
+                    db::params![next, automation.id.as_str()],
+                )
+                .await?;
+        }
+        _ => {
+            let next = next_periodic_fire(
+                now,
+                &automation.next_fire_at,
+                periodic_interval(automation)?,
+            )?;
+            store()
+                .conn
+                .execute(
+                    "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
+                     WHERE id = ?2 AND status = 'active'",
+                    db::params![next, automation.id.as_str()],
+                )
+                .await?;
+        }
     }
     Ok(())
 }
@@ -1279,6 +1330,82 @@ fn trigger_notification(
     ))
 }
 
+/// Parse a strict 24-hour `HH:MM` local time.
+fn parse_daily_time(raw: &str) -> Result<NaiveTime> {
+    let invalid = || {
+        anyhow::anyhow!(
+            "Invalid daily time `{raw}`: pass a 24-hour local time as HH:MM, e.g. 09:00"
+        )
+    };
+    let bytes = raw.as_bytes();
+    if bytes.len() != 5 || bytes[2] != b':' {
+        return Err(invalid());
+    }
+    if !bytes[..2].iter().all(u8::is_ascii_digit) || !bytes[3..].iter().all(u8::is_ascii_digit) {
+        return Err(invalid());
+    }
+    let hour: u32 = raw[..2].parse().map_err(|_| invalid())?;
+    let minute: u32 = raw[3..].parse().map_err(|_| invalid())?;
+    NaiveTime::from_hms_opt(hour, minute, 0).ok_or_else(invalid)
+}
+
+/// Resolve a local wall-clock datetime: a normal slot is itself; an ambiguous one (DST fall-back
+/// fold) resolves to its first occurrence; a nonexistent one (DST spring-forward gap) resolves to
+/// the first valid instant after the gap.
+fn resolve_local<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> DateTime<Tz> {
+    match tz.from_local_datetime(&naive) {
+        LocalResult::Single(dt) => dt,
+        LocalResult::Ambiguous(earliest, _) => earliest,
+        LocalResult::None => first_valid_after(tz, naive),
+    }
+}
+
+/// The first instant whose local wall clock is at or past `naive` — the gap case. Offsets lie
+/// within ±14h, so [naive-15h, naive+13h] brackets the transition; binary search finds the first
+/// second past it.
+fn first_valid_after<Tz: TimeZone>(tz: &Tz, naive: NaiveDateTime) -> DateTime<Tz> {
+    let naive_utc = naive.and_utc().timestamp();
+    let mut lo = naive_utc - 15 * 3600;
+    let mut hi = naive_utc + 13 * 3600;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let local = DateTime::from_timestamp(mid, 0)
+            .expect("bracketed timestamp is in range")
+            .with_timezone(tz)
+            .naive_local();
+        if local >= naive {
+            hi = mid;
+        } else {
+            lo = mid + 1;
+        }
+    }
+    DateTime::from_timestamp(lo, 0)
+        .expect("bracketed timestamp is in range")
+        .with_timezone(tz)
+}
+
+/// The next occurrence of `time` strictly after `now`, in `tz`'s local time: today's slot if it
+/// still lies ahead, otherwise tomorrow's.
+fn next_daily_occurrence<Tz: TimeZone>(
+    tz: &Tz,
+    now: DateTime<Utc>,
+    time: NaiveTime,
+) -> DateTime<Utc> {
+    let today = now.with_timezone(tz).date_naive();
+    let mut candidate = resolve_local(tz, today.and_time(time));
+    if candidate.with_timezone(&Utc) <= now {
+        let tomorrow = today.succ_opt().unwrap_or(today);
+        candidate = resolve_local(tz, tomorrow.and_time(time));
+    }
+    candidate.with_timezone(&Utc)
+}
+
+pub(crate) fn next_daily_fire(now: &str, daily_time: &str) -> Result<String> {
+    let now = db::parse_utc_timestamp(now)?;
+    let time = parse_daily_time(daily_time)?;
+    Ok(next_daily_occurrence(&chrono::Local, now, time).to_rfc3339())
+}
+
 /// Compute the next fire time for a periodic automation: advance `next_fire` past `now` by whole
 /// periods (O(1), saturating on overflow).
 fn next_periodic_fire(now: &str, next_fire: &str, interval_secs: i64) -> Result<String> {
@@ -1305,10 +1432,45 @@ fn startable(due: Vec<Automation>, batch_limit: usize) -> Vec<Automation> {
         .collect()
 }
 
+/// Re-anchor active daily automations whose future firing was computed under a different host
+/// timezone: the next firing is the chosen local time in the current timezone.
+async fn reanchor_daily_automations(now: &str) -> Result<()> {
+    let sql = format!(
+        "SELECT {AUTOMATION_COLUMNS} FROM automations \
+         WHERE status = 'active' AND kind = 'daily' AND next_fire_at > ?1"
+    );
+    let rows = store().conn.query(&sql, db::params![now]).await?;
+    let now_dt = db::parse_utc_timestamp(now)?;
+    for row in &rows {
+        let automation = automation_from_row(row)?;
+        let Some(raw_time) = automation.daily_time.as_deref() else {
+            continue;
+        };
+        let Ok(time) = parse_daily_time(raw_time) else {
+            continue;
+        };
+        let expected = next_daily_occurrence(&chrono::Local, now_dt, time);
+        if db::parse_utc_timestamp(&automation.next_fire_at).ok() == Some(expected) {
+            continue;
+        }
+        store()
+            .conn
+            .execute(
+                "UPDATE automations SET next_fire_at = ?1 \
+                 WHERE id = ?2 AND status = 'active' AND next_fire_at > ?3",
+                db::params![expected.to_rfc3339(), automation.id.as_str(), now],
+            )
+            .await?;
+    }
+    Ok(())
+}
+
 /// Fire up to `batch_limit` due automations, continuing past individual failures so one bad
 /// automation cannot block the rest of the sweep.
 async fn run_automation_sweep(batch_limit: usize) -> Result<()> {
-    let due = startable(due_automations(&db::now()).await?, batch_limit);
+    let now = db::now();
+    reanchor_daily_automations(&now).await?;
+    let due = startable(due_automations(&now).await?, batch_limit);
     let mut fired = 0usize;
     let mut failed = 0usize;
     for automation in due {
@@ -1332,6 +1494,10 @@ pub async fn run_automation_sweep_loop() {
         if !crate::shutdown::sleep_or_shutdown_or_drain(SWEEP_TICK).await {
             break;
         }
+        // The assistant's automations wait until the assistant is configured.
+        if !crate::config::assistant_can_run() {
+            continue;
+        }
         if let Err(e) = run_automation_sweep(50).await {
             tracing::warn!(error = %e, "automation sweep failed");
         }
@@ -1341,6 +1507,7 @@ pub async fn run_automation_sweep_loop() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use chrono::{FixedOffset, NaiveDate};
 
     #[test]
     fn missed_firing_needs_a_firing_far_past_its_scheduled_time() {
@@ -1384,8 +1551,7 @@ mod tests {
                 session,
                 "alice",
                 &format!("automation {i}"),
-                Some(&fire),
-                None,
+                Schedule::OneShot(fire.clone()),
                 None,
                 None,
             )
@@ -1396,8 +1562,7 @@ mod tests {
             session,
             "alice",
             "one too many",
-            Some("2099-01-01T00:01:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:01:00Z".to_string()),
             None,
             None,
         )
@@ -1433,6 +1598,7 @@ mod tests {
             identifier: None,
             workspace: None,
             interval_seconds: Some(60),
+            daily_time: None,
             next_fire_at: "2026-09-04T12:00:00+00:00".to_string(),
             unfinished_attempts: 0,
         }
@@ -1783,8 +1949,7 @@ mod tests {
             session,
             "automation-neighbour",
             "the other check",
-            None,
-            Some(3600),
+            Schedule::Periodic(3600),
             Some(weather_trigger()),
             None,
         )
@@ -1983,8 +2148,7 @@ mod tests {
             session_id,
             owner,
             "poll the thing",
-            None,
-            Some(period_secs),
+            Schedule::Periodic(period_secs),
             Some(weather_trigger()),
             None,
         )
@@ -2007,8 +2171,7 @@ mod tests {
             session_id,
             owner,
             "poll the thing",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             Some(Trigger {
                 tool: tool.to_string(),
                 args,
@@ -2050,8 +2213,7 @@ mod tests {
             "assistant:automation-plain-it",
             "automation-plain",
             "check the deploy",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             None,
             None,
         )
@@ -2086,8 +2248,7 @@ mod tests {
             session,
             "automation-late",
             "check the deploy",
-            None,
-            Some(3600),
+            Schedule::Periodic(3600),
             None,
             None,
         )
@@ -2147,8 +2308,7 @@ mod tests {
             &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id(),
             crate::users::ADMIN_USER_NAME,
             "run the runner",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             None,
             Some(role_target("automation_runner")),
         )
@@ -2213,8 +2373,7 @@ mod tests {
             session,
             crate::users::ADMIN_USER_NAME,
             "run inside",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             None,
             Some(AutomationTarget {
                 role: "managed_refused_runner".to_string(),
@@ -2240,8 +2399,7 @@ mod tests {
             session,
             crate::users::ADMIN_USER_NAME,
             "run once",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             None,
             Some(target()),
         )
@@ -2265,8 +2423,7 @@ mod tests {
             session,
             crate::users::ADMIN_USER_NAME,
             "run often",
-            None,
-            Some(3600),
+            Schedule::Periodic(3600),
             None,
             Some(target()),
         )
@@ -2303,8 +2460,7 @@ mod tests {
             &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id(),
             crate::users::ADMIN_USER_NAME,
             "one",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             None,
             Some(role_target("automation_cleanup")),
         )
@@ -2314,8 +2470,7 @@ mod tests {
             "assistant:automation-cleanup-it",
             "automation-cleanup-user",
             "two",
-            Some("2099-01-01T00:00:00Z"),
-            None,
+            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
             None,
             None,
         )
@@ -2336,5 +2491,253 @@ mod tests {
                 .unwrap(),
             0
         );
+    }
+
+    #[test]
+    fn parse_daily_time_accepts_strict_hh_mm_only() {
+        for valid in ["00:00", "09:00", "23:59"] {
+            assert!(parse_daily_time(valid).is_ok(), "{valid}");
+        }
+        for invalid in ["9:00", "25:00", "09:60", "0900", "09:00:00"] {
+            let err = parse_daily_time(invalid).unwrap_err().to_string();
+            assert!(err.contains("Invalid daily time"), "{invalid}: got {err}");
+        }
+    }
+
+    #[derive(Clone)]
+    struct TestZone {
+        before: FixedOffset,
+        after: FixedOffset,
+        transition: DateTime<Utc>,
+    }
+
+    impl TestZone {
+        fn offset_at(&self, utc: DateTime<Utc>) -> FixedOffset {
+            if utc < self.transition {
+                self.before
+            } else {
+                self.after
+            }
+        }
+
+        fn valid_offsets(&self, local: &NaiveDateTime) -> Vec<(DateTime<Utc>, FixedOffset)> {
+            let mut valid = Vec::new();
+            for offset in [self.before, self.after] {
+                let Some(candidate) = offset.from_local_datetime(local).single() else {
+                    continue;
+                };
+                let utc = candidate.with_timezone(&Utc);
+                if self.offset_at(utc) == offset {
+                    valid.push((utc, offset));
+                }
+            }
+            valid.sort_by_key(|(utc, _)| *utc);
+            valid.dedup_by_key(|(utc, _)| *utc);
+            valid
+        }
+    }
+
+    impl TimeZone for TestZone {
+        type Offset = FixedOffset;
+
+        fn from_offset(offset: &Self::Offset) -> Self {
+            Self {
+                before: *offset,
+                after: *offset,
+                transition: DateTime::<Utc>::UNIX_EPOCH,
+            }
+        }
+
+        fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<Self::Offset> {
+            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
+            let valid = self.valid_offsets(local);
+            match valid.as_slice() {
+                [] => LocalResult::None,
+                [(_, offset)] => LocalResult::Single(*offset),
+                [(_, earliest), .., (_, latest)] => LocalResult::Ambiguous(*earliest, *latest),
+            }
+        }
+
+        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
+            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
+        }
+
+        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
+            self.offset_at(utc.and_utc())
+        }
+    }
+
+    fn test_zone(before_hours: i32, after_hours: i32, transition: DateTime<Utc>) -> TestZone {
+        TestZone {
+            before: FixedOffset::east_opt(before_hours * 3600).unwrap(),
+            after: FixedOffset::east_opt(after_hours * 3600).unwrap(),
+            transition,
+        }
+    }
+
+    fn utc_at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
+        Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
+            .unwrap()
+    }
+
+    #[test]
+    fn daily_time_in_a_spring_forward_gap_fires_at_the_first_valid_instant() {
+        // 2026-03-08 02:00 EST (UTC-5) jumps to 03:00 EDT (UTC-4).
+        let zone = test_zone(-5, -4, utc_at(2026, 3, 8, 7, 0));
+        let time = NaiveTime::from_hms_opt(2, 30, 0).unwrap();
+        let now = utc_at(2026, 3, 8, 6, 0);
+        let first = next_daily_occurrence(&zone, now, time);
+        assert_eq!(
+            first,
+            utc_at(2026, 3, 8, 7, 0),
+            "a nonexistent 02:30 fires at the first valid instant after the gap"
+        );
+        let next = next_daily_occurrence(&zone, first, time);
+        assert_eq!(next, utc_at(2026, 3, 9, 6, 30), "then advances to tomorrow");
+    }
+
+    #[test]
+    fn daily_time_in_a_fall_back_fold_fires_once_at_its_first_occurrence() {
+        // 2026-11-01 02:00 EDT (UTC-4) falls back to 01:00 EST (UTC-5).
+        let zone = test_zone(-4, -5, utc_at(2026, 11, 1, 6, 0));
+        let time = NaiveTime::from_hms_opt(1, 30, 0).unwrap();
+        let now = utc_at(2026, 11, 1, 4, 0);
+        let first = next_daily_occurrence(&zone, now, time);
+        assert_eq!(
+            first,
+            utc_at(2026, 11, 1, 5, 30),
+            "an ambiguous 01:30 fires at its first occurrence"
+        );
+        let next = next_daily_occurrence(&zone, first, time);
+        assert_eq!(
+            next,
+            utc_at(2026, 11, 2, 6, 30),
+            "then advances to tomorrow"
+        );
+        let during_second_occurrence = utc_at(2026, 11, 1, 6, 15);
+        assert_eq!(
+            next_daily_occurrence(&zone, during_second_occurrence, time),
+            next,
+            "the second occurrence must not fire again"
+        );
+    }
+
+    #[test]
+    fn next_daily_fire_is_future_and_parseable() {
+        let now = db::now();
+        let next = next_daily_fire(&now, "09:00").unwrap();
+        let now = db::parse_utc_timestamp(&now).unwrap();
+        let next = db::parse_utc_timestamp(&next).unwrap();
+        let delta = next.signed_duration_since(now);
+        assert!(delta > ChronoDuration::zero(), "must be in the future");
+        assert!(
+            delta <= ChronoDuration::hours(25),
+            "must be within a day, got {delta}"
+        );
+    }
+
+    #[tokio::test]
+    async fn daily_automation_arms_and_lists_with_local_time() {
+        crate::util::test::init_test_stores().await;
+        let session = "daily-arm-session";
+        let automation = add_automation(
+            session,
+            "alice",
+            "morning check",
+            Schedule::Daily("09:00".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(automation.kind, "daily");
+        assert_eq!(automation.daily_time.as_deref(), Some("09:00"));
+        assert_eq!(automation.schedule_label(), "daily at 09:00 local");
+        let next = db::parse_utc_timestamp(&automation.next_fire_at).unwrap();
+        assert!(next > db::parse_utc_timestamp(&db::now()).unwrap());
+        assert_eq!(
+            next.with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string(),
+            "09:00"
+        );
+        let listed = list_automations(session).await.unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].schedule_label(), "daily at 09:00 local");
+    }
+
+    #[tokio::test]
+    async fn missed_daily_automation_fires_once_and_advances_past_missed_days() {
+        crate::util::test::init_management_test_stores().await;
+        let session = "assistant:automation-daily-missed-it";
+        let mut rx = crate::agent::message_router::register_agent(session);
+        let automation = add_automation(
+            session,
+            "automation-daily-missed",
+            "daily check",
+            Schedule::Daily("09:00".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        store()
+            .conn
+            .execute(
+                "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
+                db::params!["2020-01-01T09:00:00Z", automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let due = due_automations(&db::now()).await.unwrap();
+        let stored = due
+            .iter()
+            .find(|candidate| candidate.id == automation.id)
+            .expect("the daily automation must be due");
+
+        fire_automation(stored).await.unwrap();
+
+        let job = next_notice(&mut rx).await;
+        crate::agent::message_router::unregister_agent(session);
+        assert!(job.content.contains("MISSED"), "{}", job.content);
+        let stored = active_automation(session, &automation.id).await;
+        assert_eq!(stored.daily_time.as_deref(), Some("09:00"));
+        let next = db::parse_utc_timestamp(&stored.next_fire_at).unwrap();
+        assert!(next > db::parse_utc_timestamp(&db::now()).unwrap());
+        assert!(
+            !is_due(&automation.id).await,
+            "missed days are not replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn reanchor_restores_a_daily_automations_local_time() {
+        crate::util::test::init_test_stores().await;
+        let session = "daily-reanchor-session";
+        let automation = add_automation(
+            session,
+            "alice",
+            "daily",
+            Schedule::Daily("09:00".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        store()
+            .conn
+            .execute(
+                "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
+                db::params!["2099-01-01T00:00:00+00:00", automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let now = db::now();
+        reanchor_daily_automations(&now).await.unwrap();
+        let stored = active_automation(session, &automation.id).await;
+        assert_eq!(stored.next_fire_at, next_daily_fire(&now, "09:00").unwrap());
     }
 }

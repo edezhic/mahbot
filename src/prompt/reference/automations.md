@@ -9,6 +9,7 @@ One tool, three actions: `add`, `list` and `remove`. Only `action` is required; 
 - `text` — the automation's own text, stored with it and delivered when it fires. On a role-addressed automation it is the role's launch message, so it must not be empty.
 - `fire_at` — the one-shot fire time: RFC3339/ISO-8601, UTC, in the future. Convert the user's local time to UTC; a time already past is refused.
 - `interval_seconds` — the periodic interval in seconds: at least 5, at most about 292 years. The first fire is one interval from now.
+- `daily_time` — the daily local time of day: strict 24-hour `HH:MM` in the host's local timezone, e.g. `09:00`. Pass the user's local time as written and never convert it to UTC; an invalid time is refused.
 - `trigger` — an optional check, `{"tool": …, "args": …}`: `tool` names one usable custom tool from your shared folder **or** one of the built-in tools your own tool list holds, and `args` holds the arguments a normal call of that tool would take, keyed by the parameter names it declares. A trigger names one tool, never a chain, and the whole stored trigger — the name plus its arguments as JSON — is limited to 2000 characters. *The trigger* below says which tools can be one and what is refused when the automation is armed.
 - `role` — address the automation to a custom role instead of yourself, by the role's name. Only the administrator may do this, and the role must exist.
 - `identifier` — that role's branch, created on first use; omit for the role's default behaviour. Only with `role`.
@@ -18,9 +19,9 @@ One tool, three actions: `add`, `list` and `remove`. Only `action` is required; 
 
 ### The schedule
 
-Pass exactly one of `fire_at` and `interval_seconds` — both, or neither, is refused. A one-shot fires once and is then gone; a periodic automation fires every interval until removed. An owner may hold 50 active automations at a time; arming one more is refused, so remove an obsolete one with the `remove` action first.
+Pass exactly one of `fire_at`, `interval_seconds` and `daily_time` — none, or more than one, is refused. A one-shot fires once and is then gone; a periodic automation fires every interval until removed; a daily automation fires once a day at its chosen local time. A daily schedule follows the host's current local timezone: after a timezone change the next firing is at the chosen local time in the new timezone, and DST transitions neither drift nor double-fire — a nonexistent slot fires at the first valid instant after the gap, and an ambiguous slot fires once at its first occurrence. An owner may hold 50 active automations at a time; arming one more is refused, so remove an obsolete one with the `remove` action first.
 
-A firing that comes due while the product is not running is delivered when it next runs, marked `MISSED` and naming the moment it was due for.
+A firing that comes due while the product is not running is delivered when it next runs, marked `MISSED` and naming the moment it was due for. A missed daily firing is delivered once late and its schedule advances to the next future occurrence — missed days are not replayed.
 
 ### The trigger
 
@@ -43,7 +44,7 @@ An automation aimed at a managed workspace from outside its pipeline is refused 
 
 ### Result
 
-The answer names the schedule and its next fire time in local and UTC terms, repeats the stored text, and adds the trigger or the role target when there is one. It carries no id: read it from the `list` action, which is also where the trigger and the target are shown.
+The answer names the schedule and its next fire time in local and UTC terms — a daily automation says it is scheduled daily at its local time — repeats the stored text, and adds the trigger or the role target when there is one. It carries no id: read it from the `list` action, which is also where the trigger and the target are shown.
 
 ## list
 
@@ -51,7 +52,7 @@ Takes no arguments beyond `action`. The listing is read in full — it is never 
 
 ### Each line
 
-`- <id>, <kind>, <text>, next fire: <local time> (<utc> UTC)` — `kind` is `one-shot` or `periodic`. Two things append after the fire time:
+`- <id>, <schedule>, <text>, next fire: <local time> (<utc> UTC)` — `<schedule>` is `one-shot`, `periodic (every <seconds> seconds)` or `daily at <HH:MM> local`. The text is shown on one line: line breaks and repeated whitespace collapse to single spaces. Two things append after the fire time:
 
 - `, trigger: <tool> <args>` for an automation that carries a stored check.
 - `, addressed to custom role "<role>"` for one that wakes a role, with `(branch "<identifier>")` and the folder when they were recorded.
