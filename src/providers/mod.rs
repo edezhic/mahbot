@@ -73,9 +73,9 @@ impl std::fmt::Display for ScopedCallError {
 
 impl std::error::Error for ScopedCallError {}
 
-/// Terminal reasons keep their identity so the trail says why a request was abandoned; the router's
-/// no-provider answer ([`FailureClass::Unavailable`]) is treated like [`FailureClass::Transport`]
-/// by every predicate. A truncated response envelope refines to
+/// Terminal reasons keep their identity so the trail says why a request was abandoned; the
+/// provider-side answers ([`FailureClass::Unavailable`]) are treated like
+/// [`FailureClass::Transport`] by every predicate. A truncated response envelope refines to
 /// [`FailureClass::TruncatedEnvelope`].
 #[must_use]
 pub(crate) fn failure_class(class: error_class::ErrorClass, truncated: bool) -> FailureClass {

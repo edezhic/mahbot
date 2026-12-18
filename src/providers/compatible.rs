@@ -177,6 +177,9 @@ struct Choice {
     message: ResponseMessage,
     #[serde(default)]
     finish_reason: Option<String>,
+    /// A provider error reported inside a 2xx response, alongside any partial content.
+    #[serde(default)]
+    error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -1143,6 +1146,18 @@ impl Provider for OpenAiCompatibleProvider {
             return Err(err);
         }
 
+        // A provider error reported on the choice — next to any partial content — is the same
+        // post-header failure, not an answer. Classify the error object alone, so the partial
+        // output's wording cannot colour the class.
+        if let Some(error) = native_response
+            .choices
+            .first()
+            .and_then(|choice| choice.error.as_ref())
+        {
+            let body = serde_json::json!({ "error": error }).to_string();
+            return Err(provider_error_failure(self, error, &body, retry_after_ms));
+        }
+
         self.finalize_response(&model, native_response)
     }
 }
@@ -1214,7 +1229,22 @@ fn provider_error_call(
 ) -> Option<ScopedCallError> {
     let value: serde_json::Value = serde_json::from_str(body).ok()?;
     let error = value.get("error").filter(|error| !error.is_null())?;
+    Some(provider_error_failure(
+        provider,
+        error,
+        body,
+        retry_after_ms,
+    ))
+}
 
+/// Classify one provider error object reported inside a 2xx response — the body's top-level
+/// `error` or a choice's `error` next to partial content — reporting `body` as its envelope.
+fn provider_error_failure(
+    provider: &OpenAiCompatibleProvider,
+    error: &serde_json::Value,
+    body: &str,
+    retry_after_ms: Option<u64>,
+) -> ScopedCallError {
     // Prefer the provider's own numeric status; a code outside the HTTP error range (or a string
     // code) is not a status, so fall back to what the body's vocabulary implies.
     let status = error
@@ -1235,7 +1265,7 @@ fn provider_error_call(
     ));
     let class =
         crate::providers::failure_class(crate::providers::error_class::classify_err(&inner), false);
-    Some(scoped_metadata_error(inner, class, body, retry_after_ms))
+    scoped_metadata_error(inner, class, body, retry_after_ms)
 }
 
 #[cfg(test)]
@@ -1559,6 +1589,14 @@ mod tests {
         .expect("an in-body error is a call failure");
         assert_eq!(guardrail.class, FailureClass::Guardrail);
 
+        let provider_side = provider_error_call(
+            &provider,
+            r#"{"error":{"code":403,"message":"Provider returned error","metadata":{"provider_name":"Fireworks","raw":"403 Forbidden"}}}"#,
+            None,
+        )
+        .expect("an in-body error is a call failure");
+        assert_eq!(provider_side.class, FailureClass::Unavailable);
+
         // No code of its own: only a content rejection is inferred from the wording, so a body that
         // merely names a guardrail is an output-production failure and keeps retrying.
         let uncoded = provider_error_call(
@@ -1581,6 +1619,37 @@ mod tests {
         assert!(
             provider_error_call(&provider, "not json at all", None).is_none(),
             "a non-JSON body is not an error envelope"
+        );
+    }
+
+    /// A provider error reported on the choice — next to any partial content — is classified like
+    /// a top-level one instead of passing the partial output off as the answer.
+    #[test]
+    fn a_choice_level_provider_error_is_classified() {
+        let provider = OpenAiCompatibleProvider::new("Test", "http://localhost:8080/v1", None);
+        let envelope: ApiChatResponse = serde_json::from_str(
+            r#"{"choices":[{"message":{"content":"partial output"},"finish_reason":"error","error":{"code":502,"message":"Provider disconnected mid-stream","metadata":{"error_type":"provider_unavailable"}}}]}"#,
+        )
+        .expect("a choice-level error keeps the envelope parseable");
+        let error = envelope.choices[0]
+            .error
+            .as_ref()
+            .expect("the error is kept");
+        let body = serde_json::json!({ "error": error }).to_string();
+        assert_eq!(
+            provider_error_failure(&provider, error, &body, None).class,
+            FailureClass::Transport
+        );
+
+        let provider_side = serde_json::json!({
+            "code": 403,
+            "message": "Provider returned error",
+            "metadata": { "provider_name": "Fireworks" }
+        });
+        let body = serde_json::json!({ "error": provider_side }).to_string();
+        assert_eq!(
+            provider_error_failure(&provider, &provider_side, &body, None).class,
+            FailureClass::Unavailable
         );
     }
 

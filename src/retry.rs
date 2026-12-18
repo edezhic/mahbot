@@ -219,7 +219,8 @@ pub(crate) enum FailureClass {
     /// Network/transport error (connection reset, timeouts, 5xx, 429) — overload included;
     /// retryable.
     Transport,
-    /// No provider can serve this model. Retryable, and it must never be terminal nor suppress
+    /// The provider side could not serve the call: no provider can serve this model, or the named
+    /// upstream provider returned an error. Retryable, and it must never be terminal nor suppress
     /// dead-session recovery.
     Unavailable,
     /// Server truncated the response envelope: body-read error or content-length mismatch.
@@ -664,62 +665,204 @@ mod tests {
     }
 
     /// The one permitted change between attempts: the pinned provider moves once its outage has
-    /// outlasted [`crate::providers::selection::MOVE_AFTER`].
+    /// outlasted [`crate::providers::selection::MOVE_AFTER`]. A provider-side failure
+    /// (`Unavailable`, what an upstream 403 classifies as) switches exactly like a transport one.
     #[tokio::test]
     #[serial_test::serial(provider)] // serializes the process-global fake provider (providers::PROVIDER)
     async fn a_run_leaves_a_dead_provider_only_after_move_after() {
         use crate::providers::selection::{self, ProviderSelection};
 
-        for (label, outage_age, expected) in [
-            (
-                "younger than the window",
-                std::time::Duration::from_secs(60),
-                "first",
-            ),
-            (
-                "past the window",
-                selection::MOVE_AFTER + std::time::Duration::from_secs(1),
-                "second",
-            ),
+        for (class, class_label) in [
+            (FailureClass::Transport, "transport"),
+            (FailureClass::Unavailable, "provider_unavailable"),
         ] {
-            let model = format!("retry/switch-{}", outage_age.as_secs());
-            let fake = std::sync::Arc::new(
-                crate::util::test::FakeProvider::new()
-                    .err(FailureClass::Transport, "the provider is down")
-                    .ok("served"),
-            );
-            let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-            selection::force_outage(
-                &model,
-                "first",
-                std::time::Instant::now()
-                    .checked_sub(outage_age)
-                    .expect("an outage age is representable"),
-            );
-            let mut selection = ProviderSelection::for_test(&model, &["first", "second"], "first");
-            let request = crate::ChatRequest {
-                model: model.clone(),
-                provider: Some("first".to_string()),
-                ..crate::providers::test_request(vec![crate::ChatMessage::user("hi")], None)
-            };
-            let policy = RetryPolicy {
-                max_attempts: 2,
-                base_backoff_ms: 1,
-                max_backoff_ms: 1,
-            };
+            for (label, outage_age, expected) in [
+                (
+                    "younger than the window",
+                    std::time::Duration::from_secs(60),
+                    "first",
+                ),
+                (
+                    "past the window",
+                    selection::MOVE_AFTER + std::time::Duration::from_secs(1),
+                    "second",
+                ),
+            ] {
+                let label = format!("{class_label}: {label}");
+                let model = format!("retry/switch-{class_label}-{}", outage_age.as_secs());
+                let fake = std::sync::Arc::new(
+                    crate::util::test::FakeProvider::new()
+                        .err(class, "the provider is down")
+                        .ok("served"),
+                );
+                let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+                selection::force_outage(
+                    &model,
+                    "first",
+                    std::time::Instant::now()
+                        .checked_sub(outage_age)
+                        .expect("an outage age is representable"),
+                );
+                let mut selection =
+                    ProviderSelection::for_test(&model, &["first", "second"], "first");
+                let request = crate::ChatRequest {
+                    model: model.clone(),
+                    provider: Some("first".to_string()),
+                    ..crate::providers::test_request(vec![crate::ChatMessage::user("hi")], None)
+                };
+                let policy = RetryPolicy {
+                    max_attempts: 2,
+                    base_backoff_ms: 1,
+                    max_backoff_ms: 1,
+                };
 
-            let resp = agent_chat(request, &mut selection, &policy)
-                .await
-                .expect("the second attempt is served");
-            assert_eq!(resp.text_or_empty(), "served", "{label}");
-            assert_eq!(selection.slug(), Some(expected), "{label}");
-            let fingerprints = fake.request_fingerprints.lock().unwrap().clone();
-            assert_eq!(fingerprints.len(), 2, "{label}");
-            assert!(
-                fingerprints[1].contains(&format!("provider: Some(\"{expected}\")")),
-                "{label}: the attempt after the move must carry the new provider: {}",
-                fingerprints[1]
-            );
+                let resp = agent_chat(request, &mut selection, &policy)
+                    .await
+                    .expect("the second attempt is served");
+                assert_eq!(resp.text_or_empty(), "served", "{label}");
+                assert_eq!(selection.slug(), Some(expected), "{label}");
+                let fingerprints = fake.request_fingerprints.lock().unwrap().clone();
+                assert_eq!(fingerprints.len(), 2, "{label}");
+                assert!(
+                    fingerprints[1].contains(&format!("provider: Some(\"{expected}\")")),
+                    "{label}: the attempt after the move must carry the new provider: {}",
+                    fingerprints[1]
+                );
+            }
         }
+    }
+
+    /// The incident path end to end through the HTTP client: an OpenRouter 403 naming the upstream
+    /// provider is classified provider-side, so the ladder retries and — once the outage has
+    /// outlasted [`crate::providers::selection::MOVE_AFTER`] — moves to the next provider.
+    #[tokio::test]
+    #[serial_test::serial(provider)] // serializes the process-global provider and outage clock
+    async fn an_upstream_provider_403_fails_over_through_the_http_client() {
+        use crate::providers::selection::{self, ProviderSelection};
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        /// A real [`crate::providers::compatible::OpenAiCompatibleProvider`] that records each
+        /// request's provider pin.
+        struct RecordingProvider {
+            inner: crate::providers::compatible::OpenAiCompatibleProvider,
+            pins: std::sync::Arc<std::sync::Mutex<Vec<Option<String>>>>,
+        }
+
+        #[async_trait::async_trait]
+        impl crate::Provider for RecordingProvider {
+            async fn chat_scoped(
+                &self,
+                request: crate::ChatRequest,
+            ) -> Result<crate::ChatResponse, crate::providers::ScopedCallError> {
+                self.pins.lock().unwrap().push(request.provider.clone());
+                self.inner.chat_scoped(request).await
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
+            .await
+            .expect("a loopback listener");
+        let base = format!(
+            "http://{}/v1",
+            listener.local_addr().expect("the bound address")
+        );
+        let stub = tokio::spawn(async move {
+            let answers = [
+                (
+                    "403 Forbidden",
+                    r#"{"error":{"message":"Provider returned error","code":403,"metadata":{"raw":"<!doctype html><title>403</title>403 Forbidden","provider_name":"Fireworks","is_byok":false}}}"#,
+                ),
+                (
+                    "200 OK",
+                    r#"{"choices":[{"message":{"role":"assistant","content":"served"},"finish_reason":"stop"}]}"#,
+                ),
+            ];
+            let mut served = 0usize;
+            for (status, body) in answers {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                // The whole request, headers and declared body, before the answer: a reply that
+                // overtakes the client's write fails the call as a broken pipe.
+                let mut request = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut complete_at = usize::MAX;
+                while let Ok(read) = stream.read(&mut chunk).await {
+                    if read == 0 {
+                        break;
+                    }
+                    request.extend_from_slice(&chunk[..read]);
+                    if complete_at == usize::MAX
+                        && let Some(head) =
+                            request.windows(4).position(|window| window == b"\r\n\r\n")
+                    {
+                        let headers =
+                            String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+                        let length = headers
+                            .lines()
+                            .find_map(|line| line.strip_prefix("content-length:"))
+                            .and_then(|value| value.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        complete_at = head + 4 + length;
+                    }
+                    if request.len() >= complete_at {
+                        break;
+                    }
+                }
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
+                     connection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = stream.write_all(response.as_bytes()).await;
+                let _ = stream.shutdown().await;
+                served += 1;
+            }
+            served
+        });
+
+        let pins = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let provider = std::sync::Arc::new(RecordingProvider {
+            inner: crate::providers::compatible::OpenAiCompatibleProvider::new(
+                "Stub",
+                &base,
+                Some("sk-test"),
+            ),
+            pins: pins.clone(),
+        });
+        let _provider_guard = crate::util::test::install_fake_provider(provider);
+
+        let model = "retry/e2e-provider-403";
+        selection::force_outage(
+            model,
+            "first",
+            std::time::Instant::now()
+                .checked_sub(selection::MOVE_AFTER + std::time::Duration::from_secs(1))
+                .expect("an outage age is representable"),
+        );
+        let mut selection = ProviderSelection::for_test(model, &["first", "second"], "first");
+        let request = crate::ChatRequest {
+            model: model.to_string(),
+            provider: Some("first".to_string()),
+            ..crate::providers::test_request(vec![crate::ChatMessage::user("hi")], None)
+        };
+        let policy = RetryPolicy {
+            max_attempts: 2,
+            base_backoff_ms: 1,
+            max_backoff_ms: 1,
+        };
+
+        let resp = agent_chat(request, &mut selection, &policy)
+            .await
+            .expect("the next provider serves the call");
+        assert_eq!(resp.text_or_empty(), "served");
+        assert_eq!(selection.slug(), Some("second"));
+        assert_eq!(
+            pins.lock().unwrap().as_slice(),
+            [Some("first".to_string()), Some("second".to_string())]
+        );
+        assert!(selection::is_failing(model, "first"));
+        assert!(!selection::is_failing(model, "second"));
+        assert_eq!(stub.await.expect("the stub task"), 2);
     }
 }
