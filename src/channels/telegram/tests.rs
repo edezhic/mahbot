@@ -1445,6 +1445,7 @@ fn album_members_merge_into_one_message() {
     first.content = "a".into();
     first.attachment_dirs = vec![test_staging().dir_name(first_chat, 41)];
     first.intake = vec![7];
+    first.intake_account = Some("700".into());
     let mut second = test_msg("bob", "", "telegram", "other");
     second.content = "b".into();
     second.attachment_dirs = vec![
@@ -1452,6 +1453,7 @@ fn album_members_merge_into_one_message() {
         test_staging().dir_name(second_chat, 43),
     ];
     second.intake = vec![8];
+    second.intake_account = Some("700".into());
     second.forwarded = true;
 
     let album = merge_album_member(None, first.clone());
@@ -1479,6 +1481,7 @@ fn album_members_merge_into_one_message() {
     // Every member's record entry comes along: an album is one incoming event whose parts are each
     // their own entry, and a member left off it would be taken up a second time.
     assert_eq!(album.intake, vec![7, 8]);
+    assert_eq!(album.intake_account.as_deref(), Some("700"));
 }
 
 /// A leading `!` is ordinary text: it is preserved in `content` and never stripped.
@@ -2301,6 +2304,21 @@ fn run(store: &IntakeLedgerStore, claim_label: &str, account: &str) -> Arc<dyn I
     crate::channels::product::ledger(store).claim(NAME, claim_label.into(), account)
 }
 
+/// Simulate the pipeline's durable acknowledgement of a handed-over message: settle the intake
+/// entries it carries under the account it names.
+pub(crate) async fn ack_intake(store: &IntakeLedgerStore, msg: &ChannelMessage) {
+    let account = msg
+        .intake_account
+        .as_deref()
+        .expect("a telegram message names the intake account it belongs to");
+    assert!(
+        crate::intake_ledger::Intake::new(store.clone(), NAME, "test-ack".into(), account)
+            .settle(&msg.intake)
+            .await,
+        "the test pipeline's acknowledgement must be recorded"
+    );
+}
+
 fn cloud_relay() -> Arc<FakeRelay> {
     Arc::new(FakeRelay {
         mode: RelayMode::Platform,
@@ -2491,10 +2509,17 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     let msg = next_message(&mut rx, "the event the previous run held").await;
     assert_eq!(msg.content, "hello");
     assert_eq!(msg.channel, "telegram");
-    assert!(
-        msg.intake.is_empty(),
-        "the hand-over must settle the entries it carries"
+    assert_eq!(
+        msg.intake,
+        vec![1],
+        "the hand-over leaves the record entries on the message until the pipeline acknowledges"
     );
+    assert_eq!(msg.intake_account.as_deref(), Some("700"));
+    assert!(
+        !store.held_ids("700").await.is_empty(),
+        "the transport must leave the event held until the pipeline acknowledges it"
+    );
+    ack_intake(&store, &msg).await;
 
     until("the hand-over settles the recovered event", || async {
         store.held_ids("700").await.is_empty()
@@ -2527,6 +2552,13 @@ async fn an_album_is_taken_up_and_settled_as_one_event() {
         msg.content, "one\ntwo",
         "an album's members must reach the pipeline as one message"
     );
+    assert_eq!(msg.intake, vec![1, 2]);
+    assert_eq!(msg.intake_account.as_deref(), Some("700"));
+    assert!(
+        !store.held_ids("700").await.is_empty(),
+        "the transport must leave the album held until the pipeline acknowledges it"
+    );
+    ack_intake(&store, &msg).await;
     until("the album is settled whole", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -2602,6 +2634,7 @@ async fn an_event_the_retention_bound_swept_is_not_taken_for_a_repeat() {
 
     let msg = next_message(&mut rx, "the event the platform re-used the id of").await;
     assert_eq!(msg.content, "hello");
+    ack_intake(&store, &msg).await;
     listener.abort();
 }
 
@@ -2651,15 +2684,19 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
     tokio::time::timeout(OBSERVABLE_TIMEOUT, telegram.wait_stopped())
         .await
         .expect("the frame must end once what it held was handed on");
+    assert!(
+        !store.held_ids("700").await.is_empty(),
+        "the transport must leave the event held until the pipeline acknowledges it"
+    );
+    ack_intake(&store, &msg).await;
     until("the hand-over settles the event", || async {
         store.held_ids("700").await.is_empty()
     })
     .await;
     listener.abort();
 
-    // The replacement a cancel-and-wait makes room for: since the frame ended only once what it
-    // held was handed on and settled, nothing is left to take up and the event reaches the pipeline
-    // once.
+    // The replacement a cancel-and-wait makes room for: since the event was acknowledged before the
+    // replacement started, nothing is left to take up and it reaches the pipeline once.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let replacement = channel("token-a", &fake, &store);
     let listener = tokio::spawn(async move {
@@ -2731,6 +2768,11 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
     tokio::time::timeout(OBSERVABLE_TIMEOUT, telegram.wait_stopped())
         .await
         .expect("the frame must end once what it held was handed on");
+    assert!(
+        !store.held_ids("700").await.is_empty(),
+        "the transport must leave the event held until the pipeline acknowledges it"
+    );
+    ack_intake(&store, &msg).await;
     until("the hand-over settles the event", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -2781,6 +2823,11 @@ async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
         .expect("the message that filled the pipeline");
     let msg = next_message(&mut rx, "the event the wind-down flushed").await;
     assert_eq!(msg.content, "hello");
+    assert!(
+        !store.held_ids("700").await.is_empty(),
+        "the transport must leave the event held until the pipeline acknowledges it"
+    );
+    ack_intake(&store, &msg).await;
     until("the wind-down settles the event", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -2816,6 +2863,7 @@ async fn an_event_the_record_already_holds_is_not_taken_up_again() {
 
     let msg = next_message(&mut rx, "the event, exactly once").await;
     assert_eq!(msg.content, "hello");
+    ack_intake(&store, &msg).await;
     assert!(
         tokio::time::timeout(no_release_bound(), rx.recv())
             .await
@@ -2908,6 +2956,7 @@ async fn control_input_of_this_runs_own_poll_is_dispatched() {
             .any(|text| text == UNACTED_CONTROL_NOTICE),
         "a command of this run's own poll is carried out, not refused"
     );
+    ack_intake(&store, &msg).await;
     until("the dispatched command is settled", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -3073,6 +3122,7 @@ async fn a_comment_and_a_slow_forwarded_attachment_reach_the_assistant_as_one_tu
         msg.parts[1].forwarded,
         "the fetched forward must come back as forwarded"
     );
+    ack_intake(&store, &msg).await;
 
     assert!(
         tokio::time::timeout(no_release_bound(), rx.recv())
@@ -3184,6 +3234,7 @@ async fn two_plain_messages_in_quick_succession_still_merge_and_a_later_one_is_i
     assert_eq!(msg.parts.len(), 2);
     assert_eq!(msg.parts[0].content, "first");
     assert_eq!(msg.parts[1].content, "second");
+    ack_intake(&store, &msg).await;
 
     fake.push_batch("token-a", vec![test_text_update(3, "later")]);
     let later = next_message(&mut rx, "the later message, as its own turn").await;
@@ -3192,6 +3243,7 @@ async fn two_plain_messages_in_quick_succession_still_merge_and_a_later_one_is_i
         "a message after the group is gone must be a turn of its own"
     );
     assert_eq!(later.content, "later");
+    ack_intake(&store, &later).await;
 
     until("both releases are recorded", || async {
         store.bursts().await.len() == 2
@@ -3228,9 +3280,11 @@ async fn a_command_in_a_burst_leaves_the_group_ahead_of_itself() {
 
     let group = next_message(&mut rx, "the group ahead of the command").await;
     assert_eq!(group.content, "the group");
+    ack_intake(&store, &group).await;
     let command = next_message(&mut rx, "the command, as its own turn").await;
     assert!(command.parts.is_empty());
     assert_eq!(command.content, "/clear");
+    ack_intake(&store, &command).await;
 
     assert!(
         tokio::time::timeout(no_release_bound(), rx.recv())

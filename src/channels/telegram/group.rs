@@ -382,7 +382,8 @@ impl Collector {
 }
 
 /// The single message a burst becomes: the parts in send order plus the addressing, from the newest
-/// part. The record entries move onto the envelope, which is what the hand-over settles.
+/// part. The record entries and their account move onto the envelope, which is what the pipeline
+/// settles once it has durably accepted the message.
 fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     let newest = parts
         .last()
@@ -390,6 +391,7 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     let user_name = newest.user_name.clone();
     let reply_target = newest.reply_target.clone();
     let channel = newest.channel.clone();
+    let intake_account = newest.intake_account.clone();
     let intake = parts
         .iter_mut()
         .flat_map(|part| std::mem::take(&mut part.intake))
@@ -400,6 +402,7 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     message.parts = parts;
     message.rich = rich;
     message.intake = intake;
+    message.intake_account = intake_account;
     message
 }
 
@@ -494,7 +497,7 @@ async fn absorb(
         {
             return false;
         }
-        return send_to_pipeline(output, intake, msg).await;
+        return send_to_pipeline(output, msg).await;
     }
     if let Some(released) = collector.push(msg, Instant::now())
         && !hand_over(output, intake, released).await
@@ -524,8 +527,8 @@ async fn hand_over_all(
     true
 }
 
-/// Hand one released group to the pipeline: its parts as one message, then the settlement of its
-/// record entries and the durable record. `false` when the pipeline is gone.
+/// Hand one released group to the pipeline: its parts as one message, then the durable record.
+/// `false` when the pipeline is gone.
 async fn hand_over(
     output: &mpsc::Sender<ChannelMessage>,
     intake: &std::sync::Arc<dyn IntakeJournal>,
@@ -540,24 +543,18 @@ async fn hand_over(
             "Telegram burst: releasing collected messages as one request"
         );
     }
-    if !send_to_pipeline(output, intake, released.into_message()).await {
+    if !send_to_pipeline(output, released.into_message()).await {
         return false;
     }
     intake.record_burst(&record).await;
     true
 }
 
-/// Put one message on the pipeline and settle its record entries. `false` when the pipeline is gone
-/// — logged, since that is the one message the collector gives up; a group not handed over is not
-/// recorded either.
-async fn send_to_pipeline(
-    output: &mpsc::Sender<ChannelMessage>,
-    intake: &std::sync::Arc<dyn IntakeJournal>,
-    mut msg: ChannelMessage,
-) -> bool {
-    let settled = std::mem::take(&mut msg.intake);
+/// Put one message on the pipeline, keeping its record entries on it until the pipeline
+/// acknowledges durable acceptance. `false` when the pipeline is gone — logged, since that is the
+/// one message the collector gives up; a group not handed over is not recorded either.
+async fn send_to_pipeline(output: &mpsc::Sender<ChannelMessage>, msg: ChannelMessage) -> bool {
     if output.send(msg).await.is_ok() {
-        intake.settle(&settled).await;
         return true;
     }
     tracing::warn!(
@@ -762,9 +759,11 @@ mod tests {
         first.forwarded = true;
         first.attachment_dirs = vec!["dir-one".to_string()];
         first.intake = vec![11];
+        first.intake_account = Some("42".to_string());
         let mut second = part("alice", "chat", "two");
         second.attachment_dirs = vec!["dir-two".to_string()];
         second.intake = vec![12];
+        second.intake_account = Some("42".to_string());
         for id in [11, 12] {
             intake
                 .hold(&[&serde_json::json!({ "update_id": id })])
@@ -791,11 +790,12 @@ mod tests {
         assert_eq!(group.user_name, "alice");
         assert_eq!(group.reply_target, "chat");
         assert_eq!(group.channel, "telegram");
-        // The record entries move onto the envelope, and the hand-over takes them off there to
-        // settle them.
+        // The record entries and their account move onto the envelope and stay there until the
+        // pipeline acknowledges durable acceptance.
         assert!(group.parts[0].intake.is_empty());
         assert!(group.parts[1].intake.is_empty());
-        assert!(group.intake.is_empty());
+        assert_eq!(group.intake, vec![11, 12]);
+        assert_eq!(group.intake_account.as_deref(), Some("42"));
         assert_eq!(
             crate::channels::compose_group_content(group.parts.clone()),
             format!(
@@ -803,8 +803,19 @@ mod tests {
                 crate::channels::GROUP_PART_SEPARATOR
             )
         );
-        // The collector leaves with the listener, and the released burst is resolved in the record.
+        // The collector leaves with the listener, and the released burst stays held until the
+        // pipeline acknowledges it.
         assert!(output_rx.recv().await.is_none());
+        assert!(
+            !crate::channels::product::ledger(&store)
+                .claim(NAME, "later-run".into(), "42")
+                .take_over()
+                .await
+                .expect("take over")
+                .is_empty(),
+            "the hand-over must leave the events held until the pipeline acknowledges them"
+        );
+        crate::channels::telegram::tests::ack_intake(&store, &group).await;
         assert!(
             crate::channels::product::ledger(&store)
                 .claim(NAME, "later-run".into(), "42")
@@ -812,7 +823,7 @@ mod tests {
                 .await
                 .expect("take over")
                 .is_empty(),
-            "the hand-over must settle the events so no later run takes them up"
+            "once acknowledged, no later run takes the events up again"
         );
     }
 

@@ -540,22 +540,25 @@ pub(crate) async fn dispatch(chain: &Chain, message: &str, origin: &Workspace) -
 }
 
 /// Hand one step's answer on: dispatch the next step or deliver the final answer. `conversation` is
-/// the session that produced it.
-async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
-    // A stopped chain delivers nothing and the group went with the stop; a read that failed proves
-    // nothing, so it stops the hand-off too.
-    if crate::jobs::chain_stopped(&chain.id).await != Some(false) {
-        return;
+/// the session that produced it. Returns whether the step record was consumed (or its chain
+/// ended); `false` keeps the step record for a later replay when its notice could not be queued
+/// durably.
+async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) -> bool {
+    // A chain already terminal never hands on again: reconcile its stored outcome and consume the
+    // leftover step record. A read that failed proves nothing, so it stops the hand-off too.
+    match reconcile_settled(chain, &record_id(&chain.id, chain.step), conversation).await {
+        crate::jobs::LaunchReconcile::Unanswered => {}
+        crate::jobs::LaunchReconcile::Settled => return true,
+        crate::jobs::LaunchReconcile::Kept => return false,
     }
     // Any other way the records disappear is said out loud; a read failure is not, since delivering
     // is safe.
     if crate::jobs::chain_has_records(&chain.id, 1..=chain.total()).await == Some(false) {
-        fail(
+        return fail(
             chain,
             "the chain's records are gone — there is nothing left to hand the answer to",
         )
         .await;
-        return;
     }
     let Some(next) = chain.next.first() else {
         // The final answer is the chain's outcome and is final here, before the envelope wraps it.
@@ -569,16 +572,17 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
             );
         }
         crate::jobs::settle_record_answered(&chain.id, Outcome::Done, Some(answer)).await;
-        if !chain.suppressed {
-            deliver(chain, answer).await;
+        if !chain.suppressed && !deliver(chain, answer).await {
+            // The answer never reached the caller: keep the step record for the next replay.
+            return false;
         }
         consume(chain).await;
-        return;
+        return true;
     };
     // The hand-off is idempotent: a replayed step finds the next step's record and leaves it.
     if crate::jobs::chain_has_records(&chain.id, [chain.step + 1]).await == Some(true) {
         consume(chain).await;
-        return;
+        return true;
     }
     let producer = chain.current.label();
     let mut next_chain = chain.clone();
@@ -590,30 +594,29 @@ async fn hand_on(chain: &Chain, answer: &str, conversation: Option<&str>) {
     let message = later_message(&next_chain, &producer, answer);
     let origin = match origin(&next_chain).await {
         Ok(origin) => origin,
-        Err(e) => {
-            fail(&next_chain, &e.to_string()).await;
-            return;
-        }
+        Err(e) => return fail(&next_chain, &e.to_string()).await,
     };
     if let Err(e) = dispatch(&next_chain, &message, &origin).await {
         // A pause between steps is a stop, not a failure: nothing was dispatched.
-        if !crate::launch::is_paused(&e) {
-            fail(&next_chain, &e.to_string()).await;
+        if crate::launch::is_paused(&e) {
+            return false;
         }
-        return;
+        return fail(&next_chain, &e.to_string()).await;
     }
     // The next step's record is durable before this one is consumed, so a replay finds it.
     consume(chain).await;
+    true
 }
 
 /// What a step's turn came to: its answer, or none plus why. `conversation` is the session that
-/// produced it; a turn with no answer is a chain failure, and `reason` says why.
+/// produced it; a turn with no answer is a chain failure, and `reason` says why. Returns whether
+/// the step record was consumed or its chain ended (`false` keeps it for a later replay).
 pub(crate) async fn settle(
     chain: &Chain,
     conversation: Option<&str>,
     answer: Option<&str>,
     reason: &str,
-) {
+) -> bool {
     match answer {
         Some(answer) if !answer.trim().is_empty() => {
             // A JSON step hands JSON on; a failed transformation forwards the whole answer, and a
@@ -632,7 +635,7 @@ pub(crate) async fn settle(
                 answer,
             )
             .await;
-            hand_on(chain, &answer, conversation).await;
+            hand_on(chain, &answer, conversation).await
         }
         _ => fail(chain, reason).await,
     }
@@ -650,8 +653,19 @@ async fn consume(chain: &Chain) {
     }
 }
 
-/// Deliver one message to the caller in the envelope the step's addressee already uses.
-async fn deliver(chain: &Chain, message: &str) {
+/// Re-deliver a settled chain's final answer when the stop came between settling the chain record
+/// and delivering it: the answer is already stored, so nothing re-runs. `false` when the notice
+/// could not be queued durably and the step record must stay for a later replay.
+pub(crate) async fn redeliver_final(chain: &Chain, answer: &str) -> bool {
+    if chain.suppressed || answer.trim().is_empty() {
+        return true;
+    }
+    deliver(chain, answer).await
+}
+
+/// Deliver one message to the caller in the envelope the step's addressee already uses. `false`
+/// when the durable queue write failed, so the caller keeps the step record for a later replay.
+async fn deliver(chain: &Chain, message: &str) -> bool {
     // An unresolvable chain workspace is named by its durable address instead.
     let origin = origin(chain).await.unwrap_or_else(|_| Workspace {
         name: chain.workspace.clone(),
@@ -664,14 +678,86 @@ async fn deliver(chain: &Chain, message: &str) {
     let mut step = chain.current.clone();
     step.branch = Some(branch_of(chain));
     let record = crate::launch::record_id(&chain.id, chain.step);
-    crate::agent::message_router::deliver_chain_message(
+    if let Err(e) = crate::agent::message_router::deliver_chain_message(
         &step,
         message,
         &folder,
         &root,
         Some(&record),
     )
-    .await;
+    .await
+    {
+        tracing::warn!(
+            chain = %chain.id,
+            step = chain.step,
+            error = %e,
+            "Failed to queue the chain's message — keeping the step for replay",
+        );
+        return false;
+    }
+    true
+}
+
+/// Reconcile a step whose chain record is already terminal: deliver a final answer or failure
+/// notice that never reached its destination, retire a failed chain and consume the step.
+/// `Unanswered` while the chain is still running (or has no record), `Kept` when the notice could
+/// not be queued durably (the step stays for a later replay), `Settled` when the step is done.
+pub(crate) async fn reconcile_settled(
+    chain: &Chain,
+    step_record: &str,
+    conversation: Option<&str>,
+) -> crate::jobs::LaunchReconcile {
+    let state = match crate::jobs::chain_record_state(&chain.id).await {
+        Ok(Some(state)) => state,
+        Ok(None) => return crate::jobs::LaunchReconcile::Unanswered,
+        Err(_) => return crate::jobs::LaunchReconcile::Kept,
+    };
+    if state.status == Outcome::Running.as_str() {
+        return crate::jobs::LaunchReconcile::Unanswered;
+    }
+    if state.status == Outcome::Stopped.as_str() {
+        end_quietly(&chain.id).await;
+        return crate::jobs::LaunchReconcile::Settled;
+    }
+    let notice_known =
+        crate::agent::message_router::chain_notice_known(step_record, &state.created_at).await;
+    if state.status == Outcome::Failed.as_str() {
+        if let Some(agent_id) = conversation
+            && let Err(e) = crate::jobs::retire_chain_session(agent_id).await
+        {
+            tracing::warn!(
+                agent_id,
+                error = %e,
+                "Failed to retire a failed chain step's conversation",
+            );
+        }
+        if !notice_known
+            && !chain.suppressed
+            && !fail(
+                chain,
+                state
+                    .reason
+                    .as_deref()
+                    .unwrap_or("the step ended without an answer"),
+            )
+            .await
+        {
+            return crate::jobs::LaunchReconcile::Kept;
+        }
+        if notice_known || chain.suppressed {
+            end_quietly(&chain.id).await;
+        }
+        return crate::jobs::LaunchReconcile::Settled;
+    }
+    if state.status == Outcome::Done.as_str()
+        && !notice_known
+        && let Some(answer) = state.answer.as_deref()
+        && !redeliver_final(chain, answer).await
+    {
+        return crate::jobs::LaunchReconcile::Kept;
+    }
+    consume(chain).await;
+    crate::jobs::LaunchReconcile::Settled
 }
 
 /// The folder an envelope names and its workspace: the step's `place`, else the inherited one, else
@@ -697,17 +783,21 @@ fn failure_message(position: &str, reason: &str) -> String {
 }
 
 /// End a chain with one step-numbered failure in the addressee's envelope; a stop or a caller that
-/// asked for no delivery says nothing.
-pub(crate) async fn fail(chain: &Chain, reason: &str) {
+/// asked for no delivery says nothing. `false` when the notice could not be queued durably: the
+/// step record stays so a later replay retries it.
+pub(crate) async fn fail(chain: &Chain, reason: &str) -> bool {
     if crate::jobs::chain_stopped(&chain.id).await != Some(false) {
-        return;
+        return true;
     }
     crate::jobs::settle_record(&chain.id, Outcome::Failed, Some(reason)).await;
     if !chain.suppressed {
         let message = failure_message(&format!("Step {} of {}", chain.step, chain.total()), reason);
-        deliver(chain, &message).await;
+        if !deliver(chain, &message).await {
+            return false;
+        }
     }
     end_quietly(&chain.id).await;
+    true
 }
 
 /// End a chain whose work was stopped rather than failed: the outcome is recorded, the rows go, and
@@ -937,6 +1027,7 @@ mod tests {
     #[test]
     fn an_unknown_field_makes_a_record_unreadable() {
         let job = crate::agent::message_router::AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "draft it".to_string(),
             workspace_name: "ws".to_string(),
@@ -1230,6 +1321,7 @@ mod tests {
                 .await
                 .expect("save the queued step's launch");
             let job = crate::agent::message_router::AgentJob {
+                delivered_bindings: Vec::new(),
                 legacy_urgent: false,
                 content: "queued".to_string(),
                 workspace_name: ws.name.clone(),
@@ -1389,6 +1481,7 @@ mod tests {
             "a chain nothing was written for is not in flight"
         );
         let job = crate::agent::message_router::AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "queued".to_string(),
             workspace_name: ws.name.clone(),
@@ -1927,6 +2020,104 @@ mod tests {
         crate::jobs::delete_chain_rows(&chain.id)
             .await
             .expect("clean up this test's chain");
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM jobs WHERE id = ?1",
+                crate::db::params![chain.id.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_reissued_chain_clears_the_previous_runs_step_bindings() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
+        let chain = chain(
+            "reissue_bindings",
+            &ws.name,
+            1,
+            1,
+            branch("one"),
+            Vec::new(),
+        );
+        let record = record_id(&chain.id, 1);
+        let branch_id = crate::address::AgentAddress::worker_branch("one".to_string()).id();
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("the chain record row");
+        let conn = &crate::session::store().conn;
+        for (role, content) in [("user", "the old task"), ("assistant", "the old answer")] {
+            conn.execute(
+                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id, pending_job_id) \
+                 VALUES (?1, ?2, ?3, ?4, 'turn_old', ?5)",
+                crate::db::params![
+                    branch_id.as_str(),
+                    role,
+                    content,
+                    crate::db::now().as_str(),
+                    (role == "user").then_some(record.as_str()),
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        assert_eq!(
+            crate::session::store()
+                .completed_answer_for(&branch_id, &record)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some("the old answer")
+        );
+        let old_report = crate::jobs::report_id(&record);
+        let old_report_job = crate::agent::message_router::AgentJob::new(
+            "the old report",
+            ws.name.clone(),
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            crate::agent::message_router::MessageKind::ImplementResult,
+            crate::Role::Worker,
+        );
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(
+                &old_report,
+                &old_report_job,
+                &branch_id,
+                None,
+                &crate::db::now(),
+            )
+            .expect("encode the old report"),
+        )
+        .await
+        .expect("seed the previous run's report row");
+        crate::jobs::open_chain_record(&chain)
+            .await
+            .expect("a re-issue clears the previous bindings");
+        assert_eq!(
+            crate::session::store()
+                .completed_answer_for(&branch_id, &record)
+                .await
+                .unwrap(),
+            None,
+            "the previous run's answer is no longer bound to the deterministic step record"
+        );
+        assert!(
+            !crate::util::test::pending_row_exists(&old_report).await,
+            "the previous run's pending report row is cleared"
+        );
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM sessions WHERE agent_id = ?1",
+                crate::db::params![branch_id.as_str()],
+            )
+            .await
+            .unwrap();
         crate::session::store()
             .conn
             .execute(

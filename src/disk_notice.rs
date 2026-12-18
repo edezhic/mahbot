@@ -4,8 +4,8 @@
 //! the assistant it addresses.
 //!
 //! The ladder is persisted in `config_kv` ([`LADDER_KV_KEY`]) so a restart neither resets the
-//! cadence nor repeats early, and settled only AFTER the notice is handed over: a crash in between
-//! repeats a notice, the lesser fault than silence.
+//! cadence nor repeats early. It commits in the same transaction as the pending notice, so a crash
+//! never leaves the ladder advanced without the notice, nor delivers one twice.
 
 use std::path::Path;
 use std::sync::Mutex;
@@ -189,8 +189,7 @@ async fn tick() {
             );
         }
         Step::Notice(ladder) => {
-            deliver(free, capacity, &temp_root);
-            settle(store, ladder).await;
+            deliver(store, free, capacity, &temp_root, ladder).await;
         }
     }
 }
@@ -200,13 +199,36 @@ fn below_threshold(free: u64, capacity: u64) -> bool {
     free < capacity.saturating_mul(LOW_FREE_PCT) / 100
 }
 
-/// Hand the notice to the admin assistant's ordinary queue.
-fn deliver(free: u64, capacity: u64, temp_root: &Path) {
-    crate::agent::message_router::post_assistant_notice(
-        &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id(),
+/// Hand the notice to the admin assistant's ordinary queue, committing the pending notice and the
+/// advanced ladder in one transaction; nothing committed means the next tick retries.
+async fn deliver(
+    store: &crate::config_db::ConfigStore,
+    free: u64,
+    capacity: u64,
+    temp_root: &Path,
+    ladder: Ladder,
+) {
+    let agent_id = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+    let job = match crate::agent::message_router::commit_assistant_notice(
+        &store.conn,
+        &agent_id,
         crate::users::ADMIN_USER_NAME,
         render_notice(free, capacity, temp_root),
-    );
+        async |tx| crate::config_db::set_kv_in_tx(tx, LADDER_KV_KEY, &ladder.encode()).await,
+    )
+    .await
+    {
+        Ok(job) => job,
+        Err(e) => {
+            warn!(
+                error = %e,
+                "Failed to record the low-disk notice state — retrying on the next tick"
+            );
+            return;
+        }
+    };
+    *MIRROR.lock().unwrap_poison() = Some(ladder);
+    crate::agent::message_router::route_persisted_notice(&agent_id, job);
     info!(
         free,
         capacity, "Low disk space notice delivered to the admin assistant"

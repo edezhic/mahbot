@@ -160,6 +160,8 @@ mod tests {
             content: picture(0),
             turn_id: None,
             pending_job_id: None,
+            round_job_id: None,
+            note: false,
         });
         apply(&mut messages);
         assert_eq!(count(&messages), total - RETIRE_BATCH);

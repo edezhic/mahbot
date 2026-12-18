@@ -1054,6 +1054,7 @@ async fn register_running_agent(
     job_id: &str,
     agent_id: &str,
     kind: crate::jobs::AgentKind,
+    task: &str,
     role_name: Option<&str>,
     warn_message: &str,
 ) -> tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob> {
@@ -1064,6 +1065,7 @@ async fn register_running_agent(
         job_id,
         agent_id,
         kind,
+        task,
         role_name,
     )
     .await
@@ -1498,29 +1500,37 @@ stage_run_kinds!(Engineer, Sanitation);
 
 /// Run one stage's single agent in the stage's own session. `staffed` is its role, its launch
 /// when a custom role runs it, and the name recorded on the roster row.
+#[expect(clippy::too_many_arguments)]
 async fn run_single_agent(
     agent_id: String,
     ws: &Workspace,
     ticket: &std::sync::Arc<Ticket>,
+    job_id: &str,
     message: &str,
     incoming_rx: tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob>,
     staffed: &Staffed,
+    resume: bool,
 ) -> (Agent, Option<String>) {
     let run = staffed
         .run_as(&agent_id, &ws.name)
         .map(crate::agent::RunAs::Staffed);
-    run_agent(
+    let pending_job_ids = [None];
+    crate::agent::run_agent_with_sources(
         agent_id.clone(),
         staffed.role(),
         ws,
         crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(ticket)),
         &[message],
+        &pending_job_ids,
+        &[false],
+        Some(job_id),
         String::new(),
         String::new(),
         Some(incoming_rx),
-        false,
+        resume,
         None,
         run,
+        None,
     )
     .await
 }
@@ -1563,11 +1573,18 @@ async fn run_stage_agent(
     staffed: &Staffed,
 ) {
     let agent_id = crate::jobs::stage_session_id(&ticket.id, &staffed.stage_role_token());
+    // This phase job's task message already landed unanswered means a re-drive of an interrupted
+    // round: the resumed turn continues it and catches up on comments added before the restart
+    // (like a slot-resume). The stored task's text is not compared — a re-derived task can differ.
+    let resume = crate::session::store()
+        .round_task_persisted(&agent_id, job_id)
+        .await;
     let incoming_rx = register_running_agent(
         &ticket.id,
         job_id,
         &agent_id,
         kind.agent_kind(),
+        task,
         staffed.name(),
         match kind {
             StageRunKind::Engineer => {
@@ -1580,9 +1597,22 @@ async fn run_stage_agent(
     )
     .await;
 
-    let message = task.to_string();
-    let (mut agent, response) =
-        run_single_agent(agent_id, ws, ticket, &message, incoming_rx, staffed).await;
+    let message = if resume {
+        String::new()
+    } else {
+        task.to_string()
+    };
+    let (mut agent, response) = run_single_agent(
+        agent_id,
+        ws,
+        ticket,
+        job_id,
+        &message,
+        incoming_rx,
+        staffed,
+        resume,
+    )
+    .await;
 
     // The typed pause-freeze is an IMMUTABLE snapshot captured at the agent's LLM-boundary bail
     // (`is_paused_frozen`), so an unpause racing in cannot clear it.

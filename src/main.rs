@@ -1247,17 +1247,105 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
         };
 
         // The channel answers its own control input; everything else is the agent's.
-        if !mahbot::channels::dispatch_control_input(&msg).await {
+        if mahbot::channels::dispatch_control_input(&msg).await {
+            mahbot::channels::settle_inbound(
+                &msg.channel,
+                msg.intake_account.as_deref(),
+                &msg.intake,
+                msg.inbound_id.as_deref(),
+            )
+            .await;
+        } else {
             spawn(process_channel_message(msg));
         }
     }
 }
 
+/// The deterministic durable envelope identity a message stands for: its `inbound_id` when the
+/// channel kept one, otherwise one derived from its intake ledger entries, otherwise `None`.
+fn pending_envelope_id(
+    channel: &str,
+    intake_account: Option<&str>,
+    intake_ids: &[i64],
+    inbound_id: Option<&str>,
+) -> Option<String> {
+    if let Some(id) = inbound_id {
+        return Some(id.to_string());
+    }
+    if intake_ids.is_empty() {
+        return None;
+    }
+    let mut ids: Vec<i64> = intake_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    let ids = ids
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("_");
+    Some(format!(
+        "inbound:{channel}:{}:{ids}",
+        intake_account.unwrap_or("")
+    ))
+}
+
+/// The raw typed text of each part, so `chat_history` stores what the user wrote, not the enriched
+/// form. A dictated message is named without its content: the transcript is not logged.
+fn log_originals(parts: &[ChannelMessage]) -> Vec<String> {
+    let mut originals = Vec::with_capacity(parts.len());
+    for part in parts {
+        if part.dictated {
+            tracing::info!("💬 [{}] from {}: (dictated)", part.channel, part.user_name);
+        } else {
+            tracing::info!(
+                "💬 [{}] from {}: {}",
+                part.channel,
+                part.user_name,
+                mahbot::util::truncate(&part.content, 80)
+            );
+        }
+        originals.push(part.content.clone());
+    }
+    originals
+}
+
+/// Whether this message was already accepted before a stop: if so, settle the acceptance records
+/// it stood for and report it, so the caller skips the duplicate broadcast and routing.
+async fn skip_already_accepted(
+    user_name: &str,
+    channel: &str,
+    workspace_name: &str,
+    pending_id: Option<&str>,
+    intake_account: Option<&str>,
+    intake: &[i64],
+    inbound_id: Option<&str>,
+) -> bool {
+    let Some(id) = pending_id else {
+        return false;
+    };
+    let agent_id =
+        message_router::user_message_agent_id(user_name, mahbot::Role::Assistant, workspace_name);
+    if !message_router::envelope_known(&agent_id, id).await {
+        return false;
+    }
+    tracing::info!(
+        channel = %channel,
+        id,
+        "An already-accepted message was offered again — settling it without a duplicate"
+    );
+    mahbot::channels::settle_inbound(channel, intake_account, intake, inbound_id).await;
+    true
+}
+
+#[expect(clippy::too_many_lines)] // one message's broadcast, enrichment and durable routing
 async fn process_channel_message(msg: ChannelMessage) {
     // A burst is one message whose `parts` are in send order; a lone message is the one-part case.
     let user_name = msg.user_name.clone();
     let channel = msg.channel.clone();
     let reply_target = msg.reply_target.clone();
+    let intake = msg.intake.clone();
+    let intake_account = msg.intake_account.clone();
+    let inbound_id = msg.inbound_id.clone();
     let mut parts = if msg.parts.is_empty() {
         vec![msg]
     } else {
@@ -1271,27 +1359,33 @@ async fn process_channel_message(msg: ChannelMessage) {
     // agree.
     let ws = mahbot::users::effective_workspace_for_role(mahbot::Role::Assistant, ws, &user_name);
 
+    let pending_id = pending_envelope_id(
+        &channel,
+        intake_account.as_deref(),
+        &intake,
+        inbound_id.as_deref(),
+    );
+    if skip_already_accepted(
+        &user_name,
+        &channel,
+        &ws.name,
+        pending_id.as_deref(),
+        intake_account.as_deref(),
+        &intake,
+        inbound_id.as_deref(),
+    )
+    .await
+    {
+        return;
+    }
+
     // On every part, so downstream broadcasts and chat_history writes carry the effective one.
     for part in &mut parts {
         part.workspace.clone_from(&ws.name);
     }
 
     // The raw typed text, so chat_history stores what the user wrote, not the enriched form.
-    let mut originals = Vec::with_capacity(parts.len());
-    for part in &parts {
-        // A dictated message is named without its content: the transcript is not logged.
-        if part.dictated {
-            tracing::info!("💬 [{}] from {}: (dictated)", part.channel, part.user_name);
-        } else {
-            tracing::info!(
-                "💬 [{}] from {}: {}",
-                part.channel,
-                part.user_name,
-                mahbot::util::truncate(&part.content, 80)
-            );
-        }
-        originals.push(part.content.clone());
-    }
+    let originals = log_originals(&parts);
 
     // Before broadcast, so the GUI receives the enriched form instead of raw `[AUDIO:path]`
     // markers. Images become native data-URI parts, videos a workspace copy plus the clip's
@@ -1339,16 +1433,115 @@ async fn process_channel_message(msg: ChannelMessage) {
 
     // Every account routes to the single Assistant, so there is no role to resolve; each message
     // resolves to a deterministic agent ID and its own consumer loop.
-    if let Err(e) = message_router::route_user_message(
+    let retry = PendingRouteRetry {
+        content: content.clone(),
+        ws_name: ws.name.clone(),
+        user_name: user_name.clone(),
+        channel: channel.clone(),
+        reply_target: Some(reply_target.clone()),
+        pending_id: pending_id.clone(),
+        intake_account: intake_account.clone(),
+        intake: intake.clone(),
+        inbound_id: inbound_id.clone(),
+    };
+    match message_router::route_user_message_with_id(
         content,
         ws.name,
         user_name,
-        channel,
+        channel.clone(),
         mahbot::Role::Assistant,
         Some(reply_target),
+        pending_id,
     )
     .await
     {
-        tracing::warn!(error = %e, "Failed to route a user message");
+        Ok(()) => {
+            mahbot::channels::settle_inbound(
+                &channel,
+                intake_account.as_deref(),
+                &intake,
+                inbound_id.as_deref(),
+            )
+            .await;
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                "Failed to route a user message — retrying while its acceptance stays recorded"
+            );
+            retry_route_user_message(retry);
+        }
     }
+}
+
+/// The accepted message a failed durable route retries with backoff.
+struct PendingRouteRetry {
+    content: String,
+    ws_name: String,
+    user_name: String,
+    channel: String,
+    reply_target: Option<String>,
+    pending_id: Option<String>,
+    intake_account: Option<String>,
+    intake: Vec<i64>,
+    inbound_id: Option<String>,
+}
+
+/// Retry a message whose durable routing failed a few times with backoff, then leave its accepted
+/// row for boot replay. The deterministic envelope id keeps a retry from duplicating a routed turn.
+fn retry_route_user_message(retry: PendingRouteRetry) {
+    tokio::spawn(async move {
+        let agent_id = message_router::user_message_agent_id(
+            &retry.user_name,
+            mahbot::Role::Assistant,
+            &retry.ws_name,
+        );
+        for attempt in 1..=5u64 {
+            let shutdown = mahbot::shutdown::shutdown_token();
+            tokio::select! {
+                () = shutdown.cancelled() => return,
+                () = tokio::time::sleep(std::time::Duration::from_secs(attempt * 10)) => {}
+            }
+            match message_router::route_user_message_with_id(
+                retry.content.clone(),
+                retry.ws_name.clone(),
+                retry.user_name.clone(),
+                retry.channel.clone(),
+                mahbot::Role::Assistant,
+                retry.reply_target.clone(),
+                retry.pending_id.clone(),
+            )
+            .await
+            {
+                Ok(()) => {
+                    settle_accepted_route(&retry).await;
+                    return;
+                }
+                Err(e) => {
+                    if let Some(id) = retry.pending_id.as_deref()
+                        && message_router::envelope_known(&agent_id, id).await
+                    {
+                        settle_accepted_route(&retry).await;
+                        return;
+                    }
+                    tracing::warn!(
+                        error = %e,
+                        attempt,
+                        "Failed to route a user message — its acceptance stays recorded"
+                    );
+                }
+            }
+        }
+    });
+}
+
+/// Settle the acceptance records a retried message finally routed.
+async fn settle_accepted_route(retry: &PendingRouteRetry) {
+    mahbot::channels::settle_inbound(
+        &retry.channel,
+        retry.intake_account.as_deref(),
+        &retry.intake,
+        retry.inbound_id.as_deref(),
+    )
+    .await;
 }

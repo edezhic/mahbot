@@ -90,6 +90,11 @@ pub struct AgentJob {
     /// suppression) or a delegation view of someone else's launch (no chain/extract/suppression).
     #[serde(default)]
     pub launch_own: bool,
+    /// Recovered channel deliveries already performed for this envelope, keyed by binding and a
+    /// history marker, so a replay waiting for a slow transport never duplicates what already
+    /// reached another channel or chat history.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub delivered_bindings: Vec<String>,
     /// The removed `urgent` mark older builds persisted: accepted on read and ignored, never
     /// written back.
     #[serde(default, rename = "urgent", skip_serializing)]
@@ -125,6 +130,7 @@ impl AgentJob {
             originating_workspace: None,
             launch_id: None,
             launch_own: false,
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
         }
     }
@@ -146,6 +152,32 @@ struct Consumer {
 pub(crate) struct NoteInbox {
     pub(crate) pending: std::sync::Mutex<Vec<AgentJob>>,
     changed: tokio::sync::Notify,
+    /// Set when the consumer loop exits, so a note sent into a dead inbox is routed afresh instead
+    /// of sitting unread.
+    closed: std::sync::atomic::AtomicBool,
+}
+
+impl NoteInbox {
+    /// Push a note unless the consumer has closed: the closed check and the push share the lock
+    /// `close` takes, so a note can never land in a dead inbox.
+    fn push(&self, job: AgentJob) -> Result<(), Box<AgentJob>> {
+        let mut pending = self.pending.lock().unwrap_poison();
+        if self.is_closed() {
+            return Err(Box::new(job));
+        }
+        pending.push(job);
+        Ok(())
+    }
+
+    fn close(&self) {
+        let _pending = self.pending.lock().unwrap_poison();
+        self.closed.store(true, std::sync::atomic::Ordering::SeqCst);
+        self.changed.notify_waiters();
+    }
+
+    fn is_closed(&self) -> bool {
+        self.closed.load(std::sync::atomic::Ordering::SeqCst)
+    }
 }
 
 /// The pending-envelope identities one injected message carries, for outcome settlement and
@@ -154,6 +186,8 @@ pub(crate) struct NoteInbox {
 pub(crate) struct TurnRecord {
     pub(crate) pending_job_id: Option<String>,
     pub(crate) pause_notice_id: Option<String>,
+    /// A mid-turn note joins the turn but owns none of its answer or delivery.
+    pub(crate) note: bool,
 }
 
 impl TurnRecord {
@@ -161,6 +195,7 @@ impl TurnRecord {
         (job.pending_job_id.is_some() || job.pause_notice_id.is_some()).then(|| Self {
             pending_job_id: job.pending_job_id.clone(),
             pause_notice_id: job.pause_notice_id.clone(),
+            note: job.kind == MessageKind::AgentNote,
         })
     }
 }
@@ -204,19 +239,75 @@ pub fn route(agent_id: &str, job: AgentJob) -> bool {
         .get()
         .expect("ROUTER not initialised — call init_global() first");
     let mut guard = map.write().unwrap_poison();
+    send_or_spawn_locked(&mut guard, agent_id, job)
+}
 
-    // Double-check: another task may have registered the agent meanwhile.
+/// Send to the registered consumer, replacing a dead sender with a fresh consumer loop.
+fn send_or_spawn_locked(
+    guard: &mut HashMap<String, Consumer>,
+    agent_id: &str,
+    job: AgentJob,
+) -> bool {
     if let Some(consumer) = guard.get(agent_id) {
-        if consumer.jobs.send(job).is_err() {
-            error!(agent_id = %agent_id, "Router: consumer dropped (double-check) — failed to route job");
-            return false;
+        match consumer.jobs.send(job) {
+            Ok(()) => return true,
+            Err(mpsc::error::SendError(job)) => {
+                guard.remove(agent_id);
+                return spawn_consumer_locked(guard, agent_id, job);
+            }
         }
-        return true;
     }
+    spawn_consumer_locked(guard, agent_id, job)
+}
 
+/// Route to a live consumer, replacing a registration whose receiver is gone (a consumer-less run
+/// that ended) with a fresh consumer loop.
+fn route_replacing_stale(agent_id: &str, job: AgentJob) -> bool {
+    let map = ROUTER
+        .get()
+        .expect("ROUTER not initialised — call init_global() first");
+    let mut guard = map.write().unwrap_poison();
+    if guard.get(agent_id).is_some_and(|consumer| {
+        consumer
+            .notes
+            .as_ref()
+            .is_some_and(|inbox| inbox.is_closed())
+    }) {
+        guard.remove(agent_id);
+    }
+    send_or_spawn_locked(&mut guard, agent_id, job)
+}
+
+/// Close a consumer's note inbox and remove its registration only while it still owns that inbox,
+/// preserving a replacement consumer-less registration; returns the notes left in the inbox.
+fn close_consumer_inbox(agent_id: &str, inbox: &Arc<NoteInbox>) -> Vec<AgentJob> {
+    let Some(map) = ROUTER.get() else {
+        return Vec::new();
+    };
+    let mut guard = map.write().unwrap_poison();
+    inbox.close();
+    let leftover = std::mem::take(&mut *inbox.pending.lock().unwrap_poison());
+    if guard.get(agent_id).is_some_and(|consumer| {
+        consumer
+            .notes
+            .as_ref()
+            .is_some_and(|registered| Arc::ptr_eq(registered, inbox))
+    }) {
+        guard.remove(agent_id);
+    }
+    leftover
+}
+
+/// Insert a fresh consumer loop for `agent_id` and hand it `job`; the caller holds the write lock.
+fn spawn_consumer_locked(
+    guard: &mut HashMap<String, Consumer>,
+    agent_id: &str,
+    job: AgentJob,
+) -> bool {
     let (tx, rx) = mpsc::unbounded_channel::<AgentJob>();
     let inbox = Arc::new(NoteInbox::default());
     let inbox_for_consumer = Arc::clone(&inbox);
+    let inbox_for_close = Arc::clone(&inbox);
     let agent_id_for_consumer = agent_id.to_string();
     let agent_id_for_cleanup = agent_id_for_consumer.clone();
 
@@ -242,9 +333,11 @@ pub fn route(agent_id: &str, job: AgentJob) -> bool {
         .catch_unwind()
         .await;
 
-        if let Some(map) = ROUTER.get() {
-            let mut guard = map.write().unwrap_poison();
-            guard.remove(&agent_id_for_cleanup);
+        let leftover = close_consumer_inbox(&agent_id_for_cleanup, &inbox_for_close);
+        if !crate::shutdown::aborting() {
+            for job in leftover {
+                route_replacing_stale(&agent_id_for_cleanup, job);
+            }
         }
 
         if let Err(panic) = result {
@@ -290,27 +383,55 @@ fn user_message_job(
     job
 }
 
-/// The agent ID [`route_user_message`] computes.
+/// The agent ID [`route_user_message_with_id`] computes.
 #[must_use]
 pub fn user_message_agent_id(user_name: &str, role: Role, workspace_name: &str) -> String {
-    // The same normalization `route_user_message` applies, so both name one agent.
+    // The same normalization `route_user_message_with_id` applies, so both name one agent.
     let user_name = crate::session::normalize_user_name(user_name, "route_user_message");
     crate::address::AgentAddress::routed(user_name, role.as_str(), workspace_name).id()
 }
 
+/// Whether the durable envelope `id` was already accepted for `agent_id`: either a pending job row
+/// or a landed session message names it. Read failures are logged and treated as not known.
+pub async fn envelope_known(agent_id: &str, id: &str) -> bool {
+    let known = crate::session::store()
+        .conn
+        .query_optional(
+            "SELECT EXISTS(SELECT 1 FROM pending_jobs WHERE id = ?1) \
+             OR EXISTS(SELECT 1 FROM sessions WHERE agent_id = ?2 AND pending_job_id = ?1)",
+            db::params![id, agent_id],
+            |row| row.get::<i64>(0),
+        )
+        .await;
+    match known {
+        Ok(Some(value)) => value != 0,
+        Ok(None) => false,
+        Err(err) => {
+            warn!(
+                %err,
+                agent_id,
+                id,
+                "Message router: could not check whether an envelope is already accepted"
+            );
+            false
+        }
+    }
+}
+
 /// Route a user message to `role`'s agent in a workspace, resolving the ID as
-/// [`user_message_agent_id`] does.
+/// [`user_message_agent_id`] does. `pending_id` is the caller-checked durable envelope identity of
+/// an accepted message; `None` mints a fresh one.
 ///
-/// Manager-bound messages are persisted BEFORE routing (a crash between the two replays the row at
-/// boot); non-Manager ones are covered only by the dead-session poller. During a drain the message
-/// is persisted but NOT routed.
-pub async fn route_user_message(
+/// Every role is persisted BEFORE routing (a crash between the two replays the row at boot). During
+/// a drain the message is persisted but NOT routed.
+pub async fn route_user_message_with_id(
     content: String,
     workspace_name: String,
     user_name: String,
     channel: String,
     role: Role,
     reply_target: Option<String>,
+    pending_id: Option<String>,
 ) -> anyhow::Result<()> {
     // Invariant: the routed identity is never empty (an admin is always seeded) and is normalized
     // once, so key and payload name the same person.
@@ -330,10 +451,11 @@ pub async fn route_user_message(
 
     if job.role == Role::Manager {
         let launch = handover_launch(&job, &agent_id, None);
-        hand_over_with_launch(launch, job, &agent_id, "manager message").await?;
+        hand_over_with_launch_id(launch, job, &agent_id, "manager message", pending_id).await?;
         return Ok(());
     }
-    route(&agent_id, job);
+    let id = pending_id.unwrap_or_else(crate::generate_id);
+    hand_over_with_id(job, &agent_id, "user message", id).await?;
     Ok(())
 }
 
@@ -371,21 +493,42 @@ pub(crate) async fn hand_over(
     hand_over_as(job, target, producer, answered_for, crate::generate_id()).await
 }
 
+/// [`hand_over`] under a caller-chosen durable envelope identity. A failed write is returned, never
+/// swallowed, so the caller's acceptance record stays for a retry.
+pub(crate) async fn hand_over_with_id(
+    job: AgentJob,
+    target: &str,
+    producer: &str,
+    id: String,
+) -> anyhow::Result<Option<String>> {
+    hand_over_as(job, target, producer, AnsweredFor::Caller, id).await
+}
+
 /// Hand over a launch: the launch record and its pure outbox envelope are persisted together in
 /// one atomic write, and a branch destination's session pointer moves to this launch at launch
 /// time. A failed write commits neither and fails the handover.
 pub(crate) async fn hand_over_with_launch(
+    launch: crate::Launch,
+    job: AgentJob,
+    target: &str,
+    producer: &str,
+) -> anyhow::Result<Option<String>> {
+    hand_over_with_launch_id(launch, job, target, producer, None).await
+}
+
+/// [`hand_over_with_launch`] under a caller-chosen durable envelope identity (ignored for a chain,
+/// whose step id is deterministic).
+async fn hand_over_with_launch_id(
     mut launch: crate::Launch,
     mut job: AgentJob,
     target: &str,
     producer: &str,
+    pending_id: Option<String>,
 ) -> anyhow::Result<Option<String>> {
-    let id = launch
-        .chain
-        .as_ref()
-        .map_or_else(crate::generate_id, |chain| {
-            crate::launch::record_id(&chain.id, chain.step)
-        });
+    let id = launch.chain.as_ref().map_or_else(
+        || pending_id.unwrap_or_else(crate::generate_id),
+        |chain| crate::launch::record_id(&chain.id, chain.step),
+    );
     launch.id = Some(id.clone());
     job.launch_id = Some(id.clone());
     job.launch_own = true;
@@ -504,17 +647,6 @@ async fn hand_over_as(
     Ok(None)
 }
 
-/// [`hand_over`] for a produced report: queued under the id derived from the record it reports on,
-/// so `stop` withdraws it with the same id it ends the work by — on disk and, through
-/// [`crate::jobs::envelope_wanted`], in an inbox too. A report answers a record already open, so it
-/// opens none.
-async fn report_over(job: AgentJob, target: &str, record: &str) {
-    let id = crate::jobs::report_id(record);
-    if let Err(e) = hand_over_as(job, target, "report", AnsweredFor::Nobody, id).await {
-        warn!(error = %e, record, "a report could not be queued");
-    }
-}
-
 /// [`hand_over`] under [`AnsweredFor::Nobody`]: a failed write is logged and the envelope routed
 /// best-effort.
 pub(crate) async fn stamp_and_route(job: AgentJob, target: &str, producer: &str) {
@@ -629,18 +761,58 @@ pub(crate) async fn persist_pending(
     Ok(())
 }
 
-/// Deliver a durable notice into an Assistant session: persist BEFORE routing, then route.
-/// `agent_id` is the resolved session key — re-deriving it would double-escape colliding names.
-/// An `Err` is a failed persistence.
+/// Deliver a durable notice into an Assistant session: persist in its own transaction, commit,
+/// then route. `agent_id` is the resolved session key — re-deriving it would double-escape
+/// colliding names. An `Err` is a failed persistence, and nothing is routed.
 pub(crate) async fn deliver_assistant_notice(
     agent_id: &str,
     user_name: &str,
     content: String,
 ) -> anyhow::Result<()> {
+    let job = commit_assistant_notice(
+        &crate::session::store().conn,
+        agent_id,
+        user_name,
+        content,
+        async |_| Ok(()),
+    )
+    .await?;
+    route_persisted_notice(agent_id, job);
+    Ok(())
+}
+
+/// Persist an Assistant notice into `pending_jobs` and commit it together with whatever condition
+/// marker `mark` writes in the same transaction, so a marker and the notice it stands for commit
+/// together or not at all. Returns the committed envelope; `Err` means nothing committed.
+pub(crate) async fn commit_assistant_notice(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+    user_name: &str,
+    content: String,
+    mark: impl AsyncFnOnce(&crate::db::TxGuard<'_>) -> anyhow::Result<()>,
+) -> anyhow::Result<AgentJob> {
+    let id = crate::generate_id();
     let mut job = assistant_notice_job(content, user_name);
-    let durable = persist_and_stamp(&mut job, crate::generate_id(), agent_id).await;
+    job.pending_job_id = Some(id.clone());
+    let tx = conn.begin_tx().await?;
+    let now = db::now();
+    tx.execute(
+        crate::jobs::PENDING_JOB_INSERT_SQL,
+        crate::jobs::pending_job_params(&id, &job, agent_id, None, &now)?,
+    )
+    .await?;
+    mark(&tx).await?;
+    tx.commit().await?;
+    Ok(job)
+}
+
+/// Route a notice already committed to `pending_jobs`, unless a drain began — boot replay delivers
+/// a row left behind then.
+pub(crate) fn route_persisted_notice(agent_id: &str, job: AgentJob) {
+    if crate::shutdown::aborting() {
+        return;
+    }
     route(agent_id, job);
-    durable
 }
 
 /// The envelope both delivery paths build, so its fields match an incoming message's.
@@ -654,12 +826,6 @@ fn assistant_notice_job(content: String, user_name: &str) -> AgentJob {
         Role::Assistant,
         None,
     )
-}
-
-/// Post a notice into an Assistant's ordinary queue with no `pending_jobs` row — the at-most-once
-/// sibling of [`deliver_assistant_notice`].
-pub(crate) fn post_assistant_notice(agent_id: &str, user_name: &str, content: String) {
-    route(agent_id, assistant_notice_job(content, user_name));
 }
 
 /// Hand a guest's capability report to the OWNER's Assistant: the job runs as the owner in his
@@ -695,7 +861,7 @@ pub fn register_agent(agent_id: &str) -> mpsc::UnboundedReceiver<AgentJob> {
             notes: None,
         },
     );
-    crate::agent::registry::AGENT_REGISTRY.attach_note_sink(agent_id, NoteSink::Queue(tx));
+    crate::agent::registry::AGENT_REGISTRY.attach_note_sink(agent_id, NoteSink::Queue);
     rx
 }
 
@@ -747,26 +913,12 @@ fn note_job(
     )
 }
 
-/// The live delivery sink for a note.
+/// The live delivery sink for a note: a buffered inbox wakes a waiting loop and a running turn
+/// drains it before its next model call; a consumer-less conversation takes the note on its queue.
 #[derive(Clone)]
 pub(crate) enum NoteSink {
     Buffer(Arc<NoteInbox>),
-    Queue(mpsc::UnboundedSender<AgentJob>),
-}
-
-impl NoteSink {
-    /// Hand the note to its conversation. A buffered note wakes a loop that is waiting for work;
-    /// a running turn drains it before its next model call.
-    pub(crate) fn send(&self, job: AgentJob) -> bool {
-        match self {
-            Self::Buffer(inbox) => {
-                inbox.pending.lock().unwrap_poison().push(job);
-                inbox.changed.notify_one();
-                true
-            }
-            Self::Queue(jobs) => jobs.send(job).is_ok(),
-        }
-    }
+    Queue,
 }
 
 pub(crate) fn note_sink(agent_id: &str) -> Option<NoteSink> {
@@ -774,8 +926,28 @@ pub(crate) fn note_sink(agent_id: &str) -> Option<NoteSink> {
     let consumer = table.get(agent_id)?;
     Some(match &consumer.notes {
         Some(inbox) => NoteSink::Buffer(Arc::clone(inbox)),
-        None => NoteSink::Queue(consumer.jobs.clone()),
+        None => NoteSink::Queue,
     })
+}
+
+/// Hand a persisted note to its conversation's current sink; when no consumer is live, route it as
+/// a job so the next turn of that conversation picks it up. During a drain nothing is routed: the
+/// durable row waits for boot replay.
+fn deliver_note(agent_id: &str, job: AgentJob) -> bool {
+    if crate::shutdown::aborting() {
+        return false;
+    }
+    match note_sink(agent_id) {
+        Some(NoteSink::Buffer(inbox)) => match inbox.push(job) {
+            Ok(()) => {
+                inbox.changed.notify_one();
+                true
+            }
+            Err(job) => route_replacing_stale(agent_id, *job),
+        },
+        Some(NoteSink::Queue) => route_replacing_stale(agent_id, job),
+        None => route(agent_id, job),
+    }
 }
 
 /// What a refused note is, named as the address it was sent to — `None` for an address the
@@ -799,8 +971,11 @@ fn note_subject(agent_id: &str) -> Option<&'static str> {
 /// the same rule a launch applies; the Manager and other non-branch conversations are the sanctioned
 /// route.
 ///
-/// The note is taken in arrival order, never deduplicated: the same note sent twice is two notes,
-/// because two identical notes are two things the sender meant to say.
+/// The note is persisted before it is sent, then handed to the conversation's current sink — or
+/// routed as a job when no consumer is live — so a note that lands just as a turn ends becomes the
+/// next turn. A note that could not be sent is replayed at boot. The note is taken in arrival
+/// order, never deduplicated: the same note sent twice is two notes, because two identical notes
+/// are two things the sender meant to say.
 pub(crate) async fn route_note(
     agent_id: &str,
     sender: &str,
@@ -808,7 +983,7 @@ pub(crate) async fn route_note(
     allow_managed: Option<&crate::Workspace>,
 ) -> anyhow::Result<bool> {
     let subject = note_subject(agent_id);
-    // The managed workspace list is read before the lookup; the check and the delivery then run on
+    // The managed workspace list is read before the lookup; the check and the build then run on
     // one live entry under the registry lock, so nothing can be swapped in between them. With no
     // workspace state to consult a guarded note fails closed.
     let managed = match subject {
@@ -818,7 +993,7 @@ pub(crate) async fn route_note(
     let user_name = crate::address::AgentAddress::parse(agent_id)
         .and_then(|address| address.user_name().map(str::to_string))
         .unwrap_or_default();
-    crate::agent::registry::AGENT_REGISTRY.route_note(agent_id, |target| {
+    let taken = crate::agent::registry::AGENT_REGISTRY.take_note(agent_id, |target| {
         if let Some(subject) = subject {
             crate::launch::refuse_managed_entry_in(
                 managed.as_deref().unwrap_or(&[]),
@@ -842,12 +1017,28 @@ pub(crate) async fn route_note(
             "gui".to_string(),
             role,
         )))
-    })
+    })?;
+    let Some(mut job) = taken else {
+        return Ok(false);
+    };
+    let persisted = match persist_and_stamp(&mut job, crate::generate_id(), agent_id).await {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(
+                %err,
+                agent_id,
+                "Failed to persist a note — sending it best-effort (at-most-once)"
+            );
+            false
+        }
+    };
+    let sent = deliver_note(agent_id, job);
+    Ok(persisted || sent)
 }
 
 /// Queue a note as the next turn of a conversation that already exists but is not running — the
-/// same door every other message addressed to it takes. `false` when nothing is recorded for it, or
-/// when the consumer it was registered with has gone away. A ticket's stage agent never reaches
+/// same door every other message addressed to it takes. `false` only when nothing is recorded for
+/// it or the note could be neither persisted nor routed. A ticket's stage agent never reaches
 /// here: the tool refuses it, because the board owns its life.
 pub async fn queue_note(
     agent_id: &str,
@@ -871,7 +1062,7 @@ pub async fn queue_note(
         )
         .await?;
     }
-    let job = note_job(
+    let mut job = note_job(
         sender,
         content,
         record.workspace_name,
@@ -879,7 +1070,19 @@ pub async fn queue_note(
         record.channel,
         record.role,
     );
-    Ok(route(agent_id, job))
+    let persisted = match persist_and_stamp(&mut job, crate::generate_id(), agent_id).await {
+        Ok(()) => true,
+        Err(err) => {
+            warn!(
+                %err,
+                agent_id,
+                "Failed to persist a queued note — routing it best-effort (at-most-once)"
+            );
+            false
+        }
+    };
+    let routed = route(agent_id, job);
+    Ok(persisted || routed)
 }
 
 /// Move the notes that outlived their turn into the queue as the next turns of this conversation,
@@ -1049,6 +1252,46 @@ async fn resolve_workspace_root(workspace_name: &str) -> Option<std::path::PathB
             None
         }
     }
+}
+
+/// The users a turn answers: non-branch roles deliver to the triggering user; Manager, Custom and
+/// Worker branch answers relay through their envelopes.
+async fn turn_users(job: &AgentJob) -> Vec<UserRecord> {
+    if matches!(job.role, Role::Manager) || job.role.launch_branch_kind().is_some() {
+        return Vec::new();
+    }
+    resolve_single_user(&job.user_name)
+        .await
+        .into_iter()
+        .collect()
+}
+
+/// The workspace roots a turn's messages carry: the resolved folder, the one the content
+/// originated in when it differs, and every queued message's own workspace.
+async fn turn_file_roots(job: &AgentJob, ws_path: &str, queued: &[&AgentJob]) -> TurnFileRoots {
+    let mut roots = TurnFileRoots::default();
+    roots.add(ws_path);
+    if let Some(origin) = job.originating_workspace.as_deref()
+        && origin != job.workspace_name
+    {
+        roots.add_workspace(origin).await;
+    }
+    for item in queued {
+        roots.add_job(item).await;
+    }
+    roots
+}
+
+/// The file roots and resolved users one turn's delivery context shares.
+async fn turn_delivery_inputs(
+    job: &AgentJob,
+    ws_path: &str,
+    queued: &[&AgentJob],
+) -> (TurnFileRoots, Vec<UserRecord>) {
+    (
+        turn_file_roots(job, ws_path, queued).await,
+        turn_users(job).await,
+    )
 }
 
 /// The outcome of validating one job before its turn or its mid-turn injection.
@@ -1430,33 +1673,11 @@ async fn consumer_loop(
             }
         };
 
-        // Every message's own workspace, plus the one its relayed content originated in when it
-        // differs: relative `[IMAGE:]`/`[AUDIO:]`/`[VIDEO:]` targets resolve there and `[FILE:]`
-        // is confined there. Mid-turn messages extend this set as they arrive.
-        let mut file_roots = TurnFileRoots::default();
-        file_roots.add(&ws.path);
-        if let Some(origin) = job.originating_workspace.as_deref()
-            && origin != job.workspace_name
-        {
-            file_roots.add_workspace(origin).await;
-        }
-        for item in &queued {
-            file_roots.add_job(&item.job).await;
-        }
+        // Mid-turn messages extend this root set as they arrive.
+        let queued_jobs: Vec<&AgentJob> = queued.iter().map(|item| &item.job).collect();
+        let (mut file_roots, users) = turn_delivery_inputs(&job, &ws.path, &queued_jobs).await;
 
         let role = job.role;
-
-        // Non-Manager roles deliver to the triggering user. Manager, Custom and Worker branch
-        // answers relay through their envelopes.
-        let users: Vec<UserRecord> =
-            if matches!(role, Role::Manager) || role.launch_branch_kind().is_some() {
-                Vec::new()
-            } else {
-                match resolve_single_user(&job.user_name).await {
-                    Some(user) => vec![user],
-                    None => Vec::new(),
-                }
-            };
 
         let typing_tasks = setup_typing(&users).await;
         broadcast_typing(&users, &job.workspace_name, true);
@@ -1491,6 +1712,11 @@ async fn consumer_loop(
             .iter()
             .map(|id| id.map(str::to_string))
             .collect();
+        let turn_notes: Vec<bool> = queued
+            .iter()
+            .map(|item| item.job.kind == MessageKind::AgentNote)
+            .chain(std::iter::once(job.kind == MessageKind::AgentNote))
+            .collect();
         let turn_ws = ws.clone();
         let spawn_launch = turn_launch.clone();
         let turn_agent_id = agent_id.clone();
@@ -1511,6 +1737,8 @@ async fn consumer_loop(
                 work,
                 &message_refs,
                 &pending_ids,
+                &turn_notes,
+                None,
                 turn_user,
                 turn_channel,
                 None,
@@ -1533,6 +1761,7 @@ async fn consumer_loop(
             users: &users,
             ws_path: &ws.path,
             queued: &queued,
+            recovered: false,
         };
         let contract_turn = is_contract_launch(turn_launch.as_ref(), job.launch_own);
         let mut intermediate_kept: Vec<String> = Vec::new();
@@ -1616,23 +1845,43 @@ async fn consumer_loop(
         // answer. A turn that produced no answer is a failure inside a chain. A deliberate stop
         // delivers nothing; a step a freeze cut short ends its chain quietly.
         if let Some(chain) = turn_launch.as_ref().and_then(|l| l.chain.as_deref()) {
-            if agent.is_paused_frozen() {
+            let settled = if agent.is_paused_frozen() {
                 crate::tools::chain::stop_quietly(chain).await;
-            } else if !agent.cut_short() {
+                true
+            } else if agent.cut_short() {
+                true
+            } else {
                 let reason = agent.failure_reason("the step ended without an answer");
                 crate::tools::chain::settle(chain, Some(&agent_id), response.as_deref(), &reason)
-                    .await;
-            }
+                    .await
+            };
             // A drain keeps the step's record for the next boot: the chain must not die with
-            // neither an advance nor a failure.
+            // neither an advance nor a failure. A step whose notice could not be queued durably
+            // keeps its pending envelope too, so a later replay retries the delivery.
             if !crate::shutdown::aborting() {
-                confirm_records_delivery(&all_records, &intermediate_kept).await;
+                let mut kept = intermediate_kept;
+                if !settled && let Some(id) = job.pending_job_id.as_deref() {
+                    kept.push(id.to_string());
+                }
+                confirm_records_delivery(&all_records, &kept).await;
             }
             agent.maybe_summarize_after_delivery().await;
             continue;
         }
 
         let Some(response) = response else {
+            // A turn cut by a drain or force-cancel keeps its records and pending envelopes: the
+            // session is durable, so boot replay and dead-session recovery finish the work.
+            if matches!(
+                agent.stop(),
+                Some(crate::stop::StopReason::Drain | crate::stop::StopReason::Shutdown)
+            ) {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    "Message router: turn cut by drain/shutdown — keeping its work for recovery"
+                );
+                continue;
+            }
             // A workspace freeze stops the turn without failing it: the pending envelope and its
             // record stay, and nothing is reported as a failure. Resuming the workspace answers it
             // — no restart, no recovery poller.
@@ -1664,7 +1913,7 @@ async fn consumer_loop(
                         && let Some(launch) = turn_launch.as_ref()
                     {
                         let asker = asker_of(launch).await;
-                        route_custom_role_message(
+                        if !route_custom_role_message(
                             crate::prompt::load_prompt("custom_role_failure.md").trim(),
                             &launch.name,
                             &job.workspace_name,
@@ -1672,7 +1921,11 @@ async fn consumer_loop(
                             asker.as_ref(),
                             job.pending_job_id.as_deref(),
                         )
-                        .await;
+                        .await
+                            && let Some(id) = job.pending_job_id.as_deref()
+                        {
+                            kept_launches.push(id.to_string());
+                        }
                     }
                 } else if let Some(launch) = turn_launch
                     .as_ref()
@@ -1687,6 +1940,7 @@ async fn consumer_loop(
                                 &ws.path,
                                 &job,
                                 &queued,
+                                false,
                             )
                             .await,
                         );
@@ -1729,6 +1983,16 @@ async fn consumer_loop(
         )
         .await
         else {
+            if matches!(
+                agent.stop(),
+                Some(crate::stop::StopReason::Drain | crate::stop::StopReason::Shutdown)
+            ) {
+                tracing::info!(
+                    agent_id = %agent_id,
+                    "Message router: answer cut by drain/shutdown — keeping its work for recovery"
+                );
+                continue;
+            }
             fail_turn_outcomes(
                 &agent,
                 &job,
@@ -1758,6 +2022,7 @@ async fn consumer_loop(
         // is delivered and its pending row confirmed, in the pause before the user's next message.
         agent.maybe_summarize_after_delivery().await;
     }
+    inbox.close();
 }
 
 /// The delivery context one turn's answers share: its envelope, role, launch and users.
@@ -1769,9 +2034,23 @@ struct TurnDelivery<'a> {
     users: &'a [UserRecord],
     ws_path: &'a str,
     queued: &'a [ResolvedJob],
+    /// Delivering a turn whose answer was persisted by a stopped process: a report already queued
+    /// for the record is not queued again.
+    recovered: bool,
 }
 
 impl TurnDelivery<'_> {
+    /// A recovered turn's report already queued for its record is not queued again.
+    async fn report_already_known(&self, asker: Option<&Asker>, record: Option<&str>) -> bool {
+        if !self.recovered {
+            return false;
+        }
+        let Some(record) = record else {
+            return false;
+        };
+        report_known(&report_target(asker), record).await
+    }
+
     /// Deliver one answer through the turn's own envelope; returns launch records whose report
     /// could not be persisted. The final answer of a worker branch reports under every launch the
     /// turn answers, an intermediate one under its own record. A suppressed launch delivers
@@ -1793,7 +2072,10 @@ impl TurnDelivery<'_> {
                     Some(asker) if asker_alive(asker).await => Some(asker.clone()),
                     _ => None,
                 };
-                match asker {
+                if self.report_already_known(asker.as_ref(), record).await {
+                    return kept;
+                }
+                let delivered = match asker {
                     Some(reply) => {
                         route_manager_reply_to_custom(
                             answer,
@@ -1801,16 +2083,22 @@ impl TurnDelivery<'_> {
                             &reply,
                             record,
                         )
-                        .await;
+                        .await
                     }
                     None => route_manager_notify(answer, &self.job.workspace_name, record).await,
+                };
+                if !delivered && let Some(record) = record {
+                    kept.push(record.to_string());
                 }
             }
             Role::Custom => {
                 if let Some(launch) = self.turn_launch {
                     let asker = asker_of(launch).await;
                     if !answer.is_empty() {
-                        route_custom_role_message(
+                        if self.report_already_known(asker.as_ref(), record).await {
+                            return kept;
+                        }
+                        let delivered = route_custom_role_message(
                             answer,
                             &launch.name,
                             &self.job.workspace_name,
@@ -1819,6 +2107,9 @@ impl TurnDelivery<'_> {
                             record,
                         )
                         .await;
+                        if !delivered && let Some(record) = record {
+                            kept.push(record.to_string());
+                        }
                     }
                 }
             }
@@ -1834,6 +2125,7 @@ impl TurnDelivery<'_> {
                                     self.ws_path,
                                     self.job,
                                     self.queued,
+                                    self.recovered,
                                 )
                                 .await,
                             );
@@ -1881,10 +2173,17 @@ impl TurnDelivery<'_> {
     ) -> Vec<String> {
         settle_answer_outcome(self.agent_id, self.job, records, answer).await;
         confirm_pause_notices_records(records).await;
-        let record = records
-            .iter()
-            .rev()
-            .find_map(|record| record.pending_job_id.as_deref());
+        let mut record = None;
+        for candidate in records.iter().rev() {
+            let Some(id) = candidate.pending_job_id.as_deref() else {
+                continue;
+            };
+            if !candidate.note {
+                record = Some(id);
+                break;
+            }
+            record.get_or_insert(id);
+        }
         let kept = self.deliver(answer, record, final_answer, file_roots).await;
         confirm_records_delivery(records, &kept).await;
         kept
@@ -2070,38 +2369,58 @@ pub(crate) async fn settle_paused_records(records: &[TurnRecord], answer: &str) 
     confirm_records_delivery(records, &[]).await;
 }
 
-/// Settle the records one delivered answer answered. A recovery retry, which knows only its own
-/// agent id, settles by the conversation as well.
+/// Settle the records one delivered answer answered. A recovery retry settles only the records
+/// whose launch messages share its own answered turn — an answer never crosses to another record
+/// of the same conversation.
 async fn settle_answer_outcome(
     agent_id: &str,
     job: &AgentJob,
     records: &[TurnRecord],
     answer: &str,
 ) {
-    let state = if answer.trim().is_empty() {
-        Outcome::Empty
-    } else {
-        Outcome::Done
-    };
-    let outcome_answer = (state == Outcome::Done).then_some(answer);
     if job.kind == MessageKind::RecoveryRetry {
-        crate::jobs::settle_conversation(agent_id, state, None, outcome_answer).await;
+        settle_recovery_records(agent_id, job, Outcome::Done, None, Some(answer)).await;
     }
     settle_answer_records(records, answer).await;
 }
 
-async fn settle_answer_records(records: &[TurnRecord], answer: &str) {
-    let state = if answer.trim().is_empty() {
-        Outcome::Empty
-    } else {
-        Outcome::Done
+/// Settle the records a recovered turn's answer owns: its own record id and every record whose
+/// launch message shares that turn.
+async fn settle_recovery_records(
+    agent_id: &str,
+    job: &AgentJob,
+    state: Outcome,
+    reason: Option<&str>,
+    answer: Option<&str>,
+) {
+    let Some(id) = job.pending_job_id.as_deref() else {
+        return;
     };
-    let outcome_answer = (state == Outcome::Done).then_some(answer);
+    let mut ids = vec![id.to_string()];
+    if let Ok(more) = crate::session::store()
+        .pending_job_ids_in_turn(agent_id, id)
+        .await
+    {
+        ids.extend(more);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    for id in ids {
+        match state {
+            Outcome::Done => {
+                crate::jobs::settle_record_answered(&id, Outcome::Done, answer).await;
+            }
+            _ => crate::jobs::settle_record(&id, state, reason).await,
+        }
+    }
+}
+
+async fn settle_answer_records(records: &[TurnRecord], answer: &str) {
     for id in records
         .iter()
         .filter_map(|record| record.pending_job_id.as_deref())
     {
-        crate::jobs::settle_record_answered(id, state, outcome_answer).await;
+        crate::jobs::settle_record_answered(id, Outcome::Done, Some(answer)).await;
     }
 }
 
@@ -2119,7 +2438,7 @@ async fn fail_turn_outcomes(
         Outcome::Failed
     };
     if job.kind == MessageKind::RecoveryRetry {
-        crate::jobs::settle_conversation(&agent.agent_id, state, Some(reason), None).await;
+        settle_recovery_records(&agent.agent_id, job, state, Some(reason), None).await;
     }
     for id in records
         .iter()
@@ -2160,7 +2479,7 @@ async fn report_unrunnable_branch(job: &AgentJob, launch: Option<&crate::Launch>
         }
     } else {
         let asker = asker_of(launch).await;
-        route_custom_role_message(
+        if !route_custom_role_message(
             crate::prompt::load_prompt("custom_role_failure.md").trim(),
             &launch.name,
             &job.workspace_name,
@@ -2168,7 +2487,10 @@ async fn report_unrunnable_branch(job: &AgentJob, launch: Option<&crate::Launch>
             asker.as_ref(),
             job.pending_job_id.as_deref(),
         )
-        .await;
+        .await
+        {
+            return;
+        }
     }
     confirm_pending_delivery(job).await;
 }
@@ -2247,6 +2569,13 @@ struct Refusals {
     lost: Vec<RefusedMarker>,
 }
 
+impl Refusals {
+    fn merge(&mut self, other: Self) {
+        self.arrived.extend(other.arrived);
+        self.lost.extend(other.lost);
+    }
+}
+
 /// Resolve the recipient and send `response` on `channel`, returning the outcome so each delivery
 /// function logs it in its own wording.
 async fn deliver_on_channel(
@@ -2310,19 +2639,24 @@ fn manager_message_content(response: &str, source_workspace: &str) -> Option<Str
 
 /// Auto-delivery hook: EVERY Manager response is also routed as a durable `<manager-message>` into
 /// the admin's Assistant, with `source_workspace` so its markers stay authorized. `record` is the
-/// record it reports on, so `stop` can withdraw it.
-async fn route_manager_notify(response: &str, source_workspace: &str, record: Option<&str>) {
+/// record it reports on, so `stop` can withdraw it. `false` when the durable write failed.
+async fn route_manager_notify(
+    response: &str,
+    source_workspace: &str,
+    record: Option<&str>,
+) -> bool {
     let Some(content) = manager_message_content(response, source_workspace) else {
-        return;
+        return true;
     };
     let job = admin_assistant_job(content, MessageKind::ManagerNotify, Some(source_workspace));
-    deliver_report(
+    deliver_report_durable(
         job,
         &admin_assistant_id(),
         record,
         "manager notify envelope",
     )
-    .await;
+    .await
+    .is_ok()
 }
 
 /// A job delivered into the conversation that asked for it: the destination is the asker's own
@@ -2350,15 +2684,15 @@ fn branch_job(
 
 /// Deliver a Manager's answer back into the custom-role branch that asked for it, tagged
 /// `<manager-message>` as `dispatch`'s `manager` addressee promises. `record` is the record it
-/// reports on, so `stop` can withdraw it.
+/// reports on, so `stop` can withdraw it. `false` when the durable write failed.
 async fn route_manager_reply_to_custom(
     response: &str,
     source_workspace: &str,
     asker: &Asker,
     record: Option<&str>,
-) {
+) -> bool {
     let Some(content) = manager_message_content(response, source_workspace) else {
-        return;
+        return true;
     };
     let job = branch_job(
         content,
@@ -2366,7 +2700,9 @@ async fn route_manager_reply_to_custom(
         MessageKind::ManagerNotify,
         Some(source_workspace),
     );
-    deliver_report(job, &asker.agent_id, record, "manager reply envelope").await;
+    deliver_report_durable(job, &asker.agent_id, record, "manager reply envelope")
+        .await
+        .is_ok()
 }
 
 /// The `<custom-role-message>` envelope — one shape for a role's answer, its failure notice and a
@@ -2397,7 +2733,8 @@ fn custom_role_envelope(
 /// Deliver a custom role's message — its answer, or the notice that its launch produced none — into
 /// the conversation that asked: the asking branch, else the admin Assistant. `source_workspace`
 /// travels in `originating_workspace`, so a file or media reference is validated against the folder
-/// it was produced in. `record` is the record it reports on, so `stop` can withdraw it.
+/// it was produced in. `record` is the record it reports on, so `stop` can withdraw it. `false`
+/// when the durable write failed.
 async fn route_custom_role_message(
     message: &str,
     role_name: &str,
@@ -2405,9 +2742,29 @@ async fn route_custom_role_message(
     identifier: Option<&str>,
     asker: Option<&Asker>,
     record: Option<&str>,
-) {
+) -> bool {
+    let (job, target) =
+        custom_role_report_job(role_name, source_workspace, identifier, message, asker);
+    deliver_report_durable(job, &target, record, "custom role envelope")
+        .await
+        .is_ok()
+}
+
+/// The conversation a report answers: the asking branch, else the admin Assistant.
+fn report_target(asker: Option<&Asker>) -> String {
+    asker.map_or_else(admin_assistant_id, |asker| asker.agent_id.clone())
+}
+
+/// The `<custom-role-message>` job for one custom role's `message` and the conversation it answers.
+fn custom_role_report_job(
+    role_name: &str,
+    source_workspace: &str,
+    identifier: Option<&str>,
+    message: &str,
+    asker: Option<&Asker>,
+) -> (AgentJob, String) {
     let content = custom_role_envelope(role_name, source_workspace, identifier, message);
-    let (job, target) = match asker {
+    match asker {
         Some(asker) => (
             branch_job(
                 content,
@@ -2425,8 +2782,7 @@ async fn route_custom_role_message(
             ),
             admin_assistant_id(),
         ),
-    };
-    deliver_report(job, &target, record, "custom role envelope").await;
+    }
 }
 
 /// Deliver a worker branch's message — its report, or the notice that its turn produced no answer —
@@ -2440,11 +2796,16 @@ async fn route_worker_branch_message(
     record: Option<&str>,
 ) -> bool {
     let (job, target) = worker_report_envelope(launch, message, folder);
+    route_worker_branch_envelope(job, &target, record).await
+}
+
+/// Route one already-built worker report envelope under its record (or as a plain handover).
+async fn route_worker_branch_envelope(job: AgentJob, target: &str, record: Option<&str>) -> bool {
     let Some(record) = record else {
-        stamp_and_route(job, &target, "worker branch report envelope").await;
+        stamp_and_route(job, target, "worker branch report envelope").await;
         return true;
     };
-    if let Err(e) = queue_worker_report(job, &target, record).await {
+    if let Err(e) = queue_worker_report(job, target, record).await {
         warn!(
             pending_job = record,
             error = %e,
@@ -2491,23 +2852,10 @@ fn worker_report_job(
 }
 
 /// Persist a worker report under its launch record and route it unless a waiting session consumes
-/// the queued row. A report for a waiting session that cannot be persisted is refused: the launch
-/// stays pending and its recovery retry keeps the stage waiting.
+/// the queued row. A report that cannot be persisted is refused: the launch stays pending and its
+/// recovery retry keeps the stage waiting.
 async fn queue_worker_report(job: AgentJob, target: &str, record: &str) -> anyhow::Result<()> {
-    let answered_for = if crate::jobs::is_awaited_result(&job, target) {
-        AnsweredFor::Caller
-    } else {
-        AnsweredFor::Nobody
-    };
-    hand_over_as(
-        job,
-        target,
-        "worker branch report",
-        answered_for,
-        crate::jobs::report_id(record),
-    )
-    .await?;
-    Ok(())
+    deliver_report_durable(job, target, Some(record), "worker branch report").await
 }
 
 /// Deliver a worker branch's final response under every launch the turn answers, each report
@@ -2522,6 +2870,7 @@ async fn route_worker_branch_reports(
     folder: &str,
     job: &AgentJob,
     queued: &[ResolvedJob],
+    recovered: bool,
 ) -> Vec<String> {
     if job.kind == MessageKind::RecoveryRetry {
         return route_recovered_worker_reports(agent_id, message, turn_launch, folder, job).await;
@@ -2535,6 +2884,9 @@ async fn route_worker_branch_reports(
         let Some(record) = item.pending_job_id.as_deref() else {
             continue;
         };
+        if item.kind == MessageKind::AgentNote {
+            continue;
+        }
         if targets.iter().any(|(known, _)| known == record) {
             continue;
         }
@@ -2574,12 +2926,20 @@ async fn route_worker_branch_reports(
         }
     }
     if targets.is_empty() {
-        route_worker_branch_message(message, turn_launch, folder, None).await;
-        return Vec::new();
+        if recovered && let Some(record) = job.pending_job_id.as_deref() {
+            targets.push((record.to_string(), turn_launch.clone()));
+        } else {
+            route_worker_branch_message(message, turn_launch, folder, None).await;
+            return Vec::new();
+        }
     }
     let mut kept = Vec::new();
     for (record, launch) in &targets {
-        if !route_worker_branch_message(message, launch, folder, Some(record)).await {
+        let (report_job, target) = worker_report_envelope(launch, message, folder);
+        if recovered && report_known(&target, record).await {
+            continue;
+        }
+        if !route_worker_branch_envelope(report_job, &target, Some(record)).await {
             kept.push(record.clone());
         }
     }
@@ -2614,7 +2974,8 @@ async fn route_recovered_worker_reports(
         }
     };
     if pending.is_empty() {
-        let own_was_launch = match job.pending_job_id.as_deref() {
+        let record = job.pending_job_id.as_deref();
+        let own_was_launch = match record {
             Some(id) => crate::launch_record::get(&crate::session::store().conn, id)
                 .await
                 .ok()
@@ -2622,7 +2983,16 @@ async fn route_recovered_worker_reports(
                 .is_some(),
             None => false,
         };
-        if !own_was_launch {
+        if let Some(record) = record.filter(|_| own_was_launch) {
+            // The launch's own record names this turn: report under it unless the report was
+            // already queued or delivered.
+            let (report_job, target) = worker_report_envelope(turn_launch, message, folder);
+            if !report_known(&target, record).await
+                && !route_worker_branch_envelope(report_job, &target, Some(record)).await
+            {
+                kept.push(record.to_string());
+            }
+        } else {
             route_worker_branch_message(message, turn_launch, folder, None).await;
         }
         return kept;
@@ -2655,11 +3025,52 @@ async fn route_recovered_worker_reports(
                 continue;
             }
         };
-        if !route_worker_branch_message(&answer, &launch, folder, Some(&record)).await {
+        let (report_job, target) = worker_report_envelope(&launch, &answer, folder);
+        if report_known(&target, &record).await {
+            continue;
+        }
+        if !route_worker_branch_envelope(report_job, &target, Some(&record)).await {
             kept.push(record);
         }
     }
     kept
+}
+
+/// The report a recovered branch launch's persisted answer becomes: the worker report or the
+/// custom-role message, with the role's failure text when the turn produced no answer.
+async fn recovered_report_envelope(
+    launch: &crate::Launch,
+    answer: &str,
+    folder: &str,
+) -> Option<(AgentJob, String, &'static str)> {
+    if launch.suppressed {
+        return None;
+    }
+    let empty = answer.trim().is_empty();
+    match launch.role {
+        Role::Worker => {
+            let failure = worker_failure_text();
+            let text = if empty { failure.as_str() } else { answer };
+            let (job, target) = worker_report_envelope(launch, text, folder);
+            Some((job, target, "worker branch report"))
+        }
+        Role::Custom => {
+            let failure = crate::prompt::load_prompt("custom_role_failure.md")
+                .trim()
+                .to_string();
+            let text = if empty { failure.as_str() } else { answer };
+            let asker = asker_of(launch).await;
+            let (job, target) = custom_role_report_job(
+                &launch.name,
+                &launch.workspace_name,
+                launch.identifier.as_deref(),
+                text,
+                asker.as_ref(),
+            );
+            Some((job, target, "custom role envelope"))
+        }
+        _ => None,
+    }
 }
 
 /// Queue a recovered worker branch's report from the answer its conversation already holds. Boot
@@ -2672,50 +3083,311 @@ pub(crate) async fn recover_worker_report(
     folder: &str,
     answer: &str,
 ) -> anyhow::Result<()> {
-    let (job, target) = worker_report_envelope(launch, answer, folder);
+    let Some((job, target, _)) = recovered_report_envelope(launch, answer, folder).await else {
+        return Ok(());
+    };
+    if report_known(&target, record).await {
+        return Ok(());
+    }
     queue_worker_report(job, &target, record).await
 }
 
-/// Queue a report under its record, so a stop withdraws it; a report with no record to name is
-/// routed best-effort as any other envelope.
-async fn deliver_report(job: AgentJob, target: &str, record: Option<&str>, producer: &str) {
+/// Whether the report `record` produces is already queued or already landed in `target`.
+async fn report_known(target: &str, record: &str) -> bool {
+    envelope_known(target, &crate::jobs::report_id(record)).await
+}
+
+/// Whether a chain step's final/failure notice (delivered to the owner's Assistant under the step
+/// record's id) is already queued or landed for the chain run that opened at `opened_at`. A row
+/// older than the chain belongs to a previous run of the same deterministic chain identity.
+pub(crate) async fn chain_notice_known(step_record: &str, opened_at: &str) -> bool {
+    let report = crate::jobs::report_id(step_record);
+    let admin = admin_assistant_id();
+    let known = crate::session::store()
+        .conn
+        .query_optional(
+            "SELECT EXISTS(SELECT 1 FROM pending_jobs WHERE id = ?1 AND created_at >= ?3) \
+             OR EXISTS(SELECT 1 FROM sessions WHERE agent_id = ?2 AND pending_job_id = ?1 \
+                       AND created_at >= ?3)",
+            db::params![report, admin, opened_at],
+            |row| row.get::<i64>(0),
+        )
+        .await;
+    match known {
+        Ok(Some(value)) => value != 0,
+        Ok(None) => false,
+        Err(err) => {
+            warn!(
+                %err,
+                step = step_record,
+                "Message router: could not check whether a chain notice is already accepted"
+            );
+            false
+        }
+    }
+}
+
+/// Queue the report of a branch launch whose turn finalized before the process stopped: the
+/// answer is already persisted, so the report is built from it instead of re-running the turn.
+/// `record` is the launch's own envelope id; a report already queued or delivered is left alone.
+pub(crate) async fn recover_launch_report(
+    launch: &crate::Launch,
+    record: &str,
+    answer: &str,
+) -> anyhow::Result<()> {
+    let Some(folder) = crate::users::resolve_workspace(&launch.workspace_name)
+        .await
+        .ok()
+        .flatten()
+        .map(|ws| ws.path)
+    else {
+        anyhow::bail!(
+            "recovered launch {} cannot be reported — workspace {} is gone",
+            launch.agent_id,
+            launch.workspace_name
+        );
+    };
+    let Some((job, target, producer)) = recovered_report_envelope(launch, answer, &folder).await
+    else {
+        return Ok(());
+    };
+    if report_known(&target, record).await {
+        return Ok(());
+    }
+    deliver_report_durable(job, &target, Some(record), producer).await
+}
+
+const RECOVERED_HISTORY_KEY: &str = "history";
+
+fn binding_delivery_key(user_name: &str, binding: &crate::users::ChannelBinding) -> String {
+    format!(
+        "{user_name}\u{1f}{}\u{1f}{}\u{1f}{:?}",
+        binding.channel, binding.identifier, binding.reply_target
+    )
+}
+
+async fn persist_recovered_delivery(job: &AgentJob) {
+    let Some(id) = job.pending_job_id.as_deref() else {
+        return;
+    };
+    let Ok(json) = serde_json::to_string(job) else {
+        return;
+    };
+    if let Err(e) = crate::session::store()
+        .conn
+        .execute(
+            "UPDATE pending_jobs SET envelope = ?2 WHERE id = ?1",
+            db::params![id, json],
+        )
+        .await
+    {
+        warn!(
+            pending_job = %id,
+            error = %e,
+            "Failed to record recovered channel progress — a later replay may repeat a delivery"
+        );
+    }
+}
+
+/// Persist a recovered answer into the conversation history once, before any channel transport
+/// attempt; `delivered_bindings` remembers it so a replay never duplicates the history row.
+async fn persist_recovered_history(job: &mut AgentJob, user_name: &str, answer: &str) {
+    if job
+        .delivered_bindings
+        .iter()
+        .any(|key| key == RECOVERED_HISTORY_KEY)
+    {
+        return;
+    }
+    broadcast_and_persist_agent_response(
+        user_name,
+        &job.channel,
+        answer,
+        job.role.as_str().to_string(),
+        &job.workspace_name,
+    )
+    .await;
+    job.delivered_bindings
+        .push(RECOVERED_HISTORY_KEY.to_string());
+}
+
+/// Deliver a recovered answer for an unregistered sender through its originating channel.
+async fn deliver_recovered_unregistered_channel(
+    job: &mut AgentJob,
+    answer: &str,
+    roots: &[std::path::PathBuf],
+) -> Vec<String> {
+    let record = job.pending_job_id.clone();
+    let keep = || record.clone().into_iter().collect::<Vec<_>>();
+    let channel_name = job.channel.clone();
+    let user_name =
+        crate::session::normalize_user_name(&job.user_name, "deliver_recovered_answer").to_string();
+    let readiness = crate::channels::channel_readiness(&channel_name);
+    persist_recovered_history(job, &user_name, answer).await;
+    match readiness {
+        crate::channels::ChannelReadiness::Ready(channel) => {
+            let reply_target = job.reply_target.as_deref().unwrap_or(&user_name);
+            let (_, refusals) = send_on_channel(
+                channel.as_ref(),
+                &channel_name,
+                &user_name,
+                reply_target,
+                answer,
+                job.role,
+                roots,
+            )
+            .await;
+            announce_refusals(job, refusals);
+        }
+        crate::channels::ChannelReadiness::Starting => {
+            persist_recovered_delivery(job).await;
+            return keep();
+        }
+        crate::channels::ChannelReadiness::Retired => {}
+    }
+    Vec::new()
+}
+
+/// Deliver a recovered channel answer without blocking boot: reachable channels get it now,
+/// declared-but-unregistered channels keep the envelope for a later replay, and already-delivered
+/// bindings are skipped so the retry never repeats what reached another channel.
+async fn deliver_recovered_channel_answer(
+    job: &mut AgentJob,
+    answer: &str,
+    roots: &[std::path::PathBuf],
+    users: &[UserRecord],
+) -> Vec<String> {
+    if users.is_empty() {
+        return deliver_recovered_unregistered_channel(job, answer, roots).await;
+    }
+    let record = job.pending_job_id.clone();
+    let keep = || record.clone().into_iter().collect::<Vec<_>>();
+    persist_recovered_history(job, &users[0].name, answer).await;
+    let (refusals, delivered, starting) =
+        deliver_to_bindings(answer, users, job.role, roots, &job.delivered_bindings).await;
+    announce_refusals(job, refusals);
+    job.delivered_bindings.extend(delivered);
+    if starting {
+        persist_recovered_delivery(job).await;
+        return keep();
+    }
+    Vec::new()
+}
+
+/// Deliver an answer the stopped process persisted before its hand-over ran, through the same
+/// destination the live turn would have used (user channels, Manager notify, custom-role report).
+/// Returns the record ids whose report could not be queued durably, so the caller keeps their
+/// envelopes for a later replay.
+pub(crate) async fn deliver_recovered_answer(
+    job: &mut AgentJob,
+    target: &str,
+    launch: Option<&crate::Launch>,
+    answer: &str,
+) -> Vec<String> {
+    if answer.trim().is_empty() {
+        return Vec::new();
+    }
+    let record = job.pending_job_id.clone();
+    let keep = || record.clone().into_iter().collect::<Vec<_>>();
+    let derived = if launch.is_none() {
+        resolve_launch_for_job(target, job)
+            .await
+            .ok()
+            .flatten()
+            .map(|launch| launch.delegation_snapshot())
+    } else {
+        None
+    };
+    let launch = launch.or(derived.as_ref());
+    if launch.is_some_and(|launch| launch.suppressed) {
+        return Vec::new();
+    }
+    let Some(ws_path) = crate::users::resolve_workspace(&job.workspace_name)
+        .await
+        .ok()
+        .flatten()
+        .map(|ws| ws.path)
+    else {
+        warn!(
+            workspace = %job.workspace_name,
+            "Recovered answer kept — its workspace no longer exists"
+        );
+        return keep();
+    };
+    let (roots, users) = turn_delivery_inputs(job, &ws_path, &[]).await;
+    if !matches!(job.role, Role::Manager | Role::Custom | Role::Worker) {
+        return deliver_recovered_channel_answer(job, answer, &roots.roots, &users).await;
+    }
+    let delivery = TurnDelivery {
+        agent_id: target,
+        job,
+        role: job.role,
+        turn_launch: launch,
+        users: &users,
+        ws_path: &ws_path,
+        queued: &[],
+        recovered: true,
+    };
+    delivery
+        .deliver(answer, record.as_deref(), true, &roots.roots)
+        .await
+}
+
+/// Queue a report durably: a failed write is returned, never swallowed, so the caller can keep its
+/// record for a later replay.
+async fn deliver_report_durable(
+    job: AgentJob,
+    target: &str,
+    record: Option<&str>,
+    producer: &str,
+) -> anyhow::Result<()> {
     match record {
-        Some(record) => report_over(job, target, record).await,
-        None => stamp_and_route(job, target, producer).await,
+        Some(record) => hand_over_as(
+            job,
+            target,
+            producer,
+            AnsweredFor::Caller,
+            crate::jobs::report_id(record),
+        )
+        .await
+        .map(|_| ()),
+        None => hand_over(job, target, producer, AnsweredFor::Caller)
+            .await
+            .map(|_| ()),
     }
 }
 
 /// Deliver a chain's message to the conversation the chain was started from — the owner's
 /// Assistant, since only its surface can start a chain — in the envelope that step's addressee
 /// already uses: `<worker-report>` for a worker or a branch, `<custom-role-message>` for a role.
-/// Intermediate answers never reach it.
+/// Intermediate answers never reach it. A failed durable write is returned so the chain keeps the
+/// step record and retries on replay.
 pub(crate) async fn deliver_chain_message(
     step: &crate::launch::Step,
     message: &str,
     folder: &str,
     workspace: &str,
     record: Option<&str>,
-) {
+) -> anyhow::Result<()> {
     if step.addressee == crate::tools::send::Addressee::Role {
         // A role's answer is produced in its own folder, so its media markers resolve there.
-        route_custom_role_message(
-            message,
+        let (job, target) = custom_role_report_job(
             step.name.as_deref().unwrap_or_default(),
             workspace,
             step.branch.as_deref(),
+            message,
             None,
+        );
+        deliver_report_durable(job, &target, record, "custom role envelope").await
+    } else {
+        deliver_report_durable(
+            worker_report_job(folder, step.branch.as_deref(), message, None),
+            &admin_assistant_id(),
             record,
+            "worker branch report envelope",
         )
-        .await;
-        return;
+        .await
     }
-    deliver_report(
-        worker_report_job(folder, step.branch.as_deref(), message, None),
-        &admin_assistant_id(),
-        record,
-        "worker branch report envelope",
-    )
-    .await;
 }
 
 /// The conversation that asked for a custom role's answer, when it still exists: the asking branch,
@@ -2751,77 +3423,104 @@ async fn asker_alive(asker: &Asker) -> bool {
         .unwrap_or(true)
 }
 
+/// Send `response` through one resolved channel, logging the outcome in the one wording every
+/// delivery path shares. Returns whether the message reached the owner and the refused markers.
+async fn send_on_channel(
+    channel: &dyn Channel,
+    channel_name: &str,
+    user_name: &str,
+    reply_target: &str,
+    response: &str,
+    role: Role,
+    file_roots: &[std::path::PathBuf],
+) -> (Delivery, Refusals) {
+    let mut refusals = Refusals::default();
+    let delivery =
+        match deliver_on_channel(channel, user_name, reply_target, response, file_roots).await {
+            DeliverOutcome::Failed(failure) => {
+                error!(
+                    channel = %channel_name,
+                    user = %user_name,
+                    "Message router [{role}]: failed to send response to {user_name}: {failure}",
+                );
+                let delivery = Delivery::of(failure.delivered);
+                if failure.delivered {
+                    refusals.arrived = failure.refused;
+                } else {
+                    refusals.lost = failure.refused;
+                }
+                delivery
+            }
+            DeliverOutcome::Unresolvable => {
+                warn!(
+                    channel = %channel_name,
+                    user = %user_name,
+                    "Message router [{role}]: cannot resolve recipient on {channel_name} for \
+                     {user_name} — response was persisted but not delivered via transport",
+                );
+                Delivery::Lost
+            }
+            DeliverOutcome::Sent(refused) => {
+                refusals.arrived = refused;
+                Delivery::Arrived
+            }
+        };
+    (delivery, refusals)
+}
+
+/// Announce every refused attachment in `refusals` to the conversation that wrote the reply.
+fn announce_refusals(job: &AgentJob, refusals: Refusals) {
+    announce_refused_attachments(job, refusals.arrived, Delivery::Arrived);
+    announce_refused_attachments(job, refusals.lost, Delivery::Lost);
+}
+
 /// Transport-deliver `response` to every channel binding of `users` (broadcast and chat_history
-/// persistence happen at the call sites). Logs an unresolvable recipient and a transport failure
-/// per binding. Returns the refused markers, split by whether their message reached the owner.
-async fn deliver_response_over_channels(
+/// persistence happen at the call sites): a ready channel receives it now, a declared-but-
+/// unregistered one is reported as `starting`, a retired one is skipped, and a binding whose
+/// delivery key is already in `delivered` is skipped. Returns the refused markers, the delivery
+/// keys the message reached, and whether any binding is still starting.
+async fn deliver_to_bindings(
     response: &str,
     users: &[UserRecord],
     role: Role,
-    workspace: &str,
     file_roots: &[std::path::PathBuf],
-) -> Refusals {
+    delivered: &[String],
+) -> (Refusals, Vec<String>, bool) {
     let mut refusals = Refusals::default();
-    let channels = crate::channels::channel_registry().list();
-    if channels.is_empty() {
-        let user_names = users
-            .iter()
-            .map(|u| u.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        error!(
-            role = %role,
-            workspace = %workspace,
-            users = %user_names,
-            "Message router: no channels registered"
-        );
-        return refusals;
-    }
-
-    for (channel_name, channel) in &channels {
-        for user in users {
-            for binding in &user.channels {
-                if binding.channel != *channel_name {
+    let mut newly_delivered = Vec::new();
+    let mut starting = false;
+    for user in users {
+        for binding in &user.channels {
+            let key = binding_delivery_key(&user.name, binding);
+            if delivered.contains(&key) {
+                continue;
+            }
+            let channel = match crate::channels::channel_readiness(&binding.channel) {
+                crate::channels::ChannelReadiness::Ready(channel) => channel,
+                crate::channels::ChannelReadiness::Starting => {
+                    starting = true;
                     continue;
                 }
-                let reply_target = binding.reply_target.as_deref().unwrap_or(&user.name);
-                match deliver_on_channel(
-                    channel.as_ref(),
-                    &user.name,
-                    reply_target,
-                    response,
-                    file_roots,
-                )
-                .await
-                {
-                    DeliverOutcome::Failed(failure) => {
-                        error!(
-                            channel = %channel_name,
-                            user = %user.name,
-                            "Message router [{role}]: failed to send response to {}: {failure}",
-                            user.name,
-                        );
-                        let group = if failure.delivered {
-                            &mut refusals.arrived
-                        } else {
-                            &mut refusals.lost
-                        };
-                        group.extend(failure.refused);
-                    }
-                    DeliverOutcome::Unresolvable => warn!(
-                        channel = %channel_name,
-                        user = %user.name,
-                        "Message router [{role}]: cannot resolve recipient on {} for {} — \
-                         response was persisted but not delivered via transport",
-                        channel_name,
-                        user.name,
-                    ),
-                    DeliverOutcome::Sent(refused_here) => refusals.arrived.extend(refused_here),
-                }
+                crate::channels::ChannelReadiness::Retired => continue,
+            };
+            let reply_target = binding.reply_target.as_deref().unwrap_or(&user.name);
+            let (delivery, refused) = send_on_channel(
+                channel.as_ref(),
+                &binding.channel,
+                &user.name,
+                reply_target,
+                response,
+                role,
+                file_roots,
+            )
+            .await;
+            refusals.merge(refused);
+            if matches!(delivery, Delivery::Arrived) {
+                newly_delivered.push(key);
             }
         }
     }
-    refusals
+    (refusals, newly_delivered, starting)
 }
 
 /// Deliver a response to a single registered user, broadcasting it to ALL of the user's channel
@@ -2833,26 +3532,17 @@ async fn deliver_single_user_response(
     role: &Role,
     file_roots: &[std::path::PathBuf],
 ) {
-    let channel = job.channel.as_str();
     broadcast_and_persist_agent_response(
         &user.name,
-        channel,
+        job.channel.as_str(),
         response,
         role.as_str().to_string(),
         &job.workspace_name,
     )
     .await;
-
-    let refusals = deliver_response_over_channels(
-        response,
-        std::slice::from_ref(user),
-        *role,
-        &job.workspace_name,
-        file_roots,
-    )
-    .await;
-    announce_refused_attachments(job, refusals.arrived, Delivery::Arrived);
-    announce_refused_attachments(job, refusals.lost, Delivery::Lost);
+    let (refusals, _, _) =
+        deliver_to_bindings(response, std::slice::from_ref(user), *role, file_roots, &[]).await;
+    announce_refusals(job, refusals);
 }
 
 /// Deliver a response to an unregistered user (no [`UserRecord`]), falling back to the originating
@@ -2883,32 +3573,24 @@ pub async fn deliver_unregistered_user_response(
     )
     .await;
 
-    let Some(chan) = crate::channels::channel_registry().get(ch) else {
+    let crate::channels::ChannelReadiness::Ready(channel) = crate::channels::channel_readiness(ch)
+    else {
         return;
     };
 
     // Use reply_target from the original message when available (e.g. a chat id).
     let reply_target = job.reply_target.as_deref().unwrap_or(user_name);
-    match deliver_on_channel(chan.as_ref(), user_name, reply_target, response, file_roots).await {
-        DeliverOutcome::Unresolvable => warn!(
-            workspace = %job.workspace_name,
-            user = %user_name,
-            channel = %ch,
-            "Message router [{role}]: cannot resolve recipient for unregistered user — \
-             response was persisted but not delivered via transport",
-        ),
-        DeliverOutcome::Failed(failure) => {
-            error!(
-                channel = %ch,
-                user = %user_name,
-                "Message router [{role}]: failed to send response to unregistered user: {failure}",
-            );
-            announce_refused_attachments(job, failure.refused, Delivery::of(failure.delivered));
-        }
-        DeliverOutcome::Sent(refused) => {
-            announce_refused_attachments(job, refused, Delivery::Arrived);
-        }
-    }
+    let (_, refusals) = send_on_channel(
+        channel.as_ref(),
+        ch,
+        user_name,
+        reply_target,
+        response,
+        *role,
+        file_roots,
+    )
+    .await;
+    announce_refusals(job, refusals);
 }
 
 /// The prompt asset carrying the note a conversation receives when a reply it wrote named
@@ -3024,6 +3706,7 @@ mod tests {
 
     fn make_job(role: Role, workspace: &str, user: &str, channel: &str) -> AgentJob {
         AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: String::new(),
             workspace_name: workspace.to_string(),
@@ -3204,6 +3887,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let mut job = make_job(Role::Assistant, "recovery_ws", "alice", "cli");
         job.kind = MessageKind::RecoveryRetry;
+        job.pending_job_id = Some("recovered_turn_job".to_string());
         let target = crate::agent::message_router::user_message_agent_id(
             &job.user_name,
             job.role,
@@ -3212,6 +3896,11 @@ mod tests {
         crate::jobs::open_handover_record("recovered_turn_job", &job, &target, None)
             .await
             .expect("the handover's record row");
+        // A second record sharing the conversation is NOT this turn's: its answer never attaches
+        // to it.
+        crate::jobs::open_handover_record("other_conversation_record", &job, &target, None)
+            .await
+            .expect("the other record's row");
 
         settle_answer_outcome(&target, &job, &[], "the recovered answer").await;
 
@@ -3224,9 +3913,60 @@ mod tests {
             Some("the recovered answer"),
             "the record keeps the text the caller received"
         );
-        crate::jobs::delete_round_rows(&crate::session::store().conn, "recovered_turn_job")
+        let (other_status, _, other_answer) =
+            crate::util::test::record_row("other_conversation_record")
+                .await
+                .expect("the other record stands");
+        assert_eq!(
+            other_status,
+            crate::outcome::Outcome::Running.as_str(),
+            "an answer belongs only to the record that owns the turn"
+        );
+        assert_eq!(other_answer, None);
+        for id in ["recovered_turn_job", "other_conversation_record"] {
+            crate::jobs::delete_round_rows(&crate::session::store().conn, id)
+                .await
+                .expect("clean up this test's record");
+        }
+    }
+
+    /// An Assistant notice is a durable envelope before it is routed: a stop after the hand-over
+    /// leaves it for boot replay instead of dropping it.
+    #[serial_test::serial(handover_records)]
+    #[tokio::test]
+    async fn an_assistant_notice_is_persisted_before_it_is_routed() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        let _ = init_global();
+        let admin = admin_assistant_id();
+        let mut rx = register_agent(&admin);
+        deliver_assistant_notice(
+            &admin,
+            crate::users::ADMIN_USER_NAME,
+            "the durable notice".to_string(),
+        )
+        .await
+        .expect("the notice is handed over durably");
+        let job = rx.try_recv().expect("the notice is routed");
+        let id = job
+            .pending_job_id
+            .clone()
+            .expect("the notice carries its envelope id");
+        let present = crate::session::store()
+            .conn
+            .query_optional(
+                "SELECT 1 FROM pending_jobs WHERE id = ?1 LIMIT 1",
+                db::params![id.as_str()],
+                |_| Ok::<(), anyhow::Error>(()),
+            )
             .await
-            .expect("clean up this test's record");
+            .expect("read the pending notice")
+            .is_some();
+        assert!(present, "the notice is durable before it is routed");
+        unregister_agent(&admin);
+        crate::jobs::delete_pending_job(&crate::session::store().conn, &id)
+            .await
+            .expect("clean up the pending notice");
     }
 
     #[tokio::test]
@@ -3618,35 +4358,15 @@ mod tests {
         }
     }
 
-    /// The consumer exits when the channel's last sender drops, and its cleanup wrapper removes the
-    /// router entry.
+    /// The consumer cleanup must not remove a replacement consumer-less registration (a stage's
+    /// round slot) that overwrote its entry, while still removing its own.
     #[tokio::test]
-    async fn test_consumer_loop_exits_gracefully_on_sender_drop() {
+    async fn test_consumer_cleanup_preserves_a_replacement_registration() {
         let _ = init_global();
         let id = "_test_ua_on_close";
+        let own = Arc::new(NoteInbox::default());
 
-        route(id, make_job(Role::Assistant, "", "", ""));
-
-        assert!(
-            ROUTER
-                .get()
-                .unwrap()
-                .read()
-                .unwrap_poison()
-                .contains_key(id),
-            "consumer should be registered after first route",
-        );
-
-        let dropped_tx = ROUTER
-            .get()
-            .unwrap()
-            .write()
-            .unwrap_poison()
-            .remove(id)
-            .expect("sender should exist");
-        drop(dropped_tx);
-
-        let (dummy_tx, _) = mpsc::unbounded_channel::<AgentJob>();
+        let (dummy_tx, _dummy_rx) = mpsc::unbounded_channel::<AgentJob>();
         ROUTER.get().unwrap().write().unwrap_poison().insert(
             id.to_string(),
             Consumer {
@@ -3654,27 +4374,272 @@ mod tests {
                 notes: None,
             },
         );
-
-        let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(2);
-        let mut cleaned_up = false;
-        while tokio::time::Instant::now() < deadline {
-            if !ROUTER
+        let _ = close_consumer_inbox(id, &own);
+        assert!(
+            ROUTER
                 .get()
                 .unwrap()
                 .read()
                 .unwrap_poison()
-                .contains_key(id)
-            {
-                cleaned_up = true;
-                break;
-            }
-            tokio::time::sleep(tokio::time::Duration::from_millis(10)).await;
-        }
-
-        assert!(
-            cleaned_up,
-            "consumer should have exited and its cleanup wrapper should have removed the entry",
+                .get(id)
+                .is_some_and(|consumer| consumer.notes.is_none()),
+            "the replacement consumer-less registration stays in the table",
         );
+
+        let (own_tx, _own_rx) = mpsc::unbounded_channel::<AgentJob>();
+        ROUTER.get().unwrap().write().unwrap_poison().insert(
+            id.to_string(),
+            Consumer {
+                jobs: own_tx,
+                notes: Some(Arc::clone(&own)),
+            },
+        );
+        let _ = close_consumer_inbox(id, &own);
+        assert!(
+            !ROUTER
+                .get()
+                .unwrap()
+                .read()
+                .unwrap_poison()
+                .contains_key(id),
+            "a consumer still owning its inbox is removed",
+        );
+    }
+
+    /// A recovered channel answer persists chat history at once, keeps its envelope while a
+    /// declared transport is starting, and delivers once that transport registers without repeating
+    /// the history row.
+    #[tokio::test]
+    #[serial_test::serial(provider, channel_registry)]
+    async fn a_recovered_answer_keeps_its_envelope_until_a_declared_channel_registers() {
+        setup_response_test_infra().await;
+        let registry = crate::channels::channel_registry();
+        let channel_name = "__test_recovered_declared_channel";
+        registry.declare(channel_name);
+        let suffix = crate::generate_suffix();
+        let ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join("recovered_channel")
+                .to_string_lossy(),
+            &format!("recovered_channel_ws_{suffix}"),
+        )
+        .await;
+        let user = format!("recovered_unregistered_{suffix}");
+        let record = format!("recovered_channel_{suffix}");
+        let mut job = make_job(Role::Assistant, &ws.name, &user, channel_name);
+        job.content = "question".to_string();
+        job.pending_job_id = Some(record.clone());
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(&record, &job, "assistant_target", None, &db::now())
+                .expect("encode the envelope"),
+        )
+        .await
+        .expect("seed the pending envelope");
+        let mut job = crate::jobs::pending_envelope(conn, &record)
+            .await
+            .expect("read the pending envelope")
+            .expect("the row stands")
+            .0;
+
+        let kept =
+            deliver_recovered_answer(&mut job, "assistant_target", None, "the recovered answer")
+                .await;
+        assert_eq!(
+            kept,
+            vec![record.clone()],
+            "the starting channel keeps the envelope"
+        );
+        assert!(
+            crate::jobs::pending_envelope(conn, &record)
+                .await
+                .expect("read the pending envelope")
+                .is_some(),
+            "the pending row still stands for the later delivery"
+        );
+        let count_history = || async {
+            conn.query_optional(
+                "SELECT COUNT(*) FROM chat_history WHERE user_name = ?1 \
+                 AND direction = 'agent' AND content = ?2",
+                db::params![user.as_str(), "the recovered answer"],
+                |row| row.get::<i64>(0),
+            )
+            .await
+            .expect("count chat history")
+            .unwrap_or(0)
+        };
+        assert_eq!(count_history().await, 1, "chat history is persisted once");
+
+        let (spy, sent) = crate::util::test::SpyChannel::new(channel_name);
+        registry.register(Arc::new(spy) as Arc<dyn Channel>);
+        let mut job = crate::jobs::pending_envelope(conn, &record)
+            .await
+            .expect("read the pending envelope")
+            .expect("the row stands")
+            .0;
+        let kept =
+            deliver_recovered_answer(&mut job, "assistant_target", None, "the recovered answer")
+                .await;
+        assert!(
+            kept.is_empty(),
+            "the registered channel consumes the envelope"
+        );
+        assert!(
+            sent.lock()
+                .unwrap_poison()
+                .iter()
+                .any(|message| message.content.contains("the recovered answer")),
+            "the recovered answer reaches the newly registered channel"
+        );
+        assert_eq!(
+            count_history().await,
+            1,
+            "the retry does not repeat chat history"
+        );
+        registry.unregister_if(&registry.get(channel_name).expect("the spy is registered"));
+        registry.undeclare(channel_name);
+        let _ = crate::jobs::delete_pending_job(conn, &record).await;
+    }
+
+    /// A recovered answer for a registered account: the ready binding receives it once, the
+    /// envelope stays while another binding's channel is still starting, and the retry reaches
+    /// only the binding that had not received it — without repeating chat history.
+    #[tokio::test]
+    #[serial_test::serial(provider, channel_registry)]
+    async fn a_recovered_answer_for_a_registered_user_skips_the_binding_already_served() {
+        const READY: &str = "__test_recovered_ready_channel";
+        const STARTING: &str = "__test_recovered_starting_channel";
+        setup_response_test_infra().await;
+        let registry = crate::channels::channel_registry();
+        registry.declare(STARTING);
+        let (ready_spy, ready_sent) = crate::util::test::SpyChannel::new(READY);
+        registry.register(Arc::new(ready_spy) as Arc<dyn Channel>);
+        let suffix = crate::generate_suffix();
+        let ws = crate::util::test::create_test_workspace(
+            &crate::util::test::test_root()
+                .join("recovered_registered")
+                .to_string_lossy(),
+            &format!("recovered_registered_ws_{suffix}"),
+        )
+        .await;
+        let user = format!("recovered_registered_{suffix}");
+        let record = format!("recovered_registered_env_{suffix}");
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO users (name) VALUES (?1)",
+            db::params![user.as_str()],
+        )
+        .await
+        .expect("seed the account");
+        let store = crate::users::USER_STORE.get().expect("the user store");
+        store
+            .bind_channel(&user, READY, &user)
+            .await
+            .expect("bind the ready channel");
+        store
+            .bind_channel(&user, STARTING, &user)
+            .await
+            .expect("bind the starting channel");
+        let mut job = make_job(Role::Assistant, &ws.name, &user, READY);
+        job.content = "question".to_string();
+        job.pending_job_id = Some(record.clone());
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(&record, &job, "assistant_target", None, &db::now())
+                .expect("encode the envelope"),
+        )
+        .await
+        .expect("seed the pending envelope");
+        let count_history = || async {
+            conn.query_optional(
+                "SELECT COUNT(*) FROM chat_history WHERE user_name = ?1 \
+                 AND direction = 'agent' AND content = ?2",
+                db::params![user.as_str(), "the recovered answer"],
+                |row| row.get::<i64>(0),
+            )
+            .await
+            .expect("count chat history")
+            .unwrap_or(0)
+        };
+        let count_sent = |sent: &Arc<std::sync::Mutex<Vec<crate::channels::SendMessage>>>| {
+            sent.lock()
+                .unwrap_poison()
+                .iter()
+                .filter(|message| message.content.contains("the recovered answer"))
+                .count()
+        };
+
+        let mut job = crate::jobs::pending_envelope(conn, &record)
+            .await
+            .expect("read the pending envelope")
+            .expect("the row stands")
+            .0;
+        let kept =
+            deliver_recovered_answer(&mut job, "assistant_target", None, "the recovered answer")
+                .await;
+        assert_eq!(
+            kept,
+            vec![record.clone()],
+            "the starting binding keeps the envelope"
+        );
+        assert_eq!(
+            count_sent(&ready_sent),
+            1,
+            "the ready binding is served once"
+        );
+        assert_eq!(count_history().await, 1, "chat history is persisted once");
+
+        let (starting_spy, starting_sent) = crate::util::test::SpyChannel::new(STARTING);
+        registry.register(Arc::new(starting_spy) as Arc<dyn Channel>);
+        let mut job = crate::jobs::pending_envelope(conn, &record)
+            .await
+            .expect("read the pending envelope")
+            .expect("the row stands")
+            .0;
+        let kept =
+            deliver_recovered_answer(&mut job, "assistant_target", None, "the recovered answer")
+                .await;
+        assert!(
+            kept.is_empty(),
+            "the now-registered channel consumes the envelope"
+        );
+        assert_eq!(
+            count_sent(&ready_sent),
+            1,
+            "the binding that already received it is not sent it again"
+        );
+        assert_eq!(
+            count_sent(&starting_sent),
+            1,
+            "the newly registered binding receives it"
+        );
+        assert_eq!(
+            count_history().await,
+            1,
+            "the retry does not repeat chat history"
+        );
+
+        registry.unregister_if(&registry.get(READY).expect("the ready spy is registered"));
+        registry.unregister_if(
+            &registry
+                .get(STARTING)
+                .expect("the starting spy is registered"),
+        );
+        registry.undeclare(STARTING);
+        let _ = crate::jobs::delete_pending_job(conn, &record).await;
+        let _ = conn
+            .execute(
+                "DELETE FROM user_channels WHERE user_name = ?1",
+                db::params![user.as_str()],
+            )
+            .await;
+        let _ = conn
+            .execute(
+                "DELETE FROM users WHERE name = ?1",
+                db::params![user.as_str()],
+            )
+            .await;
     }
 
     /// A path that is a managed workspace's own folder resolves to that workspace.
@@ -3734,6 +4699,7 @@ mod tests {
         let user = resolve_single_user("admin").await.unwrap();
 
         let job = AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "hello".to_string(),
             workspace_name: "default".to_string(),
@@ -4422,6 +5388,7 @@ mod tests {
         crate::channels::channel_registry().register(Arc::new(spy) as Arc<dyn Channel>);
 
         let job = AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "hello from unregistered user".to_string(),
             workspace_name: "default".to_string(),
@@ -4592,8 +5559,16 @@ mod tests {
             job: earlier_job,
             launch: Some(launch_a),
         };
-        route_worker_branch_reports(&branch, "the answer", &launch_b, "/tmp", &job, &[earlier])
-            .await;
+        route_worker_branch_reports(
+            &branch,
+            "the answer",
+            &launch_b,
+            "/tmp",
+            &job,
+            &[earlier],
+            false,
+        )
+        .await;
         for (record, expected) in [
             ("batch_record_a", stage_a),
             ("batch_record_b", stage_b.clone()),
@@ -4615,7 +5590,16 @@ mod tests {
         let mut retry = make_job(Role::Worker, "batch_ws", "admin", "gui");
         retry.kind = MessageKind::RecoveryRetry;
         retry.pending_job_id = Some("batch_stale_record".to_string());
-        route_worker_branch_reports(&branch, "late answer", &launch_b, "/tmp", &retry, &[]).await;
+        route_worker_branch_reports(
+            &branch,
+            "late answer",
+            &launch_b,
+            "/tmp",
+            &retry,
+            &[],
+            false,
+        )
+        .await;
         assert!(
             crate::jobs::pending_envelope(
                 &crate::session::store().conn,
@@ -4748,7 +5732,16 @@ mod tests {
                 .is_some(),
             "the seeded launch is still pending; rows: {pending_ids:?}"
         );
-        route_worker_branch_reports(&branch, "shared answer", &launch_b, "/tmp", &job_b, &[]).await;
+        route_worker_branch_reports(
+            &branch,
+            "shared answer",
+            &launch_b,
+            "/tmp",
+            &job_b,
+            &[],
+            false,
+        )
+        .await;
 
         for (record, expected) in [(&record_a, stage_a), (&record_b, stage_b)] {
             let report = crate::jobs::report_id(record);
@@ -4800,9 +5793,16 @@ mod tests {
             .await
             .expect("seed the colliding pending row");
         let mut inbox = register_agent(&target);
-        let kept =
-            route_worker_branch_reports(&branch, "the answer", &launch, "/tmp", &launch_job, &[])
-                .await;
+        let kept = route_worker_branch_reports(
+            &branch,
+            "the answer",
+            &launch,
+            "/tmp",
+            &launch_job,
+            &[],
+            false,
+        )
+        .await;
         assert_eq!(
             kept,
             [record.to_string()],
@@ -4831,9 +5831,17 @@ mod tests {
             .await
             .expect("clear the collision");
         assert!(
-            route_worker_branch_reports(&branch, "the answer", &launch, "/tmp", &launch_job, &[],)
-                .await
-                .is_empty(),
+            route_worker_branch_reports(
+                &branch,
+                "the answer",
+                &launch,
+                "/tmp",
+                &launch_job,
+                &[],
+                false,
+            )
+            .await
+            .is_empty(),
             "the retry persists the report"
         );
         assert!(
@@ -4944,7 +5952,8 @@ mod tests {
         let mut retry = make_job(Role::Worker, "rec_ws", "admin", "gui");
         retry.kind = MessageKind::RecoveryRetry;
         retry.pending_job_id = Some(record_b.clone());
-        route_worker_branch_reports(&branch, "answer b", &launch_b, "/tmp", &retry, &[]).await;
+        route_worker_branch_reports(&branch, "answer b", &launch_b, "/tmp", &retry, &[], false)
+            .await;
         for (record, expected, answer) in [
             (&record_a, stage_a, "answer a"),
             (&record_b, stage_b, "answer b"),
@@ -5203,13 +6212,14 @@ mod tests {
         let admin_ws = "personal:admin";
         // Clear a stale registration an earlier test may have left behind.
         unregister_agent(&admin_id);
-        route_user_message(
+        route_user_message_with_id(
             "first question".to_string(),
             admin_ws.to_string(),
             "admin".to_string(),
             "telegram".to_string(),
             Role::Assistant,
             Some("tg_chat_1".to_string()),
+            None,
         )
         .await
         .expect("route the user-surface turn");
@@ -5266,13 +6276,14 @@ mod tests {
             None,
         )
         .await;
-        route_user_message(
+        route_user_message_with_id(
             format!("cross-surface follow-up {suffix}"),
             admin_ws.to_string(),
             "admin".to_string(),
             "cli".to_string(),
             Role::Assistant,
             Some("cli_target".to_string()),
+            None,
         )
         .await
         .expect("route the cross-surface follow-up");
@@ -5589,13 +6600,14 @@ mod tests {
         let manager_id = crate::address::AgentAddress::manager(ws.name.clone()).id();
         let admin_id = admin_assistant_id();
         let mut admin_rx = register_agent(&admin_id);
-        route_user_message(
+        route_user_message_with_id(
             format!("manager question {suffix}"),
             ws.name.clone(),
             "admin".to_string(),
             "telegram".to_string(),
             Role::Manager,
             Some("tg_manager_1".to_string()),
+            None,
         )
         .await
         .expect("route the manager turn");
@@ -5613,13 +6625,14 @@ mod tests {
             "ticket-notify",
         )
         .await;
-        route_user_message(
+        route_user_message_with_id(
             format!("manager follow-up {suffix}"),
             ws.name.clone(),
             "admin".to_string(),
             "telegram".to_string(),
             Role::Manager,
             Some("tg_manager_2".to_string()),
+            None,
         )
         .await
         .expect("route the manager follow-up");
@@ -5701,13 +6714,14 @@ mod tests {
         let admin_ws = "personal:admin";
         // Clear a stale registration an earlier test may have left behind.
         unregister_agent(&admin_id);
-        route_user_message(
+        route_user_message_with_id(
             "first question".to_string(),
             admin_ws.to_string(),
             "admin".to_string(),
             "telegram".to_string(),
             Role::Assistant,
             Some("tg_chat_1".to_string()),
+            None,
         )
         .await
         .expect("route the first turn");
@@ -5747,13 +6761,14 @@ mod tests {
         contract.launch_own = true;
         route(&admin_id, contract);
         wait_for_requests(&fake, 2).await;
-        route_user_message(
+        route_user_message_with_id(
             "follow-up while contract runs".to_string(),
             admin_ws.to_string(),
             "admin".to_string(),
             "telegram".to_string(),
             Role::Assistant,
             Some("tg_chat_1".to_string()),
+            None,
         )
         .await
         .expect("route the follow-up");

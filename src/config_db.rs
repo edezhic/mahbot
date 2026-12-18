@@ -80,6 +80,25 @@ const DELETE_EMPTY_MODEL_ROUTING_SQL: &str = "DELETE FROM config_model_routing W
      AND provider_order IS NULL AND manager_provider_order IS NULL \
      AND worker_provider_order IS NULL";
 
+/// Write one `config_kv` row inside an existing transaction, so a condition marker commits
+/// atomically with the pending notice it stands for.
+pub(crate) async fn set_kv_in_tx(tx: &db::TxGuard<'_>, key: &str, value: &str) -> Result<()> {
+    tx.upsert_row(
+        UPDATE_KV_SQL,
+        || db::params![value, key],
+        INSERT_KV_SQL,
+        db::params![key, value],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Delete one `config_kv` row inside an existing transaction.
+pub(crate) async fn delete_kv_in_tx(tx: &db::TxGuard<'_>, key: &str) -> Result<()> {
+    tx.execute(DELETE_KV_SQL, db::params![key]).await?;
+    Ok(())
+}
+
 impl ConfigStore {
     pub async fn set_kv(&self, key: &str, value: &str) -> Result<()> {
         self.conn

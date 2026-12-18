@@ -217,7 +217,7 @@ pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
         tracing::warn!(
             role = %name,
             error = %e,
-            "Failed to deliver the custom role deletion notice — routing best-effort"
+            "Failed to persist the custom role deletion notice — nothing was routed"
         );
     }
     tracing::debug!(role = %name, removed, branches = branches.len(), "custom role deleted");

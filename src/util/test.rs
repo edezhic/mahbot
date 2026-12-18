@@ -1457,6 +1457,32 @@ pub(crate) async fn seed_session_row_with_identity(
     .unwrap();
 }
 
+/// Seed one stage-round task row carrying its phase job id.
+pub(crate) async fn seed_session_row_with_round(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+    role: &str,
+    content: &str,
+    turn_id: Option<&str>,
+    round_job_id: Option<&str>,
+) {
+    conn.execute(
+        "INSERT INTO sessions \
+         (agent_id, role, content, created_at, turn_id, round_job_id) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        db::params![
+            agent_id,
+            role,
+            content,
+            crate::db::now(),
+            turn_id,
+            round_job_id
+        ],
+    )
+    .await
+    .unwrap();
+}
+
 /// The `status`, `reason` and `answer` a dispatch row reads, as `mahbot debug --db board` prints
 /// them; `None` when no row stands under the id. A command-line handover IS that row.
 pub(crate) async fn record_row(id: &str) -> Option<(String, Option<String>, Option<String>)> {

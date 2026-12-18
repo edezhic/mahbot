@@ -9,15 +9,22 @@
 //! classifier, the failure reason and the cut-short gate cannot disagree about one run.
 
 use std::collections::{HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, LazyLock, Mutex};
 
 use tokio_util::sync::CancellationToken;
 
 use crate::util::UnwrapPoison;
 
-/// Why a run stopped — apart from [`crate::tools::shell::Stop`], a *process* ending; signals are
-/// checked in their own order, so variants rank nothing.
+/// No cancel cause recorded yet.
+const CANCEL_NONE: u8 = 0;
+/// A process force-cancel (drain cap, forced shutdown) fired the token.
+const CANCEL_FORCED: u8 = 1;
+/// A deliberate per-run cancel fired the token; it outranks a later process force-cancel.
+const CANCEL_DELIBERATE: u8 = 2;
+
+/// Why a run stopped — apart from [`crate::tools::shell::Stop`], a *process* ending. A deliberate
+/// per-run cancel outranks the process pair, which outranks a workspace pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum StopReason {
     /// A deliberate cancel: the GUI's stop, a re-dispatch, a phase transition.
@@ -61,6 +68,9 @@ impl StopReason {
 #[derive(Default)]
 pub(crate) struct Stop {
     cancel: CancellationToken,
+    /// Why the cancel token fired: none, a process force-cancel, or a deliberate per-run cancel
+    /// (which outranks a later force-cancel).
+    cancel_cause: AtomicU8,
     pause_requested: AtomicBool,
     /// The record of having obeyed the pause, which an unpause must not erase.
     pause_obeyed: AtomicBool,
@@ -71,13 +81,29 @@ impl Stop {
     /// process's to fire; asking here changes nothing.
     pub(crate) fn fire(&self, reason: StopReason) -> bool {
         let token = match reason {
-            StopReason::Cancelled => &self.cancel,
+            StopReason::Cancelled => {
+                self.cancel_cause.store(CANCEL_DELIBERATE, Ordering::SeqCst);
+                &self.cancel
+            }
             StopReason::Paused => return !self.pause_requested.swap(true, Ordering::SeqCst),
             StopReason::Drain | StopReason::Shutdown => return false,
         };
         let already = token.is_cancelled();
         token.cancel();
         !already
+    }
+
+    /// Force the run to stop for the process's sake (the drain cap or a forced shutdown): the token
+    /// fires like a cancel, but the run's reason stays the process's, so its work resumes after
+    /// restart instead of settling stopped. A deliberately cancelled run keeps its own reason.
+    pub(crate) fn force_cancel(&self) {
+        let _ = self.cancel_cause.compare_exchange(
+            CANCEL_NONE,
+            CANCEL_FORCED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
+        self.cancel.cancel();
     }
 
     /// Whether this stop has fired. A pause answers from the obeyed record, so a resumed workspace
@@ -92,9 +118,22 @@ impl Stop {
         }
     }
 
-    /// The one place a run's reason is derived: the highest set signal, the process pair first.
+    /// The one place a run's reason is derived: a deliberate per-run cancel first, then the
+    /// process pair, then a pause. A force-cancel for the process's sake (drain cap, forced
+    /// shutdown) reports the process reason, so the cut turn stays resumable.
     #[must_use]
     pub(crate) fn reason(&self) -> Option<StopReason> {
+        if self.is_fired(StopReason::Cancelled) {
+            if self.cancel_cause.load(Ordering::SeqCst) == CANCEL_FORCED
+                && let Some(reason) = StopReason::process(
+                    crate::shutdown::is_draining(),
+                    crate::shutdown::shutdown_token().is_cancelled(),
+                )
+            {
+                return Some(reason);
+            }
+            return Some(StopReason::Cancelled);
+        }
         StopReason::process(
             crate::shutdown::is_draining(),
             crate::shutdown::shutdown_token().is_cancelled(),
@@ -102,10 +141,6 @@ impl Stop {
         .or_else(|| {
             self.is_fired(StopReason::Paused)
                 .then_some(StopReason::Paused)
-        })
-        .or_else(|| {
-            self.is_fired(StopReason::Cancelled)
-                .then_some(StopReason::Cancelled)
         })
     }
 
@@ -299,6 +334,37 @@ mod tests {
             StopReason::process(true, true),
             Some(StopReason::Drain),
             "a force-cancel fires the token mid-drain; the drain names the stop"
+        );
+    }
+
+    #[test]
+    #[serial_test::serial(drain)]
+    fn a_force_cancel_reports_the_process_reason_unless_deliberately_cancelled() {
+        let _drain = crate::util::test::DrainGuard::begin();
+        let forced = Stop::default();
+        forced.force_cancel();
+        assert_eq!(
+            forced.reason(),
+            Some(StopReason::Drain),
+            "a drain-cap force-cancel leaves the cut turn resumable"
+        );
+
+        let cancelled = Stop::default();
+        cancelled.fire(StopReason::Cancelled);
+        cancelled.force_cancel();
+        assert_eq!(
+            cancelled.reason(),
+            Some(StopReason::Cancelled),
+            "a deliberate cancel keeps its reason when shutdown_all force-cancels it"
+        );
+
+        let raced = Stop::default();
+        raced.force_cancel();
+        raced.fire(StopReason::Cancelled);
+        assert_eq!(
+            raced.reason(),
+            Some(StopReason::Cancelled),
+            "a deliberate cancel fired after a force-cancel still wins"
         );
     }
 

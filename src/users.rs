@@ -377,15 +377,7 @@ impl UserStore {
         self.user_column("memory_inventory_day", name).await
     }
 
-    /// Record the day the memory inventory asked; written before the message goes out, so a restart
-    /// cannot ask twice.
-    pub(crate) async fn set_memory_inventory_day(&self, name: &str, day: &str) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        upsert_user_column(&tx, name, "memory_inventory_day", Some(day)).await?;
-        tx.commit().await?;
-        Ok(())
-    }
-
+    /// Every tool granted to `user_name`.
     pub(crate) async fn get_grants(&self, user_name: &str) -> Result<Vec<String>> {
         parse_grants(self.user_column("granted_tools", user_name).await?)
     }
@@ -557,6 +549,16 @@ async fn upsert_user_column(
     )
     .await?;
     Ok(())
+}
+
+/// Record the memory-inventory day inside an existing transaction, so the day and the notice it
+/// stands for commit together.
+pub(crate) async fn set_memory_inventory_day_in_tx(
+    tx: &TxGuard<'_>,
+    name: &str,
+    day: &str,
+) -> Result<()> {
+    upsert_user_column(tx, name, "memory_inventory_day", Some(day)).await
 }
 
 #[derive(Debug, Clone)]

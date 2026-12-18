@@ -3,8 +3,8 @@
 
 use super::NAME;
 use super::tests::{
-    FakeTelegram, OBSERVABLE_TIMEOUT, channel, next_message, no_release_bound, test_store,
-    test_text_update, test_update, until,
+    FakeTelegram, OBSERVABLE_TIMEOUT, ack_intake, channel, next_message, no_release_bound,
+    test_store, test_text_update, test_update, until,
 };
 use crate::channels::lifecycle::{hand_over_listener, retire_listener, stop_listeners};
 use crate::channels::{Channel, ChannelMessage};
@@ -43,6 +43,11 @@ async fn a_token_change_hands_over_what_the_replaced_listener_held_once() {
 
     let msg = next_message(&mut rx, "the event the replaced listener held").await;
     assert_eq!(msg.content, "hello");
+    assert!(
+        !store.held_ids("700").await.is_empty(),
+        "the transport must leave the event held until the pipeline acknowledges it"
+    );
+    ack_intake(&store, &msg).await;
     until("the hand-over settles the recovered event", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -115,6 +120,7 @@ async fn a_clear_then_set_releases_both_waiters_and_keeps_its_channel() {
         .expect("the message that filled the pipeline");
     let msg = next_message(&mut rx, "the burst the cleared listener held").await;
     assert_eq!(msg.content, "hello");
+    ack_intake(&store, &msg).await;
     tokio::time::timeout(OBSERVABLE_TIMEOUT, teardown)
         .await
         .expect("the clear's teardown must finish once the frame has ended");
@@ -167,6 +173,7 @@ async fn a_hand_over_never_stops_the_channel_it_is_about_to_start() {
     });
     let msg = next_message(&mut rx, "the batch of the channel a hand-over left alone").await;
     assert_eq!(msg.content, "own");
+    ack_intake(&store, &msg).await;
     listener.abort();
 }
 
@@ -276,6 +283,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         .expect("the message that filled the pipeline");
     let msg = next_message(&mut rx, "the event the replaced listener held").await;
     assert_eq!(msg.content, "hello");
+    ack_intake(&store, &msg).await;
     until("the replaced frame settles the event", || async {
         store.held_ids("700").await.is_empty()
     })
@@ -295,6 +303,7 @@ async fn a_save_landing_on_another_waits_out_the_frame_that_holds_events() {
         "the last save's listener takes up its own poll",
     )
     .await;
+    ack_intake(&store, &msg).await;
     let carried: Vec<&str> = std::iter::once(msg.content.as_str())
         .chain(msg.parts.iter().map(|part| part.content.as_str()))
         .collect();

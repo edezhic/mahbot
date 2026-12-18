@@ -61,6 +61,8 @@ fn is_dangling_tool_call_frame(role: ChatRole, content: &str) -> bool {
         content: content.to_string(),
         turn_id: None,
         pending_job_id: None,
+        round_job_id: None,
+        note: false,
     })
     .is_some_and(|calls| !calls.is_empty())
 }
@@ -120,6 +122,8 @@ crate::columns! {
         CONTENT        => "content",
         TURN_ID        => "turn_id",
         PENDING_JOB_ID => "pending_job_id",
+        ROUND_JOB_ID   => "round_job_id",
+        NOTE           => "note",
     }
 }
 
@@ -252,8 +256,8 @@ fn session_metadata_from_row(
 
 /// Row insert shared by the append and settle paths.
 const INSERT_SESSION_ROW: &str = "INSERT INTO sessions \
-     (agent_id, role, content, created_at, turn_id, pending_job_id) \
-     VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+     (agent_id, role, content, created_at, turn_id, pending_job_id, round_job_id, note) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)";
 
 /// The session metadata a message batch writes in the SAME transaction as its rows.
 #[derive(Clone, Copy, Default)]
@@ -317,7 +321,9 @@ async fn insert_messages_in_transaction(
                 msg.content.clone(),
                 now.clone(),
                 msg.turn_id.clone(),
-                msg.pending_job_id.clone()
+                msg.pending_job_id.clone(),
+                msg.round_job_id.clone(),
+                i64::from(msg.note)
             ],
         )
         .await?;
@@ -524,6 +530,8 @@ fn session_message_from_row(row: &Row) -> Result<ChatMessage> {
         content: row.get(COL_SM_CONTENT)?,
         turn_id: row.get(COL_SM_TURN_ID)?,
         pending_job_id: row.get(COL_SM_PENDING_JOB_ID)?,
+        round_job_id: row.get(COL_SM_ROUND_JOB_ID)?,
+        note: row.get::<i64>(COL_SM_NOTE)? != 0,
     })
 }
 
@@ -555,6 +563,15 @@ impl MetadataColumn {
     }
 }
 
+/// A user row's envelope binding in a turn: a pending envelope id, or a stage round's marker
+/// (`round_job_id`, which names a phase job and not a `pending_jobs` row).
+#[derive(Debug, Clone)]
+pub(crate) struct TurnEnvelope {
+    pub id: String,
+    pub note: bool,
+    pub pending: bool,
+}
+
 /// One row of the final post-frame sequence; the caller replays it verbatim into memory.
 #[derive(Debug, Clone)]
 pub(crate) struct SettledRow {
@@ -563,6 +580,8 @@ pub(crate) struct SettledRow {
     pub created_at: String,
     pub turn_id: Option<String>,
     pub pending_job_id: Option<String>,
+    pub round_job_id: Option<String>,
+    pub note: bool,
 }
 
 /// Build the final post-frame session-row sequence for a settle: results must appear in FRAME CALL
@@ -608,6 +627,8 @@ fn build_settle_sequence(
                 created_at: now.to_string(),
                 turn_id: turn_id.clone(),
                 pending_job_id: None,
+                round_job_id: None,
+                note: false,
             });
         } else if let Some(&i) = captured_by_call_id.get(&call.id) {
             sequence.push(captured[i].clone());
@@ -620,6 +641,8 @@ fn build_settle_sequence(
             created_at: now.to_string(),
             turn_id: msg.turn_id.clone(),
             pending_job_id: msg.pending_job_id.clone(),
+            round_job_id: msg.round_job_id.clone(),
+            note: msg.note,
         });
     }
     Ok(sequence)
@@ -663,6 +686,84 @@ impl SessionStore {
             .ok()
             .flatten()
             .is_some()
+    }
+
+    /// Whether the round identified by `job_id` has persisted its task message and has not answered
+    /// it yet: the task row carries the job's id as its round binding. The message's stored text is
+    /// not compared — a stage's re-derived task can differ while the round is still the same turn,
+    /// and a previous round's unanswered row does not match a new job id. A row written before the
+    /// binding existed is adopted here. A read error says the task is not known persisted, so the
+    /// stage appends it rather than running without it.
+    pub(crate) async fn round_task_persisted(&self, agent_id: &str, job_id: &str) -> bool {
+        let bound = match self.bound_round_task(agent_id, job_id).await {
+            Ok(Some(task)) => Some(task),
+            Ok(None) => match adopt_legacy_round_task(&self.conn, agent_id, job_id).await {
+                Ok(task) => task,
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id,
+                        job_id,
+                        error = %e,
+                        "Failed to adopt a legacy stage round's task — appending it"
+                    );
+                    None
+                }
+            },
+            Err(e) => {
+                tracing::warn!(
+                    agent_id,
+                    job_id,
+                    error = %e,
+                    "Failed to read a stage round's task — appending it"
+                );
+                None
+            }
+        };
+        let Some((message_id, turn_id)) = bound else {
+            return false;
+        };
+        match self.turn_final_answer(agent_id, message_id, &turn_id).await {
+            Ok(None) => true,
+            Ok(Some(_)) => false,
+            Err(e) => {
+                tracing::warn!(agent_id, job_id, error = %e, "Failed to read a stage round's answer — appending its task");
+                false
+            }
+        }
+    }
+
+    /// The task row bound to `job_id`, giving a pre-turn-id row its turn id so the turn can be
+    /// read.
+    async fn bound_round_task(
+        &self,
+        agent_id: &str,
+        job_id: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let row = self
+            .conn
+            .query_optional(
+                "SELECT id, turn_id FROM sessions WHERE agent_id = ?1 AND role = 'user' \
+                 AND round_job_id = ?2 ORDER BY id DESC LIMIT 1",
+                params![agent_id, job_id],
+                |row| Ok::<_, anyhow::Error>((row.get::<i64>(0)?, row.get::<Option<String>>(1)?)),
+            )
+            .await
+            .context("read a stage round's task")?;
+        match row {
+            Some((id, Some(turn_id))) => Ok(Some((id, turn_id))),
+            Some((id, None)) => {
+                let turn_id = crate::generate_id();
+                self.conn
+                    .execute(
+                        "UPDATE sessions SET turn_id = ?2 WHERE id = ?1",
+                        params![id, turn_id.as_str()],
+                    )
+                    .await
+                    .context("give a pre-turn-id stage task its turn")?;
+                Ok(Some((id, turn_id)))
+            }
+            None => Ok(None),
+        }
     }
 
     /// `created_at` of the last assistant message row — the dangling tool-call frame whenever one
@@ -816,6 +917,8 @@ impl SessionStore {
                 content,
                 turn_id: None,
                 pending_job_id: None,
+                round_job_id: None,
+                note: false,
             };
             if let Some(calls) = decoded_tool_calls(&msg) {
                 // Frame call order is the provider-valid result order.
@@ -834,8 +937,8 @@ impl SessionStore {
         let captured: Vec<SettledRow> = tx
             // Raw indices: `created_at` is not part of SESSION_MESSAGE_COLUMNS.
             .query_map_strict(
-                "SELECT role, content, created_at, turn_id, pending_job_id FROM sessions \
-                 WHERE agent_id = ?1 AND id > ?2 ORDER BY id",
+                "SELECT role, content, created_at, turn_id, pending_job_id, round_job_id, note \
+                 FROM sessions WHERE agent_id = ?1 AND id > ?2 ORDER BY id",
                 params![agent_id, frame_row_id],
                 |row| {
                     Ok::<_, anyhow::Error>(SettledRow {
@@ -844,6 +947,8 @@ impl SessionStore {
                         created_at: row.get(2)?,
                         turn_id: row.get(3)?,
                         pending_job_id: row.get(4)?,
+                        round_job_id: row.get(5)?,
+                        note: row.get::<i64>(6)? != 0,
                     })
                 },
             )
@@ -869,7 +974,9 @@ impl SessionStore {
                     row.content.clone(),
                     row.created_at.clone(),
                     row.turn_id.clone(),
-                    row.pending_job_id.clone()
+                    row.pending_job_id.clone(),
+                    row.round_job_id.clone(),
+                    i64::from(row.note)
                 ],
             )
             .await
@@ -1036,92 +1143,156 @@ impl SessionStore {
         })
     }
 
+    /// The bare answer text a persisted assistant row holds: a native replay payload yields its
+    /// `content` without reasoning, a tool-call frame is not an answer (`None`), plain text is
+    /// itself.
+    pub(crate) fn assistant_answer_text(role: ChatRole, content: &str) -> Option<String> {
+        if role != ChatRole::Assistant {
+            return None;
+        }
+        let message = ChatMessage {
+            role,
+            content: content.to_string(),
+            turn_id: None,
+            pending_job_id: None,
+            round_job_id: None,
+            note: false,
+        };
+        match decode_native_history_message(&message) {
+            Some(DecodedNativeHistoryMessage::Assistant {
+                content,
+                tool_calls,
+                ..
+            }) => {
+                if tool_calls.is_some_and(|calls| !calls.is_empty()) {
+                    None
+                } else {
+                    Some(content.unwrap_or_default())
+                }
+            }
+            Some(DecodedNativeHistoryMessage::ToolResult { .. }) => None,
+            None => Some(content.to_string()),
+        }
+    }
+
+    /// Append a pending mid-turn note into the interrupted turn it belongs to, so the resumed
+    /// owning turn sees it and settles its record with the turn's answer.
+    pub(crate) async fn append_note_to_turn(
+        &self,
+        agent_id: &str,
+        turn_id: &str,
+        pending_job_id: &str,
+        content: &str,
+    ) -> Result<()> {
+        let mut message = user_msg_with_ts(content, None);
+        message.turn_id = Some(turn_id.to_string());
+        message.pending_job_id = Some(pending_job_id.to_string());
+        message.round_job_id = None;
+        message.note = true;
+        self.append_messages(agent_id, &[message], false, BatchMetadata::default())
+            .await
+    }
+
+    /// The final answer of `turn_id` after `message_id`: the turn's last row must be an assistant
+    /// answer (not a tool-call frame, and not followed by another row of the turn, which is an
+    /// intermediate answer the turn continued past).
+    async fn turn_final_answer(
+        &self,
+        agent_id: &str,
+        message_id: i64,
+        turn_id: &str,
+    ) -> Result<Option<String>> {
+        let rows = self
+            .conn
+            .query(
+                "SELECT role, content FROM sessions \
+                 WHERE agent_id = ?1 AND turn_id = ?2 AND id > ?3 ORDER BY id DESC LIMIT 1",
+                params![agent_id, turn_id, message_id],
+            )
+            .await
+            .context("read a turn's final answer")?;
+        let Some(row) = rows.first() else {
+            return Ok(None);
+        };
+        let role: String = row.get(0)?;
+        let Ok(role) = role.parse::<ChatRole>() else {
+            return Ok(None);
+        };
+        let content: String = row.get(1)?;
+        Ok(Self::assistant_answer_text(role, &content))
+    }
+
     /// The persisted final answer of the turn the pending launch `pending_job_id` started, when
     /// that turn finalized before the process died. Both the launch message and the answer are
     /// found by identity — the message by its pending-job binding, the answer by the turn that
     /// message opened — never by content or arrival time, so a note mid-turn is not a boundary and
     /// two identical launches never bind to each other's answer. A re-delivered launch keeps the
-    /// same binding, so the latest occurrence whose turn produced an answer wins.
+    /// same binding, so the newest occurrence decides: its turn's final answer, or `None` while
+    /// that turn has not produced one.
     pub(crate) async fn completed_answer_for(
         &self,
         agent_id: &str,
         pending_job_id: &str,
     ) -> Result<Option<String>> {
-        let launch_rows = self
+        let Some((message_id, turn_id)) =
+            self.latest_bound_message(agent_id, pending_job_id).await?
+        else {
+            return Ok(None);
+        };
+        self.turn_final_answer(agent_id, message_id, &turn_id).await
+    }
+
+    /// The newest user row bound to `pending_job_id` (as a pending envelope or a round marker)
+    /// that carries a turn id: its row id and turn.
+    async fn latest_bound_message(
+        &self,
+        agent_id: &str,
+        pending_job_id: &str,
+    ) -> Result<Option<(i64, String)>> {
+        let rows = self
             .conn
             .query(
                 "SELECT id, turn_id FROM sessions \
-                 WHERE agent_id = ?1 AND role = 'user' AND pending_job_id = ?2 \
+                 WHERE agent_id = ?1 AND role = 'user' \
+                   AND (pending_job_id = ?2 OR round_job_id = ?2) \
                  ORDER BY id DESC",
                 params![agent_id, pending_job_id],
             )
             .await
             .context("find a launch message in its conversation")?;
-        for row in &launch_rows {
+        for row in &rows {
             let message_id: i64 = row.get(0)?;
-            let Some(turn_id): Option<String> = row.get(1)? else {
-                continue;
-            };
-            let rows = self
-                .conn
-                .query(
-                    "SELECT content FROM sessions \
-                     WHERE agent_id = ?1 AND role = 'assistant' AND id > ?2 AND turn_id = ?3 \
-                     ORDER BY id DESC LIMIT 1",
-                    params![agent_id, message_id, turn_id],
-                )
-                .await
-                .context("read a launch turn's final answer")?;
-            if let Some(row) = rows.first() {
-                let answer: String = row.get(0)?;
-                if !is_dangling_tool_call_frame(ChatRole::Assistant, &answer) {
-                    return Ok(Some(answer));
-                }
+            if let Some(turn_id) = row.get::<Option<String>>(1)? {
+                return Ok(Some((message_id, turn_id)));
             }
         }
         Ok(None)
     }
 
+    /// Every envelope binding in the turn of `pending_job_id`'s latest message, in row order.
+    pub(crate) async fn turn_envelopes(
+        &self,
+        agent_id: &str,
+        pending_job_id: &str,
+    ) -> Result<Vec<TurnEnvelope>> {
+        let Some((_, turn_id)) = self.latest_bound_message(agent_id, pending_job_id).await? else {
+            return Ok(Vec::new());
+        };
+        turn_pending_rows(&self.conn, agent_id, &turn_id).await
+    }
+
     /// Every pending-envelope id whose launch message shares the turn of `pending_job_id`'s latest
-    /// message — the launches one answer answers.
+    /// message — the launches one answer answers. Stage round markers (`round_job_id`) are phase
+    /// jobs, not pending envelopes, and are excluded.
     pub(crate) async fn pending_job_ids_in_turn(
         &self,
         agent_id: &str,
         pending_job_id: &str,
     ) -> Result<Vec<String>> {
-        let rows = self
-            .conn
-            .query(
-                "SELECT turn_id FROM sessions \
-                 WHERE agent_id = ?1 AND role = 'user' AND pending_job_id = ?2 \
-                 ORDER BY id DESC LIMIT 1",
-                params![agent_id, pending_job_id],
-            )
-            .await
-            .context("find a launch message's turn")?;
-        let Some(turn_id) = rows
-            .first()
-            .map(|row| row.get::<Option<String>>(0))
-            .transpose()?
-            .flatten()
-        else {
-            return Ok(Vec::new());
-        };
-        let rows = self
-            .conn
-            .query(
-                "SELECT pending_job_id FROM sessions \
-                 WHERE agent_id = ?1 AND role = 'user' AND turn_id = ?2 \
-                 AND pending_job_id IS NOT NULL ORDER BY id",
-                params![agent_id, turn_id],
-            )
-            .await
-            .context("list a turn's launch messages")?;
         let mut ids = Vec::new();
-        for row in &rows {
-            let id: String = row.get(0)?;
-            if !ids.contains(&id) {
-                ids.push(id);
+        for envelope in self.turn_envelopes(agent_id, pending_job_id).await? {
+            if envelope.pending && !ids.contains(&envelope.id) {
+                ids.push(envelope.id);
             }
         }
         Ok(ids)
@@ -1590,6 +1761,211 @@ impl SessionStore {
     }
 }
 
+/// A turn's user rows' envelope bindings in row order: each pending-envelope id, or a stage round
+/// marker (`round_job_id`) when no pending envelope is bound. A row persisted before the note mark
+/// existed is still recognised by its note frame; only the frame's prefix is read, so a large
+/// message body is never loaded just to classify it.
+pub(crate) async fn turn_pending_rows(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+    turn_id: &str,
+) -> Result<Vec<TurnEnvelope>> {
+    let rows = conn
+        .query(
+            "SELECT pending_job_id, round_job_id, note, substr(content, 1, length(?3)) \
+             FROM sessions WHERE agent_id = ?1 AND role = 'user' AND turn_id = ?2 \
+               AND (pending_job_id IS NOT NULL OR round_job_id IS NOT NULL) ORDER BY id",
+            params![agent_id, turn_id, crate::agent::note_frame_prefix()],
+        )
+        .await
+        .context("read a turn's envelope bindings")?;
+    let mut envelopes = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let pending_id: Option<String> = row.get(0)?;
+        let round_id: Option<String> = row.get(1)?;
+        let note = row.get::<i64>(2)? != 0 || crate::agent::is_note_content(&row.get::<String>(3)?);
+        match (pending_id, round_id) {
+            (Some(id), _) => envelopes.push(TurnEnvelope {
+                id,
+                note,
+                pending: true,
+            }),
+            (None, Some(id)) => envelopes.push(TurnEnvelope {
+                id,
+                note,
+                pending: false,
+            }),
+            (None, None) => {}
+        }
+    }
+    Ok(envelopes)
+}
+
+/// The newest turn's id and its user rows' envelope bindings, in row order. Used to attach a
+/// pending mid-turn note to the interrupted turn it belongs to.
+pub(crate) async fn newest_turn_pending_ids(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+) -> Result<(Option<String>, Vec<TurnEnvelope>)> {
+    let turn_id: Option<String> = conn
+        .query_optional(
+            "SELECT turn_id FROM sessions WHERE agent_id = ?1 AND role = 'user' \
+             AND turn_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+            params![agent_id],
+            |row| row.get::<Option<String>>(0),
+        )
+        .await
+        .context("read a conversation's newest turn")?
+        .flatten();
+    let Some(turn_id) = turn_id else {
+        return Ok((None, Vec::new()));
+    };
+    let ids = turn_pending_rows(conn, agent_id, &turn_id).await?;
+    Ok((Some(turn_id), ids))
+}
+
+/// Adopt a stage task row written before `sessions.round_job_id` existed: the newest turn's first
+/// user row is the task when it carries no envelope binding, no note mark, and was written after
+/// the phase job started. The row is stamped with `job_id` (and given a turn id when it predates
+/// turn identities) so the round resumes instead of appending its task again. `None` when the job
+/// has no legacy task row or its turn already answered.
+pub(crate) async fn adopt_legacy_round_task(
+    conn: &crate::db::Connection,
+    agent_id: &str,
+    job_id: &str,
+) -> anyhow::Result<Option<(i64, String)>> {
+    let Some(job_created) = conn
+        .query_optional(
+            "SELECT created_at FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| row.get::<String>(0),
+        )
+        .await
+        .context("read a stage job's creation time")?
+    else {
+        return Ok(None);
+    };
+    let newest_turn: Option<String> = conn
+        .query_optional(
+            "SELECT turn_id FROM sessions WHERE agent_id = ?1 AND role = 'user' \
+             AND turn_id IS NOT NULL ORDER BY id DESC LIMIT 1",
+            params![agent_id],
+            |row| row.get::<String>(0),
+        )
+        .await
+        .context("read a stage session's newest turn")?;
+    let candidate = if let Some(turn_id) = newest_turn.as_deref() {
+        conn.query_optional(
+            "SELECT id, turn_id, pending_job_id, round_job_id, note, created_at FROM sessions \
+             WHERE agent_id = ?1 AND role = 'user' AND turn_id = ?2 \
+             ORDER BY id ASC LIMIT 1",
+            params![agent_id, turn_id],
+            stage_task_row,
+        )
+        .await
+        .context("read a stage turn's task row")?
+    } else {
+        let last_answer = last_final_answer_id(conn, agent_id).await?;
+        conn.query_optional(
+            "SELECT id, turn_id, pending_job_id, round_job_id, note, created_at FROM sessions \
+             WHERE agent_id = ?1 AND role = 'user' AND id > ?2 \
+               AND pending_job_id IS NULL AND round_job_id IS NULL AND note = 0 \
+             ORDER BY id ASC LIMIT 1",
+            params![agent_id, last_answer],
+            stage_task_row,
+        )
+        .await
+        .context("read a stage session's task row")?
+    };
+    let Some((id, row_turn_id, pending_job_id, round_job_id, note, created_at)) = candidate else {
+        return Ok(None);
+    };
+    if pending_job_id.is_some() || round_job_id.is_some() || note != 0 {
+        return Ok(None);
+    }
+    if !at_or_after(&created_at, &job_created) {
+        return Ok(None);
+    }
+    let turn_id = row_turn_id.unwrap_or_else(crate::generate_id);
+    let last = conn
+        .query_optional(
+            "SELECT role, content FROM sessions \
+             WHERE agent_id = ?1 AND turn_id = ?2 AND id > ?3 ORDER BY id DESC LIMIT 1",
+            params![agent_id, turn_id.as_str(), id],
+            |row| Ok::<_, anyhow::Error>((row.get::<String>(0)?, row.get::<String>(1)?)),
+        )
+        .await
+        .context("read a stage turn's last row")?;
+    if last.is_some_and(|(role, content)| is_final_answer(&role, &content)) {
+        return Ok(None);
+    }
+    conn.execute(
+        "UPDATE sessions SET round_job_id = ?2, turn_id = ?3 WHERE id = ?1",
+        params![id, job_id, turn_id.as_str()],
+    )
+    .await
+    .context("bind a legacy stage task to its phase job")?;
+    Ok(Some((id, turn_id)))
+}
+
+type StageTaskRow = (
+    i64,
+    Option<String>,
+    Option<String>,
+    Option<String>,
+    i64,
+    String,
+);
+
+fn stage_task_row(row: &crate::db::Row) -> anyhow::Result<StageTaskRow> {
+    Ok((
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
+    ))
+}
+
+/// Whether a persisted assistant row is a final answer rather than a tool-call frame.
+fn is_final_answer(role: &str, content: &str) -> bool {
+    role.parse::<ChatRole>()
+        .ok()
+        .and_then(|role| SessionStore::assistant_answer_text(role, content))
+        .is_some()
+}
+
+/// The id of the last assistant row that carries a final answer, or 0 when none does.
+async fn last_final_answer_id(conn: &crate::db::Connection, agent_id: &str) -> anyhow::Result<i64> {
+    let rows = conn
+        .query(
+            "SELECT id, content FROM sessions WHERE agent_id = ?1 AND role = 'assistant' \
+             ORDER BY id DESC",
+            params![agent_id],
+        )
+        .await
+        .context("read a stage session's answers")?;
+    for row in &rows {
+        let id: i64 = row.get(0)?;
+        let content: String = row.get(1)?;
+        if is_final_answer("assistant", &content) {
+            return Ok(id);
+        }
+    }
+    Ok(0)
+}
+
+fn at_or_after(created_at: &str, job_created: &str) -> bool {
+    match (
+        crate::db::parse_utc_timestamp(created_at),
+        crate::db::parse_utc_timestamp(job_created),
+    ) {
+        (Ok(created), Ok(job)) => created >= job,
+        _ => false,
+    }
+}
+
 /// Inactivity window of a transient session: one silent for longer is removed on the next pass. The
 /// clock is `session_metadata.last_activity`, bumped by message traffic only. Deliberately
 /// independent of the neighbouring windows — the stale-job purge keeps
@@ -2042,6 +2418,8 @@ mod tests {
                 agent_id,
                 msg,
                 None,
+                None,
+                false,
                 ws,
                 &crate::Role::Assistant,
                 &crate::work_unit::WorkUnit::Turn,
@@ -3141,4 +3519,297 @@ pub(crate) fn decode_native_history_message(
     }
 
     None
+}
+
+#[cfg(test)]
+mod answer_text_tests {
+    use super::*;
+
+    #[test]
+    fn an_assistant_answer_text_drops_frames_and_decodes_payloads() {
+        let tool_frame = crate::providers::reasoning::assistant_replay_payload(
+            Some("calling a tool"),
+            &[ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::json!({"path": "a"}),
+            }],
+            None,
+        )
+        .to_string();
+        assert_eq!(
+            SessionStore::assistant_answer_text(ChatRole::Assistant, &tool_frame),
+            None,
+            "a tool-call frame is not an answer"
+        );
+        let reasoned =
+            crate::providers::reasoning::assistant_replay_payload(Some("the answer"), &[], None)
+                .to_string();
+        assert_eq!(
+            SessionStore::assistant_answer_text(ChatRole::Assistant, &reasoned).as_deref(),
+            Some("the answer"),
+            "a native payload yields its bare text"
+        );
+        assert_eq!(
+            SessionStore::assistant_answer_text(ChatRole::Assistant, "plain").as_deref(),
+            Some("plain")
+        );
+        assert_eq!(
+            SessionStore::assistant_answer_text(ChatRole::User, "plain"),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn a_round_task_counts_persisted_only_for_its_own_job_before_an_answer() {
+        crate::util::test::init_test_stores().await;
+        let agent = format!("unanswered_turn_{}", crate::generate_suffix());
+        let conn = &crate::session::store().conn;
+        let stored = crate::session::user_msg_with_ts("the task", None).content;
+        crate::util::test::seed_session_row_with_round(
+            conn,
+            &agent,
+            "user",
+            &stored,
+            Some("turn_round"),
+            Some("round_job"),
+        )
+        .await;
+        assert!(
+            crate::session::store()
+                .round_task_persisted(&agent, "round_job")
+                .await,
+            "a timestamp-wrapped task message is this round's landed task"
+        );
+        assert!(
+            !crate::session::store()
+                .round_task_persisted(&agent, "other_job")
+                .await,
+            "another round's task does not match"
+        );
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "assistant",
+            "the answer",
+            Some("turn_round"),
+            None,
+        )
+        .await;
+        assert!(
+            !crate::session::store()
+                .round_task_persisted(&agent, "round_job")
+                .await,
+            "an answered turn is not a re-drive"
+        );
+        crate::util::test::seed_session_row_with_round(
+            conn,
+            &agent,
+            "user",
+            "a re-derived task",
+            Some("turn_next"),
+            Some("next_round"),
+        )
+        .await;
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "assistant",
+            "an intermediate answer",
+            Some("turn_next"),
+            None,
+        )
+        .await;
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "user",
+            "a comment that arrived mid-turn",
+            Some("turn_next"),
+            None,
+        )
+        .await;
+        assert!(
+            crate::session::store()
+                .round_task_persisted(&agent, "next_round")
+                .await,
+            "an intermediate answer the turn continued past does not close the round"
+        );
+        assert!(
+            crate::session::store()
+                .completed_answer_for(&agent, "next_round")
+                .await
+                .expect("read the unfinished turn")
+                .is_none(),
+            "an intermediate answer is not the turn's final answer"
+        );
+        let tool_frame = crate::providers::reasoning::assistant_replay_payload(
+            Some("calling a tool"),
+            &[ToolCall {
+                id: "call_1".to_string(),
+                name: "read".to_string(),
+                arguments: serde_json::json!({"path": "a"}),
+            }],
+            None,
+        )
+        .to_string();
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "assistant",
+            &tool_frame,
+            Some("turn_next"),
+            None,
+        )
+        .await;
+        assert!(
+            crate::session::store()
+                .round_task_persisted(&agent, "next_round")
+                .await,
+            "a turn interrupted at a tool frame is still a re-drive"
+        );
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "assistant",
+            "the final answer",
+            Some("turn_next"),
+            None,
+        )
+        .await;
+        assert!(
+            !crate::session::store()
+                .round_task_persisted(&agent, "next_round")
+                .await,
+            "the final answer closes the round"
+        );
+        assert_eq!(
+            crate::session::store()
+                .completed_answer_for(&agent, "next_round")
+                .await
+                .expect("read the finished turn")
+                .as_deref(),
+            Some("the final answer")
+        );
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "user",
+            "a pending message in a stage turn",
+            Some("turn_next"),
+            Some("pending_in_stage"),
+        )
+        .await;
+        assert_eq!(
+            crate::session::store()
+                .pending_job_ids_in_turn(&agent, "next_round")
+                .await
+                .expect("read the turn's pending envelopes"),
+            vec!["pending_in_stage".to_string()],
+            "a stage round marker is not a pending envelope"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_pre_binding_stage_task_is_adopted_only_after_its_job_started() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let old = "2020-01-01T00:00:00+00:00";
+
+        let agent = format!("legacy_round_{suffix}");
+        let job = format!("legacy_round_job_{suffix}");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+             VALUES (?1, 'in_development', 'launched', 'ws', 'engineer', ?2, ?2)",
+            params![job.as_str(), old],
+        )
+        .await
+        .expect("seed the phase job");
+        crate::util::test::seed_session_row_with_identity(
+            conn,
+            &agent,
+            "user",
+            "the legacy task",
+            Some("turn_legacy"),
+            None,
+        )
+        .await;
+        assert!(
+            crate::session::store()
+                .round_task_persisted(&agent, &job)
+                .await,
+            "a pre-binding task row is adopted and the round resumes"
+        );
+        let bound = conn
+            .query_optional(
+                "SELECT round_job_id FROM sessions WHERE agent_id = ?1 AND turn_id = 'turn_legacy'",
+                params![agent.as_str()],
+                |row| row.get::<Option<String>>(0),
+            )
+            .await
+            .expect("read the bound row")
+            .flatten();
+        assert_eq!(
+            bound.as_deref(),
+            Some(job.as_str()),
+            "the row is stamped with the job"
+        );
+
+        let earlier_agent = format!("legacy_round_earlier_{suffix}");
+        let later_job = format!("legacy_round_job_later_{suffix}");
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at, turn_id) \
+             VALUES (?1, 'user', 'an old task', ?2, 'turn_old_job')",
+            params![earlier_agent.as_str(), old],
+        )
+        .await
+        .expect("seed the earlier round's task");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+             VALUES (?1, 'in_development', 'launched', 'ws', 'engineer', ?2, ?2)",
+            params![later_job.as_str(), crate::db::now().as_str()],
+        )
+        .await
+        .expect("seed the later phase job");
+        assert!(
+            !crate::session::store()
+                .round_task_persisted(&earlier_agent, &later_job)
+                .await,
+            "an earlier round's unanswered task is not adopted by a new job"
+        );
+
+        let pre_turn_agent = format!("legacy_round_pre_turn_{suffix}");
+        let pre_turn_job = format!("legacy_round_job_pre_turn_{suffix}");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at) \
+             VALUES (?1, 'in_development', 'launched', 'ws', 'engineer', ?2, ?2)",
+            params![pre_turn_job.as_str(), old],
+        )
+        .await
+        .expect("seed the pre-turn phase job");
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at) \
+             VALUES (?1, 'user', 'a pre-turn task', ?2)",
+            params![pre_turn_agent.as_str(), crate::db::now().as_str()],
+        )
+        .await
+        .expect("seed the pre-turn task");
+        assert!(
+            crate::session::store()
+                .round_task_persisted(&pre_turn_agent, &pre_turn_job)
+                .await,
+            "a pre-turn-id task row is adopted and given a turn"
+        );
+        let turn = conn
+            .query_optional(
+                "SELECT turn_id FROM sessions WHERE agent_id = ?1",
+                params![pre_turn_agent.as_str()],
+                |row| row.get::<Option<String>>(0),
+            )
+            .await
+            .expect("read the adopted turn")
+            .flatten();
+        assert!(turn.is_some(), "the adopted task carries a turn id");
+    }
 }

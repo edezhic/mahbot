@@ -2,8 +2,10 @@
 //!
 //! At-least-once, deduplicated by this record and not by a stream position: an update is written
 //! here before the intake acknowledges it or lets it go, and only an event the record holds is
-//! handed on. Telegram confirms a prefix of its stream per poll, so an event whose record cannot be
-//! written stays unconfirmed and is offered again.
+//! handed on. A held event is settled only once the pipeline has durably accepted the message it
+//! carried, so a stop between the hand-over and that write leaves it for the next run. Telegram
+//! confirms a prefix of its stream per poll, so an event whose record cannot be written stays
+//! unconfirmed and is offered again.
 //!
 //! A row holds the update itself, never an attachment's bytes, and drops the payload once the event
 //! is resolved, keeping only the decision, so a re-offer after a restart is recognised as dealt
@@ -93,6 +95,19 @@ impl IntakeLedgerStore {
 /// Drop every recorded event and burst — see [`IntakeLedgerStore::purge_all`].
 pub(crate) async fn purge_all(channel: &str) -> Result<()> {
     store().purge_all(channel).await
+}
+
+/// Settle these events for `account_id` once the pipeline has durably accepted them, regardless of
+/// the listener run that originally claimed them.
+pub(crate) async fn settle_events(account_id: &str, ids: &[i64]) -> bool {
+    Intake::new(
+        store().clone(),
+        "pipeline",
+        Arc::from("pipeline-ack"),
+        account_id,
+    )
+    .settle(ids)
+    .await
 }
 
 /// One run's handle onto the ledger: the channel whose events it takes, the identity it claims them

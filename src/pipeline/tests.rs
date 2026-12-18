@@ -1403,9 +1403,11 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
         agent_id.clone(),
         &ws,
         &ticket,
+        "staffed_job",
         "review the ticket",
         rx,
         &staffed,
+        false,
     )
     .await;
 
@@ -1486,5 +1488,97 @@ fn a_roster_written_by_another_staffing_is_not_resumed() {
     assert!(
         !super::roster_matches_staffing(&[row(Some("myreviewer"))], Some("another")),
         "a changed assignment never resumes the previous role's slots"
+    );
+}
+
+/// A re-driven engineer round resumes its session with the round's task and sees comments added
+/// before the restart.
+#[tokio::test]
+#[serial_test::serial(provider, drain)]
+async fn a_redriven_engineer_stage_sees_a_comment_added_before_restart() {
+    let _guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let ws = create_test_workspace("/tmp/redrive_engineer_ws", "redrive_engineer_ws").await;
+    let id = make_ticket(store, &ws, "Redrive comment", TicketPhase::InDevelopment).await;
+    let job_id = crate::generate_id();
+    let task = "implement the redrive ticket";
+    spawn_phase_job(
+        &job_id,
+        &ws,
+        &id,
+        TicketPhase::InDevelopment,
+        crate::Role::Engineer,
+        task,
+    )
+    .await;
+    let agent_id = crate::jobs::stage_session_id(&id, crate::Role::Engineer.as_str());
+    // The interrupted round: its roster row carries the task and its session holds the message.
+    crate::jobs::upsert_job_agent(
+        &crate::session::store().conn,
+        &job_id,
+        &agent_id,
+        crate::jobs::AgentKind::Engineer,
+        task,
+        None,
+    )
+    .await
+    .expect("the interrupted round's roster row");
+    let persisted = crate::session::user_msg_with_ts(task, None).content;
+    crate::util::test::seed_session_row_with_round(
+        &crate::session::store().conn,
+        &agent_id,
+        "user",
+        &persisted,
+        Some("turn_redrive"),
+        Some(&job_id),
+    )
+    .await;
+    let comment = "comment added before the restart";
+    store
+        .add_comment(&id, "manager", None, comment)
+        .await
+        .expect("the comment lands on the board");
+    let ticket = std::sync::Arc::new(expect_ticket(store, &id).await);
+    let fake = std::sync::Arc::new(
+        crate::util::test::FakeProvider::new()
+            .ok("implemented")
+            .ok(r#"{"items":["implemented"]}"#),
+    );
+    let _seam = crate::util::test::install_retry_seam_dyn(fake);
+
+    super::run_stage_agent(
+        &ticket,
+        &ws,
+        &job_id,
+        "implement the redrive ticket (re-derived)",
+        super::StageRunKind::Engineer,
+        &Staffed::builtin(Slot::InDevelopment),
+    )
+    .await;
+
+    let rows = crate::session::store()
+        .conn
+        .query(
+            "SELECT content FROM sessions WHERE agent_id = ?1 AND role = 'user' ORDER BY id",
+            crate::db::params![agent_id],
+        )
+        .await
+        .expect("read the stage session");
+    let messages: Vec<String> = rows
+        .iter()
+        .filter_map(|row| row.get::<String>(0).ok())
+        .collect();
+    assert!(
+        messages.iter().any(|message| message.contains(comment)),
+        "the resumed engineer round sees the comment added before the restart: {messages:?}"
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .filter(|message| message.contains("implement the redrive ticket"))
+            .count(),
+        1,
+        "a re-derived task does not append a second task message: {messages:?}"
     );
 }

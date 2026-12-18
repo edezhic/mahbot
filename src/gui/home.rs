@@ -303,6 +303,16 @@ pub enum HomeMessage {
         attachments: Vec<super::attachment::Attachment>,
         result: Result<super::attachment::Staged, String>,
     },
+    /// The send's durable acceptance finished: `Ok` means the message was recorded and handed to
+    /// the pipeline; an `Err` gives the composer its text, files and bubble back.
+    Delivered {
+        generation: u64,
+        text: String,
+        attachments: Vec<super::attachment::Attachment>,
+        optimistic_id: Option<String>,
+        has_voice: bool,
+        result: Result<(), String>,
+    },
     /// The conversation loaded in one read. `generation` is the counter the read was issued under:
     /// a result whose generation is no longer current is dropped.
     HistoryLoaded {
@@ -1112,6 +1122,34 @@ impl HomeState {
                     }
                 }
             }
+            HomeMessage::Delivered {
+                generation,
+                text,
+                attachments,
+                optimistic_id,
+                has_voice,
+                result,
+            } => {
+                if generation != self.sending_gen {
+                    return Task::none();
+                }
+                match result {
+                    Ok(()) => {
+                        self.pending_reply = None;
+                        Task::none()
+                    }
+                    Err(error) => {
+                        tracing::error!(%error, "Home: failed to send message");
+                        self.send_failed(
+                            &text,
+                            attachments,
+                            optimistic_id.as_deref(),
+                            has_voice,
+                            Self::send_refused_toast(),
+                        )
+                    }
+                }
+            }
             HomeMessage::HistoryLoaded {
                 entries,
                 generation,
@@ -1619,13 +1657,11 @@ impl HomeState {
         msg.reply_target = sender;
         msg.workspace = self.selected_workspace.clone().unwrap_or_default();
         msg.attachment_dirs = dirs;
-        msg.optimistic_id = optimistic_id;
+        msg.optimistic_id.clone_from(&optimistic_id);
         msg.reply_reference = reply;
         msg.dictated = voice.is_some();
 
-        // Push to GUI_MESSAGE_TX; a send that never reaches the pipeline gives its staged copy back
-        // and the composer what it cleared.
-        let Some(tx) = crate::GUI_MESSAGE_TX.get() else {
+        let Some(tx) = crate::GUI_MESSAGE_TX.get().cloned() else {
             tracing::error!("Home: GUI_MESSAGE_TX not initialized");
             discard_staged(msg.attachment_dirs);
             return self.send_failed(
@@ -1636,21 +1672,51 @@ impl HomeState {
                 Self::send_refused_toast(),
             );
         };
-        if let Err(error) = tx.send(msg) {
-            tracing::error!("Home: failed to send message via GUI_MESSAGE_TX: {error}");
-            discard_staged(error.0.attachment_dirs);
-            return self.send_failed(
-                trimmed,
-                attachments,
-                error.0.optimistic_id.as_deref(),
-                voice.is_some(),
-                Self::send_refused_toast(),
-            );
-        }
-
-        self.pending_reply = None;
-
-        Task::batch([self.sending_timeout_task(), self.maybe_snap()])
+        let timeout = self.sending_timeout_task();
+        let generation = self.sending_gen;
+        let send_text = trimmed.to_string();
+        let send_attachments = attachments;
+        let send_optimistic = optimistic_id;
+        let has_voice = voice.is_some();
+        // Durably accept the message before it enters the in-memory pipeline channel: a stop
+        // between the two keeps the row for the next boot's replay. A send that never reaches the
+        // pipeline gives its staged copy back and the composer what it cleared.
+        let accepted = Task::perform(
+            async move {
+                let dirs = msg.attachment_dirs.clone();
+                let mut msg = msg;
+                if let Err(err) = crate::channels::inbound::accept(&mut msg).await {
+                    tracing::warn!(%err, "Home: could not record an accepted message");
+                    discard_staged(dirs);
+                    return Err(format!("could not record the message: {err}"));
+                }
+                let inbound_id = msg.inbound_id.clone();
+                if let Err(error) = tx.send(msg) {
+                    tracing::error!("Home: failed to send message via GUI_MESSAGE_TX: {error}");
+                    if let Some(id) = inbound_id.as_deref()
+                        && let Err(err) = crate::channels::inbound::remove(id).await
+                    {
+                        tracing::warn!(
+                            id,
+                            %err,
+                            "Home: could not drop an unsent message's acceptance record"
+                        );
+                    }
+                    discard_staged(dirs);
+                    return Err(format!("failed to send message: {error}"));
+                }
+                Ok(())
+            },
+            move |result| HomeMessage::Delivered {
+                generation,
+                text: send_text.clone(),
+                attachments: send_attachments.clone(),
+                optimistic_id: send_optimistic.clone(),
+                has_voice,
+                result,
+            },
+        );
+        Task::batch([timeout, self.maybe_snap(), accepted])
     }
 
     /// Give a send that could not go out back to the composer, report `why`, and the lost dictated

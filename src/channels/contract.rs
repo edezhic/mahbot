@@ -62,6 +62,7 @@ impl Capabilities {
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct ReplyReference {
     pub author: String,
@@ -81,7 +82,8 @@ impl ReplyReference {
 /// An inbound message, in the shape every transport shares. `Default` is an **undeliverable**
 /// placeholder — never dispatch it. The one shape that legitimately carries an empty `content` is
 /// a collected burst, whose text lives in its [`parts`](Self::parts).
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 #[non_exhaustive]
 pub struct ChannelMessage {
     /// The user's canonical name, resolved from the channel binding at auth time — never derived
@@ -120,8 +122,17 @@ pub struct ChannelMessage {
     pub rich: bool,
     /// `content` leads with a voice transcript; the dispatch log names it without its content.
     pub dictated: bool,
-    /// The ledger entries this message stands for, settled once it reaches the pipeline.
+    /// The ledger entries this message stands for, settled once the pipeline has durably accepted
+    /// it. Transport bookkeeping: never part of the durable acceptance payload.
+    #[serde(skip)]
     pub intake: Vec<i64>,
+    /// The platform account the intake ledger entries belong to.
+    #[serde(skip)]
+    pub intake_account: Option<String>,
+    /// The durable acceptance record id this message stands for (channels without an intake
+    /// ledger).
+    #[serde(skip)]
+    pub inbound_id: Option<String>,
 }
 
 impl ChannelMessage {

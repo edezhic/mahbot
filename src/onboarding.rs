@@ -130,6 +130,9 @@ pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
     let mut msg = crate::channels::ChannelMessage::new(user_name, "gui", "hi mah bot");
     msg.reply_target = user_name.to_string();
     msg.workspace = crate::users::personal_workspace_name(user_name);
+    if let Err(e) = crate::channels::inbound::accept(&mut msg).await {
+        tracing::warn!(%e, "kickoff: could not record the greeting message");
+    }
     if let Some(tx) = crate::GUI_MESSAGE_TX.get()
         && let Err(e) = tx.send(msg)
     {

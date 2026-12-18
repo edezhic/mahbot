@@ -1110,6 +1110,12 @@ pub(crate) struct ChatMessage {
     /// The pending envelope row that produced this message, when one did.
     #[serde(default, skip_serializing)]
     pub pending_job_id: Option<String>,
+    /// The phase `jobs.id` a pipeline stage round's task message belongs to.
+    #[serde(default, skip_serializing)]
+    pub round_job_id: Option<String>,
+    /// The message is an agent note: it joins a turn but owns none of its answer or delivery.
+    #[serde(default, skip_serializing)]
+    pub note: bool,
 }
 
 impl ChatMessage {
@@ -1120,6 +1126,8 @@ impl ChatMessage {
             content: content.into(),
             turn_id: None,
             pending_job_id: None,
+            round_job_id: None,
+            note: false,
         }
     }
 
@@ -1130,6 +1138,8 @@ impl ChatMessage {
             content: content.into(),
             turn_id: None,
             pending_job_id: None,
+            round_job_id: None,
+            note: false,
         }
     }
 
@@ -1140,6 +1150,8 @@ impl ChatMessage {
             content: content.into(),
             turn_id: None,
             pending_job_id: None,
+            round_job_id: None,
+            note: false,
         }
     }
 
@@ -1155,6 +1167,8 @@ impl ChatMessage {
                 .expect("ToolResultPayload is always serializable"),
             turn_id: None,
             pending_job_id: None,
+            round_job_id: None,
+            note: false,
         }
     }
 }

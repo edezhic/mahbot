@@ -11,7 +11,7 @@
 //! reference, or its chain record — and unreferenced rows are reclaimed by the sweep
 //! ([`purge_orphans`]).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{Context, Result};
 
@@ -291,28 +291,37 @@ impl RecoveryLaunch {
     }
 }
 
-/// The launch a recovered conversation was working on: the launch of the envelope its last user
-/// message came from, else the branch session's current launch pointer as a delegation view — no
-/// chain, extract or suppression inherited.
-pub(crate) async fn launch_for_recovery(
-    conn: &Connection,
-    agent_id: &str,
-) -> Result<RecoveryLaunch> {
-    let pending_id: Option<String> = conn
-        .query_optional(
-            "SELECT pending_job_id FROM sessions WHERE agent_id = ?1 AND role = 'user' \
-             ORDER BY id DESC LIMIT 1",
-            params![agent_id],
-            |row| row.get::<Option<String>>(0),
-        )
+/// The pending envelope of the newest turn's owning message and its launch references.
+struct RecoveryPending {
+    id: String,
+    launch_id: Option<String>,
+    pinned_launch_id: Option<String>,
+}
+
+/// The pending envelope of the newest turn's owning message, chosen by boot replay's ownership
+/// rule except that a reclaimed envelope still owns its turn: its id remains the turn's settlement
+/// and report identity. A stage round marker blocks a note from owning the turn but is not itself
+/// a pending envelope.
+async fn recovery_pending_id(conn: &Connection, agent_id: &str) -> Result<Option<RecoveryPending>> {
+    let (turn_id, envelopes) = crate::session::newest_turn_pending_ids(conn, agent_id)
         .await
-        .context("read a recovered conversation's last launch binding")?
-        .flatten();
-    let from_pending = if let Some(id) = pending_id.as_deref() {
-        let pending = conn
+        .context("read a recovered conversation's newest turn")?;
+    if turn_id.is_some() {
+        let kinds = HashMap::new();
+        let launch_contracts = HashMap::new();
+        let owner = crate::jobs::owning_envelope(envelopes.iter().map(|entry| {
+            (
+                entry.id.as_str(),
+                crate::jobs::envelope_role(&kinds, &launch_contracts, entry, true),
+            )
+        }));
+        let Some(owner) = owner else {
+            return Ok(None);
+        };
+        let refs = conn
             .query_optional(
                 "SELECT launch_id, pinned_launch_id FROM pending_jobs WHERE id = ?1",
-                params![id],
+                params![owner],
                 |row| {
                     Ok::<_, anyhow::Error>((
                         row.get::<Option<String>>(0)?,
@@ -322,16 +331,62 @@ pub(crate) async fn launch_for_recovery(
             )
             .await
             .context("read a recovered conversation's pending envelope")?;
-        match pending.as_ref() {
-            Some((Some(launch_id), _)) => Some((get(conn, launch_id).await?, true, false)),
-            Some((None, Some(pinned))) => Some((
+        let (launch_id, pinned_launch_id) = refs.unwrap_or((None, None));
+        return Ok(Some(RecoveryPending {
+            id: owner.to_string(),
+            launch_id,
+            pinned_launch_id,
+        }));
+    }
+    let legacy = conn
+        .query_optional(
+            "SELECT s.pending_job_id, p.launch_id, p.pinned_launch_id FROM sessions s \
+             LEFT JOIN pending_jobs p ON p.id = s.pending_job_id \
+             WHERE s.agent_id = ?1 AND s.role = 'user' AND s.pending_job_id IS NOT NULL \
+             ORDER BY s.id DESC LIMIT 1",
+            params![agent_id],
+            |row| {
+                Ok::<_, anyhow::Error>((
+                    row.get::<Option<String>>(0)?,
+                    row.get::<Option<String>>(1)?,
+                    row.get::<Option<String>>(2)?,
+                ))
+            },
+        )
+        .await
+        .context("read a recovered conversation's last launch binding")?;
+    Ok(legacy.and_then(|(id, launch_id, pinned_launch_id)| {
+        id.map(|id| RecoveryPending {
+            id,
+            launch_id,
+            pinned_launch_id,
+        })
+    }))
+}
+
+/// The launch a recovered conversation was working on: the launch of the newest turn's owning
+/// envelope (a mid-turn note shares the turn but owns no launch), else the branch session's
+/// current launch pointer as a delegation view — no chain, extract or suppression inherited.
+pub(crate) async fn launch_for_recovery(
+    conn: &Connection,
+    agent_id: &str,
+) -> Result<RecoveryLaunch> {
+    let pending = recovery_pending_id(conn, agent_id).await?;
+    let pending_id = pending.as_ref().map(|pending| pending.id.clone());
+    let from_pending = if let Some(pending) = pending.as_ref() {
+        match (
+            pending.launch_id.as_deref(),
+            pending.pinned_launch_id.as_deref(),
+        ) {
+            (Some(launch_id), _) => Some((get(conn, launch_id).await?, true, false)),
+            (None, Some(pinned)) => Some((
                 get(conn, pinned)
                     .await?
                     .map(|launch| launch.delegation_snapshot()),
                 false,
                 true,
             )),
-            _ => get(conn, id)
+            _ => get(conn, &pending.id)
                 .await?
                 .map(|launch| (Some(launch), true, false)),
         }
@@ -1138,5 +1193,146 @@ mod tests {
             get(conn, launch_id(&live)).await.unwrap().is_some(),
             "the referenced launch survives the sweep"
         );
+    }
+
+    #[serial_test::serial(handover_records)]
+    #[tokio::test]
+    async fn recovery_skips_a_reclaimed_mid_turn_note_for_the_turns_owning_envelope() {
+        crate::util::test::init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let branch = crate::address::AgentAddress::worker_branch(format!("lr_note_{suffix}")).id();
+        let owner_id = format!("lr_owner_{suffix}");
+        let note_id = format!("lr_note_env_{suffix}");
+        let owner = crate::agent::message_router::AgentJob::new(
+            "the task".to_string(),
+            "ws".to_string(),
+            "admin".to_string(),
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Worker,
+        );
+        let tx = conn.begin_tx().await.unwrap();
+        tx.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(&owner_id, &owner, &branch, None, &db::now())
+                .expect("encode the owning envelope"),
+        )
+        .await
+        .unwrap();
+        for (content, pending, note) in [
+            ("the task".to_string(), Some(owner_id.as_str()), 0_i64),
+            (
+                crate::agent::format_note_message("analyst", "remember"),
+                Some(note_id.as_str()),
+                1,
+            ),
+        ] {
+            tx.execute(
+                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id, pending_job_id, note) \
+                 VALUES (?1, 'user', ?2, ?3, 'turn_note', ?4, ?5)",
+                params![branch.as_str(), content, db::now().as_str(), pending, note],
+            )
+            .await
+            .unwrap();
+        }
+        tx.commit().await.unwrap();
+        let recovered = launch_for_recovery(conn, &branch).await.unwrap();
+        assert_eq!(
+            recovered.pending_id.as_deref(),
+            Some(owner_id.as_str()),
+            "a reclaimed mid-turn note is not the turn's owning envelope"
+        );
+        crate::jobs::delete_pending_job(conn, &owner_id)
+            .await
+            .unwrap();
+        let reclaimed = launch_for_recovery(conn, &branch).await.unwrap();
+        assert_eq!(
+            reclaimed.pending_id.as_deref(),
+            Some(owner_id.as_str()),
+            "a reclaimed envelope keeps the turn's settlement identity"
+        );
+    }
+
+    #[serial_test::serial(handover_records)]
+    #[tokio::test]
+    async fn recovery_recognises_a_reclaimed_pre_flag_note_by_its_frame() {
+        crate::util::test::init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let branch =
+            crate::address::AgentAddress::worker_branch(format!("lr_legacy_note_{suffix}")).id();
+        let owner_id = format!("lr_legacy_owner_{suffix}");
+        let note_id = format!("lr_legacy_note_env_{suffix}");
+        for (content, pending) in [
+            ("the task".to_string(), Some(owner_id.as_str())),
+            (
+                crate::agent::format_note_message("analyst", "remember"),
+                Some(note_id.as_str()),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id, \
+                 pending_job_id, note) VALUES (?1, 'user', ?2, ?3, 'turn_legacy_note', ?4, 0)",
+                params![branch.as_str(), content, db::now().as_str(), pending],
+            )
+            .await
+            .unwrap();
+        }
+        let recovered = launch_for_recovery(conn, &branch).await.unwrap();
+        assert_eq!(
+            recovered.pending_id.as_deref(),
+            Some(owner_id.as_str()),
+            "a reclaimed pre-flag note is recognised by its frame, not taken for the turn's owner"
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_uses_the_note_envelope_for_a_notes_only_turn() {
+        crate::util::test::init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let branch =
+            crate::address::AgentAddress::worker_branch(format!("lr_note_only_{suffix}")).id();
+        let note_id = format!("lr_note_only_env_{suffix}");
+        let mut note = crate::agent::message_router::AgentJob::new(
+            crate::agent::format_note_message("analyst", "remember"),
+            "ws".to_string(),
+            "admin".to_string(),
+            "gui",
+            crate::agent::message_router::MessageKind::AgentNote,
+            crate::Role::Worker,
+        );
+        note.pending_job_id = Some(note_id.clone());
+        let tx = conn.begin_tx().await.unwrap();
+        tx.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(&note_id, &note, &branch, None, &db::now())
+                .expect("encode the note envelope"),
+        )
+        .await
+        .unwrap();
+        tx.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at, turn_id, pending_job_id, note) \
+             VALUES (?1, 'user', ?2, ?3, 'turn_note_only', ?4, 1)",
+            params![
+                branch.as_str(),
+                note.content.as_str(),
+                db::now().as_str(),
+                note_id.as_str()
+            ],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        let recovered = launch_for_recovery(conn, &branch).await.unwrap();
+        assert_eq!(
+            recovered.pending_id.as_deref(),
+            Some(note_id.as_str()),
+            "a notes-only turn's owning envelope is its newest note"
+        );
+        crate::jobs::delete_pending_job(conn, &note_id)
+            .await
+            .unwrap();
     }
 }

@@ -7,8 +7,8 @@
 //!
 //! Recovery runs once a minute for `STARTUP_WINDOW` after start, then every `POLL_INTERVAL`, and
 //! only for a candidate whose last message is at least `STALE_GRACE_PERIOD` old. The poller skips
-//! `manager_*` and every prefix in [`crate::address::TRANSIENT_AGENT_ID_PREFIXES`]; a custom role's
-//! continuable `role_*` branch IS recovered.
+//! only the prefixes in [`crate::address::unrecoverable_agent_id_prefixes`]: a workspace Manager
+//! and a one-off custom-role run are resumed like any other conversation.
 //!
 //! Every attempt counts toward the per-session cap whether or not routing succeeded, because the
 //! consumer loop gives no success feedback. A deterministic provider refusal fails the same way
@@ -140,12 +140,12 @@ impl DeadSessionTracker {
     }
 
     /// Remember the history tail `agent_id` failed on, when the failure was deterministic. A no-op
-    /// for a missing tail and for a non-user-facing id.
+    /// for a missing tail and for a conversation the poller never resumes.
     pub(crate) fn record_deterministic_failure(&self, agent_id: &str, last: Option<&ChatMessage>) {
         let Some(last) = last else {
             return;
         };
-        if is_non_user_facing(agent_id) {
+        if is_unrecoverable(agent_id) {
             return;
         }
         self.inner
@@ -211,10 +211,9 @@ fn history_signature(role: ChatRole, content: &str) -> u64 {
     hasher.finish()
 }
 
-/// Whether the poller's SQL filter excludes this id: a workspace Manager, or a transient kind.
-fn is_non_user_facing(agent_id: &str) -> bool {
-    crate::address::AgentAddress::parse(agent_id)
-        .is_some_and(|address| address.is_non_user_facing())
+/// Whether the poller's SQL filter excludes this id: a background round or stage family.
+fn is_unrecoverable(agent_id: &str) -> bool {
+    crate::address::AgentAddress::parse(agent_id).is_some_and(|address| address.is_unrecoverable())
 }
 
 /// Run the recovery poller. The first cycle is a minute in, never immediate — this task starts
@@ -258,11 +257,9 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
     // through its pending envelope — a one-off role's `rolerun_` conversation is its step's durable
     // record.
     let chain_targets = crate::jobs::pending_chain_targets().await?;
+    let excluded: Vec<&str> = crate::address::unrecoverable_agent_id_prefixes().collect();
     let sessions = crate::session::store()
-        .list_sessions_with_metadata_excluding(
-            &crate::address::non_user_facing_agent_id_prefixes().collect::<Vec<&str>>(),
-            &chain_targets,
-        )
+        .list_sessions_with_metadata_excluding(&excluded, &chain_targets)
         .await?;
 
     let mut pending_worker_branches: Option<HashSet<String>> = None;
@@ -403,9 +400,9 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
             continue;
         };
 
-        // A paused workspace is a strict freeze: recovery waits for the unpause. The Manager's own
-        // triage is the one exemption.
-        if role != Role::Manager && paused_workspace_blocks(&ctx).await {
+        // A paused workspace is a strict freeze: recovery waits for the unpause, the Manager's
+        // interrupted turn included.
+        if paused_workspace_blocks(&ctx).await {
             continue;
         }
 
@@ -429,7 +426,7 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
 }
 
 /// The pause guard: a paused workspace is a strict freeze, so interrupted work is never
-/// auto-resumed (unpausing re-drives it). The caller exempts only the Manager.
+/// auto-resumed (unpausing re-drives it), the Manager's own turn included.
 async fn paused_workspace_blocks(ctx: &SessionContext) -> bool {
     match crate::launch::paused_named(&ctx.workspace_name).await {
         Ok(true) => {
@@ -471,7 +468,6 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
         }
     };
     let pin_on_retry = recovery.pin_on_retry();
-    let pinned_from_envelope = recovery.pinned_from_envelope;
     let launch = recovery.launch;
     let pending_message_id = recovery.pending_id;
     let role = launch.as_ref().map_or(role, |launch| launch.role);
@@ -512,24 +508,26 @@ async fn attempt_recovery(agent_id: &str, ctx: &SessionContext, role: Role) -> b
     // `reply_target` is not in session metadata: the recovery response is persisted to chat_history
     // and broadcast to the GUI, but may not reach unregistered chat users. The launch record is the
     // single source for the asker, extract, chain, suppression and role definition.
-    let pending_job_id = if pinned_from_envelope {
-        pending_message_id
-    } else if role == Role::Worker && is_worker_branch(agent_id) {
-        match crate::jobs::stage_worker_launch_ids(agent_id).await {
-            Ok(ids) => pending_message_id
-                .filter(|id| ids.contains(id))
-                .or_else(|| ids.into_iter().next()),
-            Err(e) => {
-                tracing::warn!(
-                    agent_id = %agent_id,
-                    error = %e,
-                    "Dead session recovery: could not read the branch's pending launch — retrying later"
-                );
-                return true;
+    //
+    // The turn's own envelope id is carried so the recovered turn settles its record with the real
+    // answer and queues its report under it; a reclaimed envelope leaves it only as the settlement
+    // id (`envelope_wanted` lets a recovery retry run without its row).
+    let pending_job_id = match pending_message_id {
+        Some(id) => Some(id),
+        None if role == Role::Worker && is_worker_branch(agent_id) => {
+            match crate::jobs::stage_worker_launch_ids(agent_id).await {
+                Ok(ids) => ids.into_iter().next(),
+                Err(e) => {
+                    tracing::warn!(
+                        agent_id = %agent_id,
+                        error = %e,
+                        "Dead session recovery: could not read the branch's pending launch — retrying later"
+                    );
+                    return true;
+                }
             }
         }
-    } else {
-        None
+        None => None,
     };
     let mut job = AgentJob::new(
         String::new(),
@@ -1377,7 +1375,7 @@ mod tests {
             &tail.content
         ));
 
-        for excluded in ["manager_test_det", "analyze_test_det", "ticket_test_det"] {
+        for excluded in ["analyze_test_det", "ticket_test_det"] {
             record_deterministic_failure(excluded, Some(&tail));
             assert!(
                 !DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
@@ -1387,6 +1385,20 @@ mod tests {
                 ),
                 "{excluded} must not be recorded"
             );
+        }
+        // A Manager and a one-off custom-role run ARE resumed, so their deterministic failures are
+        // tracked too.
+        for recoverable in ["manager_test_det", "rolerun_briefer:abc123"] {
+            record_deterministic_failure(recoverable, Some(&tail));
+            assert!(
+                DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
+                    recoverable,
+                    ChatRole::User,
+                    &tail.content
+                ),
+                "{recoverable} must be recorded"
+            );
+            DEAD_SESSION_TRACKER.forget_deterministic_failure(recoverable);
         }
         record_deterministic_failure("test_deterministic_no_tail", None);
         assert!(!DEAD_SESSION_TRACKER.unchanged_since_deterministic_failure(
@@ -1609,5 +1621,66 @@ mod tests {
         .await
         .unwrap();
         crate::launch_record::purge_orphans(conn).await.unwrap();
+    }
+
+    /// A workspace Manager's interrupted turn is recovered like any other conversation's.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_manager_turn_is_recovered() {
+        crate::util::test::init_management_test_stores().await;
+        let workspace = "manager_recovery_ws";
+        let manager = crate::address::AgentAddress::manager(workspace).id();
+        let ctx = universal_context("gui", workspace, Role::Manager);
+        let mut rx = crate::agent::message_router::register_agent(&manager);
+        assert!(
+            attempt_recovery(&manager, &ctx, Role::Manager).await,
+            "a Manager turn is recoverable"
+        );
+        let job = rx.try_recv().expect("the retry job is routed");
+        assert_eq!(job.role, Role::Manager);
+        assert_eq!(job.kind, MessageKind::RecoveryRetry);
+        crate::agent::message_router::unregister_agent(&manager);
+    }
+
+    /// A one-off custom-role run whose turn was interrupted resumes with its launch record.
+    #[tokio::test]
+    #[serial_test::serial(handover_records)]
+    async fn a_one_off_custom_role_run_is_recovered() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let suffix = crate::generate_suffix();
+        let name = format!("oneoff{suffix}");
+        crate::custom_role::create(
+            &name,
+            "do the one thing",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .unwrap();
+        let workspace = crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME);
+        let branch = crate::address::AgentAddress::custom_role_run(&name).id();
+        let launch_id = format!("oneoff_launch_{suffix}");
+        let launch = test_launch(&launch_id, Role::Custom, &name, None, &branch, &workspace);
+        bind_user_message(&launch, &branch).await;
+
+        let ctx = universal_context("gui", &workspace, Role::Custom);
+        let mut rx = crate::agent::message_router::register_agent(&branch);
+        assert!(
+            attempt_recovery(&branch, &ctx, Role::Custom).await,
+            "a one-off custom-role run is recoverable"
+        );
+        let job = rx.try_recv().expect("the retry job is routed");
+        assert_eq!(job.role, Role::Custom);
+        assert_eq!(job.pending_job_id.as_deref(), Some(launch_id.as_str()));
+        assert_eq!(job.launch_id.as_deref(), Some(launch_id.as_str()));
+        crate::agent::message_router::unregister_agent(&branch);
+        conn.execute(
+            "DELETE FROM pending_jobs WHERE id = ?1",
+            crate::db::params![launch_id.as_str()],
+        )
+        .await
+        .unwrap();
+        crate::session::store().delete(&branch).await.unwrap();
     }
 }

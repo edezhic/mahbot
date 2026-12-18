@@ -2,7 +2,8 @@
 //! that has grown past its tidy trigger — memory well below the ceiling where the render starts
 //! cutting it, notes past the file-count threshold.
 //!
-//! At most one ask per account per local day, recorded BEFORE the ask so a crash cannot ask twice.
+//! At most one ask per account per local day, recorded in the same transaction as the pending
+//! notice so a crash neither asks twice nor loses an ask.
 
 use std::time::Duration;
 
@@ -96,23 +97,29 @@ async fn inventory_pass() {
             continue;
         };
 
-        if let Err(e) = store.set_memory_inventory_day(&user, &today).await {
-            warn!(user = %user, error = %e, "Memory inventory: failed to record the day — not asking");
-            continue;
-        }
-
         let agent_id = crate::address::AgentAddress::assistant(&user).id();
+        let job = match crate::agent::message_router::commit_assistant_notice(
+            &store.conn,
+            &agent_id,
+            &user,
+            notice(memory, note_files, reason),
+            async |tx| crate::users::set_memory_inventory_day_in_tx(tx, &user, &today).await,
+        )
+        .await
+        {
+            Ok(job) => job,
+            Err(e) => {
+                warn!(user = %user, error = %e, "Memory inventory: failed to record the day — not asking");
+                continue;
+            }
+        };
         info!(
             user = %user,
             chars = memory.chars().count(),
             note_files,
             "Memory inventory: asking the assistant to tidy its memory and notes"
         );
-        crate::agent::message_router::post_assistant_notice(
-            &agent_id,
-            &user,
-            notice(memory, note_files, reason),
-        );
+        crate::agent::message_router::route_persisted_notice(&agent_id, job);
         if !wait_for_turn(&agent_id).await {
             return;
         }

@@ -639,7 +639,7 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
         tracing::warn!(
             user = %user_name,
             error = %e,
-            "Failed to persist the grant notice — routing best-effort"
+            "Failed to persist the grant notice — nothing was routed"
         );
     }
 }

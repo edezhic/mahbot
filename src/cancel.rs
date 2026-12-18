@@ -340,6 +340,7 @@ mod tests {
                 // hand-written copy.
                 crate::agent::message_router::persist_pending(
                     &crate::agent::message_router::AgentJob {
+                        delivered_bindings: Vec::new(),
                         legacy_urgent: false,
                         content: "report".to_string(),
                         workspace_name: "ws".to_string(),

@@ -292,33 +292,31 @@ impl AgentRegistry {
         }
     }
 
-    /// Route a note into the live conversation's own sink under one registry lookup: the entry's
-    /// workspace guard and `build` run together on the same live entry, with no replacement between
-    /// the decision and the delivery. `Ok(false)` when nothing is running or the conversation
-    /// cannot be named; a builder's refusal propagates.
-    pub(crate) fn route_note(
+    /// Build a note for the live conversation under one registry lookup: the entry's workspace
+    /// guard and `build` run together on the same live entry. Returns the built job without sending,
+    /// so the caller can persist it before delivering it through the conversation's current sink.
+    /// `Ok(None)` when nothing is running, the conversation has no note sink, or `build` produces
+    /// nothing; a builder's refusal propagates.
+    pub(crate) fn take_note(
         &self,
         agent_id: &str,
         build: impl FnOnce(
             &NoteTarget,
         ) -> anyhow::Result<Option<crate::agent::message_router::AgentJob>>,
-    ) -> anyhow::Result<bool> {
+    ) -> anyhow::Result<Option<crate::agent::message_router::AgentJob>> {
         let map = self.inner.lock().unwrap_poison();
         let Some(run) = map.get(agent_id).and_then(|entry| entry.live.as_ref()) else {
-            return Ok(false);
+            return Ok(None);
         };
-        let Some(sink) = run.note_sink.as_ref() else {
-            return Ok(false);
-        };
+        if run.note_sink.is_none() {
+            return Ok(None);
+        }
         let target = NoteTarget {
             role: run.handle.role.clone(),
             workspace_name: run.handle.workspace_name.clone(),
             workspace_path: run.handle.workspace_path.clone(),
         };
-        let Some(job) = build(&target)? else {
-            return Ok(false);
-        };
-        Ok(sink.send(job))
+        build(&target)
     }
 
     /// Live runs the pause of `workspace` covers: the managed workspace the run's folder lies in
@@ -510,7 +508,7 @@ impl AgentRegistry {
             publish();
         }
         for stop in stops {
-            stop.fire(crate::stop::StopReason::Cancelled);
+            stop.force_cancel();
         }
     }
 
@@ -861,9 +859,7 @@ mod tests {
         let agent_id = format!("retained_liveness_{}", crate::generate_suffix());
         let stop = Arc::new(crate::stop::Stop::default());
         let (generation, _) = register_with_stop(&agent_id, &stop);
-        let (tx, _rx) = tokio::sync::mpsc::unbounded_channel();
-        AGENT_REGISTRY
-            .attach_note_sink(&agent_id, crate::agent::message_router::NoteSink::Queue(tx));
+        AGENT_REGISTRY.attach_note_sink(&agent_id, crate::agent::message_router::NoteSink::Queue);
 
         assert!(AGENT_REGISTRY.cancel_by_agent_id(&agent_id));
         assert!(
@@ -871,13 +867,13 @@ mod tests {
             "a retained entry is not a live run to stop"
         );
         let note_built = std::cell::Cell::new(false);
-        let routed = AGENT_REGISTRY
-            .route_note(&agent_id, |_| {
+        let taken = AGENT_REGISTRY
+            .take_note(&agent_id, |_| {
                 note_built.set(true);
                 Ok(None)
             })
             .unwrap();
-        assert!(!routed);
+        assert!(taken.is_none());
         assert!(
             !note_built.get(),
             "note routing never sees a retained entry"

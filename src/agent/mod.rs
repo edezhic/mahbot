@@ -512,28 +512,13 @@ impl Drop for Agent {
 
 /// Why a dangling call is settled rather than re-executed, or `None` when re-running it is safe.
 ///
-/// A call whose re-run would duplicate work the product cannot take back is settled: a dispatch
-/// (its work already left and its answer arrives asynchronously), a research round (acknowledged
-/// only after its round is durable), a note (it would arrive twice), an edit (the same file would be
-/// produced twice) and an automation being armed.
+/// A call whose re-run would duplicate a local artifact the product cannot take back is settled:
+/// an edit (the same file would be produced twice) and an automation being armed. An issued
+/// dispatch, research round or note is NEVER settled: if its durable record was not written before
+/// the stop, re-running it is the only way it is carried out (at-least-once, never dropped).
 fn settle_instead_of_rerun(name: &str, args: &serde_json::Value) -> Option<String> {
     let action = args.get("action").and_then(serde_json::Value::as_str);
     match (name, action) {
-        ("agents", Some("research")) => Some(
-            "This research round was interrupted and settled rather than run again, so its \
-             findings may never arrive; dispatch it again if it is still needed."
-                .to_string(),
-        ),
-        ("agents", Some("dispatch")) => Some(
-            "This dispatch was interrupted and settled rather than run again, so its answer may \
-             never arrive; dispatch it again if it is still needed."
-                .to_string(),
-        ),
-        ("agents", Some("message")) => Some(
-            "This note was interrupted and settled rather than run again, so it may not have \
-             reached its agent; send it again if it is still needed."
-                .to_string(),
-        ),
         ("edit", _) => Some(
             "This edit was interrupted and settled rather than run again, so the file may be \
              unchanged or already written; read it before repeating the edit."
@@ -568,6 +553,24 @@ pub(crate) fn format_note_message(sender: &str, content: &str) -> String {
         frame.trim_end(),
         &[("{{sender}}", sender), ("{{content}}", content.as_ref())],
     )
+}
+
+/// The leading frame of a note message ([`format_note_message`]).
+pub(crate) fn note_frame_prefix() -> &'static str {
+    static PREFIX: std::sync::LazyLock<String> = std::sync::LazyLock::new(|| {
+        let frame = crate::prompt::load_prompt("agent_note.md");
+        frame
+            .split_once("{{sender}}")
+            .map_or_else(String::new, |(prefix, _)| prefix.to_string())
+    });
+    PREFIX.as_str()
+}
+
+/// Whether `content` is a note framed by [`format_note_message`] — the durable fallback for rows
+/// persisted before the `note` mark existed and whose pending envelope is already reclaimed.
+pub(crate) fn is_note_content(content: &str) -> bool {
+    let prefix = note_frame_prefix();
+    !prefix.is_empty() && content.starts_with(prefix)
 }
 
 /// What a run records when a workspace pause cut it short: one sentence for every record that
@@ -662,8 +665,9 @@ impl Agent {
         self.stop().is_some()
     }
 
-    /// The run's stop reason, read from [`crate::stop::Stop`] — the one precedence order, with the
-    /// pause read from its immutable record and the drain and shutdown checked first.
+    /// The run's stop reason, read from [`crate::stop::Stop`] — the one precedence order: a
+    /// deliberate cancel first, then the process pair, then the pause read from its immutable
+    /// record.
     #[must_use]
     pub(crate) fn stop(&self) -> Option<StopReason> {
         self.stop.reason()
@@ -722,15 +726,19 @@ impl Agent {
     /// finalize. `messages` arrives in arrival order; each is its own user message, while the
     /// per-turn blocks ride the first one only.
     pub async fn work(&mut self, messages: &[&str], resume: bool) -> anyhow::Result<String> {
-        self.work_with_sources(messages, resume, &[]).await
+        self.work_with_sources(messages, resume, &[], &[], None)
+            .await
     }
 
-    /// [`Self::work`] with the pending-envelope identity each message was delivered under.
+    /// [`Self::work`] with the pending-envelope identity each message was delivered under and
+    /// whether each message is an agent note.
     pub(crate) async fn work_with_sources(
         &mut self,
         messages: &[&str],
         resume: bool,
         pending_job_ids: &[Option<&str>],
+        notes: &[bool],
+        round_job_id: Option<&str>,
     ) -> anyhow::Result<String> {
         let span = tracing::info_span!(
             "agent",
@@ -739,7 +747,7 @@ impl Agent {
             workspace = %self.workspace.name,
             ticket = self.work.ticket_id()
         );
-        self.run_turn(messages, resume, pending_job_ids)
+        self.run_turn(messages, resume, pending_job_ids, notes, round_job_id)
             .instrument(span)
             .await
     }
@@ -749,6 +757,8 @@ impl Agent {
         messages: &[&str],
         resume: bool,
         pending_job_ids: &[Option<&str>],
+        notes: &[bool],
+        round_job_id: Option<&str>,
     ) -> anyhow::Result<String> {
         // The freeze, read live at the one point every run it stops passes: a pause that landed
         // after this run was decided stops it here, before the work starts. The pause stops every
@@ -844,6 +854,8 @@ impl Agent {
                     &self.agent_id,
                     messages,
                     pending_job_ids,
+                    round_job_id,
+                    notes,
                     &self.workspace,
                     &self.role,
                     &self.work,
@@ -1891,6 +1903,7 @@ impl Agent {
             self.remember_file_roots(job).await;
             let mut message = crate::session::user_msg_with_ts(&content, None);
             message.pending_job_id.clone_from(&job.pending_job_id);
+            message.note = job.kind == crate::agent::message_router::MessageKind::AgentNote;
             messages.push(message);
             if let Some(record) = crate::agent::message_router::TurnRecord::of(job) {
                 self.turn_records.push(record.clone());
@@ -1929,7 +1942,9 @@ impl Agent {
                 continue;
             }
             self.remember_file_roots(job).await;
-            messages.push(crate::session::user_msg_with_ts(&content, None));
+            let mut message = crate::session::user_msg_with_ts(&content, None);
+            message.note = job.kind == crate::agent::message_router::MessageKind::AgentNote;
+            messages.push(message);
         }
         if !messages.is_empty() {
             self.persist_messages_fail_open(&messages).await;
@@ -2559,6 +2574,8 @@ pub(crate) async fn run_agent(
         work,
         messages,
         &[],
+        &[],
+        None,
         user_name,
         channel,
         incoming_rx,
@@ -2570,8 +2587,8 @@ pub(crate) async fn run_agent(
     .await
 }
 
-/// [`run_agent`] carrying the pending-envelope identity behind each turn message and the
-/// consumer loop's sink for answers delivered before the turn continues.
+/// [`run_agent`] carrying the pending-envelope identity behind each turn message, whether each is
+/// an agent note, and the consumer loop's sink for answers delivered before the turn continues.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn run_agent_with_sources(
     agent_id: String,
@@ -2580,6 +2597,8 @@ pub(crate) async fn run_agent_with_sources(
     work: crate::work_unit::WorkUnit,
     messages: &[&str],
     pending_job_ids: &[Option<&str>],
+    notes: &[bool],
+    round_job_id: Option<&str>,
     user_name: String,
     channel: String,
     incoming_rx: Option<
@@ -2624,7 +2643,7 @@ pub(crate) async fn run_agent_with_sources(
         std::sync::Arc::clone(&agent.chrome_sessions),
     );
     let first = agent
-        .work_with_sources(messages, resume, pending_job_ids)
+        .work_with_sources(messages, resume, pending_job_ids, notes, round_job_id)
         .await;
     let result = agent.run_with_rounds(first).await;
 
@@ -2920,7 +2939,7 @@ mod tests {
 
     #[test]
     #[serial_test::serial(drain)] // the drain flag is process-global
-    fn a_drain_names_the_stop_even_with_the_token_fired() {
+    fn a_deliberate_cancel_outranks_a_drain() {
         crate::shutdown::drain_clear();
         let agent = make_agent(Vec::new());
         agent.stop.fire(StopReason::Cancelled);
@@ -2931,8 +2950,31 @@ mod tests {
         crate::shutdown::drain_clear();
         assert_eq!(
             stop,
-            Some(StopReason::Drain),
-            "the drain outranks a cancel too, and would outrank a fired token"
+            Some(StopReason::Cancelled),
+            "a cancelled run settles stopped, never resuming as a drain cut"
+        );
+    }
+
+    /// An issued dispatch, research round or note is never settled instead of re-run: if its
+    /// durable record was not written before the stop, re-running carries it out. Local artifacts
+    /// (an edit, an armed automation) keep the settle-instead-of-rerun guard.
+    #[test]
+    fn an_issued_dispatch_is_never_settled_instead_of_rerun() {
+        for action in ["dispatch", "message", "research"] {
+            assert_eq!(
+                settle_instead_of_rerun("agents", &serde_json::json!({ "action": action })),
+                None,
+                "an issued agents `{action}` must re-run"
+            );
+        }
+        assert!(settle_instead_of_rerun("edit", &serde_json::json!({})).is_some());
+        assert!(
+            settle_instead_of_rerun("automations", &serde_json::json!({ "action": "add" }))
+                .is_some()
+        );
+        assert_eq!(
+            settle_instead_of_rerun("agents", &serde_json::json!({ "action": "list" })),
+            None
         );
     }
 
@@ -2989,9 +3031,10 @@ mod tests {
             "drain",
             "a drained agent must classify as drain, never failure",
         );
-        // A per-agent cancel during drain still classifies as drain (checked first).
+        // A deliberate per-agent cancel during drain classifies as an internal cancel: the run was
+        // ended on purpose, not cut short by the drain.
         agent.stop.fire(StopReason::Cancelled);
-        assert_eq!(failure_classification(&agent, None), "drain");
+        assert_eq!(failure_classification(&agent, None), "internal_cancel");
         // Restore isolation: the drain flag is process-global, and the token must never be fired
         // from a test.
         crate::shutdown::drain_clear();
@@ -3160,6 +3203,7 @@ mod tests {
             agent.agent_id = agent_id.into();
 
             let job = crate::agent::message_router::AgentJob {
+                delivered_bindings: Vec::new(),
                 legacy_urgent: false,
                 content: content.to_string(),
                 workspace_name: "test_ws".to_string(),
@@ -3214,6 +3258,7 @@ mod tests {
             .lock()
             .unwrap_poison()
             .push(crate::agent::message_router::AgentJob {
+                delivered_bindings: Vec::new(),
                 legacy_urgent: false,
                 content: crate::agent::format_note_message("analyst", "the ticket was re-scoped"),
                 workspace_name: "test_ws".to_string(),
@@ -3264,6 +3309,7 @@ mod tests {
             .lock()
             .unwrap_poison()
             .push(crate::agent::message_router::AgentJob {
+                delivered_bindings: Vec::new(),
                 legacy_urgent: false,
                 content: crate::agent::format_note_message("analyst", "wait for the next turn"),
                 workspace_name: "test_ws".to_string(),
@@ -4820,6 +4866,7 @@ mod tests {
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
             tx.send(crate::agent::message_router::AgentJob {
+                delivered_bindings: Vec::new(),
                 legacy_urgent: false,
                 content: "a report for the stage inbox".to_string(),
                 workspace_name: "test_ws".to_string(),
@@ -4871,6 +4918,7 @@ mod tests {
         );
         agent.incoming_rx = Some(rx);
         tx.send(crate::agent::message_router::AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "a note during the failed turn".to_string(),
             workspace_name: "test_ws".to_string(),
@@ -4964,6 +5012,7 @@ mod tests {
     async fn a_cancelled_finish_boundary_leaves_messages_queued_and_a_paused_one_keeps_notes() {
         crate::util::test::init_test_stores().await;
         let pending_note = || crate::agent::message_router::AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "pending message".to_string(),
             workspace_name: "test_ws".to_string(),
@@ -5044,6 +5093,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial_test::serial(drain)] // the stage target waits for rounds, which read the process drain flag
     async fn a_paused_finish_boundary_settles_injected_records_with_its_answer() {
         crate::util::test::init_management_test_stores().await;
         let suffix = crate::generate_suffix();
@@ -5071,6 +5121,7 @@ mod tests {
         agent.unanswered_records.push(TurnRecord {
             pending_job_id: Some(id.clone()),
             pause_notice_id: None,
+            note: false,
         });
         agent.stop.fire(StopReason::Paused);
 

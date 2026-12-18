@@ -758,7 +758,7 @@ async fn deliver_automation_notification(automation: &Automation, content: Strin
         tracing::warn!(
             automation = %automation.id,
             error = %e,
-            "Failed to persist automation delivery — routing best-effort"
+            "Failed to persist automation delivery — nothing was routed"
         );
     }
 }

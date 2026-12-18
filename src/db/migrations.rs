@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`110`.
+//! `102`–`113`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,13 +44,16 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`110` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`113` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
 //!   per-slot provider priority columns to `config_model_routing`; `110` moves each active
-//!   account's legacy `.compaction/` dumps into its personal workspace's `compactions/` folder.
-//!   Next id: `111`.
+//!   account's legacy `.compaction/` dumps into its personal workspace's `compactions/` folder;
+//!   `111` adds the durable inbound acceptance ledger (`inbound_messages`); `112` marks note
+//!   rows on `sessions` (`note`); `113` binds a stage round's task row to its phase job
+//!   (`round_job_id`).
+//!   Next id: `114`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -702,6 +705,16 @@ const MCP_SERVERS_TABLE: &str = "CREATE TABLE IF NOT EXISTS mcp_servers (
     updated_at      TEXT NOT NULL
 );";
 
+/// Entry `111` (existing installs): the durable acceptance record for a channel with no intake
+/// ledger — the message payload is written before the channel hands it on and removed only once
+/// the pipeline has durably accepted it, so a stop between the two replays it at boot.
+const INBOUND_MESSAGES_TABLE: &str = "CREATE TABLE IF NOT EXISTS inbound_messages (
+    id         TEXT PRIMARY KEY,
+    channel    TEXT NOT NULL,
+    payload    TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);";
+
 /// Entry `105` (existing installs and stores that applied the retired `101`): the per-attempt LLM
 /// failure trail, guarded by `IF NOT EXISTS` so an existing table and its rows are untouched. The
 /// table only APPEARS write-only: it is read through the product's read-only debug access (`mahbot
@@ -736,7 +749,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`110`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`113`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -773,6 +786,12 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 ///   `config_model_routing`; existing rows keep the shared fallback.
 /// - `110` moves each active account's legacy `.compaction/` dumps into its personal workspace's
 ///   `compactions/` folder, leaving existing destination files untouched.
+/// - `111` creates `inbound_messages`, the durable acceptance record for channels without an
+///   intake ledger.
+/// - `112` adds `sessions.note`, marking agent-note messages and backfilling pre-upgrade note
+///   rows by their pending envelope or stored note frame.
+/// - `113` adds `sessions.round_job_id`, binding a pipeline stage's task message to its phase job
+///   without overloading `pending_job_id` and adopting pre-upgrade task rows.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -928,6 +947,21 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "110",
         target: TargetDb::Core,
         body: MigrationBody::Rust(migrate_compaction_dumps),
+    },
+    Migration {
+        id: "111",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(INBOUND_MESSAGES_TABLE),
+    },
+    Migration {
+        id: "112",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_session_note),
+    },
+    Migration {
+        id: "113",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_session_round_job_id),
     },
 ];
 
@@ -1187,6 +1221,124 @@ async fn run_add_role_snapshots(conn: &Connection) -> anyhow::Result<()> {
 
 fn add_slot_provider_orders(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_slot_provider_orders(conn))
+}
+
+fn add_session_note(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(async move {
+        add_column_if_missing(conn, "sessions", "note", "INTEGER NOT NULL DEFAULT 0").await?;
+        backfill_session_notes(conn).await
+    })
+}
+
+/// Mark pre-upgrade note rows: a row whose pending envelope is an agent note, or whose content
+/// carries the note frame, is a note even though the new column defaulted to 0.
+async fn backfill_session_notes(conn: &Connection) -> anyhow::Result<()> {
+    let with_envelope = conn
+        .query(
+            "SELECT s.id, p.envelope FROM sessions s JOIN pending_jobs p ON p.id = s.pending_job_id \
+             WHERE s.role = 'user' AND s.note = 0",
+            (),
+        )
+        .await
+        .context("read pending envelopes for the note backfill")?;
+    for row in &with_envelope {
+        let id: i64 = row.get(0)?;
+        let envelope: String = row.get(1)?;
+        let is_note = serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope)
+            .is_ok_and(|job| job.kind == crate::agent::message_router::MessageKind::AgentNote);
+        if is_note {
+            conn.execute("UPDATE sessions SET note = 1 WHERE id = ?1", params![id])
+                .await
+                .context("mark a pre-upgrade note row")?;
+        }
+    }
+    let prefix = crate::agent::note_frame_prefix();
+    if prefix.is_empty() {
+        return Ok(());
+    }
+    let framed = conn
+        .query(
+            "SELECT id FROM sessions \
+             WHERE role = 'user' AND note = 0 AND substr(content, 1, length(?1)) = ?1",
+            params![prefix],
+        )
+        .await
+        .context("read framed note rows for the note backfill")?;
+    for row in &framed {
+        let id: i64 = row.get(0)?;
+        conn.execute("UPDATE sessions SET note = 1 WHERE id = ?1", params![id])
+            .await
+            .context("mark a pre-upgrade framed note row")?;
+    }
+    Ok(())
+}
+
+fn add_session_round_job_id(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(async move {
+        add_column_if_missing(conn, "sessions", "round_job_id", "TEXT").await?;
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_round_job ON sessions(agent_id, round_job_id)",
+            (),
+        )
+        .await
+        .context("index the stage-round binding")?;
+        bind_existing_stage_rounds(conn).await
+    })
+}
+
+/// Bind a pre-upgrade stage task row to its active phase job so a re-drive resumes the interrupted
+/// round instead of appending the task a second time. Only the single-agent stages (`in_development`
+/// and `in_sanitation`) carry a round binding.
+async fn bind_existing_stage_rounds(conn: &Connection) -> anyhow::Result<()> {
+    let jobs = conn
+        .query(
+            "SELECT id, kind, ticket_id FROM jobs \
+             WHERE status = 'launched' AND ticket_id IS NOT NULL \
+               AND kind IN ('in_development', 'in_sanitation')",
+            (),
+        )
+        .await
+        .context("read active stage jobs for the round binding")?;
+    let mut active: HashMap<(String, crate::Role), Vec<String>> = HashMap::new();
+    for job in &jobs {
+        let job_id: String = job.get(0)?;
+        let kind: String = job.get(1)?;
+        let ticket_id: String = job.get(2)?;
+        let role = if kind == "in_sanitation" {
+            crate::Role::Sanitation
+        } else {
+            crate::Role::Engineer
+        };
+        active.entry((ticket_id, role)).or_default().push(job_id);
+    }
+    if active.is_empty() {
+        return Ok(());
+    }
+    let sessions = conn
+        .query(
+            "SELECT DISTINCT agent_id FROM sessions \
+             WHERE role = 'user' AND pending_job_id IS NULL AND round_job_id IS NULL AND note = 0",
+            (),
+        )
+        .await
+        .context("read stage session task rows for the round binding")?;
+    for row in &sessions {
+        let agent_id: String = row.get(0)?;
+        let Some(address) = crate::address::AgentAddress::parse(&agent_id) else {
+            continue;
+        };
+        let (Some(key), Some(role)) = (address.stage_session_key(), address.ticket_staffed_role())
+        else {
+            continue;
+        };
+        let Some(jobs) = active.get(&(key.ticket.to_string(), role)) else {
+            continue;
+        };
+        for job_id in jobs {
+            let _ = crate::session::adopt_legacy_round_task(conn, &agent_id, job_id).await?;
+        }
+    }
+    Ok(())
 }
 
 /// Entry `109`: per-slot provider priority lists on the routing row — the manager-side and
@@ -3706,6 +3858,10 @@ mod tests {
         ),
         ("guest_reports", &["user_name", "day", "digest"]),
         (
+            "inbound_messages",
+            &["id", "channel", "payload", "created_at"],
+        ),
+        (
             "jobs",
             &[
                 "id",
@@ -3835,6 +3991,8 @@ mod tests {
                 "created_at",
                 "turn_id",
                 "pending_job_id",
+                "note",
+                "round_job_id",
             ],
         ),
         (
@@ -3956,6 +4114,7 @@ mod tests {
         "idx_sessions_agent_id",
         "idx_sessions_pending_job",
         "idx_sessions_turn",
+        "idx_sessions_round_job",
         "idx_jobs_kind_status",
         "idx_jobs_target_agent",
         "idx_jobs_conversation_agent",
@@ -4054,9 +4213,9 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "106", "107", "108", "109", "110", "24", "79", "80",
-                "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97",
-                "98", "99"
+                "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113",
+                "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94",
+                "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -6818,5 +6977,165 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             assert!(linked_new.join(".compaction/dump.md").exists());
             assert!(!outside.join("dump.md").exists());
         }
+    }
+
+    /// Entry `112`: pre-upgrade note rows are marked both when their pending envelope is an agent
+    /// note and when only the stored note frame survives.
+    #[tokio::test]
+    async fn entry_112_backfills_pre_upgrade_note_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(&tmp.path().join("db"))
+            .await
+            .expect("fresh store");
+        let note_job = crate::agent::message_router::AgentJob::new(
+            "a note".to_string(),
+            "ws".to_string(),
+            "admin".to_string(),
+            "gui".to_string(),
+            crate::agent::message_router::MessageKind::AgentNote,
+            crate::Role::Worker,
+        );
+        conn.execute(
+            crate::jobs::PENDING_JOB_INSERT_SQL,
+            crate::jobs::pending_job_params(
+                "note_env",
+                &note_job,
+                "branch",
+                None,
+                &crate::db::now(),
+            )
+            .expect("encode the note envelope"),
+        )
+        .await
+        .unwrap();
+        let framed = crate::agent::format_note_message("analyst", "remember");
+        for (content, pending) in [
+            ("plain user message", None),
+            (framed.as_str(), Some("reclaimed_note")),
+            ("a note whose envelope remains", Some("note_env")),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id, \
+                 pending_job_id) VALUES ('branch', 'user', ?1, ?2, 'turn', ?3)",
+                params![content, crate::db::now().as_str(), pending],
+            )
+            .await
+            .unwrap();
+        }
+        backfill_session_notes(&conn)
+            .await
+            .expect("entry 112 backfill");
+        let read_notes = || async {
+            conn.query("SELECT note FROM sessions ORDER BY id", ())
+                .await
+                .unwrap()
+                .iter()
+                .map(|row| row.get::<i64>(0).unwrap())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            read_notes().await,
+            vec![0, 1, 1],
+            "both pre-upgrade note shapes are marked"
+        );
+        backfill_session_notes(&conn)
+            .await
+            .expect("a re-run is a no-op");
+        assert_eq!(read_notes().await, vec![0, 1, 1]);
+    }
+
+    /// Entry `113`: an interrupted stage round's task row is bound to its active phase job while a
+    /// finished round's task is left unbound.
+    #[tokio::test]
+    async fn entry_113_binds_a_pre_upgrade_stage_task_to_its_phase_job() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(&tmp.path().join("db"))
+            .await
+            .expect("fresh store");
+        let old = "2020-01-01T00:00:00+00:00";
+        let ticket = "ticket_1";
+        let stage = crate::jobs::stage_session_id(ticket, crate::Role::Engineer.as_str());
+        let job = "phase_job_1";
+        conn.execute(
+            "INSERT INTO tickets (id, title, description, workspace_name, created_at, updated_at) \
+             VALUES (?1, 'a ticket', 'body', 'ws', ?2, ?2)",
+            params![ticket, old],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, ticket_id, created_at, \
+             updated_at) VALUES (?1, 'in_development', 'launched', 'ws', 'engineer', ?2, ?3, ?3)",
+            params![job, ticket, old],
+        )
+        .await
+        .unwrap();
+        let custom_job = "phase_job_2";
+        conn.execute(
+            "INSERT INTO jobs (id, kind, status, workspace_name, role, ticket_id, created_at, \
+             updated_at) VALUES (?1, 'in_sanitation', 'launched', 'ws', 'sanitation', ?2, ?3, ?3)",
+            params![custom_job, ticket, old],
+        )
+        .await
+        .unwrap();
+        let now = crate::db::now();
+        for (role, content, turn) in [
+            ("user", "old task", "turn_old"),
+            ("assistant", "old answer", "turn_old"),
+            ("user", "the interrupted task", "turn_new"),
+        ] {
+            conn.execute(
+                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![stage.as_str(), role, content, now.as_str(), turn],
+            )
+            .await
+            .unwrap();
+        }
+        let custom_stage = crate::jobs::stage_session_id(ticket, "sanitation~cleaner");
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at, turn_id) \
+             VALUES (?1, 'user', 'the custom stage task', ?2, 'turn_custom')",
+            params![custom_stage.as_str(), now.as_str()],
+        )
+        .await
+        .unwrap();
+        add_session_round_job_id(&conn).await.expect("entry 113");
+        let rows = conn
+            .query(
+                "SELECT content, round_job_id FROM sessions WHERE agent_id = ?1 ORDER BY id",
+                params![stage.as_str()],
+            )
+            .await
+            .unwrap();
+        let bound: Vec<(String, Option<String>)> = rows
+            .iter()
+            .map(|row| {
+                (
+                    row.get::<String>(0).unwrap(),
+                    row.get::<Option<String>>(1).unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(bound[0].1, None, "a finished round's task is not bound");
+        assert_eq!(
+            bound[2].1.as_deref(),
+            Some(job),
+            "the interrupted round's task is bound to its phase job"
+        );
+        let custom_bound: Option<String> = conn
+            .query_optional(
+                "SELECT round_job_id FROM sessions WHERE agent_id = ?1",
+                params![custom_stage.as_str()],
+                |row| row.get::<Option<String>>(0),
+            )
+            .await
+            .unwrap()
+            .flatten();
+        assert_eq!(
+            custom_bound.as_deref(),
+            Some(custom_job),
+            "a custom-role stage session is bound through its address"
+        );
     }
 }

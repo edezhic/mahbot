@@ -917,26 +917,50 @@ pub async fn announce_update_to_assistant() {
         is_published_copy(),
         crate::config::CONFIG.onboarding_stage() == crate::config::OnboardingState::Finished,
         changelog_at_notice_time,
-        |content| {
-            crate::agent::message_router::post_assistant_notice(
-                &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id(),
+        |content| async move {
+            let agent_id =
+                crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+            let store = crate::config_db::store();
+            match crate::agent::message_router::commit_assistant_notice(
+                &store.conn,
+                &agent_id,
                 crate::users::ADMIN_USER_NAME,
                 content,
-            );
+                async |tx| {
+                    crate::config_db::set_kv_in_tx(tx, UPDATE_LAST_RUN_VERSION_KV_KEY, VERSION)
+                        .await?;
+                    crate::config_db::delete_kv_in_tx(tx, UPDATE_PENDING_CHANGELOG_KV_KEY).await
+                },
+            )
+            .await
+            {
+                Ok(job) => {
+                    crate::agent::message_router::route_persisted_notice(&agent_id, job);
+                    true
+                }
+                Err(e) => {
+                    warn!(
+                        error = %e,
+                        "Could not record the update notice — the next start repeats it"
+                    );
+                    false
+                }
+            }
         },
     )
     .await;
 }
 
 /// One start's whole notice flow: read the durable state, decide what this start owes, obtain the
-/// list the update did not bring, hand the notice over, then record the version.
+/// list the update did not bring, and hand the notice over — the closure commits the notice and
+/// the marker together, and returns `false` when nothing was committed.
 async fn settle_update_notice(
     store: &crate::config_db::ConfigStore,
     version: &str,
     published: bool,
     onboarding_finished: bool,
     fetch_changes: impl AsyncFnOnce(&str) -> Option<String>,
-    deliver: impl FnOnce(String),
+    deliver: impl AsyncFnOnce(String) -> bool,
 ) {
     // Both reads settle what this start owes, so a failed one settles nothing.
     let last_run = match store.get_kv(UPDATE_LAST_RUN_VERSION_KV_KEY).await {
@@ -969,7 +993,6 @@ async fn settle_update_notice(
         }
         UpdateNotice::Announce => {
             let release_page = release_page_url(&release_base_url(), version);
-            let captured = pending.is_some();
             let changes = match pending.and_then(|pending| pending.changes) {
                 Some(changes) => Some(changes),
                 None => fetch_changes(version).await,
@@ -981,20 +1004,16 @@ async fn settle_update_notice(
                     "The release's change list could not be obtained — the notice points at the release page"
                 );
             }
-            deliver(update_notice_text(
+            if !deliver(update_notice_text(
                 version,
                 changes.as_deref(),
                 &release_page,
-            ));
-            info!(version, "Told the admin assistant about the update");
-            // The once-only record goes down only after the hand-over, and the list after the
-            // record: a start stopping in between repeats the notice.
-            if !record_notice_state(store, version).await {
+            ))
+            .await
+            {
                 return;
             }
-            if captured && let Err(e) = store.delete_kv(UPDATE_PENDING_CHANGELOG_KV_KEY).await {
-                warn!(error = %e, "Could not clear the captured update change list");
-            }
+            info!(version, "Told the admin assistant about the update");
         }
     }
 }
@@ -2069,7 +2088,7 @@ mod tests {
             true,
             false,
             async |_| None,
-            |content| delivered.push(content),
+            async |_| false,
         )
         .await;
         assert!(delivered.is_empty(), "an unfinished setup tells no one");
@@ -2096,7 +2115,18 @@ mod tests {
             true,
             true,
             async |_| None,
-            |content| delivered.push(content),
+            async |content: String| {
+                delivered.push(content);
+                let tx = store.conn.begin_tx().await.expect("begin the notice tx");
+                crate::config_db::set_kv_in_tx(&tx, UPDATE_LAST_RUN_VERSION_KV_KEY, "1.2.3")
+                    .await
+                    .expect("record the version");
+                crate::config_db::delete_kv_in_tx(&tx, UPDATE_PENDING_CHANGELOG_KV_KEY)
+                    .await
+                    .expect("clear the captured list");
+                tx.commit().await.expect("commit the notice tx");
+                true
+            },
         )
         .await;
         assert_eq!(delivered.len(), 1);

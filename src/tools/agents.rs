@@ -1910,6 +1910,7 @@ mod tests {
             .await
             .expect("save the branch launch");
         let envelope = crate::agent::message_router::AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "do the thing".to_string(),
             workspace_name: "agents_ws".to_string(),
@@ -2190,6 +2191,7 @@ mod tests {
     /// once its `jobs` row is gone.
     async fn queue_result(id: &str, target: &str, kind: crate::agent::message_router::MessageKind) {
         let envelope = crate::agent::message_router::AgentJob {
+            delivered_bindings: Vec::new(),
             legacy_urgent: false,
             content: "the round's findings".to_string(),
             workspace_name: "agents_ws".to_string(),
@@ -3579,9 +3581,16 @@ mod tests {
         )
         .await
         .expect("the round's row");
-        crate::jobs::upsert_job_agent(conn, round, &analyst, crate::jobs::AgentKind::Analyst, None)
-            .await
-            .expect("the round's analyst");
+        crate::jobs::upsert_job_agent(
+            conn,
+            round,
+            &analyst,
+            crate::jobs::AgentKind::Analyst,
+            "the round's question",
+            None,
+        )
+        .await
+        .expect("the round's analyst");
 
         let jobs = crate::jobs::active_jobs(&[]).await.expect("the list").jobs;
         let job = jobs

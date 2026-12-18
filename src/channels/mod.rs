@@ -9,6 +9,7 @@ pub(crate) mod chat_history;
 pub mod composition;
 pub mod contract;
 mod enrichment;
+pub(crate) mod inbound;
 pub mod lifecycle;
 pub mod product;
 pub mod registry;
@@ -100,6 +101,48 @@ pub async fn dispatch_control_input(message: &ChannelMessage) -> bool {
     }
 }
 
+/// Settle the durable acceptance records a message stood for once the pipeline has durably accepted
+/// it: its intake ledger entries and, for a channel without one, its `inbound_messages` row. Empty
+/// inputs are no-ops.
+pub async fn settle_inbound(
+    channel: &str,
+    intake_account: Option<&str>,
+    intake_ids: &[i64],
+    inbound_id: Option<&str>,
+) {
+    if !intake_ids.is_empty() {
+        match intake_account {
+            Some(account) => {
+                if !crate::intake_ledger::settle_events(account, intake_ids).await {
+                    tracing::warn!(
+                        channel,
+                        account,
+                        ?intake_ids,
+                        "intake ledger: could not settle accepted events"
+                    );
+                }
+            }
+            None => {
+                tracing::warn!(
+                    channel,
+                    ?intake_ids,
+                    "intake ledger: no account to settle accepted events"
+                );
+            }
+        }
+    }
+    if let Some(id) = inbound_id
+        && let Err(err) = inbound::remove(id).await
+    {
+        tracing::warn!(
+            channel,
+            id,
+            %err,
+            "inbound: could not remove an accepted message"
+        );
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Delivery {
     /// At least one channel took it.
@@ -142,26 +185,42 @@ enum Address {
     Retired,
 }
 
+/// Whether a transport can take a delivery now, is still starting, or was retired.
+pub(crate) enum ChannelReadiness {
+    Ready(Arc<dyn Channel>),
+    Starting,
+    Retired,
+}
+
+/// Resolve one channel name against the live registry — the single classification every delivery
+/// path shares.
+pub(crate) fn channel_readiness(name: &str) -> ChannelReadiness {
+    // Boot ordering: every transport is still coming up.
+    let Some(registry) = CHANNEL_REGISTRY.get() else {
+        return ChannelReadiness::Starting;
+    };
+    match registry.get_or_last(name) {
+        Some(channel) => ChannelReadiness::Ready(channel),
+        None if registry.declares(name) => ChannelReadiness::Starting,
+        None => ChannelReadiness::Retired,
+    }
+}
+
 /// Resolve one binding to the channel and address it delivers to — the one resolution every path
 /// here uses.
 fn address_of(user_name: &str, binding: &crate::users::ChannelBinding) -> Address {
     let Some(reply_target) = binding.reply_target.as_deref() else {
         return Address::Waiting;
     };
-    // Boot ordering: every transport is still coming up.
-    let Some(registry) = CHANNEL_REGISTRY.get() else {
-        return Address::Starting;
-    };
-    let Some(channel) = registry.get_or_last(&binding.channel) else {
-        return if registry.declares(&binding.channel) {
-            Address::Starting
-        } else {
-            Address::Retired
-        };
-    };
-    match channel.resolve_recipient(user_name, reply_target) {
-        Some(recipient) => Address::Reachable(channel, recipient),
-        None => Address::Unresolved,
+    match channel_readiness(&binding.channel) {
+        ChannelReadiness::Ready(channel) => {
+            match channel.resolve_recipient(user_name, reply_target) {
+                Some(recipient) => Address::Reachable(channel, recipient),
+                None => Address::Unresolved,
+            }
+        }
+        ChannelReadiness::Starting => Address::Starting,
+        ChannelReadiness::Retired => Address::Retired,
     }
 }
 
@@ -723,9 +782,10 @@ pub async fn stop_typing(handle: tokio::task::JoinHandle<()>) {
     }
 }
 
-/// The GUI channel — always registered, even dashboard-only. The UI pushes into `GUI_MESSAGE_TX`
-/// and `listen()` forwards from the paired receiver; `send()` is a no-op, since responses are
-/// broadcast and persisted centrally by [`broadcast_and_persist_agent_response`].
+/// The GUI channel — always registered, even dashboard-only. The UI pushes into `GUI_MESSAGE_TX`;
+/// `listen()` records each message as durably accepted before forwarding it (and replays what a
+/// previous stop left accepted); `send()` is a no-op, since responses are broadcast and persisted
+/// centrally by [`broadcast_and_persist_agent_response`].
 pub struct GuiChannel {
     gui_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ChannelMessage>>>,
 }
@@ -759,7 +819,22 @@ impl Channel for GuiChannel {
             .take()
             .expect("GuiChannel::listen() called twice");
 
-        while let Some(msg) = gui_rx.recv().await {
+        // Deliver what was accepted before a stop first: rows stay until the pipeline durably
+        // accepts them.
+        for (id, mut msg) in inbound::take_all("gui").await {
+            msg.inbound_id = Some(id);
+            if tx.send(msg).await.is_err() {
+                tracing::info!("GuiChannel: pipeline closed — accepted messages stay for replay");
+                return Ok(());
+            }
+        }
+
+        while let Some(mut msg) = gui_rx.recv().await {
+            if msg.inbound_id.is_none()
+                && let Err(err) = inbound::accept(&mut msg).await
+            {
+                tracing::warn!(%err, "GuiChannel: could not record an accepted message; forwarding it anyway");
+            }
             if tx.send(msg).await.is_err() {
                 tracing::info!("GuiChannel: pipeline closed — shutting down listener");
                 break;

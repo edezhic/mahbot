@@ -233,6 +233,8 @@ async fn messages_in(
             content,
             turn_id: None,
             pending_job_id: None,
+            round_job_id: None,
+            note: false,
         };
         if turn.role != ChatRole::User && has_media_marker(&message.content, MediaMarkerKind::Image)
         {

@@ -549,10 +549,13 @@ impl AgentAddress {
         })
     }
 
-    /// Whether a stored id names an agent a user never talks to directly.
+    /// Whether the dead-session poller never resumes this address: background work a round or a
+    /// stage re-drives, with no user-visible turn to resume. A workspace Manager and a one-off
+    /// custom-role run ARE recoverable, though the former is non-user-facing and the latter
+    /// transient.
     #[must_use]
-    pub(crate) fn is_non_user_facing(&self) -> bool {
-        matches!(self, Self::Manager { .. }) || self.is_transient()
+    pub(crate) fn is_unrecoverable(&self) -> bool {
+        self.is_transient() && !matches!(self, Self::CustomRoleRun { .. })
     }
 }
 
@@ -654,13 +657,24 @@ pub(crate) const CUSTOM_ROLE_RUN_AGENT_ID_PREFIX: &str = "rolerun_";
 /// direct user id can shadow it.
 pub(crate) const WORKER_BRANCH_AGENT_ID_PREFIX: &str = "worker_";
 
+/// Agent-id prefixes of the sessions the dead-session poller never resumes: background work a
+/// round or stage re-drives, with no user-visible turn to resume. It is the transient set minus a
+/// one-off custom-role run (`rolerun_`), which IS resumed, and holds no `manager_` (a Manager turn
+/// is resumed too).
+pub(crate) fn unrecoverable_agent_id_prefixes() -> impl Iterator<Item = &'static str> {
+    TRANSIENT_AGENT_ID_PREFIXES
+        .iter()
+        .copied()
+        .filter(|prefix| *prefix != CUSTOM_ROLE_RUN_AGENT_ID_PREFIX)
+}
+
 /// The prefixes of every non-user-facing agent id: `manager_` plus every
 /// [`TRANSIENT_AGENT_ID_PREFIXES`] entry.
 ///
-/// The dead-session poller excludes this whole union, while the TTL purge covers only the transient
-/// entries (`manager_` deliberately excluded there). Both match via SQL `LIKE 'prefix_%'`, which
-/// Turso applies case-insensitively with `_` as any one char — so every prefix here must be at
-/// least as long as the shortest id it must not swallow.
+/// The TTL purge covers only the transient entries (`manager_` deliberately excluded there); the
+/// user-name escaper and custom-role name reservation cover this whole union. Both match via SQL
+/// `LIKE 'prefix_%'`, which Turso applies case-insensitively with `_` as any one char — so every
+/// prefix here must be at least as long as the shortest id it must not swallow.
 pub(crate) fn non_user_facing_agent_id_prefixes() -> impl Iterator<Item = &'static str> {
     std::iter::once("manager_").chain(TRANSIENT_AGENT_ID_PREFIXES.iter().copied())
 }
@@ -784,6 +798,62 @@ mod tests {
                 assert!(
                     !id.starts_with(prefix),
                     "USER-FACING COLLISION: prefix='{prefix}' matches id='{id}'"
+                );
+            }
+        }
+    }
+
+    /// Every kind the dead-session poller never resumes is in
+    /// [`unrecoverable_agent_id_prefixes`], and the recoverable kinds (including a Manager and a
+    /// one-off custom-role run) are not.
+    #[test]
+    fn the_unrecoverable_kinds_are_exactly_the_poller_exclusions() {
+        let unrecoverable_prefixes: Vec<&str> = unrecoverable_agent_id_prefixes().collect();
+        let unrecoverable = [
+            AgentAddress::Ticket {
+                ticket: "abc123".to_string(),
+                role: "analyst".to_string(),
+            },
+            AgentAddress::analyze("ws", "worker"),
+            AgentAddress::analyze_slot("ws", "nano", 1, "analyst"),
+            AgentAddress::analyze_verifier("ws", "nano", 2),
+            AgentAddress::research("ws", "decomposer"),
+            AgentAddress::research_verifier("ws", "nano", 0),
+            AgentAddress::research_orchestrator("ws"),
+            AgentAddress::Cleanup {
+                job_id: "run_abc123".to_string(),
+            },
+            AgentAddress::Maintainer {
+                workspace: "ws".to_string(),
+            },
+            AgentAddress::discovery("ws", "analyst"),
+        ];
+        for address in &unrecoverable {
+            let id = address.id();
+            assert!(address.is_unrecoverable(), "{id}");
+            assert!(
+                unrecoverable_prefixes
+                    .iter()
+                    .any(|prefix| id.starts_with(*prefix)),
+                "{id} starts with no unrecoverable prefix"
+            );
+        }
+        let recoverable = [
+            AgentAddress::assistant("admin"),
+            AgentAddress::manager("test-ws"),
+            AgentAddress::custom_role("briefer", None),
+            AgentAddress::custom_role_run("briefer"),
+            AgentAddress::WorkerBranch {
+                branch: "drafting".to_string(),
+            },
+        ];
+        for address in &recoverable {
+            let id = address.id();
+            assert!(!address.is_unrecoverable(), "{id} is recoverable");
+            for prefix in &unrecoverable_prefixes {
+                assert!(
+                    !id.starts_with(prefix),
+                    "RECOVERABLE COLLISION: prefix='{prefix}' matches id='{id}'"
                 );
             }
         }

@@ -3265,7 +3265,8 @@ impl TelegramChannel {
             }
             Err(err) => Err(err),
         };
-        let msg = Self::take_parsed(update_id, parsed)?;
+        let mut msg = Self::take_parsed(update_id, parsed)?;
+        msg.intake_account = Some(intake.account_id().to_string());
         if origin == BatchOrigin::Stale && is_control_message(&msg) {
             self.refuse_unacted_control(intake, &msg).await;
             return None;
@@ -3376,9 +3377,10 @@ impl TelegramChannel {
             }
             parsed => parsed,
         };
-        let Some(msg) = Self::take_parsed(update_id, parsed) else {
+        let Some(mut msg) = Self::take_parsed(update_id, parsed) else {
             return true;
         };
+        msg.intake_account = Some(intake.account_id().to_string());
         tx.send(msg).await.is_ok()
     }
 
@@ -3561,6 +3563,9 @@ fn merge_album_member(album: Option<ChannelMessage>, member: ChannelMessage) -> 
             album.content.push_str(&member.content);
             album.attachment_dirs.extend(member.attachment_dirs);
             album.intake.extend(member.intake);
+            if album.intake_account.is_none() {
+                album.intake_account = member.intake_account;
+            }
             album.forwarded |= member.forwarded;
             // An album is one message: an article when any of its members is, so its body is
             // never read as control input.
@@ -3815,7 +3820,8 @@ impl Channel for TelegramChannel {
             .claim(NAME, self.intake_claim.clone(), &slot.account_id);
 
         // Collected bursts are assembled off the poll loop, so getUpdates keeps being issued while
-        // a group waits. The collector also settles the record and takes the frame.
+        // a group waits. The collector hands each group on and takes the frame; the pipeline
+        // settles the record once it has durably accepted the message.
         let (parts_tx, parts_rx) =
             tokio::sync::mpsc::channel(crate::channels::telegram::group::QUEUE_CAPACITY);
         #[cfg(test)]
@@ -3879,7 +3885,7 @@ impl Channel for TelegramChannel {
                 tracing::warn!("Telegram listener stopping: the message pipeline is closed");
             }
             // Dropping the last sender releases an open burst: the collector hands it to the
-            // pipeline and settles it.
+            // pipeline, which settles it once the message is durably accepted.
             drop(parts_tx);
         };
         tokio::pin!(fetch, process);

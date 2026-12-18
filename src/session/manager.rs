@@ -180,14 +180,16 @@ impl Session {
 
     /// Append a turn's messages and session context into the loaded session. A turn answers one
     /// message, or several, in arrival order. The per-turn blocks ride the FIRST message only.
-    /// `pending_job_ids` aligns with `messages`; a message
-    /// persisted on behalf of a pending envelope records that row's id.
+    /// `pending_job_ids` and `notes` align with `messages`; a message persisted on behalf of a
+    /// pending envelope records that row's id.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_messages(
         &mut self,
         agent_id: &str,
         messages: &[&str],
         pending_job_ids: &[Option<&str>],
+        round_job_id: Option<&str>,
+        notes: &[bool],
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
@@ -195,17 +197,25 @@ impl Session {
         user_name: &str,
         round_ts: Option<&str>,
     ) -> Result<()> {
-        let present: Vec<(&str, Option<&str>)> = messages
+        let present: Vec<(&str, Option<&str>, bool)> = messages
             .iter()
             .enumerate()
             .filter(|(_, message)| !message.is_empty())
-            .map(|(i, message)| (*message, pending_job_ids.get(i).copied().flatten()))
+            .map(|(i, message)| {
+                (
+                    *message,
+                    pending_job_ids.get(i).copied().flatten(),
+                    notes.get(i).copied().unwrap_or(false),
+                )
+            })
             .collect();
-        for (at, (message, pending_job_id)) in present.into_iter().enumerate() {
+        for (at, (message, pending_job_id, note)) in present.into_iter().enumerate() {
             self.append_turn_message(
                 agent_id,
                 message,
                 pending_job_id,
+                if at == 0 { round_job_id } else { None },
+                note,
                 ws,
                 role,
                 work,
@@ -233,13 +243,15 @@ impl Session {
     /// loads WITHOUT the new message, the dangling calls are settled, then it lands. An empty `msg`
     /// is a no-op; `turn_first` marks the turn's first message; `round_ts` pins the timestamp so
     /// parallel members write byte-identical first messages. `pending_job_id` binds the message to
-    /// the durable envelope that produced it.
+    /// the durable envelope that produced it; `note` marks an agent note.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn append_turn_message(
         &mut self,
         agent_id: &str,
         msg: &str,
         pending_job_id: Option<&str>,
+        round_job_id: Option<&str>,
+        note: bool,
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
@@ -264,6 +276,8 @@ impl Session {
             let mut user_msg = crate::session::user_msg_with_ts(&content, round_ts);
             user_msg.turn_id = Some(turn_id);
             user_msg.pending_job_id = pending_job_id.map(str::to_string);
+            user_msg.round_job_id = round_job_id.map(str::to_string);
+            user_msg.note = note;
 
             if is_new {
                 let (mut msgs, snapshot) = Self::build_context_messages(
@@ -588,6 +602,8 @@ impl Session {
                 content: row.content,
                 turn_id: row.turn_id,
                 pending_job_id: row.pending_job_id,
+                round_job_id: row.round_job_id,
+                note: row.note,
             }));
         }
         self.persisted_len = self.history.len();
@@ -1545,6 +1561,8 @@ mod tests {
                 agent_id,
                 "next message",
                 None,
+                None,
+                false,
                 &ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
@@ -1690,6 +1708,8 @@ mod tests {
                 agent_id,
                 &["first task", "second task"],
                 &[Some("launch_first"), Some("launch_second")],
+                None,
+                &[false, false],
                 &ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
@@ -1733,6 +1753,8 @@ mod tests {
                 cut,
                 "cut task",
                 Some("launch_cut"),
+                None,
+                false,
                 &ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
@@ -1751,6 +1773,8 @@ mod tests {
                 cut,
                 "next launch",
                 Some("launch_next"),
+                None,
+                false,
                 &ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
@@ -1810,6 +1834,8 @@ mod tests {
                 follow,
                 "next launch",
                 Some("launch_followup_next"),
+                None,
+                false,
                 &ws,
                 &crate::Role::Worker,
                 &crate::work_unit::WorkUnit::Turn,
@@ -1835,5 +1861,40 @@ mod tests {
                 .as_deref(),
             Some("followed answer")
         );
+    }
+
+    /// A note row is marked at persistence, so recovery tells it from an owning message without
+    /// reading the prompt's frame or the pending envelope (which may already be gone).
+    #[tokio::test]
+    async fn an_appended_note_row_is_marked_as_a_note() {
+        crate::util::test::init_test_stores().await;
+        let ws = crate::workspace::test_ws_named("/tmp/note_turn", "note_turn_ws");
+        let agent_id = "note_turn_agent";
+        let mut session = Session::default();
+        session.init(agent_id).await.unwrap();
+        session.begin_turn();
+        session
+            .append_turn_messages(
+                agent_id,
+                &["the task", "a note"],
+                &[Some("launch_task"), Some("launch_note")],
+                None,
+                &[false, true],
+                &ws,
+                &crate::Role::Worker,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+            )
+            .await
+            .unwrap();
+        let rows = crate::session::store().load(agent_id).await;
+        let users: Vec<_> = rows
+            .iter()
+            .filter(|row| row.role == crate::ChatRole::User)
+            .collect();
+        assert!(!users[0].note, "the task message is not a note");
+        assert!(users[1].note, "the note row carries its durable marker");
     }
 }
