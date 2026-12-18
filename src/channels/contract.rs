@@ -180,6 +180,7 @@ pub enum MenuCommand {
     Board,
     Archive,
     Update,
+    Agents,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -469,7 +470,7 @@ pub trait Accounts: Send + Sync {
 pub trait Operations: Send + Sync {
     async fn board_listing(&self, user_name: &str) -> String;
 
-    /// The `/agents` reply: the `agents` tool's `list` output for this caller's account.
+    /// The `/agents` reply: a readable listing of active agents and jobs for this caller's account.
     async fn agents_listing(&self, user_name: &str) -> String;
 
     async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String;

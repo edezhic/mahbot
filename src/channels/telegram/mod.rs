@@ -60,6 +60,7 @@ const MENU_RETRY_MAX: Duration = Duration::from_secs(60);
 const BOARD_COMMAND_DESC: &str = "List tickets from all workspaces";
 const ARCHIVE_COMMAND_DESC: &str = "Archive done & cancelled tickets (all workspaces)";
 const UPDATE_COMMAND_DESC: &str = "Update MahBot to the latest version";
+const AGENTS_COMMAND_DESC: &str = "List active agents and dispatched jobs";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IncomingAttachment {
@@ -4170,6 +4171,7 @@ pub async fn user_command_entries(
             MenuCommand::Board => ("board".to_string(), BOARD_COMMAND_DESC.to_string()),
             MenuCommand::Archive => ("archive".to_string(), ARCHIVE_COMMAND_DESC.to_string()),
             MenuCommand::Update => ("update".to_string(), UPDATE_COMMAND_DESC.to_string()),
+            MenuCommand::Agents => ("agents".to_string(), AGENTS_COMMAND_DESC.to_string()),
         })
         .collect()
 }

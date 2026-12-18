@@ -236,6 +236,7 @@ impl Accounts for ProductAccounts {
         if crate::self_update::should_show_update(crate::self_update::update_availability()) {
             menu.push(MenuCommand::Update);
         }
+        menu.push(MenuCommand::Agents);
         menu
     }
 
@@ -270,7 +271,7 @@ impl Operations for ProductOperations {
 
     async fn agents_listing(&self, user_name: &str) -> String {
         let is_admin = crate::users::is_admin(user_name).await;
-        match crate::tools::AgentsTool::list_for_account(user_name, is_admin).await {
+        match crate::tools::AgentsTool::telegram_listing_for_account(user_name, is_admin).await {
             Ok(listing) => listing,
             Err(e) => format!("Failed to load the active agents: {e}"),
         }
@@ -518,8 +519,8 @@ mod tests {
         assert!(answer.starts_with("Failed to load the errors:"), "{answer}");
     }
 
-    /// The menu offers only admin commands: a guest gets none, and the admin gets the two
-    /// all-workspace commands plus `/update` when one is available — never a model picker or
+    /// The menu offers only admin commands: a guest gets none, and the admin gets `/board`,
+    /// `/archive`, `/update` when one is available, and `/agents` — never a model picker or
     /// `/clear`.
     #[tokio::test]
     async fn the_menu_offers_only_admin_commands() {
@@ -539,17 +540,18 @@ mod tests {
         if crate::self_update::should_show_update(crate::self_update::update_availability()) {
             expected.push(MenuCommand::Update);
         }
+        expected.push(MenuCommand::Agents);
         assert_eq!(
             ProductAccounts
                 .command_menu(crate::users::ADMIN_USER_NAME)
                 .await,
             expected,
-            "the admin menu is exactly the all-workspace commands"
+            "the admin menu is exactly the all-workspace commands followed by /agents"
         );
     }
 
-    /// `/agents` answers with the `agents` tool's listing scoped to the caller's account: the admin
-    /// sees every active agent and job, a guest only its own.
+    /// `/agents` answers with the Telegram listing scoped to the caller's account: the admin sees
+    /// every active agent and job, a guest only its own. Rows carry no internal ids.
     #[tokio::test]
     async fn agents_listing_is_scoped_to_the_callers_account() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
@@ -566,30 +568,31 @@ mod tests {
             .await
             .expect("the other account");
 
-        let ws = crate::workspace::test_ws("agents_scope_ws");
+        let guest_ws = crate::workspace::test_ws_named("ws_agents_guest", "ws_agents_guest");
+        let other_ws = crate::workspace::test_ws_named("ws_agents_other", "ws_agents_other");
         let guest_agent = crate::address::AgentAddress::assistant(guest).id();
         let other_agent = crate::address::AgentAddress::assistant(other).id();
         let _guest_run = crate::util::test::RunningAgent::register(
             &guest_agent,
             crate::Role::Assistant,
-            &ws,
+            &guest_ws,
             crate::work_unit::WorkUnit::Turn,
         );
         let _other_run = crate::util::test::RunningAgent::register(
             &other_agent,
             crate::Role::Assistant,
-            &ws,
+            &other_ws,
             crate::work_unit::WorkUnit::Turn,
         );
-        for (id, user) in [
-            ("agents_scope_guest_job", guest),
-            ("agents_scope_other_job", other),
+        for (id, user, workspace) in [
+            ("agents_scope_guest_job", guest, "ws_agents_guest"),
+            ("agents_scope_other_job", other, "ws_agents_other"),
         ] {
             crate::jobs::spawn_job(
                 &crate::session::store().conn,
                 id,
                 "the task",
-                "agents_scope_ws",
+                workspace,
                 user,
                 "telegram",
                 crate::Role::Assistant,
@@ -603,27 +606,35 @@ mod tests {
 
         let admin_list = ProductOperations.agents_listing(admin).await;
         for expected in [
-            guest_agent.as_str(),
-            other_agent.as_str(),
-            "agents_scope_guest_job",
-            "agents_scope_other_job",
+            "ws_agents_guest".to_string(),
+            "ws_agents_other".to_string(),
+            format!("({guest})"),
+            format!("({other})"),
         ] {
             assert!(
-                admin_list.contains(expected),
+                admin_list.contains(&expected),
                 "the admin sees every account's work: {admin_list}"
+            );
+        }
+        for hidden in [
+            "agents_scope_guest_job",
+            "agents_scope_other_job",
+            "personal:assistant",
+        ] {
+            assert!(
+                !admin_list.contains(hidden),
+                "the Telegram reply carries no internal id: {admin_list}"
             );
         }
 
         let guest_list = ProductOperations.agents_listing(guest).await;
         assert!(
-            guest_list.contains(guest_agent.as_str())
-                && guest_list.contains("agents_scope_guest_job"),
+            guest_list.contains("ws_agents_guest"),
             "the guest sees its own work: {guest_list}"
         );
         assert!(
-            !guest_list.contains(other_agent.as_str())
-                && !guest_list.contains("agents_scope_other_job"),
-            "another account's agent or job must not appear: {guest_list}"
+            !guest_list.contains("ws_agents_other"),
+            "another account's work must not appear: {guest_list}"
         );
     }
 }

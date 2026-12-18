@@ -64,7 +64,7 @@ pub(crate) async fn handle_bot_command(
     match cmd {
         BotCommand::Start => handle_start_command(msg, services).await,
         BotCommand::Clear => services.operations.clear_session(msg).await,
-        // `/agents` answers with the `agents` tool's `list` output, scoped to the caller's account.
+        // `/agents` answers with a readable listing scoped to the caller's account.
         BotCommand::Agents => {
             let listing = services.operations.agents_listing(&msg.user_name).await;
             reply(services, msg, listing).await;

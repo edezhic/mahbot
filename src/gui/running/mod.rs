@@ -1067,11 +1067,10 @@ fn render_call_row(call: &CallRow) -> Element<'static, RunningMessage> {
 /// One dispatched job: its kind, the latest tool call it recorded and its workspace — the record
 /// `agents` `list` also shows for it.
 fn render_job_row(job: &crate::jobs::ActiveJob) -> Element<'static, RunningMessage> {
-    let latest = if job.latest.is_empty() {
-        "no call recorded yet".to_string()
-    } else {
-        job.latest.clone()
-    };
+    let latest = job.latest.as_ref().map_or_else(
+        || "no call recorded yet".to_string(),
+        crate::jobs::LatestCall::display,
+    );
     row![
         lucide::zap::<iced::Theme, iced::Renderer>()
             .size(theme::TEXT_16)
@@ -1212,7 +1211,7 @@ mod tests {
                 conversation_agent_id: String::new(),
             },
             conversations: Vec::new(),
-            latest: String::new(),
+            latest: None,
             label: "chain",
         }
     }

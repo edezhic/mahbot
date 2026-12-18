@@ -2487,6 +2487,22 @@ pub(crate) async fn dispatched_to(conn: &Connection, caller_agent_id: &str) -> R
         .collect())
 }
 
+/// The newest tool call recorded for one conversation: its log row id, tool name and timestamp.
+#[derive(Debug, Clone)]
+pub(crate) struct LatestCall {
+    id: i64,
+    pub tool: String,
+    pub recorded_at: String,
+}
+
+impl LatestCall {
+    /// The line the Running Agents page shows: the tool and its recorded timestamp.
+    #[must_use]
+    pub(crate) fn display(&self) -> String {
+        format!("{} at {}", self.tool, self.recorded_at)
+    }
+}
+
 /// One active job as the running list shows it: the record's own row, the conversations it names,
 /// and the latest tool call recorded for them.
 #[derive(Debug, Clone)]
@@ -2495,8 +2511,8 @@ pub(crate) struct ActiveJob {
     /// The conversation the round reports to, a record's answering conversation pointer, plus
     /// every one its roster names.
     pub conversations: Vec<String>,
-    /// The latest recorded tool call, empty when the record names no conversation.
-    pub latest: String,
+    /// The latest recorded tool call, when the record names a conversation with one.
+    pub latest: Option<LatestCall>,
     /// What the record stands for, in words — set where the record was chosen, so no caller
     /// re-derives it from `jobs.kind`.
     pub label: &'static str,
@@ -2540,7 +2556,7 @@ pub(crate) struct ActiveJobs {
     pub jobs: Vec<ActiveJob>,
     /// The latest action of every conversation read, keyed by agent id — the live rows' half of the
     /// same read, which the caller shows beside the jobs.
-    pub latest: HashMap<String, (i64, String)>,
+    pub latest: HashMap<String, LatestCall>,
 }
 
 pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
@@ -2556,7 +2572,7 @@ pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
             Some(ActiveJob {
                 row,
                 conversations,
-                latest: String::new(),
+                latest: None,
                 label,
             })
         })
@@ -2572,9 +2588,8 @@ pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
             .conversations
             .iter()
             .filter_map(|id| latest.get(id.as_str()))
-            .max_by_key(|(id, _)| *id)
-            .map(|(_, line)| line.clone())
-            .unwrap_or_default();
+            .max_by_key(|call| call.id)
+            .cloned();
     }
     Ok(ActiveJobs { jobs, latest })
 }
@@ -2633,10 +2648,9 @@ async fn rosters_of(conn: &Connection, job_ids: &[String]) -> Result<HashMap<Str
     Ok(rosters)
 }
 
-/// The newest tool call recorded for each of `ids`: its log row id and one line a reader
-/// understands. Empty when the logs store cannot be read — a listing is never refused for its least
-/// important column.
-pub(crate) async fn latest_calls(ids: &[String]) -> HashMap<String, (i64, String)> {
+/// The newest tool call recorded for each of `ids`: its log row id, tool name and timestamp. Empty
+/// when the logs store cannot be read — a listing is never refused for its least important column.
+pub(crate) async fn latest_calls(ids: &[String]) -> HashMap<String, LatestCall> {
     let Some(store) = crate::logs::LOG_STORE.get() else {
         return HashMap::new();
     };
@@ -2660,19 +2674,21 @@ pub(crate) async fn latest_calls(ids: &[String]) -> HashMap<String, (i64, String
     else {
         return HashMap::new();
     };
-    let mut newest: HashMap<String, (i64, String)> = HashMap::new();
+    let mut newest: HashMap<String, LatestCall> = HashMap::new();
     for row in &rows.rows {
         let (Some(Value::Integer(id)), Some(agent_id)) =
             (row.first(), row.get(1).map(db::format_cell))
         else {
             continue;
         };
-        let line = format!(
-            "{} at {}",
-            row.get(2).map(db::format_cell).unwrap_or_default(),
-            row.get(3).map(db::format_cell).unwrap_or_default()
+        newest.insert(
+            agent_id,
+            LatestCall {
+                id: *id,
+                tool: row.get(2).map(db::format_cell).unwrap_or_default(),
+                recorded_at: row.get(3).map(db::format_cell).unwrap_or_default(),
+            },
         );
-        newest.insert(agent_id, (*id, line));
     }
     newest
 }

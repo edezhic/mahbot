@@ -3518,7 +3518,7 @@ impl crate::channels::Accounts for MenuAccounts {
 
     async fn command_menu(&self, user_name: &str) -> Vec<MenuCommand> {
         if user_name == "alice" {
-            vec![MenuCommand::Board]
+            vec![MenuCommand::Board, MenuCommand::Agents]
         } else {
             Vec::new()
         }
@@ -3683,8 +3683,7 @@ fn errors_is_a_typed_command_and_ignores_trailing_arguments() {
     }
 }
 
-/// `/agents` is typed-only: parsed when typed, trailing arguments ignored, and never listed in
-/// the menu or `/start`.
+/// `/agents` ignores trailing arguments.
 #[test]
 fn agents_is_a_typed_command_and_ignores_trailing_arguments() {
     use crate::channels::telegram::commands::{BotCommand, parse_bot_command};
@@ -3885,8 +3884,8 @@ async fn an_overlapping_menu_refresh_runs_once_more_instead_of_wedging() {
     );
 }
 
-/// `/start` lists the account's menu commands and never advertises `/clear`, `/agents` or the
-/// removed pickers; `/clear` still works when typed.
+/// `/start` lists the account's menu commands and never advertises `/clear` or the removed
+/// pickers; `/clear` still works when typed.
 #[tokio::test]
 async fn start_welcome_lists_the_menu_commands_without_clear() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
@@ -3903,17 +3902,13 @@ async fn start_welcome_lists_the_menu_commands_without_clear() {
     .await;
     let replies = outbound.replies();
     let (_, text) = replies.last().expect("the welcome reply");
-    assert!(
-        text.contains("/board"),
-        "the account's menu is listed: {text}"
-    );
-    for gone in [
-        "/clear",
-        "/errors",
-        "/agents",
-        "/image_models",
-        "/video_models",
-    ] {
+    for advertised in ["/board", "/agents"] {
+        assert!(
+            text.contains(advertised),
+            "the account's menu is listed: {text}"
+        );
+    }
+    for gone in ["/clear", "/errors", "/image_models", "/video_models"] {
         assert!(
             !text.contains(gone),
             "{gone} must not be advertised: {text}"
