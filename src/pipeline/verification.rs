@@ -693,6 +693,7 @@ async fn execute_round(
             role_name,
             staff_line: staff_line.as_deref(),
             grouping_role: staffing.tester.role(),
+            grouping_role_name: tester_name,
         },
     )
     .await;
@@ -739,6 +740,7 @@ struct RoundRoles<'a> {
     role_name: Option<&'a str>,
     staff_line: Option<&'a str>,
     grouping_role: Role,
+    grouping_role_name: Option<&'a str>,
 }
 
 /// The code review a round ran: the identity handed, the identical-content skip, or nothing when
@@ -844,6 +846,7 @@ async fn process_round_verdicts(
         // The record is labelled under the tester's badge, so the grouping pass runs as the role
         // that staffs the tester.
         roles.grouping_role,
+        roles.grouping_role_name,
         !review.ran(),
         ws,
         &ticket.id,

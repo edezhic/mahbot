@@ -113,6 +113,8 @@ pub mod mcp;
 pub(crate) mod stats;
 // Fire-and-forget rows about the product's own work, drained by their own task.
 pub(crate) mod telemetry;
+// Permanent per-day aggregates of LLM tokens and paid media output.
+pub(crate) mod usage;
 
 // The product's artwork, and every surface outside the window that needs it.
 pub mod app_icon;
@@ -602,6 +604,12 @@ impl Launch {
         launch.extract = None;
         launch.suppressed = false;
         launch
+    }
+
+    /// The custom role's own name when this launch runs a custom role.
+    #[must_use]
+    pub(crate) fn custom_role_name(&self) -> Option<&str> {
+        (self.role == Role::Custom && !self.name.is_empty()).then_some(self.name.as_str())
     }
 }
 
@@ -1269,7 +1277,13 @@ pub(crate) struct ChatRequestMeta {
     /// The conversation's own stored identifier — the `session_metadata` key, so it resumes under
     /// the same value. Sent as the OpenCode gateway's `x-opencode-session` header.
     pub agent_id: String,
+    /// The diagnostic role token (`custom` for a custom role).
     pub role: String,
+    /// The usage-accounting role label when it differs from `role` (a custom role's own name, or
+    /// `cli` for a command-line ask extraction).
+    pub usage_role: Option<String>,
+    /// The account recorded for the Assistant role's usage; empty for every other role.
+    pub usage_user: String,
     pub workspace: String,
     pub ticket_id: Option<String>,
 }

@@ -1337,6 +1337,8 @@ mod tests {
             purpose: "agent",
             agent_id: agent_id.to_string(),
             role: "assistant".to_string(),
+            usage_role: None,
+            usage_user: String::new(),
             workspace: "personal".to_string(),
             ticket_id: None,
         });

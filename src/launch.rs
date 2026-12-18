@@ -48,6 +48,15 @@ impl Step {
         }
     }
 
+    /// The custom role's own name when this step addresses a custom role.
+    #[must_use]
+    pub(crate) fn custom_role_name(&self) -> Option<&str> {
+        matches!(self.addressee, Addressee::Role)
+            .then(|| self.name.as_deref())
+            .flatten()
+            .filter(|name| !name.is_empty())
+    }
+
     /// The role this step runs as, which is the model its answer's transformation runs on. Every
     /// address names its own role, the three a chain refuses included, so a value this build cannot
     /// run as a step still names the role its transformation would use.

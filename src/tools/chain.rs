@@ -625,6 +625,9 @@ pub(crate) async fn settle(
                 chain.current.extract.as_ref(),
                 &crate::extract::StepContext {
                     role: chain.current.role(),
+                    usage_role: chain.current.custom_role_name(),
+                    usage_user: (chain.current.role() == crate::Role::Assistant)
+                        .then_some(chain.user.as_str()),
                     workspace: &chain.workspace,
                     conversation,
                     parent: Some(WorkUnit::Chain {

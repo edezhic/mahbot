@@ -3649,6 +3649,9 @@ async fn recovered_answer_with_schema(
         launch.extract.as_ref(),
         &crate::extract::StepContext {
             role: launch.role,
+            usage_role: launch.custom_role_name(),
+            usage_user: (launch.role == crate::Role::Assistant)
+                .then_some(launch.user_name.as_str()),
             workspace: &launch.workspace_name,
             conversation: Some(target),
             parent: None,

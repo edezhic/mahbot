@@ -808,6 +808,8 @@ pub(crate) fn grouping_request(
             purpose,
             agent_id: format!("grouping_{}_{}", ws.name, crate::generate_suffix()),
             role: "grouping".to_string(),
+            usage_role: None,
+            usage_user: String::new(),
             workspace: ws.name.clone(),
             ticket_id: None,
         }),

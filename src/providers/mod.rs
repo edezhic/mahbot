@@ -217,6 +217,7 @@ pub(crate) async fn chat_scoped(request: ChatRequest) -> Result<ChatResponse, Sc
         .expect("PROVIDER not initialized");
     let pinned = request.provider.clone();
     let model = request.model.clone();
+    let meta = request.meta.clone();
     let result = provider.chat_scoped(request).await;
     if let Some(pinned) = pinned {
         match &result {
@@ -224,6 +225,11 @@ pub(crate) async fn chat_scoped(request: ChatRequest) -> Result<ChatResponse, Sc
             Err(e) if e.class.provider_unavailable() => selection::note_failure(&model, &pinned),
             Err(_) => {}
         }
+    }
+    // Every successful provider response counts on its own, even when the caller later rejects or
+    // retries it — and before any caller-side timeout can cancel the accounting write.
+    if let (Ok(response), Some(meta)) = (&result, meta.as_ref()) {
+        crate::usage::record_llm(&model, meta, response.usage.as_ref()).await;
     }
     result
 }
@@ -329,5 +335,68 @@ mod tests {
             !selection::is_failing(model, "pinned"),
             "an unparsable answer is the model's fault, not the provider's"
         );
+    }
+
+    /// Every successful provider response with usage is accounted; a failed attempt is not.
+    #[tokio::test]
+    #[serial_test::serial(provider, log_surface)]
+    async fn a_successful_response_is_accounted_while_a_failure_is_not() {
+        let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+        let _seam = crate::util::test::install_test_log_store(store.clone());
+        let model = "providers/accounting";
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .err(crate::retry::FailureClass::Transport, "reset")
+                .ok_with_usage("served", 11, 7),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake);
+        let request = || ChatRequest {
+            model: model.to_string(),
+            meta: Some(crate::ChatRequestMeta {
+                purpose: "agent",
+                agent_id: "usage-provider-test".to_string(),
+                role: "assistant".to_string(),
+                usage_role: None,
+                usage_user: "guest".to_string(),
+                workspace: "ws".to_string(),
+                ticket_id: None,
+            }),
+            ..test_request(vec![ChatMessage::user("hi")], None)
+        };
+
+        assert!(chat_scoped(request()).await.is_err());
+        let count = |store: crate::logs::LogStore| async move {
+            store
+                .conn
+                .query(
+                    "SELECT COUNT(*) FROM usage_daily WHERE model = ?1",
+                    crate::db::params![model],
+                )
+                .await
+                .unwrap()[0]
+                .get::<i64>(0)
+                .unwrap()
+        };
+        assert_eq!(
+            count(store.clone()).await,
+            0,
+            "a failed attempt is not counted"
+        );
+
+        assert!(chat_scoped(request()).await.is_ok());
+        let rows = store
+            .conn
+            .query(
+                "SELECT role, user_name, input_tokens, output_tokens FROM usage_daily \
+                 WHERE model = ?1",
+                crate::db::params![model],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<String>(0).unwrap(), "assistant");
+        assert_eq!(rows[0].get::<String>(1).unwrap(), "guest");
+        assert_eq!(rows[0].get::<i64>(2).unwrap(), 11);
+        assert_eq!(rows[0].get::<i64>(3).unwrap(), 7);
     }
 }

@@ -79,6 +79,7 @@ const PIPELINE_GROUPING_MAX_TOKENS: u32 = 16_000;
 fn synthesis_request(
     round: &JointRound,
     role: Role,
+    role_name: Option<&str>,
     ws: &Workspace,
     items: &[Vec<String>],
 ) -> ChatRequest {
@@ -110,6 +111,8 @@ fn synthesis_request(
             purpose: "synthesis",
             agent_id: format!("verdict_{}", crate::generate_suffix()),
             role: role.as_str().to_string(),
+            usage_role: role_name.map(str::to_string),
+            usage_user: String::new(),
             workspace: ws.name.clone(),
             ticket_id: None,
         }),
@@ -119,11 +122,12 @@ fn synthesis_request(
 async fn run_synthesis(
     round: &JointRound,
     role: Role,
+    role_name: Option<&str>,
     ws: &Workspace,
     ticket_id: &str,
     ticket_title: &str,
 ) -> crate::consensus::RepairOutcome {
-    let request = synthesis_request(round, role, ws, &round.issues);
+    let request = synthesis_request(round, role, role_name, ws, &round.issues);
     crate::consensus::run_grouping_repair(
         ws,
         "synthesis",
@@ -454,10 +458,12 @@ pub(crate) fn deserialize_verdict_outcome(outcome: &str) -> ParallelVerdict {
 /// caller can reuse both. Skips the LLM pass when every verdict is clean, or for a round the caller
 /// declares single-participant: there is nothing to merge, so the deterministic dump is the honest
 /// artifact. Only the merged verification stage can declare one.
+#[expect(clippy::too_many_arguments)] // stage, verdicts, role, round kind, workspace, ticket
 pub(crate) async fn build_round_grouping(
     stage: &'static str,
     results: &[ParallelVerdict],
     role: Role,
+    role_name: Option<&str>,
     single_participant_round: bool,
     ws: &Workspace,
     ticket_id: &str,
@@ -468,7 +474,7 @@ pub(crate) async fn build_round_grouping(
     if has_no_issues || single_participant_round {
         (round, crate::consensus::RepairOutcome::Fallback)
     } else {
-        let outcome = run_synthesis(&round, role, ws, ticket_id, ticket_title).await;
+        let outcome = run_synthesis(&round, role, role_name, ws, ticket_id, ticket_title).await;
         (round, outcome)
     }
 }

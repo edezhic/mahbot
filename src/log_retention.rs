@@ -38,8 +38,8 @@ struct RetentionRule {
 
 /// The whole policy, one entry per accumulating class.
 ///
-/// Deliberately absent: `llm_failures` and the WARN/ERROR rows of `logs` — small, never growing,
-/// and what lets a failure recurring over days be explained.
+/// Deliberately absent: `llm_failures`, `usage_daily` and the WARN/ERROR rows of `logs` — small,
+/// permanent accounting or diagnostic classes that must not be pruned.
 const RETENTION_RULES: &[RetentionRule] = &[
     // Successful tool calls — a fact of a run that is over.
     RetentionRule {
@@ -239,6 +239,13 @@ mod tests {
             24 * 30,
         )
         .await;
+        seed(
+            &store,
+            "INSERT INTO usage_daily (day, model, role, user_name, input_tokens) \
+             VALUES (?1, 'm', 'assistant', 'owner', 5)",
+            24 * 30,
+        )
+        .await;
 
         sweep_expired(&store).await;
 
@@ -266,5 +273,6 @@ mod tests {
         assert_eq!(count(&store, "logs", "level = 'DEBUG'").await, 2);
         assert_eq!(count(&store, "logs", "level = 'WARN'").await, 1);
         assert_eq!(count(&store, "llm_failures", "1 = 1").await, 1);
+        assert_eq!(count(&store, "usage_daily", "1 = 1").await, 1);
     }
 }

@@ -161,6 +161,11 @@ impl Extract {
 /// The step whose answer is being transformed.
 pub(crate) struct StepContext<'a> {
     pub role: crate::Role,
+    /// The usage-accounting role label when it differs from `role.as_str()` (a custom role's own
+    /// name, or `cli` for a command-line ask extraction).
+    pub usage_role: Option<&'a str>,
+    /// The account recorded for the Assistant role's usage.
+    pub usage_user: Option<&'a str>,
     pub workspace: &'a str,
     /// The conversation that produced the answer: its provider and model run the call.
     pub conversation: Option<&'a str>,
@@ -215,6 +220,8 @@ pub(crate) async fn transform(
         purpose: PURPOSE,
         agent_id: format!("extract_{}", crate::generate_suffix()),
         role: step.role.as_str().to_string(),
+        usage_role: step.usage_role.map(str::to_string),
+        usage_user: step.usage_user.unwrap_or_default().to_string(),
         workspace: step.workspace.to_string(),
         ticket_id: None,
     });
@@ -593,6 +600,8 @@ mod tests {
             schema(json!({ "type": "object", "properties": { "a": { "type": "string" } } }));
         let step = StepContext {
             role: crate::Role::Worker,
+            usage_role: None,
+            usage_user: None,
             workspace: "ws",
             conversation: None,
             parent: None,
@@ -642,6 +651,8 @@ mod tests {
         }));
         let step = StepContext {
             role: crate::Role::Worker,
+            usage_role: None,
+            usage_user: None,
             workspace: "ws",
             conversation: None,
             parent: None,
@@ -687,6 +698,8 @@ mod tests {
             schema(json!({ "type": "object", "properties": { "a": { "type": "string" } } }));
         let step = StepContext {
             role: crate::Role::Worker,
+            usage_role: None,
+            usage_user: None,
             workspace: "ws",
             conversation: Some(&conversation),
             parent: None,

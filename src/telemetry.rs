@@ -295,7 +295,7 @@ async fn write_queued(queue: &Queue) -> bool {
         let Some(queued) = queue.take() else {
             return wrote;
         };
-        let Some(store) = store() else {
+        let Some(store) = log_store() else {
             // The store went away under us: nothing is written and nothing is counted.
             continue;
         };
@@ -380,7 +380,9 @@ fn has_store() -> bool {
     LOG_STORE.get().is_some()
 }
 
-fn store() -> Option<LogStore> {
+/// The active log store: the boot store, or a test's override. Shared with the durable usage
+/// accounting writes, so both see the same store (and the same test seam).
+pub(crate) fn log_store() -> Option<LogStore> {
     #[cfg(test)]
     if let Some(store) = TEST_LOG_STORE.read().unwrap_poison().as_ref() {
         return Some(store.clone());

@@ -154,6 +154,7 @@ struct Call<'a> {
     auth: &'a str,
     sender: &'a dyn ImageSender,
     lone: bool,
+    attribution: &'a (String, String),
 }
 
 impl ImageGenTool {
@@ -299,6 +300,7 @@ impl ImageGenTool {
         let auth = bearer_auth_header().ok_or_else(|| {
             anyhow::anyhow!("Image generation: provider API key is not configured")
         })?;
+        let attribution = crate::usage::media_attribution();
         let call = Call {
             prompt,
             model: &model,
@@ -307,6 +309,7 @@ impl ImageGenTool {
             sender,
             // Only a lone generation's call reads the full failure wording.
             lone: prepared.len() == 1,
+            attribution: &attribution,
         };
 
         // A generation that panics mid-flight is its own line, not the batch's
@@ -434,6 +437,7 @@ async fn run_generation(
         auth,
         sender,
         lone,
+        attribution,
     } = *call;
     let Prepared {
         info,
@@ -485,6 +489,18 @@ async fn run_generation(
         Err(AttemptOutcome::Aborted) => return Err(Aborted),
     };
 
+    // The provider produced and billed the response: count it before the local save can fail.
+    let images = produced_image_count(&response);
+    if images > 0 {
+        crate::usage::record_images(
+            crate::usage::local_day(),
+            model,
+            attribution.clone(),
+            images,
+        )
+        .await;
+    }
+
     let path = match save_response(ws, &response).await {
         Ok(path) => path,
         Err(e) => return Ok(Produced::failed(e.to_string())),
@@ -493,6 +509,28 @@ async fn run_generation(
     let size = crate::util::local_raster_dimensions(&path).await;
     tracing::info!(model = %model, "Image generation produced a picture");
     Ok(Produced::Picture(Generated { path, size }))
+}
+
+/// How many images a served response actually carries.
+fn produced_image_count(response: &serde_json::Value) -> u64 {
+    if response.get("error").is_some() {
+        return 0;
+    }
+    response
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .map_or(0, |data| {
+            data.iter()
+                .filter(|entry| {
+                    ["b64_json", "url"].iter().any(|key| {
+                        entry
+                            .get(*key)
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|value| !value.is_empty())
+                    })
+                })
+                .count() as u64
+        })
 }
 
 /// Turn one served response into the file the reply embeds: every failure here is billed, never
@@ -1396,6 +1434,29 @@ mod tests {
         json!({"data": [{"b64_json": b64}]})
     }
 
+    #[test]
+    fn produced_image_count_counts_only_served_images() {
+        assert_eq!(produced_image_count(&served("abc")), 1);
+        assert_eq!(
+            produced_image_count(&json!({
+                "data": [
+                    {"b64_json": "a"},
+                    {"b64_json": "b"},
+                    {"url": "https://example.test/i.png"}
+                ]
+            })),
+            3
+        );
+        assert_eq!(
+            produced_image_count(&json!({"data": [{"b64_json": ""}]})),
+            0
+        );
+        assert_eq!(
+            produced_image_count(&json!({"error": {"message": "no"}})),
+            0
+        );
+    }
+
     /// What the model receives for a failure: the caller's wrapper, then the failure envelope.
     fn delivered(failure: &str) -> String {
         crate::tools::format_tool_failure_feedback(
@@ -1908,6 +1969,58 @@ mod tests {
             "the report fits what a tool result may return: {}",
             output.text.len()
         );
+    }
+
+    /// A provider-successful generation is counted even when the local save fails.
+    #[tokio::test]
+    #[serial_test::serial(active_models, config_persist, log_surface)]
+    async fn a_provider_success_is_counted_even_when_saving_fails() {
+        crate::util::test::init_test_stores().await;
+        seed_fixture_catalog().await;
+        let own = "qwen/qwen-image-3-pro";
+        let _config = batch_config(own);
+        let (_dir, ws, _) = uploads_ws(0);
+        let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+        let _seam = crate::util::test::install_test_log_store(store.clone());
+        let scripted = Scripted::new();
+        // Invalid base64: the provider produced the image, the local decode fails.
+        scripted.answer(own, Ok(served("!!!")));
+
+        let tracking = Some(crate::agent::registry::AgentTracking {
+            role: "assistant".to_string(),
+            ticket: String::new(),
+        });
+        let output = crate::agent::CURRENT_TOOL_USER_NAME
+            .scope("owner".to_string(), async {
+                crate::agent::CURRENT_TOOL_AGENT_TRACKING
+                    .scope(tracking, async {
+                        with_test_stores(ImageGenTool.output(
+                            &ws,
+                            &batch_args(&[generation(&[], None, None)]),
+                            &scripted,
+                        ))
+                        .await
+                    })
+                    .await
+            })
+            .await;
+        assert!(
+            output.is_err(),
+            "the local save failure still fails the call"
+        );
+
+        let rows = store
+            .conn
+            .query(
+                "SELECT role, user_name, image_count FROM usage_daily WHERE model = ?1",
+                crate::db::params![own],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<String>(0).unwrap(), "assistant");
+        assert_eq!(rows[0].get::<String>(1).unwrap(), "owner");
+        assert_eq!(rows[0].get::<i64>(2).unwrap(), 1);
     }
 
     /// The tightest room a call has: ten generations whose lines hold everything the answer owes.

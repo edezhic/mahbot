@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`113`.
+//! `102`–`114`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`113` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`114` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -52,8 +52,8 @@
 //!   account's legacy `.compaction/` dumps into its personal workspace's `compactions/` folder;
 //!   `111` adds the durable inbound acceptance ledger (`inbound_messages`); `112` marks note
 //!   rows on `sessions` (`note`); `113` binds a stage round's task row to its phase job
-//!   (`round_job_id`).
-//!   Next id: `114`.
+//!   (`round_job_id`); `114` adds the permanent daily usage aggregates table (`usage_daily`).
+//!   Next id: `115`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -499,13 +499,13 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 );
 
 /// Entry `26`: the full current-shape logs schema — `logs`, `tool_calls`, `llm_requests`,
-/// `llm_failures` and `grep_telemetry` with only the indexes a product query's plan reaches.
-/// Every statement is `IF NOT EXISTS`, so on an existing logs store the batch is a no-op.
+/// `llm_failures`, `usage_daily` and `grep_telemetry` with only the indexes a product query's plan
+/// reaches. Every statement is `IF NOT EXISTS`, so on an existing logs store the batch is a no-op.
 ///
-/// `llm_failures` only APPEARS write-only: it is read through the product's read-only debug
-/// access (`mahbot debug` SQL) when diagnosing LLM failures (retry storms, repeated 429s,
-/// transport flaps, parse-failure loops, elevated per-agent/role failure rates), and must not be
-/// removed as dead weight.
+/// `llm_failures` and `usage_daily` only APPEAR write-only: both are read through the product's
+/// read-only debug access (`mahbot debug` SQL). `llm_failures` explains retry storms, repeated
+/// 429s, transport flaps and parse-failure loops; `usage_daily` is the permanent per-day usage
+/// ledger (LLM tokens and paid media output), never pruned by log retention.
 ///
 /// # The kept-index audit
 ///
@@ -516,6 +516,8 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id)
 /// - `llm_requests` and `grep_telemetry` — retention plans on their `recorded_at` indexes.
 /// - `llm_failures` — carries no index; it is read through the read-only debug access (`mahbot
 ///   debug` SQL), never by a production query.
+/// - `usage_daily` — its composite primary key `(day, model, role, user_name)` is the only index;
+///   read through the read-only debug access.
 ///
 /// A filterless `COUNT(*)` (the All Logs total, `mahbot debug`'s schema dump) plans onto whichever
 /// index it picks as a covering scan — any index or the table itself serves it, so that pick is not
@@ -627,6 +629,23 @@ CREATE TABLE IF NOT EXISTS llm_failures (
     finish_reason       TEXT,
     retry_after_ms      INTEGER,
     error_chain         TEXT NOT NULL DEFAULT ''
+);
+-- ── Daily usage aggregates ─────────────────────────────────────────────
+-- APPEARS write-only, but is read through the product's read-only debug
+-- access (`mahbot debug` SQL). Kept forever: never pruned by log retention.
+-- Keyed by host-local day, model, role and user account (user only for the
+-- Assistant role; custom roles by their own name; `cli` for command-line calls).
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day                  TEXT NOT NULL,
+    model                TEXT NOT NULL,
+    role                 TEXT NOT NULL,
+    user_name            TEXT NOT NULL DEFAULT '',
+    input_tokens         INTEGER NOT NULL DEFAULT 0,
+    output_tokens        INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens  INTEGER NOT NULL DEFAULT 0,
+    image_count          INTEGER NOT NULL DEFAULT 0,
+    video_seconds        REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, model, role, user_name)
 );";
 
 /// Entry `81`: drop the stored provider priority list of `deepseek/deepseek-v4.1-flash-1017`, which
@@ -746,10 +765,32 @@ CREATE TABLE IF NOT EXISTS llm_failures (
     error_chain         TEXT NOT NULL DEFAULT ''
 );";
 
+/// Entry `114` (existing installs): the permanent daily usage aggregates table, guarded by
+/// `IF NOT EXISTS` so an existing table and its rows are untouched. Read only through `mahbot
+/// debug --db logs` SQL; never pruned by log retention.
+const USAGE_DAILY_TABLE: &str = "\
+-- ── Daily usage aggregates ─────────────────────────────────────────────
+-- APPEARS write-only, but is read through the product's read-only debug
+-- access (`mahbot debug` SQL). Kept forever: never pruned by log retention.
+-- Keyed by host-local day, model, role and user account (user only for the
+-- Assistant role; custom roles by their own name; `cli` for command-line calls).
+CREATE TABLE IF NOT EXISTS usage_daily (
+    day                  TEXT NOT NULL,
+    model                TEXT NOT NULL,
+    role                 TEXT NOT NULL,
+    user_name            TEXT NOT NULL DEFAULT '',
+    input_tokens         INTEGER NOT NULL DEFAULT 0,
+    output_tokens        INTEGER NOT NULL DEFAULT 0,
+    cached_input_tokens  INTEGER NOT NULL DEFAULT 0,
+    image_count          INTEGER NOT NULL DEFAULT 0,
+    video_seconds        REAL NOT NULL DEFAULT 0,
+    PRIMARY KEY (day, model, role, user_name)
+);";
+
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`113`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`114`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -792,6 +833,7 @@ CREATE TABLE IF NOT EXISTS llm_failures (
 ///   rows by their pending envelope or stored note frame.
 /// - `113` adds `sessions.round_job_id`, binding a pipeline stage's task message to its phase job
 ///   without overloading `pending_job_id` and adopting pre-upgrade task rows.
+/// - `114` creates the permanent daily usage aggregates table (`usage_daily`) in logs.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -962,6 +1004,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "113",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_session_round_job_id),
+    },
+    Migration {
+        id: "114",
+        target: TargetDb::Logs,
+        body: MigrationBody::Sql(USAGE_DAILY_TABLE),
     },
 ];
 
@@ -5265,8 +5312,8 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
     }
 
     /// Entry `105` and the restored baseline: a fresh logs store declares `llm_failures` with its
-    /// 16 columns and no index, and its ledger holds the baseline, `90` and `105` only (`101` stays
-    /// retired).
+    /// 16 columns and no index, plus `usage_daily`, and its ledger holds the baseline, `90`, `105`
+    /// and `114` only (`101` stays retired).
     #[tokio::test]
     async fn fresh_logs_store_declares_the_failure_trail_without_an_index() {
         let tmp = tempfile::TempDir::new().unwrap();
@@ -5284,6 +5331,10 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert!(
             tables.iter().any(|table| table == "llm_failures"),
             "a fresh logs store declares llm_failures"
+        );
+        assert!(
+            tables.iter().any(|table| table == "usage_daily"),
+            "a fresh logs store declares usage_daily"
         );
         let columns = column_shapes(&fresh, "llm_failures").await;
         let mut names: Vec<&str> = columns.keys().map(String::as_str).collect();
@@ -5310,6 +5361,24 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             ],
             "llm_failures has its exact 16 columns"
         );
+        let columns = column_shapes(&fresh, "usage_daily").await;
+        let mut names: Vec<&str> = columns.keys().map(String::as_str).collect();
+        names.sort_unstable();
+        assert_eq!(
+            names,
+            [
+                "cached_input_tokens",
+                "day",
+                "image_count",
+                "input_tokens",
+                "model",
+                "output_tokens",
+                "role",
+                "user_name",
+                "video_seconds",
+            ],
+            "usage_daily has its exact 9 columns"
+        );
         assert!(
             index_defs(&fresh)
                 .await
@@ -5321,9 +5390,74 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         applied.sort();
         assert_eq!(
             applied,
-            ["105", "26", "90"].map(String::from),
-            "fresh logs applies the baseline, entry 90 and entry 105 only"
+            ["105", "114", "26", "90"].map(String::from),
+            "fresh logs applies the baseline, entries 90, 105 and 114 only"
         );
+    }
+
+    /// Entry `114`: an existing logs store gets `usage_daily`, matching a fresh store's shape, and
+    /// a re-run leaves its rows untouched.
+    #[tokio::test]
+    async fn usage_daily_upgrade_matches_a_fresh_logs_store() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::LOG_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open the existing logs store");
+        let before_114: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id != "114")
+            .collect();
+        run_catalog(&conn, TargetDb::Logs, &before_114)
+            .await
+            .expect("seed the pre-114 logs catalog");
+        // The current baseline declares the table; a store built before entry 114 lacks it.
+        conn.execute_batch("DROP TABLE usage_daily;")
+            .await
+            .expect("drop the pre-114 table");
+        assert!(
+            !table_names(&conn).await.iter().any(|t| t == "usage_daily"),
+            "the pre-114 store has no usage_daily"
+        );
+
+        run_migrations(&conn, TargetDb::Logs)
+            .await
+            .expect("upgrade the logs store");
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::LOG_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open the fresh logs store");
+        run_migrations(&fresh, TargetDb::Logs)
+            .await
+            .expect("fresh logs catalog");
+        assert_eq!(
+            schema_shape(&conn).await,
+            schema_shape(&fresh).await,
+            "the upgraded logs schema equals a fresh store's"
+        );
+
+        conn.execute(
+            "INSERT INTO usage_daily (day, model, role, user_name, input_tokens) \
+             VALUES ('2026-01-01', 'm', 'assistant', 'owner', 42)",
+            (),
+        )
+        .await
+        .expect("seed a usage row");
+        conn.execute_batch(USAGE_DAILY_TABLE)
+            .await
+            .expect("re-run entry 114's DDL");
+        let rows = conn
+            .query("SELECT COUNT(*) FROM usage_daily", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(rows, 1, "re-running the DDL leaves the row untouched");
     }
 
     /// Entry `105`: a store that applied the retired `101` drop gets `llm_failures` back, its

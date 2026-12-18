@@ -1208,6 +1208,14 @@ impl VideoJobLabels {
     };
 }
 
+/// A provider-completed async-video job: the local day completion was observed on and the
+/// download/validation outcome. Completion is reported even when the download fails, so the
+/// billed generation can still be accounted.
+struct CompletedVideo {
+    day: String,
+    result: anyhow::Result<Vec<u8>>,
+}
+
 /// Submit an OpenRouter async-video job (exactly one POST — no retry: each submission is billable
 /// and the endpoint has no idempotency key), poll to the 1-hour deadline, download the result and
 /// validate it is a real MP4.
@@ -1216,7 +1224,7 @@ async fn fetch_async_video(
     api_base: &str,
     body: &serde_json::Value,
     labels: VideoJobLabels,
-) -> anyhow::Result<Vec<u8>> {
+) -> anyhow::Result<CompletedVideo> {
     // Each submission is a billable job, so exactly one POST — the endpoint has no idempotency key.
     let submit_url = format!("{api_base}/videos");
     let submit_body: serde_json::Value = match crate::util::http::post_json_to_provider(
@@ -1258,7 +1266,7 @@ async fn fetch_async_video(
     tracing::info!(%job_id, "{} job submitted", labels.label);
 
     let deadline = Instant::now() + VIDEO_JOB_TIMEOUT;
-    let mut result_url: Option<String> = None;
+    let mut completed: Option<(String, String)> = None;
     let mut attempt: u32 = 0;
 
     while Instant::now() < deadline {
@@ -1300,13 +1308,16 @@ async fn fetch_async_video(
 
         if status == "completed" {
             // OpenRouter provides an `unsigned_urls` array or a `/content?index=0` endpoint.
-            result_url = poll_body
+            let download_url = poll_body
                 .get("unsigned_urls")
                 .and_then(|v| v.as_array())
                 .and_then(|arr| arr.first())
                 .and_then(|v| v.as_str())
-                .map(String::from)
-                .or_else(|| Some(format!("{api_base}/videos/{job_id}/content?index=0")));
+                .map_or_else(
+                    || format!("{api_base}/videos/{job_id}/content?index=0"),
+                    String::from,
+                );
+            completed = Some((crate::usage::local_day(), download_url));
             break;
         }
 
@@ -1319,37 +1330,43 @@ async fn fetch_async_video(
         }
     }
 
-    let Some(download_url) = result_url else {
+    let Some((day, download_url)) = completed else {
         anyhow::bail!(
             "{} did not complete within the 1-hour timeout period",
             labels.label
         );
     };
 
-    // The result URL requires the bearer key despite the "unsigned" name. The per-request timeout
-    // is the remaining job window.
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        anyhow::bail!(
-            "{} did not complete within the 1-hour timeout period",
-            labels.label
-        );
-    }
-    let video_bytes =
-        crate::util::http::get_bytes_from_provider(&download_url, labels.download, remaining)
-            .await?;
+    // From here the provider has completed the job, so the caller must account it even if the
+    // download or validation fails.
+    let result: anyhow::Result<Vec<u8>> = async {
+        // The result URL requires the bearer key despite the "unsigned" name. The per-request
+        // timeout is the remaining job window.
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            anyhow::bail!(
+                "{} did not complete within the 1-hour timeout period",
+                labels.label
+            );
+        }
+        let video_bytes =
+            crate::util::http::get_bytes_from_provider(&download_url, labels.download, remaining)
+                .await?;
 
-    // Validate the payload is a real MP4 (no Content-Length on the response; an error page would
-    // slip through otherwise).
-    if video_bytes.len() <= 100_000 || &video_bytes[4..8] != b"ftyp" {
-        anyhow::bail!(
-            "{} returned an invalid file ({} bytes, no ftyp header)",
-            labels.download,
-            video_bytes.len(),
-        );
+        // Validate the payload is a real MP4 (no Content-Length on the response; an error page
+        // would slip through otherwise).
+        if video_bytes.len() <= 100_000 || &video_bytes[4..8] != b"ftyp" {
+            anyhow::bail!(
+                "{} returned an invalid file ({} bytes, no ftyp header)",
+                labels.download,
+                video_bytes.len(),
+            );
+        }
+        Ok(video_bytes)
     }
+    .await;
 
-    Ok(video_bytes)
+    Ok(CompletedVideo { day, result })
 }
 
 #[cfg(test)]

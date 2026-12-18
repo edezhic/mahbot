@@ -2286,6 +2286,8 @@ async fn answer_to_deliver(
         Some(extract),
         &crate::extract::StepContext {
             role: job.role,
+            usage_role: launch.and_then(crate::Launch::custom_role_name),
+            usage_user: (job.role == Role::Assistant).then_some(job.user_name.as_str()),
             workspace: &job.workspace_name,
             conversation: Some(agent_id),
             parent,

@@ -39,15 +39,28 @@ pub(crate) fn tool_role_name() -> String {
     let launch = CURRENT_TOOL_CUSTOM_LAUNCH
         .try_with(std::clone::Clone::clone)
         .unwrap_or(None);
-    match launch {
-        Some(launch) if launch.role == crate::Role::Custom && !launch.name.is_empty() => {
-            launch.name
-        }
-        _ => CURRENT_TOOL_AGENT_TRACKING
-            .try_with(|tracking| tracking.as_ref().map(|tracking| tracking.role.clone()))
-            .unwrap_or(None)
-            .unwrap_or_default(),
-    }
+    launch
+        .as_ref()
+        .and_then(crate::Launch::custom_role_name)
+        .map_or_else(
+            || {
+                CURRENT_TOOL_AGENT_TRACKING
+                    .try_with(|tracking| tracking.as_ref().map(|tracking| tracking.role.clone()))
+                    .unwrap_or(None)
+                    .unwrap_or_default()
+            },
+            str::to_string,
+        )
+}
+
+/// The role label usage accounting attributes a call to: an explicit automation override, else
+/// [`tool_role_name`].
+pub(crate) fn tool_usage_role() -> String {
+    CURRENT_USAGE_ROLE
+        .try_with(Option::clone)
+        .ok()
+        .flatten()
+        .unwrap_or_else(tool_role_name)
 }
 
 /// The calling agent's session id alone — the identity a session-scoped action needs when the user
@@ -162,6 +175,9 @@ tokio::task_local! {
     /// The caller's session launch, so a tool dispatching a durable round carries its launch
     /// record (id, branch identity and context) into the job row and its outbox envelope.
     pub(crate) static CURRENT_TOOL_CUSTOM_LAUNCH: Option<crate::Launch>;
+    /// Usage-accounting role override for a call with no agent turn behind it (an automation
+    /// trigger), so diagnostics attribution stays unchanged.
+    pub(crate) static CURRENT_USAGE_ROLE: Option<String>;
     /// Where a command-line call's produced files must land — set ONLY by [`crate::cli::instance`].
     /// `None` means the tool's own workspace directory.
     pub(crate) static CURRENT_TOOL_OUTPUT_DIR: Option<std::path::PathBuf>;
@@ -439,8 +455,8 @@ impl Agent {
         }
         let role_name = launch
             .as_ref()
-            .filter(|launch| launch.role == crate::Role::Custom && !launch.name.is_empty())
-            .map(|launch| launch.name.clone());
+            .and_then(crate::Launch::custom_role_name)
+            .map(str::to_string);
         let note_sink = crate::agent::message_router::note_sink(&agent_id);
         let (generation, transcript) = crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.clone(),
@@ -2140,6 +2156,17 @@ impl Agent {
             purpose,
             agent_id: self.agent_id.clone(),
             role: self.role.as_str().to_string(),
+            usage_role: self
+                .session
+                .launch
+                .as_ref()
+                .and_then(crate::Launch::custom_role_name)
+                .map(str::to_string),
+            usage_user: if self.role == crate::Role::Assistant {
+                self.user_name.clone()
+            } else {
+                String::new()
+            },
             workspace: self.workspace.name.clone(),
             ticket_id: self.work.ticket_id().map(str::to_string),
         });

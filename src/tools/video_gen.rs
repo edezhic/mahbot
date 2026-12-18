@@ -518,7 +518,7 @@ struct BoxSpan {
 }
 
 /// Read a box header at `offset` and return its payload span, bounded by `parent_end`.
-fn read_box(file: &mut std::fs::File, offset: u64, parent_end: u64) -> Option<BoxSpan> {
+fn read_box<R: Read + Seek>(file: &mut R, offset: u64, parent_end: u64) -> Option<BoxSpan> {
     let mut header = [0u8; 8];
     file.seek(SeekFrom::Start(offset)).ok()?;
     file.read_exact(&mut header).ok()?;
@@ -553,10 +553,36 @@ fn read_box(file: &mut std::fs::File, offset: u64, parent_end: u64) -> Option<Bo
 fn mp4_duration_ms(path: &std::path::Path) -> Option<i64> {
     let mut file = std::fs::File::open(path).ok()?;
     let file_len = file.metadata().ok()?.len();
+    mp4_duration_ms_reader(&mut file, file_len)
+}
+
+/// [`mp4_duration_ms`] over bytes already in memory (a just-downloaded video).
+fn mp4_duration_ms_bytes(bytes: &[u8]) -> Option<i64> {
+    let mut reader = std::io::Cursor::new(bytes);
+    mp4_duration_ms_reader(&mut reader, bytes.len() as u64)
+}
+
+/// The requested duration in seconds, or zero when the call named none.
+#[expect(clippy::cast_precision_loss)]
+fn requested_video_seconds(requested: Option<i64>) -> f64 {
+    requested.unwrap_or(0) as f64
+}
+
+/// The produced video's seconds: measured from the downloaded file, falling back to the requested
+/// duration when the produced length cannot be read.
+#[expect(clippy::cast_precision_loss)]
+fn produced_video_seconds(bytes: &[u8], requested: Option<i64>) -> f64 {
+    mp4_duration_ms_bytes(bytes).map_or_else(
+        || requested_video_seconds(requested),
+        |ms| ms as f64 / 1000.0,
+    )
+}
+
+fn mp4_duration_ms_reader<R: Read + Seek>(file: &mut R, file_len: u64) -> Option<i64> {
     // Pass 1: scan the top-level layout for fragmentation — a moof AFTER moov must fail open too.
     let mut offset: u64 = 0;
     while offset.checked_add(8).is_some_and(|o| o <= file_len) {
-        let span = read_box(&mut file, offset, file_len)?;
+        let span = read_box(file, offset, file_len)?;
         if matches!(&span.box_type, b"moof") {
             // The real duration lives in moof/traf, not mvhd.
             return None;
@@ -566,9 +592,9 @@ fn mp4_duration_ms(path: &std::path::Path) -> Option<i64> {
     // Pass 2: parse any moov boxes.
     let mut offset: u64 = 0;
     while offset.checked_add(8).is_some_and(|o| o <= file_len) {
-        let span = read_box(&mut file, offset, file_len)?;
+        let span = read_box(file, offset, file_len)?;
         if matches!(&span.box_type, b"moov")
-            && let Some(ms) = parse_moov_duration(&mut file, span.payload_start, span.payload_end)
+            && let Some(ms) = parse_moov_duration(file, span.payload_start, span.payload_end)
         {
             return Some(ms);
         }
@@ -579,8 +605,8 @@ fn mp4_duration_ms(path: &std::path::Path) -> Option<i64> {
 
 /// Walk the children of a `moov` box for a usable `mvhd`; `mvex` marks a fragmented movie, so the
 /// whole payload is scanned before returning.
-fn parse_moov_duration(
-    file: &mut std::fs::File,
+fn parse_moov_duration<R: Read + Seek>(
+    file: &mut R,
     moov_payload_start: u64,
     moov_payload_end: u64,
 ) -> Option<i64> {
@@ -603,8 +629,8 @@ fn parse_moov_duration(
 }
 
 /// Parse an `mvhd` payload into milliseconds, versions 0 and 1. A zero duration means 'unknown'.
-fn parse_mvhd_duration(
-    file: &mut std::fs::File,
+fn parse_mvhd_duration<R: Read + Seek>(
+    file: &mut R,
     payload_start: u64,
     payload_end: u64,
 ) -> Option<i64> {
@@ -866,7 +892,27 @@ impl VideoGenTool {
             Shape::Edit => super::VideoJobLabels::EDIT,
             Shape::Generate | Shape::Anchors => super::VideoJobLabels::GENERATION,
         };
-        let video_bytes = super::fetch_async_video(&api_base, &body, labels).await?;
+        let attribution = crate::usage::media_attribution();
+        let fetched = super::fetch_async_video(&api_base, &body, labels).await?;
+
+        // The provider completed and billed the job: count it before the local save can fail.
+        let video_bytes = match fetched.result {
+            Ok(bytes) => {
+                let seconds = produced_video_seconds(&bytes, request.duration);
+                crate::usage::record_video(fetched.day, &model, attribution, seconds).await;
+                bytes
+            }
+            Err(error) => {
+                crate::usage::record_video(
+                    fetched.day,
+                    &model,
+                    attribution,
+                    requested_video_seconds(request.duration),
+                )
+                .await;
+                return Err(error);
+            }
+        };
 
         // Save to the caller's output directory and format the media marker.
         let output_path = super::save_generated_file(ws, &video_bytes, "video", "mp4").await?;
@@ -1131,6 +1177,18 @@ mod tests {
         let path = dir.path().join("clip.mp4");
         std::fs::write(&path, bytes).unwrap();
         path
+    }
+
+    #[test]
+    fn produced_video_seconds_uses_measured_duration_and_falls_back_to_requested() {
+        let bytes = mp4_bytes(&[box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 8_500))]);
+        assert_eq!(produced_video_seconds(&bytes, Some(4)), 8.5);
+        assert_eq!(
+            produced_video_seconds(&fragmented_mp4_bytes(), Some(12)),
+            12.0
+        );
+        assert_eq!(produced_video_seconds(b"not mp4", Some(5)), 5.0);
+        assert_eq!(produced_video_seconds(b"not mp4", None), 0.0);
     }
 
     #[test]

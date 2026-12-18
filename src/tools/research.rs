@@ -923,6 +923,8 @@ fn research_params(
         purpose,
         agent_id,
         role: Role::Analyst.as_str().to_string(),
+        usage_role: None,
+        usage_user: String::new(),
         workspace: ws.name.clone(),
         ticket_id: None,
     });

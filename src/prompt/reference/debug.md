@@ -20,7 +20,9 @@ Do not guess table or column names — introspect the schema first: `SELECT name
 
 ## Retention
 
-The `logs` store keeps a rolling window: log and telemetry records older than 8 hours are trimmed, failed tool calls after 7 days. An empty answer for a window older than that is not a missing table.
+The `logs` store keeps a rolling window: log and telemetry records older than 8 hours are trimmed, failed tool calls after 7 days. `llm_failures` and `usage_daily` are kept forever. An empty answer for a window older than that is not a missing table.
+
+`usage_daily` holds permanent daily usage aggregates keyed by local day, model, role and user account (user only for the Assistant role; custom roles by their own name; `cli` for command-line calls): `input_tokens`, `output_tokens`, `cached_input_tokens`, `image_count` and `video_seconds`. It is not comparable one-to-one with `llm_requests`: it counts every successful provider response and every successful paid media generation under its own role/user attribution, with no retention limit.
 
 ## Output
 

@@ -1058,33 +1058,43 @@ async fn run_trigger(ws: &Workspace, user: &str, trigger: &Trigger) -> TriggerOu
         Err(verdict) => return verdict,
     };
 
-    // A background check has no agent turn behind it, so the acting user is scoped here for the
-    // tools that read it, and a script is told the account that owns the automation.
+    // A background check has no agent turn behind it, so the acting user and usage role are scoped
+    // here (usage accounting attributes paid media generation to the role whose record entitled
+    // the check, else the account's own Assistant), and a script is told the account that owns the
+    // automation. The diagnostics attribution task-local is deliberately left untouched.
     let identity = crate::tools::custom::Identity::of_account(user);
+    let usage_role = trigger
+        .entitled_by_role
+        .clone()
+        .unwrap_or_else(|| crate::Role::Assistant.as_str().to_string());
     crate::agent::CURRENT_TOOL_USER_NAME
         .scope(user.to_string(), async {
-            match target {
-                // The call was resolved above: the script runs as it was resolved, never
-                // re-resolved from the folder.
-                TriggerTool::Script(call) => {
-                    match crate::tools::custom::run_resolved(ws, &call, &identity).await {
-                        Ok(outcome) => TriggerOutcome::from_run(tool, outcome),
-                        // The script could not be started at all — the managed runtime is missing
-                        // or the process would not spawn.
-                        Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
+            crate::agent::CURRENT_USAGE_ROLE
+                .scope(Some(usage_role), async {
+                    match target {
+                        // The call was resolved above: the script runs as it was resolved, never
+                        // re-resolved from the folder.
+                        TriggerTool::Script(call) => {
+                            match crate::tools::custom::run_resolved(ws, &call, &identity).await {
+                                Ok(outcome) => TriggerOutcome::from_run(tool, outcome),
+                                // The script could not be started at all — the managed runtime is
+                                // missing or the process would not spawn.
+                                Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
+                            }
+                        }
+                        TriggerTool::Builtin(builtin) => {
+                            match builtin
+                                .execute(ws, serde_json::Value::Object(trigger.args.clone()))
+                                .await
+                            {
+                                Ok(answer) if answer.trim().is_empty() => TriggerOutcome::Silent,
+                                Ok(answer) => TriggerOutcome::Answered(answer),
+                                Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
+                            }
+                        }
                     }
-                }
-                TriggerTool::Builtin(builtin) => {
-                    match builtin
-                        .execute(ws, serde_json::Value::Object(trigger.args.clone()))
-                        .await
-                    {
-                        Ok(answer) if answer.trim().is_empty() => TriggerOutcome::Silent,
-                        Ok(answer) => TriggerOutcome::Answered(answer),
-                        Err(error) => TriggerOutcome::unfinished(tool, &error.to_string()),
-                    }
-                }
-            }
+                })
+                .await
         })
         .await
 }
