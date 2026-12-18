@@ -724,7 +724,7 @@ pub async fn load_or_init() -> Result<()> {
 
 /// The built-in priority lists for the default chat model, highest priority first, one per slot.
 const DEFAULT_CHAT_MODEL_MANAGER_ROUTING: &str = "deepinfra/fp8,relace,morph/fp8";
-const DEFAULT_CHAT_MODEL_WORKER_ROUTING: &str = "anyscale,together/spot,sail-research/fp4";
+const DEFAULT_CHAT_MODEL_WORKER_ROUTING: &str = "together/spot,sail-research/fp4,anyscale";
 
 /// The media models' provider pins, checked by hand against OpenRouter's endpoint directory.
 const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
@@ -1230,7 +1230,7 @@ mod tests {
         );
         assert_eq!(
             default_slot_routing(ModelSlot::Worker, DEFAULT_CHAT_MODEL),
-            Some("anyscale,together/spot,sail-research/fp4")
+            Some("together/spot,sail-research/fp4,anyscale")
         );
         for other in [
             "deepseek/deepseek-v4.1-flash-1017",
