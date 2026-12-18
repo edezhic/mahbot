@@ -55,14 +55,14 @@ pub(crate) const OUTER_TIMEOUT: std::time::Duration =
 /// distinguishable from a half-hour one.
 pub(crate) const DEFAULT_LADDER_SECS: &[u64] = &[0, 5, 30, 120, 300, 600, 1800, 3600];
 
-const CHAT_COMPLETIONS_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
+pub(crate) const CHAT_COMPLETIONS_URL: &str = "https://openrouter.ai/api/v1/chat/completions";
 
 const REQUEST_TIMEOUT_SECS: u64 = 120;
 
 const MAX_ATTEMPTS: u32 = 3;
 
 /// Retry sleep floor and ceiling (ms) — Retry-After is clamped into this range. Never jittered.
-const RETRY_SLEEP_MIN_MS: u64 = 5_000;
+pub(crate) const RETRY_SLEEP_MIN_MS: u64 = 5_000;
 const RETRY_SLEEP_MAX_MS: u64 = 60_000;
 
 const RESPONSE_CACHE_RETRY_DELAY_SECS: u64 = 2;
@@ -283,7 +283,7 @@ impl RoundOutcome {
 /// Sleep (ms) before retrying: 429 honours Retry-After clamped into [5000, 60000]; other retryable
 /// statuses sleep 5000. Never jittered — jitter would corrupt the TTL gap.
 #[must_use]
-fn retry_sleep_ms(status: reqwest::StatusCode, retry_after: Option<u64>) -> u64 {
+pub(crate) fn retry_sleep_ms(status: reqwest::StatusCode, retry_after: Option<u64>) -> u64 {
     if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
         retry_after
             .unwrap_or(RETRY_SLEEP_MIN_MS)
@@ -1069,6 +1069,26 @@ mod tests {
             ctx.abort_reason().as_deref(),
             Some("warmup failed (auth); provider 'other/endpoint'")
         );
+    }
+
+    /// The cache-hold request stays text-only: the image probe must never enter the measured body.
+    #[test]
+    fn the_cache_hold_request_stays_text_only() {
+        let base = build_base_prompt("system", "nonce", "filler");
+        let body = build_request_body(
+            "acme/model-1",
+            &base,
+            &[],
+            "acme/fp8",
+            None,
+            ROUND_MAX_TOKENS,
+        );
+        let messages = body["messages"].as_array().expect("messages array");
+        assert!(
+            messages.iter().all(|m| m["content"].is_string()),
+            "the ladder request carries plain string content: {body}"
+        );
+        assert!(!body.to_string().contains("image_url"));
     }
 
     /// The guard is armed pessimistically: a dead task writes its line, a settled stop writes the

@@ -17,6 +17,7 @@ use serde_json::json;
 
 use crate::bench_openrouter::classify::format_duration;
 use crate::bench_openrouter::discovery::{DiscoverySnapshot, EndpointInfo, Pricing};
+use crate::bench_openrouter::image_probe::{ImageProbeOutcome, ImageSupport};
 use crate::bench_openrouter::privacy::{PrivacySnapshot, UNAVAILABLE};
 use crate::bench_openrouter::run::ProviderRun;
 use crate::bench_openrouter::select::{
@@ -216,6 +217,7 @@ pub(crate) fn build_report(
     endpoints: &[EndpointInfo],
     providers: &[ProviderRun],
     decisions: &[SelectionDecision],
+    image_probe: &ImageProbeOutcome,
     privacy: &PrivacySnapshot,
     output_dir: &Path,
 ) -> serde_json::Value {
@@ -231,13 +233,20 @@ pub(crate) fn build_report(
             let cache_hold = by_tag
                 .get(ep.tag.as_str())
                 .map_or("not measured", |run| run.cache_hold_bucket.as_str());
-            // Decisions parallel the endpoints: a missing one is a contract break.
+            // Decisions and probe results parallel the endpoints: a missing one is a contract break.
             let decision = decisions
                 .get(idx)
                 .expect("selection decisions parallel the discovered endpoints");
+            let image_support = image_probe
+                .results
+                .get(idx)
+                .expect("image probe results parallel the discovered endpoints");
             json!({
                 "tag": ep.tag,
                 "selected": decision.selected,
+                "selection_reason": decision.reason_text(),
+                "image_support": image_support.label(),
+                "image_support_detail": image_support.detail(),
                 "static_price_usd_per_1b": static_price_usd_per_1b(ep.pricing.as_ref()),
                 "cache_hold": cache_hold,
                 "privacy_opt_in_required": privacy.value_for(&ep.tag).as_str(),
@@ -254,6 +263,10 @@ pub(crate) fn build_report(
     } else {
         UNAVAILABLE
     };
+    let supported = image_probe.count(|r| matches!(r, ImageSupport::Supported));
+    let unsupported = image_probe.count(ImageSupport::is_unsupported);
+    let unknown = image_probe.count(|r| matches!(r, ImageSupport::Unknown(_)));
+    let probed = supported + unsupported + unknown;
 
     json!({
         "run": {
@@ -273,6 +286,15 @@ pub(crate) fn build_report(
             "ladder_completed": ladder_completed,
             "endpoints_healthy": endpoints_healthy,
             "endpoints_selected": endpoints_selected,
+            "image_probe": {
+                "applied": image_probe.applied,
+                "budget_usd": image_probe.budget_usd,
+                "spent_usd": image_probe.spent_usd,
+                "probed": probed,
+                "supported": supported,
+                "unsupported": unsupported,
+                "unknown": unknown,
+            },
         },
         "providers": provider_json,
         "artifacts": {
@@ -344,11 +366,39 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
         out,
         "Healthy endpoints: {endpoints_healthy}; selected for measurement: {endpoints_selected}.\n"
     );
+    let image_probe = &run["image_probe"];
+    let image_applied = image_probe["applied"]
+        .as_bool()
+        .expect("build_report writes run.image_probe.applied");
+    if image_applied {
+        let probed = image_probe["probed"]
+            .as_u64()
+            .expect("build_report writes run.image_probe.probed");
+        let unsupported = image_probe["unsupported"]
+            .as_u64()
+            .expect("build_report writes run.image_probe.unsupported");
+        let spent = image_probe["spent_usd"]
+            .as_f64()
+            .expect("build_report writes run.image_probe.spent_usd");
+        let budget = image_probe["budget_usd"]
+            .as_f64()
+            .expect("build_report writes run.image_probe.budget_usd");
+        let _ = writeln!(
+            out,
+            "Image probe: {probed} endpoint(s) probed (${spent:.4} of ${budget:.2} budget); \
+             {unsupported} rejected image input and were excluded.\n"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Image probe skipped: the model does not accept image input.\n"
+        );
+    }
     let _ = writeln!(
         out,
-        "| Provider (tag) | Static price ($/1B) | Cache hold | Privacy opt-in |"
+        "| Provider (tag) | Static price ($/1B) | Cache hold | Image support | Selection | Privacy opt-in |"
     );
-    let _ = writeln!(out, "|---|---|---|---|");
+    let _ = writeln!(out, "|---|---|---|---|---|---|");
     // Same contract as the run keys: a missing row key is a contract break.
     let providers = report["providers"]
         .as_array()
@@ -361,10 +411,19 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
         let hold = p["cache_hold"]
             .as_str()
             .expect("build_report writes row.cache_hold");
+        let image_support = p["image_support"]
+            .as_str()
+            .expect("build_report writes row.image_support");
+        let selection = p["selection_reason"]
+            .as_str()
+            .expect("build_report writes row.selection_reason");
         let opt_in = p["privacy_opt_in_required"]
             .as_str()
             .expect("build_report writes row.privacy_opt_in_required");
-        let _ = writeln!(out, "| {tag} | {price} | {hold} | {opt_in} |");
+        let _ = writeln!(
+            out,
+            "| {tag} | {price} | {hold} | {image_support} | {selection} | {opt_in} |"
+        );
     }
     let _ = writeln!(out);
 
@@ -389,6 +448,10 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
          never marked, and a truncated row never claims `does not cache`.\n\
          - Providers that never produced a usable response (warmup or transport failure) are \"not \
          measured\", as are discovered endpoints the selection never picked.\n\
+         - Image support: before selection, each candidate endpoint is probed with one image \
+         request pinned the same way, under its own probe budget; an endpoint that rejects the \
+         image request is excluded regardless of how it was selected. The cache-hold ladder itself \
+         stays text-only. Filtering is skipped when the model does not accept image input.\n\
          - Static price: the blended cost of 1B tokens at the {cached_pct}% cached / \
          {input_pct}% input / {output_pct}% output usage mix, volume-independent and without \
          per-request fees; `n/a` when the endpoint advertises no pricing. It assumes the \
@@ -584,9 +647,19 @@ mod tests {
         }
     }
 
-    /// The row contract: one object per endpoint with `tag` / `selected` /
-    /// `static_price_usd_per_1b` / `cache_hold` / `privacy_opt_in_required`. The rows are the
-    /// production cases: measured, selected but truncated, never selected.
+    fn image_probe(results: Vec<ImageSupport>) -> ImageProbeOutcome {
+        ImageProbeOutcome {
+            applied: true,
+            budget_usd: 0.25,
+            spent_usd: 0.001,
+            results,
+        }
+    }
+
+    /// The row contract: one object per endpoint with `tag` / `selected` / `selection_reason` /
+    /// `image_support` / `image_support_detail` / `static_price_usd_per_1b` / `cache_hold` /
+    /// `privacy_opt_in_required`. The rows are the production cases: measured, selected but
+    /// truncated, excluded for lacking image support.
     #[test]
     fn report_carries_the_artifact_contract() {
         let endpoints = vec![
@@ -606,11 +679,20 @@ mod tests {
                 truncated: true,
             },
         ];
+        let mut decisions = decisions(&[true, true, false]);
+        decisions[2].reason =
+            Some(crate::bench_openrouter::select::ExclusionReason::ImageUnsupported);
+        let probe = image_probe(vec![
+            ImageSupport::Supported,
+            ImageSupport::Supported,
+            ImageSupport::Unsupported("HTTP 400: image rejected".to_string()),
+        ]);
         let report = build_report(
             &meta(),
             &endpoints,
             &runs,
-            &decisions(&[true, true, false]),
+            &decisions,
+            &probe,
             &privacy(),
             Path::new("/tmp/out/run"),
         );
@@ -621,8 +703,13 @@ mod tests {
         );
         assert_eq!(report["run"]["privacy_source"], "provider");
         assert_eq!(report["run"]["ladder_completed"], false);
+        // All three passed the static health gate; the third is excluded for lacking image
+        // support, not for health.
         assert_eq!(report["run"]["endpoints_healthy"], 3);
         assert_eq!(report["run"]["endpoints_selected"], 2);
+        assert_eq!(report["run"]["image_probe"]["applied"], true);
+        assert_eq!(report["run"]["image_probe"]["probed"], 3);
+        assert_eq!(report["run"]["image_probe"]["unsupported"], 1);
 
         let rows = report["providers"].as_array().expect("providers array");
         assert_eq!(rows.len(), 3);
@@ -636,8 +723,11 @@ mod tests {
             keys,
             [
                 "cache_hold",
+                "image_support",
+                "image_support_detail",
                 "privacy_opt_in_required",
                 "selected",
+                "selection_reason",
                 "static_price_usd_per_1b",
                 "tag"
             ],
@@ -645,6 +735,8 @@ mod tests {
         );
         assert_eq!(rows[0]["tag"], "acme-a");
         assert_eq!(rows[0]["selected"], true);
+        assert_eq!(rows[0]["selection_reason"], "selected");
+        assert_eq!(rows[0]["image_support"], "supported");
         assert_eq!(rows[0]["static_price_usd_per_1b"], 296.0);
         assert_eq!(rows[0]["cache_hold"], "≥1h");
         assert_eq!(rows[0]["privacy_opt_in_required"], "yes");
@@ -654,10 +746,24 @@ mod tests {
         assert_eq!(rows[1]["privacy_opt_in_required"], "no");
         // No pricing → null, rendered `n/a`.
         assert!(rows[1]["static_price_usd_per_1b"].is_null());
-        // Never selected: "not measured", and a slug privacy never mentioned reads `unknown`.
+        // Excluded for lacking image support: the report says why and keeps the probe detail.
         assert_eq!(rows[2]["selected"], false);
+        assert_eq!(rows[2]["selection_reason"], "lacks image support");
+        assert_eq!(rows[2]["image_support"], "unsupported");
+        assert_eq!(rows[2]["image_support_detail"], "HTTP 400: image rejected");
         assert_eq!(rows[2]["cache_hold"], "not measured");
         assert_eq!(rows[2]["privacy_opt_in_required"], "unknown");
+
+        let summary = build_summary_md(&meta(), &report);
+        assert!(
+            summary.contains("Image probe: 3 endpoint(s) probed"),
+            "{summary}"
+        );
+        assert!(
+            summary
+                .contains("| acme-c | 296.00 | not measured | unsupported | lacks image support |"),
+            "{summary}"
+        );
     }
 
     /// The price is rounded to micro-dollars: the blend's float noise is not a price.
@@ -690,6 +796,7 @@ mod tests {
             &[endpoint("acme-a", &pricing())],
             &[],
             &decisions(&[true]),
+            &image_probe(vec![ImageSupport::Supported]),
             &PrivacySnapshot::unavailable(),
             Path::new("/tmp/out/run"),
         );

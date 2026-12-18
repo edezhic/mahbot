@@ -2,18 +2,20 @@
 //!
 //! Healthy = status `"0"`, `context_length >= min_context` (`None` is unknown, excluded), not
 //! `:free`, and allowlisted when an allowlist is given; the FIRST applicable exclusion reason is
-//! recorded (`NotInAllowlist` > `FreeVariant` > `ContextTooSmall`/`ContextUnknown` > `Status`). An
-//! allowlist narrows the pool to its tags, and its unhealthy endpoints pad only when fewer than 3
-//! of its endpoints are healthy. Est > 3×median is an `Outlier` unless that leaves fewer than 3,
-//! then the cheapest outliers are re-admitted. The target is `n = min(20, max(3, ceil(0.8 ×
-//! H.len())))`, the ceiling exempting an explicit allowlist; the cheapest n are selected, `H.len()
-//! < 3` selects all of H padded to 3 (`Padding`), and a 1–2 endpoint allowlist is benchmarked
-//! as-is. Guard: `cap × 2 / max(1, selected)`. The plan builder orders selected providers by est
-//! cost ascending.
+//! recorded (`NotInAllowlist` > `FreeVariant` > `ContextTooSmall`/`ContextUnknown` > `Status` >
+//! `ImageUnsupported`). An allowlist narrows the pool to its tags, and its unhealthy endpoints pad
+//! only when fewer than 3 of its endpoints are healthy. Est > 3×median is an `Outlier` unless that
+//! leaves fewer than 3, then the cheapest outliers are re-admitted. The target is `n = min(20,
+//! max(3, ceil(0.8 × H.len())))`, the ceiling exempting an explicit allowlist; the cheapest n are
+//! selected, `H.len() < 3` selects all of H padded to 3 (`Padding`), and a 1–2 endpoint allowlist
+//! is benchmarked as-is. Image-unsupported endpoints are excluded on every path — including the
+//! 1–2 allowlist and padding paths. Guard: `cap × 2 / max(1, selected)`. The plan builder orders
+//! selected providers by est cost ascending.
 
 use std::fmt;
 
 use super::discovery::{EndpointInfo, Pricing, parse_price};
+use super::image_probe::ImageSupport;
 
 pub(crate) const USAGE_MIX_CACHED: f64 = 0.98;
 pub(crate) const USAGE_MIX_INPUT: f64 = 0.01;
@@ -83,10 +85,11 @@ pub(crate) fn estimate_cost(
     blended * total_tokens + request * requests as f64
 }
 
-/// One candidate endpoint with its estimated run cost.
+/// One candidate endpoint with its estimated run cost and observed image-input support.
 pub(crate) struct SelectionInput {
     pub endpoint: EndpointInfo,
     pub est_cost: f64,
+    pub image_support: ImageSupport,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +103,8 @@ pub(crate) enum ExclusionReason {
     NotSelected(f64),
     /// Unhealthy but padded in to reach the count (expected to fail).
     Padding,
+    /// The image-support probe observed the endpoint refusing image input.
+    ImageUnsupported,
 }
 
 impl fmt::Display for ExclusionReason {
@@ -113,6 +118,7 @@ impl fmt::Display for ExclusionReason {
             Self::Outlier(est) => write!(f, "cost outlier (est ${est:.4} > 3×median)"),
             Self::NotSelected(est) => write!(f, "not selected (est ${est:.4})"),
             Self::Padding => write!(f, "padding (expected to fail)"),
+            Self::ImageUnsupported => write!(f, "lacks image support"),
         }
     }
 }
@@ -134,12 +140,17 @@ impl SelectionDecision {
         }
     }
 
-    /// True iff the endpoint passed the health gate, ignoring the cost rules.
+    /// True iff the endpoint passed the static health gate, ignoring the cost rules and image
+    /// support.
     #[must_use]
     pub(crate) fn is_healthy(&self) -> bool {
         matches!(
             self.reason,
-            None | Some(ExclusionReason::NotSelected(_) | ExclusionReason::Outlier(_))
+            None | Some(
+                ExclusionReason::NotSelected(_)
+                    | ExclusionReason::Outlier(_)
+                    | ExclusionReason::ImageUnsupported
+            )
         )
     }
 }
@@ -159,10 +170,11 @@ fn is_free_variant(tag: &str) -> bool {
 /// Classify one endpoint, recording the FIRST applicable exclusion reason.
 #[must_use]
 fn classify_endpoint(
-    endpoint: &EndpointInfo,
+    input: &SelectionInput,
     min_context: i64,
     allowlist: Option<&[String]>,
 ) -> (bool, Option<ExclusionReason>) {
+    let endpoint = &input.endpoint;
     let in_allowlist = allowlist.is_none_or(|wl| wl.iter().any(|t| t == &endpoint.tag));
     let reason = if !in_allowlist {
         Some(ExclusionReason::NotInAllowlist)
@@ -175,6 +187,9 @@ fn classify_endpoint(
             Some(_) if !is_healthy_status(endpoint.status.as_deref()) => Some(
                 ExclusionReason::Status(endpoint.status.clone().unwrap_or_default()),
             ),
+            Some(_) if input.image_support.is_unsupported() => {
+                Some(ExclusionReason::ImageUnsupported)
+            }
             Some(_) => None,
         }
     };
@@ -191,10 +206,13 @@ pub(crate) fn select_providers(
 ) -> Vec<SelectionDecision> {
     let candidates = candidate_indices(input, allowlist);
 
-    // 1–2 allowlisted endpoints: benchmark exactly those.
+    // 1–2 allowlisted endpoints: benchmark exactly those, except endpoints that reject images.
     if allowlist.is_some() && !candidates.is_empty() && candidates.len() <= 2 {
         let mut decisions = base_decisions(input, min_context, allowlist);
         for &idx in &candidates {
+            if input[idx].image_support.is_unsupported() {
+                continue;
+            }
             // Keep the natural reason for the report.
             decisions[idx].selected = true;
         }
@@ -273,7 +291,10 @@ pub(crate) fn select_providers(
 }
 
 /// Candidate pool: allowlisted tags, else every endpoint; parallel to `input`.
-fn candidate_indices(input: &[SelectionInput], allowlist: Option<&[String]>) -> Vec<usize> {
+pub(crate) fn candidate_indices(
+    input: &[SelectionInput],
+    allowlist: Option<&[String]>,
+) -> Vec<usize> {
     match allowlist {
         Some(tags) => input
             .iter()
@@ -293,7 +314,7 @@ fn base_decisions(
     input
         .iter()
         .map(|i| {
-            let (_, reason) = classify_endpoint(&i.endpoint, min_context, allowlist);
+            let (_, reason) = classify_endpoint(i, min_context, allowlist);
             SelectionDecision {
                 selected: false,
                 reason,
@@ -317,7 +338,7 @@ fn pad_to_three(
     let mut by_cost: Vec<usize> = candidates
         .iter()
         .copied()
-        .filter(|&idx| !decisions[idx].selected)
+        .filter(|&idx| !decisions[idx].selected && !input[idx].image_support.is_unsupported())
         .collect();
     by_cost.sort_by(|&a, &b| input[a].est_cost.total_cmp(&input[b].est_cost));
     for idx in by_cost {
@@ -425,7 +446,60 @@ mod tests {
         SelectionInput {
             endpoint: ep,
             est_cost: est,
+            image_support: ImageSupport::NotProbed,
         }
+    }
+
+    fn input_with_image(ep: EndpointInfo, est: f64, image_support: ImageSupport) -> SelectionInput {
+        SelectionInput {
+            endpoint: ep,
+            est_cost: est,
+            image_support,
+        }
+    }
+
+    #[test]
+    fn image_unsupported_endpoints_are_excluded_on_every_selection_path() {
+        // A healthy endpoint that refuses images is excluded and the next candidate backfills.
+        let mut inputs = vec![
+            input_with_image(
+                ep("img", 200_000, "0"),
+                1.0,
+                ImageSupport::Unsupported("HTTP 400: image rejected".to_string()),
+            ),
+            input(ep("h0", 200_000, "0"), 2.0),
+            input(ep("h1", 200_000, "0"), 3.0),
+            input(ep("h2", 200_000, "0"), 4.0),
+        ];
+        let decisions = select_providers(&inputs, 128_000, None);
+        assert!(!decisions[0].selected);
+        assert_eq!(decisions[0].reason, Some(ExclusionReason::ImageUnsupported));
+        assert_eq!(decisions[0].reason_text(), "lacks image support");
+        assert!(decisions[0].is_healthy());
+        assert!(decisions[1..].iter().all(|d| d.selected));
+
+        // A 1–2 allowlist is benchmarked as-is, except an image-unsupported endpoint is still out.
+        let allowlist = vec!["img".to_string(), "h0".to_string()];
+        let decisions = select_providers(&inputs, 128_000, Some(&allowlist));
+        assert!(!decisions[0].selected);
+        assert!(decisions[1].selected);
+        assert!(!decisions[2].selected);
+
+        // Padding never pulls an image-unsupported endpoint back in.
+        inputs = vec![
+            input(ep("h0", 200_000, "0"), 1.0),
+            input(ep("h1", 200_000, "0"), 2.0),
+            input_with_image(
+                ep("bad", 200_000, "-10"),
+                0.5,
+                ImageSupport::Unsupported("HTTP 400".to_string()),
+            ),
+            input(ep("pad", 200_000, "-10"), 3.0),
+        ];
+        let decisions = select_providers(&inputs, 128_000, None);
+        assert!(!decisions[2].selected);
+        assert_eq!(decisions[3].reason, Some(ExclusionReason::Padding));
+        assert!(decisions[3].selected);
     }
 
     #[test]

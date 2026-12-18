@@ -6,13 +6,15 @@
 //! opened directly (`ReadOnly|NoLock`), and a probe that cannot tell refuses.
 //!
 //! `--dry-run` runs the full discovery and cost-based selection, then emits the canonical plan JSON
-//! with ZERO chat-completions calls and no privacy fetch. The default mode adds the TTL-ladder
-//! executor — one task per selected provider — and writes the report artifacts under
+//! with ZERO chat-completions calls and no privacy fetch. The default mode first probes each
+//! candidate endpoint's image-input support (unless the model itself does not accept images),
+//! filters out endpoints that reject images, then runs the TTL-ladder executor — one task per
+//! selected provider — and writes the report artifacts under
 //! `<output-dir>/bench-openrouter/<run-ts>/` plus a `latest/` mirror. The report lists, per
-//! discovered endpoint, its static price per 1B tokens, the cache-hold result, whether it was
-//! selected for measurement and whether using it needs a non-default data-sharing setting. A full
-//! ladder sleeps over an hour and a half, so start it detached; [`run::RUN_DEADLINE_MINS`] bounds
-//! it and [`run::OUTER_TIMEOUT`] the process.
+//! discovered endpoint, its static price per 1B tokens, the cache-hold result, its image-support
+//! probe result, whether it was selected for measurement and whether using it needs a non-default
+//! data-sharing setting. A full ladder sleeps over an hour and a half, so start it detached;
+//! [`run::RUN_DEADLINE_MINS`] bounds it and [`run::OUTER_TIMEOUT`] the process.
 //!
 //! Without `--output-dir` the default is `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of
 //! different models never contend for the output lock. Exit codes: `0` success; `1` hard error (a
@@ -29,13 +31,17 @@ use crate::util::lock::InstanceLockState;
 
 mod classify;
 mod discovery;
+mod image_probe;
 mod privacy;
 pub(crate) mod report;
 pub(crate) mod run;
 mod select;
 
 use crate::bench_openrouter::discovery::{
-    DiscoveryClient, DiscoverySnapshot, EndpointInfo, Pricing, discover,
+    DiscoveryClient, DiscoverySnapshot, EndpointInfo, ModelCatalogEntry, Pricing, discover,
+};
+use crate::bench_openrouter::image_probe::{
+    IMAGE_PROBE_BUDGET_USD, ImageProbeOutcome, ImageSupport, probe_candidates,
 };
 use crate::bench_openrouter::select::{
     ExclusionReason, SelectionDecision, SelectionInput, effective_target_count, estimate_cost,
@@ -493,8 +499,10 @@ Usage:
 
 Two modes:
   --dry-run   Discovery + selection + plan JSON to stdout. ZERO chat calls.
-  (default)   Full run: TTL ladder over the selected endpoints, then writes
-              report.json / summary.md / providers.json / manifest.json to
+  (default)   Full run: probe each candidate endpoint's image-input support,
+              exclude endpoints that reject images, then the TTL ladder over
+              the selected endpoints, then writes report.json / summary.md /
+              providers.json / manifest.json to
               <output-dir>/bench-openrouter/<run-ts>/ with a latest/ mirror.
               Without --output-dir, <output-dir> is per model:
               ~/.mahbot/benchmarks/<model-slug>/ (see --output-dir below).
@@ -544,9 +552,10 @@ Exit codes:
      level. Each endpoint row is its static price per 1B tokens, its cache-hold
      bucket ('does not cache', a TTL hold like '(5s, 30s]' or '≥1h', 'not
      measured', or a truncation form '≥X (ladder truncated)' / 'not measured
-     (ladder truncated)') and whether using it needs a non-default data-sharing
-     setting. A run whose rows are marked truncated still exits 0: truncation
-     is carried by the artifacts, not by the exit code.
+     (ladder truncated)'), its image-support probe result (endpoints that
+     reject image input are excluded from selection) and whether using it needs
+     a non-default data-sharing setting. A run whose rows are marked truncated
+     still exits 0: truncation is carried by the artifacts, not by the exit code.
   1  Hard failure (bad key, unaffordable estimate, discovery failure, lock
      held, artifact write failure). A full-run abort (spend cap / deadline /
      auth / quota) still writes the partial report before exiting 1.
@@ -565,6 +574,7 @@ the streaming probe, and the /generation audit.
 
 /// The requested model resolved against the discovery catalog: one lookup serves the plan, the run
 /// and the privacy page.
+#[expect(clippy::struct_excessive_bools)] // independent catalog capability flags, not a state
 pub(crate) struct ResolvedModel {
     pub id: String,
     pub canonical_slug: Option<String>,
@@ -576,6 +586,9 @@ pub(crate) struct ResolvedModel {
     pub supports_tools: bool,
     pub supports_tool_choice: bool,
     pub supports_reasoning_effort: bool,
+    /// Whether the catalog declares image input support; false skips the image probe and its
+    /// filtering entirely.
+    pub accepts_image_input: bool,
 }
 
 impl ResolvedModel {
@@ -598,6 +611,7 @@ impl ResolvedModel {
             supports_tools: supported_parameters.iter().any(|p| p == "tools"),
             supports_tool_choice: supported_parameters.iter().any(|p| p == "tool_choice"),
             supports_reasoning_effort: supported_parameters.iter().any(|p| p == "reasoning_effort"),
+            accepts_image_input: entry.is_some_and(ModelCatalogEntry::accepts_image_input),
         }
     }
 
@@ -615,13 +629,17 @@ pub(crate) struct SelectionBundle {
     per_provider_guard: f64,
 }
 
-fn build_selection(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> SelectionBundle {
+fn build_selection(
+    opts: &BenchOptions,
+    snapshot: &DiscoverySnapshot,
+    image_support: &[ImageSupport],
+) -> SelectionBundle {
     let rounds = rounds_per_provider(&opts.ladder_secs);
     let total_tokens = total_tokens_estimate(opts.prefix_chars, rounds);
     let mut inputs = Vec::with_capacity(snapshot.endpoints.data.endpoints.len());
     let mut flags = Vec::with_capacity(snapshot.endpoints.data.endpoints.len());
     let default_price = Pricing::default();
-    for ep in &snapshot.endpoints.data.endpoints {
+    for (idx, ep) in snapshot.endpoints.data.endpoints.iter().enumerate() {
         let mut f = Vec::new();
         let price = if let Some(p) = &ep.pricing {
             p
@@ -633,6 +651,10 @@ fn build_selection(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> Selecti
         inputs.push(SelectionInput {
             endpoint: ep.clone(),
             est_cost,
+            image_support: image_support
+                .get(idx)
+                .cloned()
+                .unwrap_or(ImageSupport::NotProbed),
         });
         flags.push(f);
     }
@@ -647,34 +669,28 @@ fn build_selection(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> Selecti
     }
 }
 
-struct RunPreamble {
+struct DiscoveryPreamble {
     key: String,
     key_source: &'static str,
     snapshot: DiscoverySnapshot,
     model: ResolvedModel,
-    bundle: SelectionBundle,
 }
 
-async fn run_preamble(
+async fn discover_preamble(
     opts: &BenchOptions,
     budget: &crate::db::read_limit::Budget,
-) -> Result<RunPreamble, CliError> {
+) -> Result<DiscoveryPreamble, CliError> {
     let (key, key_source) = resolve_key(opts, budget)?;
     let client = DiscoveryClient::new(key.clone());
     let snapshot = discover(&client, &opts.model)
         .await
         .map_err(|e| CliError::Hard(format!("{e:#}")))?;
     let model = ResolvedModel::resolve(&snapshot, &opts.model);
-    let bundle = build_selection(opts, &snapshot);
-    if let Some(msg) = affordability_preflight(&snapshot, bundle.total_est) {
-        return Err(CliError::Hard(msg));
-    }
-    Ok(RunPreamble {
+    Ok(DiscoveryPreamble {
         key,
         key_source,
         snapshot,
         model,
-        bundle,
     })
 }
 
@@ -710,17 +726,20 @@ fn affordability_preflight(snapshot: &DiscoverySnapshot, total_est: f64) -> Opti
 }
 
 async fn dry_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -> i32 {
-    let preamble = match run_preamble(opts, budget).await {
+    let preamble = match discover_preamble(opts, budget).await {
         Ok(p) => p,
         Err(e) => return cli_error_exit(e),
     };
-    let RunPreamble {
+    let DiscoveryPreamble {
         key: _,
         key_source,
         snapshot,
         model,
-        bundle,
     } = preamble;
+    let bundle = build_selection(opts, &snapshot, &[]);
+    if let Some(msg) = affordability_preflight(&snapshot, bundle.total_est) {
+        return cli_error_exit(CliError::Hard(msg));
+    }
 
     let plan = build_plan(&PlanData {
         opts,
@@ -735,10 +754,10 @@ async fn dry_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) ->
     0
 }
 
-/// The full-run executor: discovery and selection → one task per selected provider → TTL-ladder
-/// rounds → artifacts. `0` when they were written and the run was not aborted at run level; `1` on
-/// a hard failure or a run-level abort (spend cap / deadline / auth / quota), the partial report
-/// still written first; `2` is not used here.
+/// The full-run executor: discovery → image probe → selection → one task per selected provider →
+/// TTL-ladder rounds → artifacts. `0` when they were written and the run was not aborted at run
+/// level; `1` on a hard failure or a run-level abort (spend cap / deadline / auth / quota), the
+/// partial report still written first; `2` is not used here.
 ///
 /// The run log gains one `bench [tag] stopped: …` line per endpoint that stops before its ladder
 /// ends ([`run::StopLine`]).
@@ -747,26 +766,21 @@ async fn dry_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) ->
 async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -> i32 {
     use std::time::Duration;
 
-    let preamble = match run_preamble(opts, budget).await {
+    let preamble = match discover_preamble(opts, budget).await {
         Ok(p) => p,
         Err(e) => return cli_error_exit(e),
     };
-    let RunPreamble {
+    let DiscoveryPreamble {
         key,
         key_source,
         snapshot,
         model: resolved,
-        bundle,
     } = preamble;
 
-    let selected: Vec<usize> = bundle
-        .decisions
-        .iter()
-        .enumerate()
-        .filter(|(_, d)| d.selected)
-        .map(|(i, _)| i)
-        .collect();
-    if selected.is_empty() {
+    // Preliminary selection gates "nothing to benchmark" before any spend. Affordability is
+    // checked after image filtering, which can only shrink (or change) the selection.
+    let preliminary = build_selection(opts, &snapshot, &[]);
+    if !preliminary.decisions.iter().any(|d| d.selected) {
         eprintln!(
             "Error: no providers selected for model '{}' — nothing to benchmark (the dry-run plan shows why)",
             opts.model
@@ -797,9 +811,6 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
     let run_started = std::time::Instant::now();
     let run_ts = chrono::Utc::now();
     let started_at = run_ts.to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
-    let nonce = format!("{:016x}", rand::random::<u64>());
-    let filler = run::generate_filler(opts.prefix_chars);
-    let base = run::build_base_prompt(&bench_system_prompt(), &nonce, &filler);
 
     crate::util::http::install_crypto_provider();
     let client = match reqwest::Client::builder()
@@ -814,71 +825,130 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         }
     };
 
-    let ctx = std::sync::Arc::new(run::RunContext::new(
-        run::RunBudget::new(opts.cap_usd, bundle.per_provider_guard),
-        run_started + Duration::from_secs(run::RUN_DEADLINE_MINS * 60),
-    ));
-
-    let mut tasks = tokio::task::JoinSet::new();
-    for (idx, &endpoint_idx) in selected.iter().enumerate() {
-        let endpoint = snapshot.endpoints.data.endpoints[endpoint_idx].clone();
-        let client = client.clone();
-        let key = key.clone();
-        let model = opts.model.clone();
-        let base = base.clone();
-        let reasoning_effort = resolved.reasoning_effort_used.clone();
-        let ladder = opts.ladder_secs.clone();
-        let ctx = std::sync::Arc::clone(&ctx);
-        tasks.spawn(async move {
-            // Covers the whole endpoint task, stagger wait included, so a task that dies without a
-            // result still says so.
-            let mut stop_line = run::StopLine::new(endpoint.tag.clone());
-            let stagger =
-                Duration::from_millis(u64::try_from(200 * idx).unwrap_or(u64::MAX).min(1000));
-            tokio::time::sleep(stagger).await;
-            run::run_provider(
-                &client,
-                &key,
-                &endpoint,
-                &model,
-                &base,
-                reasoning_effort.as_deref(),
-                &ladder,
-                &ctx,
-                run_started,
-                &mut stop_line,
-            )
-            .await
+    let image_probe = if resolved.accepts_image_input {
+        let mut candidates =
+            select::candidate_indices(&preliminary.inputs, opts.providers.as_deref());
+        // Healthy, cheaper candidates are probed first so a budget stop cannot leave a usable
+        // endpoint unprobed while the budget went to a statically excluded one.
+        candidates.sort_by(|&a, &b| {
+            let ha = preliminary.decisions[a].reason.is_none();
+            let hb = preliminary.decisions[b].reason.is_none();
+            hb.cmp(&ha).then_with(|| {
+                preliminary.inputs[a]
+                    .est_cost
+                    .total_cmp(&preliminary.inputs[b].est_cost)
+            })
         });
-    }
+        // Its own budget, separate from the ladder's and never larger than the run cap.
+        probe_candidates(
+            &client,
+            &key,
+            &snapshot.endpoints.data.endpoints,
+            &candidates,
+            &opts.model,
+            IMAGE_PROBE_BUDGET_USD.min(opts.cap_usd),
+        )
+        .await
+    } else {
+        ImageProbeOutcome::not_applied(snapshot.endpoints.data.endpoints.len())
+    };
 
-    let mut provider_runs: Vec<run::ProviderRun> = Vec::new();
-    let join = tokio::time::timeout(run::OUTER_TIMEOUT, async {
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(run) => provider_runs.push(run),
-                Err(e) => {
-                    eprintln!("Warning: a provider task panicked: {e}");
+    let bundle = build_selection(opts, &snapshot, &image_probe.results);
+    let selected: Vec<usize> = bundle
+        .decisions
+        .iter()
+        .enumerate()
+        .filter(|(_, d)| d.selected)
+        .map(|(i, _)| i)
+        .collect();
+
+    let (provider_runs, aborted, abort_reason) = if let Some(msg) =
+        affordability_preflight(&snapshot, bundle.total_est)
+    {
+        (Vec::new(), true, Some(msg))
+    } else if selected.is_empty() {
+        eprintln!(
+            "Error: no providers selected for model '{}' after image filtering — nothing to benchmark",
+            opts.model
+        );
+        (
+            Vec::new(),
+            true,
+            Some("no providers selected after image filtering".to_string()),
+        )
+    } else {
+        let nonce = format!("{:016x}", rand::random::<u64>());
+        let filler = run::generate_filler(opts.prefix_chars);
+        let base = run::build_base_prompt(&bench_system_prompt(), &nonce, &filler);
+        // The ladder's deadline starts after the probe, so the probe phase cannot eat into it.
+        let ladder_started = std::time::Instant::now();
+        let ctx = std::sync::Arc::new(run::RunContext::new(
+            run::RunBudget::new(opts.cap_usd, bundle.per_provider_guard),
+            ladder_started + Duration::from_secs(run::RUN_DEADLINE_MINS * 60),
+        ));
+
+        let mut tasks = tokio::task::JoinSet::new();
+        for (idx, &endpoint_idx) in selected.iter().enumerate() {
+            let endpoint = snapshot.endpoints.data.endpoints[endpoint_idx].clone();
+            let client = client.clone();
+            let key = key.clone();
+            let model = opts.model.clone();
+            let base = base.clone();
+            let reasoning_effort = resolved.reasoning_effort_used.clone();
+            let ladder = opts.ladder_secs.clone();
+            let ctx = std::sync::Arc::clone(&ctx);
+            tasks.spawn(async move {
+                // Covers the whole endpoint task, stagger wait included, so a task that dies
+                // without a result still says so.
+                let mut stop_line = run::StopLine::new(endpoint.tag.clone());
+                let stagger =
+                    Duration::from_millis(u64::try_from(200 * idx).unwrap_or(u64::MAX).min(1000));
+                tokio::time::sleep(stagger).await;
+                run::run_provider(
+                    &client,
+                    &key,
+                    &endpoint,
+                    &model,
+                    &base,
+                    reasoning_effort.as_deref(),
+                    &ladder,
+                    &ctx,
+                    ladder_started,
+                    &mut stop_line,
+                )
+                .await
+            });
+        }
+
+        let mut provider_runs: Vec<run::ProviderRun> = Vec::new();
+        let join = tokio::time::timeout(run::OUTER_TIMEOUT, async {
+            while let Some(res) = tasks.join_next().await {
+                match res {
+                    Ok(run) => provider_runs.push(run),
+                    Err(e) => {
+                        eprintln!("Warning: a provider task panicked: {e}");
+                    }
+                }
+            }
+        })
+        .await;
+        if join.is_err() {
+            ctx.abort(
+                run::AbortCause::OuterTimeout,
+                format!("outer {}-minute deadline", run::OUTER_TIMEOUT_MINS),
+            );
+            while let Some(res) = tasks.join_next().await {
+                match res {
+                    Ok(run) => provider_runs.push(run),
+                    Err(e) => eprintln!("Warning: a provider task panicked: {e}"),
                 }
             }
         }
-    })
-    .await;
-    if join.is_err() {
-        ctx.abort(
-            run::AbortCause::OuterTimeout,
-            format!("outer {}-minute deadline", run::OUTER_TIMEOUT_MINS),
-        );
-        while let Some(res) = tasks.join_next().await {
-            match res {
-                Ok(run) => provider_runs.push(run),
-                Err(e) => eprintln!("Warning: a provider task panicked: {e}"),
-            }
-        }
-    }
 
-    let abort_reason = ctx.abort_reason();
-    let aborted = abort_reason.is_some();
+        let abort_reason = ctx.abort_reason();
+        let aborted = abort_reason.is_some();
+        (provider_runs, aborted, abort_reason)
+    };
 
     let finished_at = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true);
     let duration_secs = run_started.elapsed().as_secs_f64();
@@ -907,6 +977,7 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         &snapshot.endpoints.data.endpoints,
         &provider_runs,
         &bundle.decisions,
+        &image_probe,
         &privacy,
         &run_dir,
     );
@@ -1029,6 +1100,7 @@ pub(crate) fn build_plan(data: &PlanData<'_>) -> serde_json::Value {
             "supports_tools": model.supports_tools,
             "supports_tool_choice": model.supports_tool_choice,
             "supports_reasoning_effort": model.supports_reasoning_effort,
+            "accepts_image_input": model.accepts_image_input,
         },
         "key": {
             "source": data.key_source,
@@ -1106,6 +1178,7 @@ fn provider_entries(
                 "context_length": ep.context_length,
                 "selected": decision.selected,
                 "selection_reason": selection_reason,
+                "image_support": inputs[i].image_support.label(),
                 "static_price_usd_per_1b": report::static_price_usd_per_1b(ep.pricing.as_ref()),
                 "flags": flags[i],
             })
@@ -1208,7 +1281,7 @@ mod tests {
 
     /// Build the plan the way `dry_run` does, through the real [`build_selection`].
     fn plan_for(opts: &BenchOptions, snapshot: &DiscoverySnapshot) -> serde_json::Value {
-        let bundle = build_selection(opts, snapshot);
+        let bundle = build_selection(opts, snapshot, &[]);
         let model = ResolvedModel::resolve(snapshot, &opts.model);
         build_plan(&PlanData {
             opts,
@@ -1333,6 +1406,45 @@ mod tests {
         let plan = plan_for(&opts, &snapshot);
         assert_eq!(plan["selection"]["target_count"], 20);
         assert_eq!(plan["selection"]["selected_count"], 20);
+    }
+
+    /// An endpoint that rejects images is excluded and the selection backfills from the rest.
+    #[test]
+    fn image_unsupported_endpoints_are_filtered_and_backfilled() {
+        let opts = test_options();
+        let snapshot = snapshot_with(5);
+        let mut support = vec![ImageSupport::NotProbed; 5];
+        support[0] = ImageSupport::Unsupported("HTTP 400: image rejected".to_string());
+        let bundle = build_selection(&opts, &snapshot, &support);
+        assert!(!bundle.decisions[0].selected);
+        assert_eq!(
+            bundle.decisions[0].reason,
+            Some(ExclusionReason::ImageUnsupported)
+        );
+        // Four healthy remain: target = max(3, ceil(0.8×4)) = 4, so all four are selected.
+        assert!(bundle.decisions[1..].iter().all(|d| d.selected));
+    }
+
+    #[test]
+    fn resolved_model_reports_image_input_support() {
+        let mut snapshot = test_snapshot();
+        let architecture = |v: serde_json::Value| {
+            Some(serde_json::from_value::<discovery::ModelArchitecture>(v).expect("architecture"))
+        };
+        snapshot.catalog[0].architecture = architecture(serde_json::json!({
+            "input_modalities": ["text", "image"]
+        }));
+        assert!(ResolvedModel::resolve(&snapshot, "acme/model-1").accepts_image_input);
+        snapshot.catalog[0].architecture = architecture(serde_json::json!({
+            "modality": "text+image->text"
+        }));
+        assert!(ResolvedModel::resolve(&snapshot, "acme/model-1").accepts_image_input);
+        snapshot.catalog[0].architecture = architecture(serde_json::json!({
+            "input_modalities": ["text"]
+        }));
+        assert!(!ResolvedModel::resolve(&snapshot, "acme/model-1").accepts_image_input);
+        snapshot.catalog[0].architecture = None;
+        assert!(!ResolvedModel::resolve(&snapshot, "acme/model-1").accepts_image_input);
     }
 
     /// An empty `--providers` names no tag, so it is no allowlist.

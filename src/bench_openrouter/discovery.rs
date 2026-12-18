@@ -98,6 +98,38 @@ pub(crate) struct ModelCatalogEntry {
     pub supported_parameters: Option<Vec<String>>,
     #[serde(default)]
     pub reasoning: Option<ModelReasoning>,
+    #[serde(default)]
+    pub architecture: Option<ModelArchitecture>,
+}
+
+/// The catalog's capability block.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub(crate) struct ModelArchitecture {
+    #[serde(default)]
+    pub modality: Option<String>,
+    #[serde(default)]
+    pub input_modalities: Option<Vec<String>>,
+}
+
+impl ModelCatalogEntry {
+    /// Whether the catalog declares image input support. A catalog entry that declares neither
+    /// `input_modalities` nor a `modality` is treated as not accepting images, so image filtering
+    /// is skipped instead of excluding every endpoint on a missing capability block.
+    #[must_use]
+    pub(crate) fn accepts_image_input(&self) -> bool {
+        let Some(arch) = &self.architecture else {
+            return false;
+        };
+        if let Some(modalities) = &arch.input_modalities {
+            return modalities.iter().any(|m| m.eq_ignore_ascii_case("image"));
+        }
+        arch.modality.as_deref().is_some_and(|modality| {
+            modality
+                .split("->")
+                .next()
+                .is_some_and(|input| input.split('+').any(|part| part.trim() == "image"))
+        })
+    }
 }
 
 /// Price strings in USD per token.
@@ -328,5 +360,31 @@ mod tests {
         assert_eq!(parsed.data.endpoints[0].status.as_deref(), Some("0"));
         assert_eq!(parsed.data.endpoints[1].status.as_deref(), Some("-2"));
         assert_eq!(parsed.data.endpoints[2].status, None);
+    }
+
+    #[test]
+    fn catalog_architecture_declares_image_input() {
+        let entry = |v: serde_json::Value| -> ModelCatalogEntry {
+            serde_json::from_value(v).expect("catalog entry")
+        };
+        assert!(
+            entry(serde_json::json!({
+                "id": "m", "architecture": {"input_modalities": ["text", "image"]}
+            }))
+            .accepts_image_input()
+        );
+        assert!(
+            entry(serde_json::json!({
+                "id": "m", "architecture": {"modality": "text+image->text"}
+            }))
+            .accepts_image_input()
+        );
+        assert!(
+            !entry(serde_json::json!({
+                "id": "m", "architecture": {"input_modalities": ["text"]}
+            }))
+            .accepts_image_input()
+        );
+        assert!(!entry(serde_json::json!({"id": "m"})).accepts_image_input());
     }
 }
