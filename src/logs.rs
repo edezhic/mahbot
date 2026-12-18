@@ -60,6 +60,19 @@ crate::columns! {
     }
 }
 
+/// The level filter behind the Logs page's "Only Issues" view and the `/errors` command.
+pub const ISSUES_LEVEL_FILTER: &str = "ERROR,WARN";
+
+/// Strings verbatim, everything else via serde_json's Display. The row renderer truncates; the
+/// full-entry format must not.
+#[must_use]
+pub(crate) fn field_value_str(value: &serde_json::Value) -> String {
+    match value {
+        serde_json::Value::String(s) => s.clone(),
+        other => other.to_string(),
+    }
+}
+
 impl LogEntry {
     /// Whether this row matches the Logs page's search text.
     #[must_use]
@@ -69,6 +82,62 @@ impl LogEntry {
             || SEARCH_PARTS
                 .iter()
                 .any(|(_, value)| value(self).to_lowercase().contains(&query))
+    }
+
+    /// Format the entry in full: the raw RFC 3339 timestamp and level, a header line with the
+    /// available role/agent/target/ticket/workspace parts (omitted when none is present), the
+    /// complete untruncated message, then each remaining field as a `key: value`.
+    ///
+    /// Field lines iterate in **sorted key order** (explicitly, whatever serde_json's
+    /// `preserve_order` state is) and skip only `message`; the row's scope is promoted out of the
+    /// record at write time. Shared by the GUI clipboard and the `/errors` reply.
+    #[must_use]
+    pub fn format_full(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&self.timestamp);
+        out.push_str("  ");
+        out.push_str(&self.level);
+
+        let mut header: Vec<String> = Vec::new();
+        if !self.agent_role.is_empty() {
+            header.push(format!("role: {}", self.agent_role));
+        }
+        if !self.agent_id.is_empty() {
+            header.push(format!("agent: {}", self.agent_id));
+        }
+        if !self.target.is_empty() {
+            header.push(format!("target: {}", self.target));
+        }
+        if !self.ticket.is_empty() {
+            header.push(format!("ticket: {}", self.ticket));
+        }
+        if !self.workspace.is_empty() {
+            header.push(format!("workspace: {}", self.workspace));
+        }
+        if !header.is_empty() {
+            out.push('\n');
+            out.push_str(&header.join("  "));
+        }
+
+        out.push_str("\n\n");
+        out.push_str(&self.message);
+
+        if let Some(obj) = self.fields.as_object() {
+            // Sorted explicitly: `preserve_order` is unified in by `document-engine`, so keys
+            // arrive in insertion order.
+            let mut keys: Vec<&String> = obj.keys().collect();
+            keys.sort();
+            for key in keys {
+                if key == "message" {
+                    continue;
+                }
+                out.push('\n');
+                out.push_str(key);
+                out.push_str(": ");
+                out.push_str(&field_value_str(&obj[key]));
+            }
+        }
+        out
     }
 }
 
@@ -1211,6 +1280,39 @@ mod tests {
 
     async fn seed_entries(store: &LogStore, entries: &[LogEntry]) {
         store.insert_batch(entries).await.unwrap();
+    }
+
+    /// The full-entry format keeps every scope part, the whole untruncated message and every
+    /// structured field in sorted key order.
+    #[test]
+    fn full_entry_format_keeps_every_field_untruncated() {
+        let long = "x".repeat(500);
+        let entry = LogEntry {
+            timestamp: "2026-01-01T00:00:00Z".into(),
+            level: "ERROR".into(),
+            target: "src/agent".into(),
+            message: format!("boom {long}"),
+            fields: serde_json::json!({
+                "zeta": "last",
+                "alpha": 7,
+                "message": "duplicate",
+            }),
+            agent_id: "engineer_1".into(),
+            agent_role: "engineer".into(),
+            workspace: "proj".into(),
+            ticket: "mahbot-1".into(),
+        };
+        assert_eq!(
+            entry.format_full(),
+            format!(
+                "2026-01-01T00:00:00Z  ERROR\n\
+                 role: engineer  agent: engineer_1  target: src/agent  ticket: mahbot-1  \
+                 workspace: proj\n\n\
+                 boom {long}\n\
+                 alpha: 7\n\
+                 zeta: last"
+            )
+        );
     }
 
     /// Open a healthy store in a fresh temp dir, seed one entry, checkpoint, then close.

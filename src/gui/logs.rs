@@ -30,7 +30,7 @@ impl LogsView {
     /// The scope of this view's clear button, which always empties the whole view.
     fn level_filter(self) -> Option<&'static str> {
         match self {
-            Self::Issues => Some("ERROR,WARN"),
+            Self::Issues => Some(crate::logs::ISSUES_LEVEL_FILTER),
             Self::AllLogs => None,
         }
     }
@@ -362,7 +362,7 @@ impl LogsState {
             }
             LogMessage::CopyEntry(entry) => {
                 // Silent, matching the app's clipboard convention for context-menu actions.
-                iced::clipboard::write(format_log_entry(&entry))
+                iced::clipboard::write(entry.format_full())
             }
             LogMessage::ViewSelected(view) => {
                 self.active_view = view;
@@ -687,7 +687,7 @@ impl LogsState {
                     continue;
                 }
                 // Long fields render as readable tags instead of overflowing the row.
-                let val_str = crate::util::truncate(&field_value_str(value), 200);
+                let val_str = crate::util::truncate(&crate::logs::field_value_str(value), 200);
                 spans.push(Span::new("\n").size(theme::TEXT_10));
                 spans.push(
                     Span::new(format!("{key}: {val_str}"))
@@ -735,69 +735,4 @@ impl LogsState {
                 .into()
         }
     }
-}
-
-/// Strings verbatim, everything else via serde_json's Display. The row renderer truncates; the
-/// clipboard format must not.
-#[must_use]
-fn field_value_str(value: &serde_json::Value) -> String {
-    match value {
-        serde_json::Value::String(s) => s.clone(),
-        other => other.to_string(),
-    }
-}
-
-/// Format a [`LogEntry`] for clipboard copy: the full raw RFC 3339 timestamp and level, a header
-/// line with the available role/agent/target/ticket/workspace parts (omitted when none is
-/// present), the complete untruncated message, then each remaining field as a `key: value`.
-///
-/// Field lines iterate in **sorted key order** (explicitly, whatever serde_json's `preserve_order`
-/// state is) and skip only `message`; the row's scope is promoted out of the record at write time.
-#[must_use]
-fn format_log_entry(entry: &LogEntry) -> String {
-    let mut out = String::new();
-    out.push_str(&entry.timestamp);
-    out.push_str("  ");
-    out.push_str(&entry.level);
-
-    let mut header: Vec<String> = Vec::new();
-    if !entry.agent_role.is_empty() {
-        header.push(format!("role: {}", entry.agent_role));
-    }
-    if !entry.agent_id.is_empty() {
-        header.push(format!("agent: {}", entry.agent_id));
-    }
-    if !entry.target.is_empty() {
-        header.push(format!("target: {}", entry.target));
-    }
-    if !entry.ticket.is_empty() {
-        header.push(format!("ticket: {}", entry.ticket));
-    }
-    if !entry.workspace.is_empty() {
-        header.push(format!("workspace: {}", entry.workspace));
-    }
-    if !header.is_empty() {
-        out.push('\n');
-        out.push_str(&header.join("  "));
-    }
-
-    out.push_str("\n\n");
-    out.push_str(&entry.message);
-
-    if let Some(obj) = entry.fields.as_object() {
-        // Sorted explicitly: `preserve_order` is unified in by `document-engine`, so keys arrive in
-        // insertion order.
-        let mut keys: Vec<&String> = obj.keys().collect();
-        keys.sort();
-        for key in keys {
-            if key == "message" {
-                continue;
-            }
-            out.push('\n');
-            out.push_str(key);
-            out.push_str(": ");
-            out.push_str(&field_value_str(&obj[key]));
-        }
-    }
-    out
 }

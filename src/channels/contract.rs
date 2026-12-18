@@ -192,6 +192,8 @@ pub struct SendMessage {
     /// first root that has it, and `[FILE:]` delivery is confined to these roots; empty = nothing
     /// deliverable.
     pub file_roots: Vec<PathBuf>,
+    /// Deliver `content` as literal text: no markdown restyling and no media-marker parsing.
+    pub literal: bool,
 }
 
 impl SendMessage {
@@ -201,12 +203,19 @@ impl SendMessage {
             content: content.into(),
             recipient: recipient.into(),
             file_roots: Vec::new(),
+            literal: false,
         }
     }
 
     #[must_use]
     pub fn file_roots(mut self, file_roots: Vec<PathBuf>) -> Self {
         self.file_roots = file_roots;
+        self
+    }
+
+    #[must_use]
+    pub fn literal(mut self) -> Self {
+        self.literal = true;
         self
     }
 }
@@ -451,8 +460,8 @@ pub trait Accounts: Send + Sync {
     async fn known_addresses(&self, channel: &str) -> Vec<String>;
 }
 
-/// The product's answers to the channel's control plane: the board and archive, a conversation's
-/// session, the update flow and the Issues view.
+/// The product's answers to the channel's control plane: the board, archive and log issues, a
+/// conversation's session, the update flow and the Issues view.
 ///
 /// A method that answers a person returns the text already worded — the channel never decides what
 /// a person is told — while a method that acts returns nothing and does its own delivery.
@@ -461,6 +470,9 @@ pub trait Operations: Send + Sync {
     async fn board_listing(&self, user_name: &str) -> String;
 
     async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String;
+
+    /// The `/errors` reply: the newest log issues, each in full; the channel sends it literally.
+    async fn errors_listing(&self, user_name: &str) -> String;
 
     /// Clear the session `message` belongs to and deliver the reply.
     async fn clear_session(&self, message: &ChannelMessage);
@@ -484,6 +496,9 @@ pub trait Outbound: Send + Sync {
     async fn send(&self, channel: &str, message: &SendMessage) -> anyhow::Result<()>;
 
     async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()>;
+
+    /// Reply with literal text: no markdown restyling and no attachment-marker interpretation.
+    async fn reply_literal(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()>;
 }
 
 /// The product's wind-down, as a channel observes it: the channel asks, never decides.

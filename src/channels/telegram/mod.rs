@@ -2684,6 +2684,29 @@ impl TelegramChannel {
         Ok(())
     }
 
+    /// Send text verbatim: split to Telegram's limit and posted with no parse mode, so nothing in
+    /// it is restyled and no media marker is read.
+    async fn send_literal_chunks(
+        &self,
+        message: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) -> anyhow::Result<()> {
+        let chunks = split_message_for_telegram(message);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let text = wrap_chunk(chunk, index, chunks.len());
+            self.send_single_message(chat_id, thread_id, &text, None)
+                .await
+                .map_err(|(status, err)| {
+                    anyhow::anyhow!("Telegram sendMessage failed ({status}: {err})")
+                })?;
+            if index < chunks.len() - 1 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Ok(())
+    }
+
     async fn send_attachment(
         &self,
         chat_id: &str,
@@ -3715,6 +3738,14 @@ impl Channel for TelegramChannel {
 
         // Per-user command menu refresh — fire-and-forget, fail-open, never blocks delivery.
         self.spawn_menu_refresh(chat_id);
+
+        if message.literal {
+            return self
+                .send_literal_chunks(content, chat_id, thread_id)
+                .await
+                .map(|()| SendOutcome::default())
+                .map_err(SendFailure::new);
+        }
 
         let (text_without_markers, attachments, refusals) = with_block_in_place(|| {
             parse_attachment_markers(

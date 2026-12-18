@@ -89,6 +89,16 @@ pub async fn reply_to(message: &ChannelMessage, content: impl Into<String>) -> a
     send_text(&message.channel, &message.reply_target, content).await
 }
 
+/// Deliver literal text to the address a message carries, on its own channel: no markdown
+/// restyling and no attachment-marker interpretation.
+pub async fn reply_to_literal(
+    message: &ChannelMessage,
+    content: impl Into<String>,
+) -> anyhow::Result<()> {
+    let send = SendMessage::new(content, &message.reply_target).literal();
+    send_message(&message.channel, &send).await
+}
+
 /// Give `message` to the channel it arrived on when that channel answers control input, and report
 /// whether it did.
 ///

@@ -14,6 +14,8 @@ pub(crate) enum BotCommand {
     Board,
     /// `/archive` — done & cancelled tickets (admin).
     Archive,
+    /// `/errors` — the latest log issues (admin, typed-only: never offered in the menu).
+    Errors,
     /// `/update` — self-update and restart (admin, when one is available).
     Update,
     /// `/agents` — nothing to switch; a graceful reply.
@@ -30,6 +32,7 @@ pub(crate) fn parse_bot_command(content: &str) -> Option<BotCommand> {
         "/clear" => Some(BotCommand::Clear),
         "/board" => Some(BotCommand::Board),
         "/archive" => Some(BotCommand::Archive),
+        "/errors" => Some(BotCommand::Errors),
         "/update" => Some(BotCommand::Update),
         "/agents" => Some(BotCommand::Agents),
         _ => None,
@@ -72,8 +75,8 @@ pub(crate) async fn handle_bot_command(
         }
         // The update flow is the product's; the channel only reports the request.
         BotCommand::Update => services.operations.request_update(msg).await,
-        // `/board` and `/archive` span every workspace; their wording and admin gate are the
-        // product's.
+        // `/board`, `/archive` and `/errors` span every workspace; their wording and admin gate
+        // are the product's.
         BotCommand::Board => {
             let listing = services.operations.board_listing(&msg.user_name).await;
             reply(services, msg, listing).await;
@@ -88,6 +91,11 @@ pub(crate) async fn handle_bot_command(
                 .archive(&msg.user_name, command, stray)
                 .await;
             reply(services, msg, answer).await;
+        }
+        // Log content is literal: never restyled as markdown and never read for media markers.
+        BotCommand::Errors => {
+            let listing = services.operations.errors_listing(&msg.user_name).await;
+            let _ = services.outbound.reply_literal(msg, &listing).await;
         }
     }
 }

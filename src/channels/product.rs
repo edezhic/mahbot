@@ -247,6 +247,9 @@ impl Accounts for ProductAccounts {
 /// The control plane's answers.
 struct ProductOperations;
 
+/// How many entries `/errors` replies with.
+const ERRORS_REPLY_LIMIT: usize = 3;
+
 #[async_trait]
 impl Operations for ProductOperations {
     async fn board_listing(&self, user_name: &str) -> String {
@@ -262,6 +265,29 @@ impl Operations for ProductOperations {
                 crate::pipeline::board::board_listing_text(&ordered)
             }
             Err(e) => format!("Failed to load the board: {e}"),
+        }
+    }
+
+    async fn errors_listing(&self, user_name: &str) -> String {
+        if !crate::users::is_admin(user_name).await {
+            return crate::self_update::ADMIN_ONLY_CMD_MSG.to_string();
+        }
+        let Some(store) = crate::telemetry::log_store() else {
+            return "Failed to load the errors: the logs store is not open.".to_string();
+        };
+        let query = crate::logs::LogQuery {
+            level: Some(crate::logs::ISSUES_LEVEL_FILTER.to_string()),
+            limit: Some(ERRORS_REPLY_LIMIT),
+            ..crate::logs::LogQuery::default()
+        };
+        match store.query(&query).await {
+            Ok((entries, _)) if entries.is_empty() => "No errors or warnings.".to_string(),
+            Ok((entries, _)) => entries
+                .iter()
+                .map(crate::logs::LogEntry::format_full)
+                .collect::<Vec<_>>()
+                .join("\n\n---\n\n"),
+            Err(e) => format!("Failed to load the errors: {e}"),
         }
     }
 
@@ -378,6 +404,10 @@ impl Outbound for ProductOutbound {
     async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
         crate::channels::reply_to(message, content).await
     }
+
+    async fn reply_literal(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
+        crate::channels::reply_to_literal(message, content).await
+    }
 }
 
 /// The product's wind-down.
@@ -410,16 +440,74 @@ impl WindDown for ProductWindDown {
 mod tests {
     use super::*;
 
-    /// The admin gate answers before anything is read: a non-admin gets neither command.
+    /// The admin gate answers before anything is read: a non-admin gets none of the admin commands.
     #[tokio::test]
-    async fn a_non_admin_is_refused_both_all_workspace_commands() {
+    async fn a_non_admin_is_refused_every_admin_command() {
         for answer in [
             ProductOperations.board_listing("guest").await,
             ProductOperations.archive("guest", "/archive", false).await,
             ProductOperations.archive("guest", "/Archive", true).await,
+            ProductOperations.errors_listing("guest").await,
         ] {
             assert_eq!(answer, crate::self_update::ADMIN_ONLY_CMD_MSG);
         }
+    }
+
+    /// `/errors` answers with the three newest ERROR/WARN rows in full, newest recorded first; an
+    /// empty store answers plainly, and a missing store is a failure, never "no errors".
+    #[tokio::test]
+    #[serial_test::serial(provider, log_surface)] // the log store seam is process-global
+    async fn errors_listing_shows_the_three_newest_issues_in_full() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+
+        let (log_store, _log_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+        let _seam = crate::util::test::install_test_log_store(log_store.clone());
+
+        assert_eq!(
+            ProductOperations.errors_listing(admin).await,
+            "No errors or warnings."
+        );
+
+        let entry = |level: &str, message: &str, timestamp: &str| crate::logs::LogEntry {
+            timestamp: timestamp.to_string(),
+            level: level.to_string(),
+            target: "test".to_string(),
+            message: message.to_string(),
+            ..crate::logs::LogEntry::default()
+        };
+        // Deliberately out of timestamp order: the store's recording order decides.
+        log_store
+            .insert_batch(&[
+                entry("ERROR", "first recorded", "2026-01-01T03:00:00Z"),
+                entry("INFO", "not an issue", "2026-01-01T06:00:00Z"),
+                entry("WARN", "second recorded", "2026-01-01T02:00:00Z"),
+                entry("ERROR", "third recorded", "2026-01-01T01:00:00Z"),
+                entry("WARN", "fourth recorded", "2026-01-01T04:00:00Z"),
+            ])
+            .await
+            .unwrap();
+
+        let answer = ProductOperations.errors_listing(admin).await;
+        let blocks: Vec<&str> = answer.split("\n\n---\n\n").collect();
+        assert_eq!(blocks.len(), 3, "{answer}");
+        assert!(blocks[0].contains("fourth recorded"), "{answer}");
+        assert!(blocks[1].contains("third recorded"), "{answer}");
+        assert!(blocks[2].contains("second recorded"), "{answer}");
+        assert!(!answer.contains("first recorded") && !answer.contains("not an issue"));
+    }
+
+    /// With no logs store open the reply is a plain failure, never "no errors".
+    #[tokio::test]
+    #[serial_test::serial(provider, log_surface)]
+    async fn errors_listing_without_a_log_store_reports_failure() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let answer = ProductOperations
+            .errors_listing(crate::users::ADMIN_USER_NAME)
+            .await;
+        assert!(answer.starts_with("Failed to load the errors:"), "{answer}");
     }
 
     /// The menu offers only admin commands: a guest gets none, and the admin gets the two

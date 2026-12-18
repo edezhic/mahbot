@@ -3401,6 +3401,10 @@ impl crate::channels::Operations for RecordingOperations {
         self.record(format!("archive:{user_name}:{command}:{stray}"));
         self.reply.to_string()
     }
+    async fn errors_listing(&self, user_name: &str) -> String {
+        self.record(format!("errors:{user_name}"));
+        self.reply.to_string()
+    }
 
     async fn clear_session(&self, message: &ChannelMessage) {
         self.record(format!("clear:{}", message.user_name));
@@ -3523,11 +3527,16 @@ impl crate::channels::Accounts for MenuAccounts {
 #[derive(Default)]
 struct RecordingOutbound {
     replies: std::sync::Mutex<Vec<(String, String)>>,
+    literal_replies: std::sync::Mutex<Vec<(String, String)>>,
 }
 
 impl RecordingOutbound {
     fn replies(&self) -> Vec<(String, String)> {
         self.replies.lock().unwrap().clone()
+    }
+
+    fn literal_replies(&self) -> Vec<(String, String)> {
+        self.literal_replies.lock().unwrap().clone()
     }
 }
 
@@ -3539,6 +3548,14 @@ impl crate::channels::Outbound for RecordingOutbound {
 
     async fn reply(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
         self.replies
+            .lock()
+            .unwrap()
+            .push((message.channel.clone(), content.to_string()));
+        Ok(())
+    }
+
+    async fn reply_literal(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
+        self.literal_replies
             .lock()
             .unwrap()
             .push((message.channel.clone(), content.to_string()));
@@ -3583,7 +3600,8 @@ fn test_staging() -> &'static dyn Staging {
     &STAGING
 }
 
-/// `/board` and `/archive` ask the product for the text and send exactly what they are handed.
+/// `/board` and `/archive` ask the product for the text and send exactly what they are handed;
+/// `/errors` asks the product too, but its text goes out literally.
 #[tokio::test]
 async fn control_commands_hand_every_decision_to_the_product() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
@@ -3614,6 +3632,18 @@ async fn control_commands_hand_every_decision_to_the_product() {
         );
     }
 
+    let msg = telegram_msg("alice", "/errors");
+    handle_bot_command(&msg, BotCommand::Errors, &services).await;
+    assert_eq!(
+        operations.calls().last().map(String::as_str),
+        Some("errors:alice")
+    );
+    assert_eq!(
+        outbound.literal_replies().last().cloned(),
+        Some(("telegram".to_string(), "the product's answer".to_string())),
+        "/errors must send the product's text literally"
+    );
+
     for (command, expected_call) in [
         (BotCommand::Clear, "clear:alice"),
         (BotCommand::Update, "update:alice"),
@@ -3629,6 +3659,54 @@ async fn control_commands_hand_every_decision_to_the_product() {
     // `/clear` and `/update` deliver their own answer through the product, so the channel sent
     // nothing for them: only the two text commands above appear here.
     assert_eq!(outbound.replies().len(), 2);
+    assert_eq!(outbound.literal_replies().len(), 1);
+}
+
+/// `/errors` is typed-only: parsed when typed, trailing arguments ignored, and never listed in
+/// the menu or `/start`.
+#[test]
+fn errors_is_a_typed_command_and_ignores_trailing_arguments() {
+    use crate::channels::telegram::commands::{BotCommand, parse_bot_command};
+
+    for content in ["/errors", "/errors 10", "/ERRORS foo"] {
+        assert_eq!(
+            parse_bot_command(content),
+            Some(BotCommand::Errors),
+            "{content}"
+        );
+    }
+}
+
+/// Literal text reaches Telegram verbatim: markdown-looking text is not restyled and a
+/// `[IMAGE:…]`-shaped string in a log line is neither uploaded nor refused.
+#[tokio::test]
+#[serial_test::serial(provider, log_surface)] // the telemetry store seam is process-global
+async fn literal_send_delivers_text_verbatim_without_reading_markers() {
+    crate::users::test_util::init_test_store().await;
+    let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+    let _seam = crate::util::test::install_test_log_store(store.clone());
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    let telegram = fake_channel(&fake);
+    let text = "2026-01-01  ERROR\n\ntarget: test  workspace: ws\n\n\
+                **bold** `code` [IMAGE:/etc/passwd] [FILE:missing.pdf]";
+
+    telegram
+        .send(&SendMessage::new(text, "42").literal())
+        .await
+        .expect("the literal message is delivered");
+
+    assert_eq!(fake.sent_texts(), vec![text.to_string()]);
+    let bodies = fake.bodies("sendMessage");
+    assert_eq!(bodies.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert!(body.get("parse_mode").is_none(), "no parse mode: {body}");
+    assert_eq!(fake.count("sendDocument") + fake.count("sendPhoto"), 0);
+    crate::telemetry::drain_for_test().await;
+    let (rows, total) = store
+        .query(&crate::logs::LogQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "no refusal row: {rows:?}");
 }
 
 /// The channel answers its own control plane through the interface: a command is handled and
@@ -3808,7 +3886,7 @@ async fn start_welcome_lists_the_menu_commands_without_clear() {
         text.contains("/board"),
         "the account's menu is listed: {text}"
     );
-    for gone in ["/clear", "/image_models", "/video_models"] {
+    for gone in ["/clear", "/errors", "/image_models", "/video_models"] {
         assert!(
             !text.contains(gone),
             "{gone} must not be advertised: {text}"
