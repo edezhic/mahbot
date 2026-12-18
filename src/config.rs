@@ -5,13 +5,13 @@
 //! Two **independent** chains — a `config_kv` entry cannot override a per-model routing and vice
 //! versa. KV: `config_kv` table → hardcoded `const`, covering the `string_config_fields!` fields
 //! and the two model slots; an absent key stays `None`, so the accessor resolves its fallback.
-//! Routing: `config_model_routing` row → [`default_model_routing`], the model's provider **priority
-//! list**, not a preference handed to the router — the product pins one entry per conversation and
-//! leaves it only after that provider has been unavailable for five minutes
-//! ([`crate::providers::selection`]); an empty field resolves to the whole built-in list. A model
-//! slot's own list on the same row (`manager_provider_order` / `worker_provider_order`) replaces the
-//! shared list for that slot while it names a provider slug, else the shared list and built-in
-//! default answer.
+//! Routing: `config_model_routing` row → [`default_slot_routing`] (chat) or
+//! [`default_media_routing`] (media), the model's provider **priority list**, not a preference
+//! handed to the router — the product pins one entry per conversation and leaves it only after that
+//! provider has been unavailable for five minutes ([`crate::providers::selection`]); an empty field
+//! resolves to the whole built-in list. A chat slot's own list on the row (`manager_provider_order`
+//! / `worker_provider_order`) wins while it names a provider slug, else the built-in default for
+//! that slot's model answers. `provider_order` is a media model's stored override only.
 //!
 //! `provider_endpoint` is honored for chat at runtime and falls back to OpenRouter when unset;
 //! `provider_endpoint_key` is its own optional key and is **only** ever sent to it. Media always
@@ -24,7 +24,6 @@ use crate::util::{UnwrapPoison, is_http_url};
 use anyhow::{Context, Result};
 use directories::UserDirs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock, RwLockReadGuard};
 use tokio::fs;
 
@@ -97,11 +96,12 @@ impl ModelSlot {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ModelRouting {
     pub model: String,
-    /// Comma-separated provider slugs, highest priority first; never a preference to walk.
+    /// A media model's stored override: comma-separated provider slugs, highest priority first;
+    /// never a preference to walk.
     pub provider_order: Option<String>,
-    /// The manager slot's own list for this model; replaces `provider_order` while non-empty.
+    /// The manager slot's own list for this model; wins while non-empty.
     pub manager_provider_order: Option<String>,
-    /// The worker slot's own list for this model; replaces `provider_order` while non-empty.
+    /// The worker slot's own list for this model; wins while non-empty.
     pub worker_provider_order: Option<String>,
 }
 
@@ -143,7 +143,7 @@ impl ModelRouting {
         }
     }
 
-    /// Whether any of the three lists is stored; an all-`None` row is no override.
+    /// Whether any list is stored; an all-`None` row is no override.
     #[must_use]
     pub(crate) fn has_order(&self) -> bool {
         self.provider_order.is_some()
@@ -389,57 +389,26 @@ impl ConfigData {
             .filter(|order| !parse_provider_order(order).is_empty())
     }
 
-    /// The shared model-level list for `model`, if it names at least one provider slug.
+    /// The media model's stored override for `model`, if it names at least one provider slug.
     #[must_use]
-    pub(crate) fn shared_order(&self, model: &str) -> Option<&str> {
+    pub(crate) fn media_order(&self, model: &str) -> Option<&str> {
         self.routing_row(model)
             .and_then(|row| row.provider_order.as_deref())
             .filter(|order| !parse_provider_order(order).is_empty())
     }
 
-    /// The effective list and where it comes from: the slot's own list for `model` (a non-empty one
-    /// replaces the shared list, never merges with it), else the model-level list, else the
-    /// built-in default.
-    fn resolve_order(&self, slot: ModelSlot, model: &str) -> (Option<&str>, ProviderOrderSource) {
-        if let Some(order) = self.slot_order(slot, model) {
-            (Some(order), ProviderOrderSource::Slot)
-        } else if let Some(order) = self.shared_order(model) {
-            (Some(order), ProviderOrderSource::Shared)
-        } else if let Some(order) = default_model_routing(model) {
-            (Some(order), ProviderOrderSource::BuiltIn)
-        } else {
-            (None, ProviderOrderSource::Unpinned)
-        }
+    /// The effective list for a chat slot: the slot's own list for `model` (a non-empty one wins,
+    /// never merges), else the built-in default for that slot's model.
+    fn resolve_order(&self, slot: ModelSlot, model: &str) -> Option<&str> {
+        self.slot_order(slot, model)
+            .or_else(|| default_slot_routing(slot, model))
     }
 
     /// The effective priority list for a slot's request; see [`Self::resolve_order`].
     #[must_use]
     pub(crate) fn provider_order_for(&self, slot: ModelSlot, model: &str) -> Option<String> {
-        self.resolve_order(slot, model).0.map(str::to_string)
+        self.resolve_order(slot, model).map(str::to_string)
     }
-
-    /// Where a slot's effective priority list comes from; see [`Self::resolve_order`].
-    #[must_use]
-    pub(crate) fn provider_order_source(
-        &self,
-        slot: ModelSlot,
-        model: &str,
-    ) -> ProviderOrderSource {
-        self.resolve_order(slot, model).1
-    }
-}
-
-/// Where a slot's effective priority list comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProviderOrderSource {
-    /// The slot's own list for its model.
-    Slot,
-    /// The shared model-level list for the slot's model.
-    Shared,
-    /// The product's built-in list for the slot's model.
-    BuiltIn,
-    /// No list: OpenRouter's default routing.
-    Unpinned,
 }
 
 /// Trim, and `None` when empty or whitespace-only. The canonical primitive.
@@ -562,10 +531,6 @@ fn persist_lock() -> &'static tokio::sync::Mutex<()> {
     CONFIG_PERSIST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
-/// Whether `core.db` was absent before the config store was opened this boot; [`reload_from_db`]
-/// seeds brand-new databases only (existing ones receive zero writes).
-static CONFIG_DB_FRESH_AT_BOOT: AtomicBool = AtomicBool::new(false);
-
 /// Reloadable configuration with atomic swap; writes happen only at startup and on GUI saves.
 pub struct ConfigReload {
     storage_root: OnceLock<PathBuf>,
@@ -645,7 +610,7 @@ impl ConfigReload {
         guard.model_routings.retain(ModelRouting::has_order);
     }
 
-    /// Set the shared model-level list; `None` clears only that field.
+    /// Set a media model's stored override; `None` clears only that field.
     fn set_model_routing_row(&self, model: &str, provider_order: Option<String>) {
         self.set_model_routing_field(model, |mr| mr.provider_order = provider_order);
     }
@@ -665,15 +630,14 @@ impl ConfigReload {
             .cloned()
     }
 
-    /// The effective model-level routing: the stored list wins, else [`default_model_routing`].
+    /// The effective media routing: the stored override wins, else [`default_media_routing`].
     #[must_use]
     pub(crate) fn model_routing(&self, model: &str) -> ModelRouting {
-        // No stored order → the model's built-in list; see `default_model_routing`.
         let provider_order = self
             .model_routing_by_key(model)
             .and_then(|mr| mr.provider_order)
             .filter(|order| !parse_provider_order(order).is_empty())
-            .or_else(|| default_model_routing(model).map(str::to_string));
+            .or_else(|| default_media_routing(model).map(str::to_string));
         ModelRouting {
             model: model.to_string(),
             provider_order,
@@ -748,10 +712,6 @@ pub async fn load_or_init() -> Result<()> {
 
     CONFIG.set_storage_root(mahbot_dir.clone());
 
-    // Probed BEFORE any store open creates it, or every existing install would be re-seeded each
-    // boot.
-    CONFIG_DB_FRESH_AT_BOOT.store(config_db_is_fresh(&mahbot_dir), Ordering::Release);
-
     // Hardcoded defaults; reload_from_db() overlays the persisted values later in bootstrap.
     CONFIG.swap(ConfigData::STRUCT_FIELDS_DEFAULT);
 
@@ -762,17 +722,9 @@ pub async fn load_or_init() -> Result<()> {
     Ok(())
 }
 
-/// `true` when the consolidated domain database does not exist yet; probe BEFORE any store open
-/// creates it, and check the exact path the open uses (`init_all_stores` → `open_store` →
-/// `store_db_path`).
-fn config_db_is_fresh(mahbot_dir: &std::path::Path) -> bool {
-    !crate::db::store_db_path(mahbot_dir, "config").exists()
-}
-
-/// The built-in priority list for the default chat model, highest priority first. The list
-/// deliberately spans two hosts, the opposite of the accidental cross-host routing the family rule
-/// below guards against, so it must not be "simplified" to a single host.
-const DEFAULT_CHAT_MODEL_ROUTING: &str = "fireworks/spot,deepinfra/fp8,stepfun/fp8";
+/// The built-in priority lists for the default chat model, highest priority first, one per slot.
+const DEFAULT_CHAT_MODEL_MANAGER_ROUTING: &str = "deepinfra/fp8,relace,morph/fp8";
+const DEFAULT_CHAT_MODEL_WORKER_ROUTING: &str = "anyscale,together/spot,sail-research/fp4";
 
 /// The media models' provider pins, checked by hand against OpenRouter's endpoint directory.
 const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
@@ -785,73 +737,53 @@ const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
     ("minimax/hailuo-3", "minimax"),
 ];
 
-/// The built-in priority list of a model that has one of its own, keyed by exact model id.
-fn built_in_model_routing(model: &str) -> Option<&'static str> {
-    if model == DEFAULT_CHAT_MODEL {
-        return Some(DEFAULT_CHAT_MODEL_ROUTING);
-    }
+/// Whether `model` is one of the built-in media pins.
+#[must_use]
+fn is_built_in_media_model(model: &str) -> bool {
+    MEDIA_MODEL_ROUTINGS.iter().any(|(id, _)| *id == model)
+}
+
+/// The built-in provider pin of a media model, keyed by exact model id.
+pub(crate) fn default_media_routing(model: &str) -> Option<&'static str> {
     MEDIA_MODEL_ROUTINGS
         .iter()
         .find(|(id, _)| *id == model)
         .map(|(_, order)| *order)
 }
 
-/// The provider priority list that serves a model unless the user chose one: its built-in list,
-/// else a DeepSeek-family slug → OpenRouter's `deepseek`, else `None` (auto-routed).
-pub(crate) fn default_model_routing(model: &str) -> Option<&'static str> {
-    built_in_model_routing(model).or_else(|| {
-        // **DO NOT DELETE, WEAKEN OR "SIMPLIFY" THIS RULE WITHOUT AN EXPLICIT USER REQUEST.** The
-        // host serving a model decides prompt-cache locality.
-        model
-            .to_ascii_lowercase()
-            .contains("deepseek")
-            .then_some("deepseek")
-    })
+/// The built-in provider priority list for a chat slot's model: the default chat model's per-slot
+/// list, else a DeepSeek-family slug → OpenRouter's `deepseek`, else `None` (auto-routed).
+pub(crate) fn default_slot_routing(slot: ModelSlot, model: &str) -> Option<&'static str> {
+    if model == DEFAULT_CHAT_MODEL {
+        return Some(match slot {
+            ModelSlot::Manager => DEFAULT_CHAT_MODEL_MANAGER_ROUTING,
+            ModelSlot::Worker => DEFAULT_CHAT_MODEL_WORKER_ROUTING,
+        });
+    }
+    // **DO NOT DELETE, WEAKEN OR "SIMPLIFY" THIS RULE WITHOUT AN EXPLICIT USER REQUEST.** The
+    // host serving a model decides prompt-cache locality.
+    model
+        .to_ascii_lowercase()
+        .contains("deepseek")
+        .then_some("deepseek")
 }
 
-/// Seed the routing row that renders a default model's priority list in the Settings field, which
-/// shows it as the value.
-async fn seed_default_routing_row(
-    store: &crate::config_db::ConfigStore,
-    model: &str,
-) -> Result<()> {
-    if built_in_model_routing(model).is_none()
-        && let Some(provider) = default_model_routing(model)
-    {
-        store.save_model_routing(model, Some(provider)).await?;
-    }
-    Ok(())
-}
-
-/// Seed the rows a fresh install must show: for a default slot whose model has no built-in list,
-/// its routing row. `fresh` is the pre-open discriminator from [`load_or_init`]: nothing is
-/// written to an existing database.
-async fn seed_fresh_install_defaults(
-    fresh: bool,
-    store: &crate::config_db::ConfigStore,
-) -> Result<()> {
-    if !fresh {
-        return Ok(());
-    }
-    for default_model in [DEFAULT_MANAGER_MODEL, DEFAULT_WORKER_MODEL] {
-        seed_default_routing_row(store, default_model).await?;
-    }
-    tracing::info!("Fresh config database: seeded fresh-install defaults (model routing rows)");
-    Ok(())
-}
-
-/// Consume the boot discriminator and seed when it fired, once per fresh boot.
-async fn seed_fresh_install_defaults_from_flag(
-    store: &crate::config_db::ConfigStore,
-) -> Result<()> {
-    let fresh = CONFIG_DB_FRESH_AT_BOOT.swap(false, Ordering::AcqRel);
-    seed_fresh_install_defaults(fresh, store).await
+/// Whether `model` is one of the product's media models: a built-in media pin, a model in the
+/// shipped media catalogue snapshot, or one of the configured image/video models. Compiled-in, so
+/// classification never depends on a warm network cache.
+#[must_use]
+pub(crate) fn is_media_model(model: &str, image_model: &str, video_model: &str) -> bool {
+    is_built_in_media_model(model)
+        || model == image_model
+        || model == video_model
+        || crate::tools::media_catalog::KNOWN_MEDIA_MODELS
+            .binary_search(&model)
+            .is_ok()
 }
 
 /// Rewrite stored manager/worker rows holding any historical compiled default to the current
 /// default, exact-matched on the full provider-prefixed string, so an installation that skipped
-/// releases migrates too. A custom endpoint's models are the user's and stay untouched. A slot
-/// rewrite seeds the routing row only when the new model has no built-in list. Idempotent.
+/// releases migrates too. A custom endpoint's models are the user's and stay untouched. Idempotent.
 async fn migrate_old_default_models(store: &crate::config_db::ConfigStore) -> Result<()> {
     let custom_endpoint = store
         .get_kv(CONFIG_KEY_PROVIDER_ENDPOINT)
@@ -875,14 +807,6 @@ async fn migrate_old_default_models(store: &crate::config_db::ConfigStore) -> Re
             .migrate_kv_if_equals(CONFIG_KEY_WORKER_MODEL, old, DEFAULT_WORKER_MODEL)
             .await?;
     }
-    for (changed, model) in [
-        (changed_manager, DEFAULT_MANAGER_MODEL),
-        (changed_worker, DEFAULT_WORKER_MODEL),
-    ] {
-        if changed > 0 {
-            seed_default_routing_row(store, model).await?;
-        }
-    }
     if changed_manager > 0 || changed_worker > 0 {
         tracing::info!(
             manager_rows = changed_manager,
@@ -898,7 +822,6 @@ pub async fn reload_from_db() -> Result<()> {
     let store = crate::config_db::store();
     let mut config = ConfigData::STRUCT_FIELDS_DEFAULT;
 
-    seed_fresh_install_defaults_from_flag(store).await?;
     migrate_old_default_models(store).await?;
 
     let kvs = store.get_all_kv().await?;
@@ -1157,15 +1080,15 @@ async fn probe_validate_write(key: &str, trimmed: &str) -> Result<ConfigData> {
     Ok(probe)
 }
 
-/// Persist a settled provider priority list (`""` or a zero-slug value clears it), returning the
-/// canonical value.
+/// Persist a media model's settled provider priority list (`""` or a zero-slug value clears it),
+/// returning the canonical value.
 pub async fn persist_settled_routing_order(model: &str, order: &str) -> Result<String> {
     let _guard = persist_lock().lock().await;
     let order = settled_order(order);
     save_routing_row(model, order).await
 }
 
-/// Write the shared model-level list (UPSERT or clear) and mirror it into CONFIG.
+/// Write a media model's stored override (UPSERT or clear) and mirror it into CONFIG.
 async fn save_routing_row(model: &str, order: Option<String>) -> Result<String> {
     let store = crate::config_db::store();
     store.save_model_routing(model, order.as_deref()).await?;
@@ -1190,28 +1113,9 @@ pub async fn persist_settled_slot_routing_order(
     Ok(order.unwrap_or_default())
 }
 
-/// A test's provider priority list installed in the global CONFIG, cleared when the guard drops. In
-/// memory only: [`crate::providers::selection`] reads the mirror, so no row is written and none can
-/// be left behind.
-#[cfg(test)]
-pub(crate) fn test_routing_order(model: &str, order: &str) -> TestRoutingOrder {
-    CONFIG.set_model_routing_row(model, Some(order.to_string()));
-    TestRoutingOrder(model.to_string())
-}
-
-/// Restores a test model's routing row on drop; see [`test_routing_order`].
-#[cfg(test)]
-pub(crate) struct TestRoutingOrder(String);
-
-#[cfg(test)]
-impl Drop for TestRoutingOrder {
-    fn drop(&mut self) {
-        CONFIG.set_model_routing_row(&self.0, None);
-    }
-}
-
-/// A test's slot-specific provider priority list, cleared when the guard drops; see
-/// [`test_routing_order`].
+/// A test's slot-specific provider priority list installed in the global CONFIG, cleared when the
+/// guard drops. In memory only: [`crate::providers::selection`] reads the mirror, so no row is
+/// written and none can be left behind.
 #[cfg(test)]
 pub(crate) fn test_slot_routing_order(
     slot: ModelSlot,
@@ -1313,23 +1217,29 @@ fn validate_config(config: &ConfigData) -> Result<()> {
 mod tests {
     use super::*;
 
-    /// A mistyped default id fails the suite before any provider request is made, and the routing
-    /// list is exact and ordered.
+    /// A mistyped default id fails the suite before any provider request is made, and the per-slot
+    /// routing lists are exact and ordered.
     #[test]
     fn default_model_identifier_and_routing_are_pinned() {
         let reload = ConfigReload::const_new();
         assert_eq!(reload.manager_model(), "deepseek/deepseek-v4.1-flash-1214");
         assert_eq!(reload.worker_model(), "deepseek/deepseek-v4.1-flash-1214");
         assert_eq!(
-            default_model_routing(DEFAULT_CHAT_MODEL),
-            Some("fireworks/spot,deepinfra/fp8,stepfun/fp8")
+            default_slot_routing(ModelSlot::Manager, DEFAULT_CHAT_MODEL),
+            Some("deepinfra/fp8,relace,morph/fp8")
+        );
+        assert_eq!(
+            default_slot_routing(ModelSlot::Worker, DEFAULT_CHAT_MODEL),
+            Some("anyscale,together/spot,sail-research/fp4")
         );
         for other in [
             "deepseek/deepseek-v4.1-flash-1017",
             "deepseek/deepseek-v4.1-flash",
             "deepseek/deepseek-v4.1-flash-1214-preview",
         ] {
-            assert_eq!(default_model_routing(other), Some("deepseek"));
+            for slot in ModelSlot::ALL {
+                assert_eq!(default_slot_routing(slot, other), Some("deepseek"));
+            }
         }
     }
 
@@ -1339,17 +1249,38 @@ mod tests {
     fn default_media_models_resolve_to_their_hand_checked_provider_pins() {
         for model in [DEFAULT_IMAGE_GEN_MODEL, DEFAULT_VIDEO_MODEL] {
             assert!(
-                built_in_model_routing(model).is_some(),
+                default_media_routing(model).is_some(),
                 "default media model `{model}` needs a pinned provider"
             );
         }
         for (model, pin) in MEDIA_MODEL_ROUTINGS {
             assert_eq!(
-                default_model_routing(model),
+                default_media_routing(model),
                 Some(*pin),
                 "`{model}` must resolve to its hand-checked provider"
             );
         }
+    }
+
+    /// Media classification is compiled in: a catalogue model is media without any warm catalogue
+    /// cache, while a chat model is not.
+    #[test]
+    fn media_models_are_classified_without_the_catalogue_cache() {
+        let catalogue = crate::tools::media_catalog::KNOWN_MEDIA_MODELS;
+        assert!(
+            catalogue.windows(2).all(|pair| pair[0] < pair[1]),
+            "the catalogue snapshot must stay sorted for binary search"
+        );
+        assert!(is_media_model(DEFAULT_IMAGE_GEN_MODEL, "", ""));
+        assert!(is_media_model(DEFAULT_VIDEO_MODEL, "", ""));
+        assert!(is_media_model("qwen/qwen-image-3-pro", "", ""));
+        assert!(is_media_model("acme/custom-image", "acme/custom-image", ""));
+        assert!(is_media_model("acme/custom-video", "", "acme/custom-video"));
+        assert!(!is_media_model(
+            DEFAULT_CHAT_MODEL,
+            DEFAULT_IMAGE_GEN_MODEL,
+            DEFAULT_VIDEO_MODEL
+        ));
     }
 
     /// The OpenRouter key is only ever used for the default endpoint; a keyless custom endpoint
@@ -1428,13 +1359,15 @@ mod tests {
                 Some(DEFAULT_WORKER_MODEL)
             );
         }
-        assert!(
-            built_in_model_routing(DEFAULT_CHAT_MODEL).is_some(),
-            "the migrated-to default has a built-in list"
-        );
+        for slot in ModelSlot::ALL {
+            assert!(
+                default_slot_routing(slot, DEFAULT_CHAT_MODEL).is_some(),
+                "the migrated-to default has a built-in list"
+            );
+        }
         assert!(
             store.get_all_model_routings().await.unwrap().is_empty(),
-            "migrating a slot to a model with a built-in list must not write a routing row"
+            "migrating a slot to the default must not write a routing row"
         );
 
         store
@@ -1472,10 +1405,11 @@ mod tests {
         );
     }
 
-    /// Resolution order: slot list for the slot's current model → shared model-level list →
-    /// built-in default. A slot list replaces, never merges.
+    /// Resolution order: the slot's own list for the slot's current model → the built-in default
+    /// for that slot's model; a stored shared `provider_order` is ignored for chat. A slot list
+    /// replaces, never merges.
     #[test]
-    fn slot_routing_resolves_override_then_shared_then_builtin() {
+    fn slot_routing_resolves_override_then_builtin() {
         let model = "vendor/model";
         let mut config = ConfigData {
             model_routings: vec![ModelRouting {
@@ -1491,67 +1425,47 @@ mod tests {
                 .provider_order_for(ModelSlot::Manager, model)
                 .as_deref(),
             Some("manager-only"),
-            "the slot's own list replaces the shared list"
+            "the slot's own list wins"
         );
         assert_eq!(
-            config.provider_order_source(ModelSlot::Manager, model),
-            ProviderOrderSource::Slot
-        );
-        assert_eq!(
-            config
-                .provider_order_for(ModelSlot::Worker, model)
-                .as_deref(),
-            Some("shared-a, shared-b"),
-            "a slot without its own list falls back to the shared row"
-        );
-        assert_eq!(
-            config.provider_order_source(ModelSlot::Worker, model),
-            ProviderOrderSource::Shared
+            config.provider_order_for(ModelSlot::Worker, model),
+            None,
+            "no slot list and no built-in default leaves the request unpinned — the shared row is ignored"
         );
 
         config.model_routings[0].manager_provider_order = Some(" , ".to_string());
         assert_eq!(
-            config
-                .provider_order_for(ModelSlot::Manager, model)
-                .as_deref(),
-            Some("shared-a, shared-b"),
-            "a zero-slug slot value falls back to the shared row"
+            config.provider_order_for(ModelSlot::Manager, model),
+            None,
+            "a zero-slug slot value is no list at all"
         );
 
-        config.model_routings[0].provider_order = Some(" , ".to_string());
-        assert_eq!(
-            config.provider_order_for(ModelSlot::Worker, model),
-            None,
-            "a zero-slug shared value is no list at all"
-        );
-        assert_eq!(
-            config.provider_order_source(ModelSlot::Worker, model),
-            ProviderOrderSource::Unpinned
-        );
         assert_eq!(
             config
                 .provider_order_for(ModelSlot::Worker, DEFAULT_CHAT_MODEL)
                 .as_deref(),
-            default_model_routing(DEFAULT_CHAT_MODEL),
-            "a zero-slug shared value falls to the built-in default"
+            default_slot_routing(ModelSlot::Worker, DEFAULT_CHAT_MODEL),
+            "a slot with no list falls to its built-in default"
         );
         assert_eq!(
-            config.provider_order_source(ModelSlot::Worker, DEFAULT_CHAT_MODEL),
-            ProviderOrderSource::BuiltIn
+            config
+                .provider_order_for(ModelSlot::Manager, DEFAULT_CHAT_MODEL)
+                .as_deref(),
+            default_slot_routing(ModelSlot::Manager, DEFAULT_CHAT_MODEL),
         );
 
         config.model_routings[0].provider_order = None;
         assert_eq!(
             config.provider_order_for(ModelSlot::Worker, model),
             None,
-            "no shared list and no built-in default leaves the request unpinned"
+            "no built-in default leaves the request unpinned"
         );
         assert_eq!(ModelSlot::parse("manager"), Some(ModelSlot::Manager));
         assert_eq!(ModelSlot::parse("worker"), Some(ModelSlot::Worker));
         assert_eq!(ModelSlot::parse("other"), None);
     }
 
-    /// Slot lists persist beside the shared list: clearing one leaves the others, and an all-null
+    /// Slot lists persist beside a media override: clearing one leaves the others, and an all-null
     /// row is deleted.
     #[tokio::test]
     async fn slot_routing_rows_persist_independently() {

@@ -420,12 +420,11 @@ mod tests {
     }
 
     /// The manager and worker slots resolve their own lists for the same model, and clearing a
-    /// slot's list falls back to the shared model-level row.
+    /// slot's list falls back to the built-in default.
     #[test]
     #[serial_test::serial(config_persist)]
     fn slots_resolve_their_own_lists_for_the_same_model() {
         let model = "selection/slot-split";
-        let _shared = crate::config::test_routing_order(model, "shared");
         {
             let _manager = crate::config::test_slot_routing_order(
                 ModelSlot::Manager,
@@ -453,26 +452,34 @@ mod tests {
             ProviderSelection::resolve(ModelSlot::Worker, model, None).apply(&mut worker_request);
             assert_eq!(worker_request.provider.as_deref(), Some("worker-a"));
         }
-        assert_eq!(pick(ModelSlot::Manager, model).as_deref(), Some("shared"));
-        assert_eq!(pick(ModelSlot::Worker, model).as_deref(), Some("shared"));
+        assert_eq!(
+            pick(ModelSlot::Manager, model),
+            None,
+            "no slot list and no built-in default leaves the request unpinned"
+        );
+        assert_eq!(pick(ModelSlot::Worker, model), None);
+        assert_eq!(
+            pick(ModelSlot::Manager, crate::config::DEFAULT_CHAT_MODEL).as_deref(),
+            Some("deepinfra/fp8"),
+            "the built-in default answers once the slot list is gone"
+        );
     }
 
     /// A slot list stored for one model is not applied to another; switching back restores it. A
-    /// slot value that parses to zero slugs falls back to the shared row.
+    /// slot value that parses to zero slugs falls back to the built-in default.
     #[test]
     #[serial_test::serial(config_persist)]
     fn a_slot_list_applies_only_to_its_own_model() {
         let old = "selection/slot-old";
         let new = "selection/slot-new";
         let _manager = crate::config::test_slot_routing_order(ModelSlot::Manager, old, "old-first");
-        let _shared = crate::config::test_routing_order(new, "new-shared");
+        let _new = crate::config::test_slot_routing_order(ModelSlot::Manager, new, "new-first");
         assert_eq!(pick(ModelSlot::Manager, old).as_deref(), Some("old-first"));
-        assert_eq!(pick(ModelSlot::Manager, new).as_deref(), Some("new-shared"));
+        assert_eq!(pick(ModelSlot::Manager, new).as_deref(), Some("new-first"));
         assert_eq!(pick(ModelSlot::Manager, old).as_deref(), Some("old-first"));
 
         let blank = "selection/slot-blank";
         let _blank = crate::config::test_slot_routing_order(ModelSlot::Manager, blank, " , ");
-        let _blank_shared = crate::config::test_routing_order(blank, "shared");
-        assert_eq!(pick(ModelSlot::Manager, blank).as_deref(), Some("shared"));
+        assert_eq!(pick(ModelSlot::Manager, blank), None);
     }
 }

@@ -186,11 +186,11 @@ pub(crate) fn autolaunch_hint(mask: Option<crate::autostart::Mask>) -> String {
     }
 }
 
-/// Which provider priority list a setting name addresses: the shared model-level list, or one
-/// slot's own list.
+/// Which provider priority list a setting name addresses: a media model's stored override, or one
+/// chat slot's own list.
 #[derive(Clone, Copy)]
 enum OrderTarget {
-    Model,
+    Media,
     Slot(ModelSlot),
 }
 
@@ -199,7 +199,7 @@ enum OrderTarget {
 /// prefix keeps model ids containing a colon working.
 fn order_setting(name: &str) -> Option<(OrderTarget, &str)> {
     for (prefix, target) in [
-        (PROVIDER_ORDER_PREFIX, OrderTarget::Model),
+        (PROVIDER_ORDER_PREFIX, OrderTarget::Media),
         (
             MANAGER_PROVIDER_ORDER_PREFIX,
             OrderTarget::Slot(ModelSlot::Manager),
@@ -221,7 +221,7 @@ fn order_setting(name: &str) -> Option<(OrderTarget, &str)> {
 
 fn order_prefix(target: OrderTarget) -> &'static str {
     match target {
-        OrderTarget::Model => PROVIDER_ORDER_PREFIX,
+        OrderTarget::Media => PROVIDER_ORDER_PREFIX,
         OrderTarget::Slot(ModelSlot::Manager) => MANAGER_PROVIDER_ORDER_PREFIX,
         OrderTarget::Slot(ModelSlot::Worker) => WORKER_PROVIDER_ORDER_PREFIX,
     }
@@ -230,13 +230,23 @@ fn order_prefix(target: OrderTarget) -> &'static str {
 fn provider_order_usage(target: OrderTarget) -> String {
     let prefix = order_prefix(target);
     let example = match target {
-        OrderTarget::Model => CONFIG.manager_model(),
+        OrderTarget::Media => CONFIG.image_gen_model(),
         OrderTarget::Slot(slot) => CONFIG.slot_model(slot),
     };
     format!(
         "usage: `{}` needs a model — `{prefix}<model>`, e.g. `{prefix}{example}`",
         prefix.trim_end_matches(':'),
     )
+}
+
+/// Reject `provider_order:<model>` for a chat model: the shared list is media-only now.
+fn ensure_media_order_target(target: OrderTarget, name: &str, model: &str) -> anyhow::Result<()> {
+    if matches!(target, OrderTarget::Media)
+        && !crate::config::is_media_model(model, &CONFIG.image_gen_model(), &CONFIG.video_model())
+    {
+        return Err(unknown_setting(name));
+    }
+    Ok(())
 }
 
 /// The one `name = value` line a read-back prints, shared by [`get`] and every write.
@@ -252,8 +262,9 @@ pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     if let Some((target, model)) = order_setting(name) {
         let model = model.trim();
         anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage(target));
+        ensure_media_order_target(target, name, model)?;
         let answer = match target {
-            OrderTarget::Model => effective_order(&config, model),
+            OrderTarget::Media => effective_media_order(&config, model),
             OrderTarget::Slot(slot) => slot_order_answer(&config, slot, model),
         };
         return whole_read(name, read_back_line(name, &answer));
@@ -270,14 +281,6 @@ pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     )
 }
 
-/// The distinct models the two slots run, for the summary's model-level routing lines.
-fn routing_slots(config: &ConfigData) -> std::collections::BTreeSet<String> {
-    ModelSlot::ALL
-        .into_iter()
-        .map(|slot| config.slot_model(slot))
-        .collect()
-}
-
 /// Every non-secret setting's effective value, one line each, credentials named in a closing line.
 /// A summary: no line runs past [`SUMMARY_LINE_BYTES`].
 pub(crate) async fn list() -> String {
@@ -291,15 +294,6 @@ async fn summary(config: &ConfigData) -> String {
         let line = read_back_line(
             setting.name(),
             &setting.describe(config, Detail::Summary).await,
-        );
-        let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
-    }
-    // One line per distinct slot model, which is what a routing row is keyed by; a row for any
-    // other model is read with `get`.
-    for model in routing_slots(config) {
-        let line = read_back_line(
-            &format!("{PROVIDER_ORDER_PREFIX}{model}"),
-            &effective_order(config, &model),
         );
         let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
     }
@@ -323,26 +317,23 @@ async fn summary(config: &ConfigData) -> String {
     out
 }
 
-const NO_BUILT_IN_ORDER: &str = "the product's own order (none for this model)";
+const NO_BUILT_IN_ORDER: &str = "no built-in default; OpenRouter's default routing";
 
-/// Why a stored priority order is inert: a custom chat endpoint does no provider routing.
+/// Why a stored priority order is inert for chat: a custom chat endpoint does no provider routing.
 const ROUTING_INERT: &str = " (inert for chat — a custom chat endpoint uses no provider routing)";
 
-/// A model's provider priority as the product uses it: the saved row, else the built-in list.
-fn effective_order(config: &ConfigData, model: &str) -> String {
-    order_answer(
-        config,
-        model,
-        config.shared_order(model).unwrap_or_default(),
-    )
+/// A media model's provider priority as the product uses it: the saved override, else its
+/// built-in pin.
+fn effective_media_order(config: &ConfigData, model: &str) -> String {
+    media_order_answer(config, model, config.media_order(model).unwrap_or_default())
 }
 
-/// The order a routing row prints once `value` is stored; `""` clears the row, so the product's own
-/// order answers instead.
-fn order_answer(config: &ConfigData, model: &str, value: &str) -> String {
+/// The order a media routing row prints once `value` is stored; `""` clears the row, so the
+/// product's own pin answers instead.
+fn media_order_answer(config: &ConfigData, model: &str, value: &str) -> String {
     let order = match crate::config::trimmed_or_none(value) {
         Some(value) => value,
-        None => match crate::config::default_model_routing(model) {
+        None => match crate::config::default_media_routing(model) {
             Some(order) => format!("{order} (the product's own order)"),
             None => NO_BUILT_IN_ORDER.to_string(),
         },
@@ -358,19 +349,20 @@ fn with_routing_inert(config: &ConfigData, order: String) -> String {
     }
 }
 
-/// The sentence a slot with no own list prints: names the shared fallback.
-fn slot_fallback_answer(config: &ConfigData, model: &str) -> String {
-    format!(
-        "no override — falls back to {}",
-        effective_order(config, model)
-    )
+/// The sentence a slot with no own list prints: names the built-in fallback.
+fn slot_fallback_answer(config: &ConfigData, slot: ModelSlot, model: &str) -> String {
+    let answer = match crate::config::default_slot_routing(slot, model) {
+        Some(order) => format!("no override — falls back to {order} (the built-in default)"),
+        None => format!("no override — {NO_BUILT_IN_ORDER}"),
+    };
+    with_routing_inert(config, answer)
 }
 
-/// A slot's stored list, or the shared fallback when it has none.
+/// A slot's stored list, or the built-in fallback when it has none.
 fn slot_order_answer(config: &ConfigData, slot: ModelSlot, model: &str) -> String {
     match config.slot_order(slot, model) {
         Some(order) => with_routing_inert(config, order.to_string()),
-        None => slot_fallback_answer(config, model),
+        None => slot_fallback_answer(config, slot, model),
     }
 }
 
@@ -650,15 +642,20 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
     let answer = if let Some((target, model)) = order_setting(name) {
         let model = model.trim();
         anyhow::ensure!(!model.is_empty(), "{}", provider_order_usage(target));
+        ensure_media_order_target(target, name, model)?;
         let clearing = crate::config::settled_order(value).is_none();
         match target {
-            OrderTarget::Model => {
+            OrderTarget::Media => {
                 // The answer is measured before the write, with the inert sentence a custom chat
                 // endpoint appends.
                 let planned = routing_answer(
                     name,
                     clearing,
-                    &order_answer(&CONFIG.snapshot(), model, if clearing { "" } else { value }),
+                    &media_order_answer(
+                        &CONFIG.snapshot(),
+                        model,
+                        if clearing { "" } else { value },
+                    ),
                 );
                 ensure_answer_fits(name, planned.len())?;
                 let stored = crate::config::persist_settled_routing_order(model, value).await?;
@@ -667,16 +664,16 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
                 routing_answer(
                     name,
                     stored.is_empty(),
-                    &effective_order(&CONFIG.snapshot(), model),
+                    &effective_media_order(&CONFIG.snapshot(), model),
                 )
             }
             OrderTarget::Slot(slot) => {
                 // The answer is measured before the write: a stored list answers as itself, a
-                // cleared one falls back to the shared/model default.
+                // cleared one falls back to the built-in default.
                 let planned_order = {
                     let config = CONFIG.snapshot();
                     if clearing {
-                        slot_fallback_answer(&config, model)
+                        slot_fallback_answer(&config, slot, model)
                     } else {
                         with_routing_inert(&config, value.to_string())
                     }
@@ -1144,17 +1141,14 @@ mod tests {
         crate::util::test::init_test_stores().await;
         let _config = crate::util::test::ConfigFixture::snapshot();
         let model = "settings/slot-model";
-        crate::config::persist_settled_routing_order(model, "shared")
-            .await
-            .expect("store the shared list");
         let manager = format!("manager_provider_order:{model}");
         let worker = format!("worker_provider_order:{model}");
 
         let answer = get(&manager).await.expect("read manager slot");
         assert!(answer.contains("no override"), "{answer}");
         assert!(
-            answer.contains("shared"),
-            "names the shared fallback: {answer}"
+            answer.contains("OpenRouter's default routing"),
+            "names the unpinned fallback: {answer}"
         );
 
         set(&manager, "manager-a, manager-b")
@@ -1171,17 +1165,45 @@ mod tests {
                 .contains("no override"),
             "the other slot keeps its own state"
         );
+
+        // `provider_order` is media-only: a chat model is refused as not a setting.
+        let shared = format!("provider_order:{model}");
+        let refused = get(&shared).await.unwrap_err().to_string();
+        assert!(refused.contains("unknown setting"), "{refused}");
+        let refused = set(&shared, "x").await.unwrap_err().to_string();
+        assert!(refused.contains("unknown setting"), "{refused}");
+
+        // A media model keeps its stored override and built-in pin.
+        let media = crate::config::DEFAULT_IMAGE_GEN_MODEL;
+        let media_key = format!("provider_order:{media}");
         assert_eq!(
-            get(&format!("provider_order:{model}"))
+            get(&media_key).await.expect("media read"),
+            format!("{media_key} = google-vertex/global (the product's own order)")
+        );
+        set(&media_key, "custom/host").await.expect("set media");
+        assert_eq!(
+            get(&media_key).await.expect("read media"),
+            format!("{media_key} = custom/host")
+        );
+        set(&media_key, "").await.expect("clear media");
+        assert_eq!(
+            get(&media_key).await.expect("read cleared media"),
+            format!("{media_key} = google-vertex/global (the product's own order)")
+        );
+
+        // A catalogue media model is recognized without any warm catalogue cache.
+        let catalogue_key = "provider_order:qwen/qwen-image-3-pro";
+        assert!(
+            get(catalogue_key)
                 .await
-                .expect("shared read"),
-            format!("provider_order:{model} = shared"),
-            "the shared row is untouched"
+                .expect("catalogue media read")
+                .contains("OpenRouter's default routing"),
+            "a catalogue media model is a valid media target"
         );
 
         let cleared = set(&manager, "").await.expect("clear manager slot");
         assert!(
-            cleared.contains("cleared") && cleared.contains("shared"),
+            cleared.contains("cleared") && cleared.contains("OpenRouter's default routing"),
             "{cleared}"
         );
 
@@ -1208,10 +1230,12 @@ mod tests {
         let worker_model = CONFIG.worker_model();
         assert!(listing.contains(&format!("manager_provider_order:{manager_model} = ")));
         assert!(listing.contains(&format!("worker_provider_order:{worker_model} = ")));
-
-        crate::config::persist_settled_routing_order(model, "")
-            .await
-            .expect("clean the test row");
+        assert!(
+            !listing
+                .lines()
+                .any(|line| line.starts_with("provider_order:")),
+            "the shared chat list is gone from the summary: {listing}"
+        );
     }
 
     #[tokio::test]

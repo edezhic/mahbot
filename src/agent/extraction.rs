@@ -464,7 +464,11 @@ mod tests {
         crate::util::test::init_test_stores().await;
         let model = "extraction/provider-switch";
         // Guarded: the priority list lives in the process-global CONFIG.
-        let _order = crate::config::test_routing_order(model, "first, second");
+        let _order = crate::config::test_slot_routing_order(
+            crate::config::ModelSlot::Worker,
+            model,
+            "first, second",
+        );
         selection::force_outage(
             model,
             "first",

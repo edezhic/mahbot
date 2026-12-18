@@ -185,7 +185,7 @@ impl ConfigStore {
     // Per-field autosave persists each list on its own (UPSERT, or NULL once cleared: an all-NULL
     // row is deleted).
 
-    /// UPSERT the shared model-level list, or clear it when `provider_order` is `None`.
+    /// UPSERT a media model's stored override, or clear it when `provider_order` is `None`.
     pub async fn save_model_routing(
         &self,
         model: &str,

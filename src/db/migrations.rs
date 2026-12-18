@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`115`.
+//! `102`–`116`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`115` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`116` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -53,8 +53,9 @@
 //!   `111` adds the durable inbound acceptance ledger (`inbound_messages`); `112` marks note
 //!   rows on `sessions` (`note`); `113` binds a stage round's task row to its phase job
 //!   (`round_job_id`); `114` adds the permanent daily usage aggregates table (`usage_daily`);
-//!   `115` adds `automations.daily_time` and seeds the admin's three default daily reminders.
-//!   Next id: `116`.
+//!   `115` adds `automations.daily_time` and seeds the admin's three default daily reminders;
+//!   `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
+//!   into its empty slot columns and leaving media rows untouched. Next id: `117`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -792,7 +793,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`115`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`116`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -837,6 +838,8 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 ///   without overloading `pending_job_id` and adopting pre-upgrade task rows.
 /// - `114` creates the permanent daily usage aggregates table (`usage_daily`) in logs.
 /// - `115` adds `automations.daily_time` and seeds the admin's three default daily reminders.
+/// - `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
+///   into its empty slot columns and leaving media rows untouched.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1017,6 +1020,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "115",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_daily_automation_schedule),
+    },
+    Migration {
+        id: "116",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(retire_shared_chat_provider_order),
     },
 ];
 
@@ -1374,6 +1382,92 @@ async fn run_add_daily_automation_schedule(conn: &Connection) -> anyhow::Result<
         .context("seed a default daily reminder")?;
     }
     Ok(())
+}
+
+fn retire_shared_chat_provider_order(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_retire_shared_chat_provider_order(conn))
+}
+
+/// Entry `116`: retire the shared chat provider priority list. A chat routing row's non-empty
+/// `provider_order` is copied into each slot column that holds no list, then cleared; media rows
+/// (the built-in media pins, the shipped media catalogue snapshot and the configured image/video
+/// models) keep theirs untouched. A row left with no list is deleted. Idempotent.
+async fn run_retire_shared_chat_provider_order(conn: &Connection) -> anyhow::Result<()> {
+    let image_model = media_model_setting(
+        conn,
+        crate::config::CONFIG_KEY_IMAGE_GEN_MODEL,
+        crate::config::DEFAULT_IMAGE_GEN_MODEL,
+    )
+    .await?;
+    let video_model = media_model_setting(
+        conn,
+        crate::config::CONFIG_KEY_VIDEO_MODEL,
+        crate::config::DEFAULT_VIDEO_MODEL,
+    )
+    .await?;
+
+    let rows = conn
+        .query(
+            "SELECT model, provider_order, manager_provider_order, worker_provider_order \
+             FROM config_model_routing",
+            (),
+        )
+        .await
+        .context("Failed to read config_model_routing for the shared chat order migration")?;
+    for row in rows {
+        let model: String = row.get(0)?;
+        if crate::config::is_media_model(&model, &image_model, &video_model) {
+            continue;
+        }
+        let shared: Option<String> = row.get(1)?;
+        let manager: Option<String> = row.get(2)?;
+        let worker: Option<String> = row.get(3)?;
+        let shared = shared.filter(|order| !crate::config::parse_provider_order(order).is_empty());
+        let manager =
+            manager.filter(|order| !crate::config::parse_provider_order(order).is_empty());
+        let worker = worker.filter(|order| !crate::config::parse_provider_order(order).is_empty());
+        let manager = manager.or_else(|| shared.clone());
+        let worker = worker.or_else(|| shared.clone());
+        if manager.is_none() && worker.is_none() {
+            conn.execute(
+                "DELETE FROM config_model_routing WHERE model = ?1",
+                params![model],
+            )
+            .await
+            .context("Failed to delete an emptied chat routing row")?;
+        } else {
+            conn.execute(
+                "UPDATE config_model_routing SET provider_order = NULL, \
+                 manager_provider_order = ?1, worker_provider_order = ?2 WHERE model = ?3",
+                params![manager.as_deref(), worker.as_deref(), model],
+            )
+            .await
+            .context("Failed to clear a chat routing row's shared order")?;
+        }
+    }
+    Ok(())
+}
+
+/// A configured media model setting, or its compiled default when absent or blank.
+async fn media_model_setting(
+    conn: &Connection,
+    key: &str,
+    default: &str,
+) -> anyhow::Result<String> {
+    let stored = conn
+        .query_optional(
+            "SELECT value FROM config_kv WHERE key = ?1",
+            params![key],
+            |row| row.get::<String>(0),
+        )
+        .await
+        .with_context(|| format!("Failed to read the media model setting {key}"))?;
+    Ok(stored
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(default)
+        .to_string())
 }
 
 fn add_session_round_job_id(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -4318,8 +4412,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113",
-                "115", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92",
-                "93", "94", "95", "96", "97", "98", "99"
+                "115", "116", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91",
+                "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -4460,6 +4554,11 @@ mod tests {
             .copied()
             .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 109))
             .collect();
+        let through_109: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id <= 109))
+            .collect();
         run_catalog(&conn, TargetDb::Core, &before_109)
             .await
             .expect("seed the pre-109 catalog");
@@ -4471,7 +4570,7 @@ mod tests {
         .await
         .unwrap();
 
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &through_109)
             .await
             .expect("entry 109 applies");
         assert!(
@@ -4493,9 +4592,122 @@ mod tests {
         conn.execute("DELETE FROM schema_migrations WHERE id = '109'", ())
             .await
             .unwrap();
+        run_catalog(&conn, TargetDb::Core, &through_109)
+            .await
+            .expect("a re-run is a no-op");
+    }
+
+    /// Entry `116`: a chat row's shared list moves into its empty slot columns and is cleared;
+    /// existing slot lists stay, media rows (built-in pin, configured media model or shipped
+    /// catalogue model) keep their override, an emptied row is deleted, and a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_116_moves_shared_chat_orders_to_slots_and_keeps_media_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(tmp.path(), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("open core");
+        let before_116: Vec<Migration> = MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|id| id < 116))
+            .collect();
+        run_catalog(&conn, TargetDb::Core, &before_116)
+            .await
+            .expect("seed the pre-116 catalog");
+        conn.execute(
+            "UPDATE config_kv SET value = 'acme/image-model' WHERE key = ?1",
+            params![crate::config::CONFIG_KEY_IMAGE_GEN_MODEL],
+        )
+        .await
+        .unwrap();
+        conn.execute_batch(
+            "INSERT INTO config_model_routing \
+                 (model, provider_order, manager_provider_order, worker_provider_order) VALUES \
+                 ('acme/image-model', 'image-override', NULL, NULL), \
+                 ('chat/empty-slots', 'shared-a, shared-b', NULL, NULL), \
+                 ('chat/keeps-manager', 'shared', 'manager-only', ' '), \
+                 ('chat/blank-shared', ' , ', NULL, NULL), \
+                 ('google/gemini-nano-banana-3', 'pin-override', NULL, NULL), \
+                 ('qwen/qwen-image-3-pro', 'catalogue-override', NULL, NULL)",
+        )
+        .await
+        .unwrap();
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("entry 116 applies");
+
+        let rows = routing_rows(&conn).await;
+        assert_eq!(
+            rows,
+            vec![
+                (
+                    "acme/image-model".to_string(),
+                    Some("image-override".to_string()),
+                    None,
+                    None,
+                ),
+                (
+                    "chat/empty-slots".to_string(),
+                    None,
+                    Some("shared-a, shared-b".to_string()),
+                    Some("shared-a, shared-b".to_string()),
+                ),
+                (
+                    "chat/keeps-manager".to_string(),
+                    None,
+                    Some("manager-only".to_string()),
+                    Some("shared".to_string()),
+                ),
+                (
+                    "google/gemini-nano-banana-3".to_string(),
+                    Some("pin-override".to_string()),
+                    None,
+                    None,
+                ),
+                (
+                    "qwen/qwen-image-3-pro".to_string(),
+                    Some("catalogue-override".to_string()),
+                    None,
+                    None,
+                ),
+            ],
+            "chat rows move the shared list into empty slots and media rows stay untouched"
+        );
+
+        conn.execute("DELETE FROM schema_migrations WHERE id = '116'", ())
+            .await
+            .unwrap();
         run_migrations(&conn, TargetDb::Core)
             .await
             .expect("a re-run is a no-op");
+        assert_eq!(routing_rows(&conn).await, rows);
+    }
+
+    /// Every routing row's four columns, ordered by model.
+    async fn routing_rows(
+        conn: &Connection,
+    ) -> Vec<(String, Option<String>, Option<String>, Option<String>)> {
+        conn.query(
+            "SELECT model, provider_order, manager_provider_order, worker_provider_order \
+             FROM config_model_routing ORDER BY model",
+            (),
+        )
+        .await
+        .expect("read config_model_routing")
+        .into_iter()
+        .map(|row| {
+            (
+                row.get(0).expect("model"),
+                row.get(1).expect("provider_order"),
+                row.get(2).expect("manager_provider_order"),
+                row.get(3).expect("worker_provider_order"),
+            )
+        })
+        .collect()
     }
 
     /// Model → provider order for every routing row, ordered by model.

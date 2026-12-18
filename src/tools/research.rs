@@ -3854,7 +3854,11 @@ mod tests {
     async fn the_wrap_up_continues_on_the_analysts_own_provider() {
         crate::util::test::init_test_stores().await;
         let model = "research/wrap-up-provider";
-        let _order = crate::config::test_routing_order(model, "first, second");
+        let _order = crate::config::test_slot_routing_order(
+            crate::config::ModelSlot::Worker,
+            model,
+            "first, second",
+        );
         let agent_id = "research-wrap-up-analyst";
         let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(
             r#"{"claims":[{"claim":"found","source":"u1","confidence":"high","contradictions":[]}],"unanswered":[]}"#,

@@ -11,7 +11,7 @@ use crate::config::{
     CONFIG_KEY_MANAGER_MODEL, CONFIG_KEY_PROVIDER_ENDPOINT, CONFIG_KEY_PROVIDER_ENDPOINT_KEY,
     CONFIG_KEY_PROVIDER_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN, CONFIG_KEY_TTS_ENABLED,
     CONFIG_KEY_VIDEO_MODEL, CONFIG_KEY_WEB_SEARCH_PROVIDER, CONFIG_KEY_WORKER_MODEL, ConfigData,
-    ModelRouting, ModelSlot, ProviderOrderSource,
+    ModelRouting, ModelSlot,
 };
 use crate::custom_role::{CustomRole, CustomRoleBehavior};
 use crate::telegram_bot_api::{self, Health, Mode};
@@ -292,15 +292,6 @@ fn slot_label(slot: ModelSlot) -> &'static str {
 
 fn slot_effective_order(config: &ConfigData, slot: ModelSlot, model: &str) -> String {
     config.provider_order_for(slot, model).unwrap_or_default()
-}
-
-fn slot_order_source(config: &ConfigData, slot: ModelSlot, model: &str) -> &'static str {
-    match config.provider_order_source(slot, model) {
-        ProviderOrderSource::Slot => "slot-specific",
-        ProviderOrderSource::Shared => "inherited from the shared model-level setting",
-        ProviderOrderSource::BuiltIn => "inherited from the built-in default",
-        ProviderOrderSource::Unpinned => "no list — OpenRouter's default routing",
-    }
 }
 
 pub struct SettingsState {
@@ -2976,27 +2967,9 @@ impl SettingsState {
         ]
         .spacing(theme::SPACE_4);
         if let Some(routing) = self.routing_group() {
-            // The window is stated from the constant that owns it, never restated here.
-            let window = format!(
-                "{} minutes",
-                crate::providers::selection::MOVE_AFTER.as_secs() / 60
-            );
             body = body
                 .push(Space::new().height(12))
                 .push(widgets::section_subheading("Provider Priority"))
-                .push(Space::new().height(2))
-                .push(
-                    text(format!(
-                        "MahBot holds one provider for a conversation and leaves it only once that \
-                         provider has been unavailable for {window}, then takes the first available \
-                         one from the top of this list. Comma-separated provider slugs, highest \
-                         priority first. Each model slot has its own list for its current model; \
-                         clearing a row falls back to the shared model-level setting, then the \
-                         built-in default.",
-                    ))
-                    .size(theme::TEXT_11)
-                    .color(theme::TEXT_FAINT),
-                )
                 .push(Space::new().height(theme::SPACE_4))
                 .push(routing);
         }
@@ -3609,12 +3582,6 @@ impl SettingsState {
                 };
                 let order_error = self.field_errors.get(&field).map(String::as_str);
                 let effective = slot_effective_order(&self.config, slot, &model);
-                let source = slot_order_source(&self.config, slot, &model);
-                let effective_line = if effective.is_empty() {
-                    format!("Effective: none — {source}")
-                } else {
-                    format!("Effective: {effective} — {source}")
-                };
                 let order_input: Element<'_, SettingsMessage> = widgets::single_line_editor(
                     &self.field_editor(&field).buffer,
                     effective.clone(),
@@ -3640,9 +3607,6 @@ impl SettingsState {
                         .width(Length::Fill)
                         .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
                     order_input,
-                    text(effective_line)
-                        .size(theme::TEXT_10)
-                        .color(theme::TEXT_SECONDARY),
                 ]
                 .spacing(theme::SPACE_2);
 
@@ -4253,7 +4217,7 @@ mod tests {
     }
 
     /// Both slots get their own provider-priority row even when they share a model, showing the
-    /// stored slot list or the inherited fallback.
+    /// stored slot list and ignoring any media override on the row.
     #[test]
     fn same_model_slots_get_separate_provider_priority_editors() {
         let mut state = SettingsState::new();
@@ -4261,7 +4225,7 @@ mod tests {
         state.config.worker_model = Some("vendor/same".into());
         state.config.model_routings = vec![ModelRouting {
             model: "vendor/same".into(),
-            provider_order: Some("shared".into()),
+            provider_order: Some("media-override".into()),
             manager_provider_order: Some("manager-first".into()),
             worker_provider_order: None,
         }];
@@ -4279,15 +4243,8 @@ mod tests {
         );
         assert_eq!(
             slot_effective_order(&state.config, ModelSlot::Worker, "vendor/same"),
-            "shared"
-        );
-        assert_eq!(
-            slot_order_source(&state.config, ModelSlot::Manager, "vendor/same"),
-            "slot-specific"
-        );
-        assert_eq!(
-            slot_order_source(&state.config, ModelSlot::Worker, "vendor/same"),
-            "inherited from the shared model-level setting"
+            "",
+            "a media override is not a chat fallback"
         );
         assert_eq!(
             parse_routing_field("routing_order:worker:vendor/model:x"),
@@ -4296,12 +4253,12 @@ mod tests {
     }
 
     #[test]
-    fn a_zero_slug_shared_order_is_no_list_for_either_slot() {
+    fn a_zero_slug_slot_order_is_no_list() {
         let config = ConfigData {
             model_routings: vec![ModelRouting {
                 model: "vendor/same".into(),
                 provider_order: Some(" , ".into()),
-                manager_provider_order: None,
+                manager_provider_order: Some(" , ".into()),
                 worker_provider_order: None,
             }],
             ..ConfigData::STRUCT_FIELDS_DEFAULT
@@ -4311,8 +4268,21 @@ mod tests {
             ""
         );
         assert_eq!(
-            slot_order_source(&config, ModelSlot::Worker, "vendor/same"),
-            "no list — OpenRouter's default routing"
+            slot_effective_order(&config, ModelSlot::Manager, "vendor/same"),
+            ""
+        );
+        assert_eq!(
+            slot_effective_order(
+                &config,
+                ModelSlot::Worker,
+                crate::config::DEFAULT_CHAT_MODEL
+            ),
+            crate::config::default_slot_routing(
+                ModelSlot::Worker,
+                crate::config::DEFAULT_CHAT_MODEL,
+            )
+            .expect("built-in default"),
+            "no slot list falls to the built-in default"
         );
     }
 }
