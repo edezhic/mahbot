@@ -460,14 +460,17 @@ pub trait Accounts: Send + Sync {
     async fn known_addresses(&self, channel: &str) -> Vec<String>;
 }
 
-/// The product's answers to the channel's control plane: the board, archive and log issues, a
-/// conversation's session, the update flow and the Issues view.
+/// The product's answers to the channel's control plane: the board, active agents, archive and log
+/// issues, a conversation's session, the update flow and the Issues view.
 ///
 /// A method that answers a person returns the text already worded — the channel never decides what
 /// a person is told — while a method that acts returns nothing and does its own delivery.
 #[async_trait]
 pub trait Operations: Send + Sync {
     async fn board_listing(&self, user_name: &str) -> String;
+
+    /// The `/agents` reply: the `agents` tool's `list` output for this caller's account.
+    async fn agents_listing(&self, user_name: &str) -> String;
 
     async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String;
 

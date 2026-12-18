@@ -268,6 +268,14 @@ impl Operations for ProductOperations {
         }
     }
 
+    async fn agents_listing(&self, user_name: &str) -> String {
+        let is_admin = crate::users::is_admin(user_name).await;
+        match crate::tools::AgentsTool::list_for_account(user_name, is_admin).await {
+            Ok(listing) => listing,
+            Err(e) => format!("Failed to load the active agents: {e}"),
+        }
+    }
+
     async fn errors_listing(&self, user_name: &str) -> String {
         if !crate::users::is_admin(user_name).await {
             return crate::self_update::ADMIN_ONLY_CMD_MSG.to_string();
@@ -537,6 +545,85 @@ mod tests {
                 .await,
             expected,
             "the admin menu is exactly the all-workspace commands"
+        );
+    }
+
+    /// `/agents` answers with the `agents` tool's listing scoped to the caller's account: the admin
+    /// sees every active agent and job, a guest only its own.
+    #[tokio::test]
+    async fn agents_listing_is_scoped_to_the_callers_account() {
+        let _store = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let guest = "agents_scope_guest";
+        let other = "agents_scope_other";
+        crate::users::store()
+            .add_user(guest)
+            .await
+            .expect("the guest account");
+        crate::users::store()
+            .add_user(other)
+            .await
+            .expect("the other account");
+
+        let ws = crate::workspace::test_ws("agents_scope_ws");
+        let guest_agent = crate::address::AgentAddress::assistant(guest).id();
+        let other_agent = crate::address::AgentAddress::assistant(other).id();
+        let _guest_run = crate::util::test::RunningAgent::register(
+            &guest_agent,
+            crate::Role::Assistant,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+        );
+        let _other_run = crate::util::test::RunningAgent::register(
+            &other_agent,
+            crate::Role::Assistant,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+        );
+        for (id, user) in [
+            ("agents_scope_guest_job", guest),
+            ("agents_scope_other_job", other),
+        ] {
+            crate::jobs::spawn_job(
+                &crate::session::store().conn,
+                id,
+                "the task",
+                "agents_scope_ws",
+                user,
+                "telegram",
+                crate::Role::Assistant,
+                &[],
+                &crate::jobs::SpawnChild::Analyze,
+                crate::jobs::Dispatch::default(),
+            )
+            .await
+            .expect("the active job");
+        }
+
+        let admin_list = ProductOperations.agents_listing(admin).await;
+        for expected in [
+            guest_agent.as_str(),
+            other_agent.as_str(),
+            "agents_scope_guest_job",
+            "agents_scope_other_job",
+        ] {
+            assert!(
+                admin_list.contains(expected),
+                "the admin sees every account's work: {admin_list}"
+            );
+        }
+
+        let guest_list = ProductOperations.agents_listing(guest).await;
+        assert!(
+            guest_list.contains(guest_agent.as_str())
+                && guest_list.contains("agents_scope_guest_job"),
+            "the guest sees its own work: {guest_list}"
+        );
+        assert!(
+            !guest_list.contains(other_agent.as_str())
+                && !guest_list.contains("agents_scope_other_job"),
+            "another account's agent or job must not appear: {guest_list}"
         );
     }
 }

@@ -3397,6 +3397,11 @@ impl crate::channels::Operations for RecordingOperations {
         self.reply.to_string()
     }
 
+    async fn agents_listing(&self, user_name: &str) -> String {
+        self.record(format!("agents:{user_name}"));
+        self.reply.to_string()
+    }
+
     async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String {
         self.record(format!("archive:{user_name}:{command}:{stray}"));
         self.reply.to_string()
@@ -3612,6 +3617,7 @@ async fn control_commands_hand_every_decision_to_the_product() {
 
     for (command, content, expected_call) in [
         (BotCommand::Board, "/board", "board:alice"),
+        (BotCommand::Agents, "/agents", "agents:alice"),
         (
             BotCommand::Archive,
             "/archive",
@@ -3657,8 +3663,8 @@ async fn control_commands_hand_every_decision_to_the_product() {
         );
     }
     // `/clear` and `/update` deliver their own answer through the product, so the channel sent
-    // nothing for them: only the two text commands above appear here.
-    assert_eq!(outbound.replies().len(), 2);
+    // nothing for them: only the three text commands above appear here.
+    assert_eq!(outbound.replies().len(), 3);
     assert_eq!(outbound.literal_replies().len(), 1);
 }
 
@@ -3672,6 +3678,21 @@ fn errors_is_a_typed_command_and_ignores_trailing_arguments() {
         assert_eq!(
             parse_bot_command(content),
             Some(BotCommand::Errors),
+            "{content}"
+        );
+    }
+}
+
+/// `/agents` is typed-only: parsed when typed, trailing arguments ignored, and never listed in
+/// the menu or `/start`.
+#[test]
+fn agents_is_a_typed_command_and_ignores_trailing_arguments() {
+    use crate::channels::telegram::commands::{BotCommand, parse_bot_command};
+
+    for content in ["/agents", "/agents list", "/AGENTS foo"] {
+        assert_eq!(
+            parse_bot_command(content),
+            Some(BotCommand::Agents),
             "{content}"
         );
     }
@@ -3864,8 +3885,8 @@ async fn an_overlapping_menu_refresh_runs_once_more_instead_of_wedging() {
     );
 }
 
-/// `/start` lists the account's menu commands and never advertises `/clear` or the removed
-/// pickers; `/clear` still works when typed.
+/// `/start` lists the account's menu commands and never advertises `/clear`, `/agents` or the
+/// removed pickers; `/clear` still works when typed.
 #[tokio::test]
 async fn start_welcome_lists_the_menu_commands_without_clear() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
@@ -3886,7 +3907,13 @@ async fn start_welcome_lists_the_menu_commands_without_clear() {
         text.contains("/board"),
         "the account's menu is listed: {text}"
     );
-    for gone in ["/clear", "/errors", "/image_models", "/video_models"] {
+    for gone in [
+        "/clear",
+        "/errors",
+        "/agents",
+        "/image_models",
+        "/video_models",
+    ] {
         assert!(
             !text.contains(gone),
             "{gone} must not be advertised: {text}"

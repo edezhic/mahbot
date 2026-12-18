@@ -18,7 +18,7 @@ pub(crate) enum BotCommand {
     Errors,
     /// `/update` — self-update and restart (admin, when one is available).
     Update,
-    /// `/agents` — nothing to switch; a graceful reply.
+    /// `/agents` — active agents and dispatched jobs, scoped to the caller's account.
     Agents,
 }
 
@@ -64,14 +64,10 @@ pub(crate) async fn handle_bot_command(
     match cmd {
         BotCommand::Start => handle_start_command(msg, services).await,
         BotCommand::Clear => services.operations.clear_session(msg).await,
-        // `/agents` replies that there is nothing to switch.
+        // `/agents` answers with the `agents` tool's `list` output, scoped to the caller's account.
         BotCommand::Agents => {
-            reply(
-                services,
-                msg,
-                "You have only the Assistant role — there is nothing to switch.".to_string(),
-            )
-            .await;
+            let listing = services.operations.agents_listing(&msg.user_name).await;
+            reply(services, msg, listing).await;
         }
         // The update flow is the product's; the channel only reports the request.
         BotCommand::Update => services.operations.request_update(msg).await,

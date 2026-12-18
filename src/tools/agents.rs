@@ -280,6 +280,9 @@ pub struct AgentsTool {
     research: Option<AnalyzeTool>,
     /// Whether the holder sees only its own work (a guest, a pipeline role). The admin sees all.
     own_work_only: bool,
+    /// The caller's agent id when no agent run is behind the call (the `/agents` command);
+    /// `None` reads the running agent's id.
+    caller: Option<String>,
     /// The actions this holder may run, in interface order.
     actions: Vec<AgentsAction>,
 }
@@ -311,8 +314,19 @@ impl AgentsTool {
             send,
             research,
             own_work_only,
+            caller: None,
             actions,
         }
+    }
+
+    /// The `list` action's text for a control-plane caller: the admin sees every active agent and
+    /// job, a guest only its own account's work.
+    pub async fn list_for_account(user_name: &str, is_admin: bool) -> Result<String> {
+        let mut tool = Self::build(Role::Assistant, None, None, false, &[], !is_admin);
+        if !is_admin {
+            tool.caller = Some(crate::address::AgentAddress::assistant(user_name).id());
+        }
+        tool.list().await
     }
 
     const WATCH: [AgentsAction; 2] = [AgentsAction::Stop, AgentsAction::Result];
@@ -460,7 +474,7 @@ impl AgentsTool {
         if !self.own_work_only {
             return None;
         }
-        crate::agent::current_agent_id()
+        self.caller.clone().or_else(crate::agent::current_agent_id)
     }
 
     /// The agent ids this holder may see, stop or read: its own work only for a non-admin holder.
