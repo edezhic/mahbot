@@ -370,6 +370,18 @@ pub(crate) fn is_surface_gone(err: &anyhow::Error) -> bool {
     err.downcast_ref::<Gone>().is_some()
 }
 
+/// Whether `err` is a stale-element refusal: the surface moved on under the ref or point.
+pub(crate) fn is_stale_element(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string().starts_with(ERR_STALE_ELEMENT))
+}
+
+/// Whether `err` says the platform cannot observe this kind of surface at all.
+pub(crate) fn is_unsupported(err: &anyhow::Error) -> bool {
+    err.chain()
+        .any(|cause| cause.to_string().starts_with(ERR_UNSUPPORTED))
+}
+
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
     expect(dead_code)
@@ -1860,8 +1872,8 @@ static LAST_OBSERVATION: LazyLock<Mutex<HashMap<String, ObservationCache>>> =
 
 pub(crate) const MAX_LOOKS: usize = 4;
 
-/// What one full observation showed of one surface: the baseline every "moved/resized/changed"
-/// statement is measured against. One record per surface; only a full observation writes one.
+/// What one observation showed of one surface: the baseline every "moved/resized/changed"
+/// statement is measured against. One record per surface; each successful observation replaces it.
 #[derive(Debug)]
 pub(crate) struct Look {
     pub target: TargetSpec,
@@ -1938,10 +1950,11 @@ pub(crate) fn resolve_ref(reference: &str) -> anyhow::Result<(Locator, TargetSpe
 /// Remember `obs` as the look of `target`'s surface: the record every later statement about that
 /// surface is measured against.
 ///
-/// Only a full observation that succeeded calls this, and it replaces the previous record of the
-/// same surface — keyed by the window, so an application id that now names another window has
-/// nothing to compare against rather than a fabricated move. Beyond [`MAX_LOOKS`] surfaces the
-/// least recently looked at is dropped.
+/// Any successful observation that records a surface calls this — a full observation, a
+/// post-action read-back, a stale refresh or a coordinate preflight — and it replaces the previous
+/// record of the same surface, keyed by the window so an application id that now names another
+/// window has nothing to compare against rather than a fabricated move. Beyond [`MAX_LOOKS`]
+/// surfaces the least recently looked at is dropped.
 pub(crate) fn remember_look(target: &TargetSpec, obs: Observation, counts: Counts) {
     let look = Look {
         target: target.clone(),
@@ -1956,8 +1969,9 @@ pub(crate) fn remember_look(target: &TargetSpec, obs: Observation, counts: Count
     entries.truncate(MAX_LOOKS);
 }
 
-/// Read one surface's remembered look; reading never reorders. Only a full observation counts as
-/// looking at a surface, so the surface a full set drops first is the one least recently looked at.
+/// Read one surface's remembered look; reading never reorders. Only a recorded observation counts
+/// as looking at a surface, so the surface a full set drops first is the one least recently looked
+/// at.
 pub(crate) fn with_look(target: &TargetSpec) -> Option<Arc<Look>> {
     let guard = LOOKS.lock().unwrap_poison();
     let entries = guard.get(&agent_key())?;
@@ -2142,6 +2156,18 @@ pub(crate) fn forget_target(id: &str) {
     }
 }
 
+/// Drop every id that names `surface`, so a surface confirmed gone cannot survive under another
+/// id the session was given for it.
+pub(crate) fn forget_target_of(surface: &TargetSpec) {
+    let Some(key) = crate::agent::current_agent_id() else {
+        return;
+    };
+    let mut guard = TARGETS.lock().unwrap_poison();
+    if let Some(entries) = guard.get_mut(&key) {
+        entries.retain(|(_, stored)| stored != surface);
+    }
+}
+
 pub(crate) fn resolve_target(target: &str) -> anyhow::Result<TargetSpec> {
     if target == "screen" {
         return Ok(TargetSpec::Screen);
@@ -2205,6 +2231,249 @@ fn is_interactive(node: &UiNode) -> bool {
         .any(|r| r.eq_ignore_ascii_case(role))
 }
 
+/// Whether an element frame overlaps the surface's own local rectangle.
+fn frame_overlaps_surface(frame: (f64, f64, f64, f64), surface: &SurfaceGeometry) -> bool {
+    let (x, y, w, h) = frame;
+    x.is_finite()
+        && y.is_finite()
+        && w.is_finite()
+        && h.is_finite()
+        && w > 0.0
+        && h > 0.0
+        && x + w > 0.0
+        && y + h > 0.0
+        && x < surface.width
+        && y < surface.height
+}
+
+/// Ceiling on element marks drawn onto one capture: the label pass stays cheap on a dense tree.
+pub(crate) const MAX_MARKED_ELEMENTS: usize = 200;
+/// Draw the observed interactive elements' refs onto `cap`, using the same pre-order numbering as
+/// [`assign_refs`]. Returns `(marked, eligible)`: eligible counts interactive nodes whose frames
+/// overlap the surface; marked is how many actually got a rectangle and label.
+pub(crate) fn mark_elements(cap: &mut Capture, obs: &Observation) -> (usize, usize) {
+    let mut candidates = Vec::new();
+    let mut counter = 0usize;
+    collect_markable(&obs.root, &obs.surface, &mut counter, &mut candidates);
+    let eligible = candidates.len();
+    if eligible == 0
+        || cap.width == 0
+        || cap.height == 0
+        || !obs.surface.width.is_finite()
+        || !obs.surface.height.is_finite()
+        || obs.surface.width <= 0.0
+        || obs.surface.height <= 0.0
+    {
+        return (0, eligible);
+    }
+    let sx = f64::from(cap.width) / obs.surface.width;
+    let sy = f64::from(cap.height) / obs.surface.height;
+    if !sx.is_finite() || !sy.is_finite() || sx <= 0.0 || sy <= 0.0 {
+        return (0, eligible);
+    }
+    let mut marked = 0usize;
+    for (number, frame) in candidates.into_iter().take(MAX_MARKED_ELEMENTS) {
+        let Some(rect) = frame_to_pixels(frame, sx, sy, cap.width, cap.height) else {
+            continue;
+        };
+        draw_mark(cap, rect, &format!("e{number}"));
+        marked += 1;
+    }
+    (marked, eligible)
+}
+
+type MarkCandidate = (usize, (f64, f64, f64, f64));
+
+fn collect_markable(
+    node: &UiNode,
+    surface: &SurfaceGeometry,
+    counter: &mut usize,
+    out: &mut Vec<MarkCandidate>,
+) {
+    *counter += 1;
+    if let Some(frame) = node.frame
+        && is_interactive(node)
+        && frame_overlaps_surface(frame, surface)
+    {
+        out.push((*counter, frame));
+    }
+    for child in &node.children {
+        collect_markable(child, surface, counter, out);
+    }
+}
+
+#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+fn frame_to_pixels(
+    frame: (f64, f64, f64, f64),
+    sx: f64,
+    sy: f64,
+    cap_w: u32,
+    cap_h: u32,
+) -> Option<(u32, u32, u32, u32)> {
+    let (x, y, w, h) = frame;
+    let x0 = (x * sx).clamp(0.0, f64::from(cap_w)).floor() as u32;
+    let y0 = (y * sy).clamp(0.0, f64::from(cap_h)).floor() as u32;
+    let x1 = ((x + w) * sx).clamp(0.0, f64::from(cap_w)).ceil() as u32;
+    let y1 = ((y + h) * sy).clamp(0.0, f64::from(cap_h)).ceil() as u32;
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    Some((x0, y0, x1 - x0, y1 - y0))
+}
+
+fn draw_mark(cap: &mut Capture, rect: (u32, u32, u32, u32), label: &str) {
+    let (x, y, w, h) = rect;
+    draw_rect_outline(cap, rect, 3, [0, 0, 0, 255]);
+    if w > 6 && h > 6 {
+        draw_rect_outline(cap, (x + 2, y + 2, w - 4, h - 4), 1, [255, 220, 0, 255]);
+    } else {
+        draw_rect_outline(cap, rect, 1, [255, 220, 0, 255]);
+    }
+    draw_label(cap, rect, label);
+}
+
+fn draw_rect_outline(
+    cap: &mut Capture,
+    rect: (u32, u32, u32, u32),
+    thickness: u32,
+    color: [u8; 4],
+) {
+    let (left, top, width, height) = rect;
+    if width == 0 || height == 0 {
+        return;
+    }
+    let band = thickness.max(1).min(width).min(height);
+    fill_rect(cap, left, top, width, band, color);
+    fill_rect(
+        cap,
+        left,
+        top + height.saturating_sub(band),
+        width,
+        band,
+        color,
+    );
+    fill_rect(cap, left, top, band, height, color);
+    fill_rect(
+        cap,
+        left + width.saturating_sub(band),
+        top,
+        band,
+        height,
+        color,
+    );
+}
+
+fn fill_rect(cap: &mut Capture, x: u32, y: u32, w: u32, h: u32, color: [u8; 4]) {
+    if w == 0 || h == 0 {
+        return;
+    }
+    let x_end = x.saturating_add(w).min(cap.width);
+    let y_end = y.saturating_add(h).min(cap.height);
+    if x >= x_end || y >= y_end {
+        return;
+    }
+    let stride = cap.width as usize * 4;
+    for row in y as usize..y_end as usize {
+        for col in x as usize..x_end as usize {
+            let idx = row * stride + col * 4;
+            cap.rgba[idx..idx + 4].copy_from_slice(&color);
+        }
+    }
+}
+
+const MARK_GLYPH_W: u32 = 5;
+const MARK_GLYPH_H: u32 = 7;
+const MARK_GLYPH_SCALE: u32 = 3;
+const MARK_GLYPH_GAP: u32 = 1;
+
+fn draw_label(cap: &mut Capture, rect: (u32, u32, u32, u32), text: &str) {
+    let count = u32::try_from(text.chars().count()).unwrap_or(u32::MAX);
+    if count == 0 {
+        return;
+    }
+    let char_w = MARK_GLYPH_W * MARK_GLYPH_SCALE;
+    let char_h = MARK_GLYPH_H * MARK_GLYPH_SCALE;
+    let text_w = count
+        .saturating_mul(char_w + MARK_GLYPH_GAP)
+        .saturating_sub(MARK_GLYPH_GAP);
+    let pad = 2u32;
+    let box_w = text_w.saturating_add(pad * 2);
+    let box_h = char_h.saturating_add(pad * 2);
+    let (rx, ry, _, _) = rect;
+    let mut bx = rx.saturating_add(2);
+    let mut by = ry.saturating_add(2);
+    if bx.saturating_add(box_w) > cap.width {
+        bx = cap.width.saturating_sub(box_w);
+    }
+    if by.saturating_add(box_h) > cap.height {
+        by = cap.height.saturating_sub(box_h);
+    }
+    fill_rect(cap, bx, by, box_w, box_h, [0, 0, 0, 255]);
+    let mut cx = bx.saturating_add(pad);
+    let text_y = by.saturating_add(pad);
+    for ch in text.chars() {
+        let rows = glyph_5x7(ch);
+        for (row_idx, &row) in rows.iter().enumerate() {
+            let row_y =
+                text_y.saturating_add(u32::try_from(row_idx).unwrap_or(0) * MARK_GLYPH_SCALE);
+            for col in 0..MARK_GLYPH_W {
+                if row & (1u8 << (MARK_GLYPH_W - 1 - col)) != 0 {
+                    let px = cx.saturating_add(col * MARK_GLYPH_SCALE);
+                    fill_rect(
+                        cap,
+                        px,
+                        row_y,
+                        MARK_GLYPH_SCALE,
+                        MARK_GLYPH_SCALE,
+                        [255, 255, 255, 255],
+                    );
+                }
+            }
+        }
+        cx = cx.saturating_add(char_w + MARK_GLYPH_GAP);
+    }
+}
+
+/// Tiny 5x7 bitmap glyphs for the `eN` element labels: no font dependency and no allocation.
+fn glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        'e' => [
+            0b01110, 0b10001, 0b11111, 0b10000, 0b10001, 0b01110, 0b00000,
+        ],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00010, 0b00100, 0b01000, 0b11111,
+        ],
+        '3' => [
+            0b11111, 0b00010, 0b00100, 0b00010, 0b00001, 0b10001, 0b01110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+        ],
+        _ => [0; 7],
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Counts {
     pub nodes: usize,
@@ -2254,24 +2523,142 @@ pub(crate) fn same_frame(a: &SurfaceGeometry, b: &SurfaceGeometry) -> bool {
 
 /// Render the observation as an indented element tree with pre-order refs. The header carries the
 /// totals and every ceiling the read hit.
+#[cfg(test)]
 #[must_use]
-pub(crate) fn render_tree(obs: &Observation, counts: Counts) -> String {
+fn render_tree(obs: &Observation, counts: Counts) -> String {
     let mut tree = String::new();
     let mut counter = 0usize;
     let mut values_cut = 0usize;
-    render_node(&obs.root, 0, &mut tree, &mut counter, &mut values_cut);
-
-    let mut out = surface_header(
-        &obs.app_name,
-        obs.window_title.as_deref(),
-        &obs.surface,
-        counts,
+    let _ = render_node(
+        &obs.root,
+        0,
+        &mut tree,
+        &mut counter,
+        &mut values_cut,
+        usize::MAX,
     );
-    for statement in obs.truncation.statements(values_cut) {
-        out.push_str(&statement);
-        out.push('\n');
-    }
+
+    let mut out = observation_header(obs, counts, values_cut);
     out.push_str(&tree);
+    out
+}
+
+fn count_values_cut(root: &UiNode) -> usize {
+    fn walk(node: &UiNode) -> usize {
+        let cut = node
+            .value
+            .as_deref()
+            .is_some_and(|value| crate::util::truncate(value, RENDER_VALUE_CHARS) != value);
+        usize::from(cut) + node.children.iter().map(walk).sum::<usize>()
+    }
+    walk(root)
+}
+
+/// Render an observation within `budget` bytes: the full tree when it fits, else a compact list
+/// of interactive elements with their refs (focused and visible first), saying how to narrow.
+#[expect(clippy::too_many_lines)] // the compact fallback reads as one block
+#[must_use]
+pub(crate) fn render_tree_bounded(obs: &Observation, counts: Counts, budget: usize) -> String {
+    let mut tree = String::new();
+    let mut counter = 0usize;
+    let mut values_cut = 0usize;
+    let fits = render_node(
+        &obs.root,
+        0,
+        &mut tree,
+        &mut counter,
+        &mut values_cut,
+        budget,
+    );
+    if fits {
+        let mut out = observation_header(obs, counts, values_cut);
+        out.push_str(&tree);
+        if out.len() <= budget {
+            return out;
+        }
+    }
+    let mut out = observation_header(obs, counts, count_values_cut(&obs.root));
+    let nodes = placed(&obs.root);
+    let mut candidates = nodes
+        .iter()
+        .filter(|placed| is_interactive(placed.node))
+        .collect::<Vec<_>>();
+    let fallback = candidates.is_empty();
+    if fallback {
+        candidates = nodes.iter().collect();
+    } else {
+        candidates.sort_by_key(|placed| {
+            let visible = placed
+                .node
+                .frame
+                .is_some_and(|frame| frame_overlaps_surface(frame, &obs.surface));
+            match (placed.node.focused, visible) {
+                (true, _) => 0u8,
+                (false, true) => 1,
+                (false, false) => 2,
+            }
+        });
+    }
+    let total = candidates.len();
+    let noun = if fallback {
+        "nodes"
+    } else {
+        "interactive elements"
+    };
+    let footer = "[Narrow with observe ref=<eN>, depth=<levels> or kind=<role> — refs match the full tree]\n";
+    let note_max = format!(
+        "[Compact: showing {total} of {total} {noun} — {} interactive of {} nodes; the full tree \
+         did not fit]\n",
+        counts.interactive, counts.nodes
+    )
+    .len();
+    let kinds = kinds_present(nodes.iter().map(|placed| placed.node));
+    let kinds_line = format!("[Kinds: {kinds}]\n");
+    let reserve = note_max + footer.len() + 1;
+    let mut list_budget = budget.saturating_sub(out.len() + reserve);
+    let include_kinds = !kinds.is_empty() && kinds_line.len() + 80 <= list_budget;
+    if include_kinds {
+        list_budget = list_budget.saturating_sub(kinds_line.len());
+    }
+    let mut body = String::new();
+    let mut shown = 0usize;
+    for placed in &candidates {
+        let remaining = list_budget.saturating_sub(body.len());
+        if remaining <= 1 {
+            break;
+        }
+        let mut line = String::new();
+        push_node_line(&mut line, placed.node, 0, Some(placed.index + 1));
+        let line = if line.len() + 1 > remaining {
+            if shown == 0 {
+                crate::util::cut_bytes(&line, remaining.saturating_sub(1))
+            } else {
+                break;
+            }
+        } else {
+            line
+        };
+        if line.len() + 1 > remaining {
+            break;
+        }
+        body.push_str(&line);
+        body.push('\n');
+        shown += 1;
+    }
+    let note = format!(
+        "[Compact: showing {shown} of {total} {noun} — {} interactive of {} nodes; the full tree \
+         did not fit]\n",
+        counts.interactive, counts.nodes
+    );
+    out.push_str(&note);
+    if include_kinds {
+        out.push_str(&kinds_line);
+    }
+    out.push_str(&body);
+    out.push_str(footer);
+    if out.len() > budget {
+        return crate::util::cut_bytes(&out, budget);
+    }
     out
 }
 
@@ -2291,6 +2678,21 @@ fn surface_header(
         counts.nodes,
         counts.interactive
     )
+}
+
+/// A surface header followed by every truncation ceiling the read hit.
+fn observation_header(obs: &Observation, counts: Counts, values_cut: usize) -> String {
+    let mut out = surface_header(
+        &obs.app_name,
+        obs.window_title.as_deref(),
+        &obs.surface,
+        counts,
+    );
+    for statement in obs.truncation.statements(values_cut) {
+        out.push_str(&statement);
+        out.push('\n');
+    }
+    out
 }
 
 /// One element as every view prints it: the same fields in the same order, with a ref when the view
@@ -2329,15 +2731,22 @@ fn render_node(
     out: &mut String,
     counter: &mut usize,
     values_cut: &mut usize,
-) {
+    limit: usize,
+) -> bool {
     *counter += 1;
     if push_node_line(out, node, depth, Some(*counter)) {
         *values_cut += 1;
     }
     out.push('\n');
-    for child in &node.children {
-        render_node(child, depth + 1, out, counter, values_cut);
+    if out.len() > limit {
+        return false;
     }
+    for child in &node.children {
+        if !render_node(child, depth + 1, out, counter, values_cut, limit) {
+            return false;
+        }
+    }
+    true
 }
 
 #[derive(Debug, Clone, Default)]
@@ -2418,13 +2827,20 @@ fn kinds_present<'a>(nodes: impl Iterator<Item = &'a UiNode>) -> String {
     text
 }
 
-/// Render a narrow look over a remembered tree: the subtree beneath a ref, the levels to a depth,
-/// or a flat list of one kind — always stating that it covers part of the surface. Without valid
-/// refs none is printed and the answer says acting needs a fresh observation.
+const NO_REFS_NOTE: &str =
+    "[No refs: they expire with the turn that made them — run observe for refs to act on]\n";
+
+const NARROW_FOOTER_RESERVE: usize = 320;
+
+/// Render a narrow look over a remembered tree within `budget` bytes: the subtree beneath a ref,
+/// the levels to a depth, or a flat list of one kind — always stating that it covers part of the
+/// surface. Lines stop before the budget and say how many were shown and how to narrow further.
+/// Without valid refs none is printed and the answer says acting needs a fresh observation.
 pub(crate) fn render_narrow(
     look: &Look,
     narrow: &Narrow,
     refs_valid: bool,
+    budget: usize,
 ) -> anyhow::Result<String> {
     let nodes = placed(&look.obs.root);
     let mut out = surface_header(
@@ -2434,10 +2850,26 @@ pub(crate) fn render_narrow(
         look.counts,
     );
     match &narrow.kind {
-        Some(kind) => render_kind_list(&mut out, &nodes, narrow, kind, refs_valid)?,
-        None => render_subtree(&mut out, look.counts.nodes, &nodes, narrow, refs_valid)?,
+        Some(kind) => render_kind_list(&mut out, &nodes, narrow, kind, refs_valid, budget)?,
+        None => render_subtree(
+            &mut out,
+            look.counts.nodes,
+            &nodes,
+            narrow,
+            refs_valid,
+            budget,
+        )?,
+    }
+    if out.len() > budget {
+        return Ok(crate::util::cut_bytes(&out, budget));
     }
     Ok(out)
+}
+
+fn node_line(node: &UiNode, depth: usize, reference: Option<usize>) -> String {
+    let mut line = String::new();
+    push_node_line(&mut line, node, depth, reference);
+    line
 }
 
 fn narrow_base(nodes: &[Placed<'_>], at: Option<&Locator>) -> anyhow::Result<(Vec<usize>, usize)> {
@@ -2474,6 +2906,7 @@ fn render_kind_list(
     narrow: &Narrow,
     kind: &str,
     refs_valid: bool,
+    budget: usize,
 ) -> anyhow::Result<()> {
     let base = narrow_base(nodes, narrow.at.as_ref())?;
     let covered = nodes
@@ -2494,17 +2927,26 @@ fn render_kind_list(
         );
         return Ok(());
     }
+    let total = matched.len();
     let _ = writeln!(
         out,
-        "[Narrow: elements of kind \"{kind}\" — {} of {} nodes; it covers part of the surface only]",
-        matched.len(),
+        "[Narrow: elements of kind \"{kind}\" — {total} of {} nodes; it covers part of the \
+         surface only]",
         covered.len()
     );
-    for placed in matched {
-        push_node_line(out, placed.node, 0, refs_valid.then_some(placed.index + 1));
-        let _ = writeln!(out, " — at path {}", path_text(&placed.path));
-    }
-    push_refs_note(out, refs_valid);
+    let reserve = if refs_valid { 0 } else { NO_REFS_NOTE.len() } + NARROW_FOOTER_RESERVE;
+    push_bounded_lines(
+        out,
+        total,
+        budget,
+        reserve,
+        matched.into_iter().map(|placed| {
+            let mut line = node_line(placed.node, 0, refs_valid.then_some(placed.index + 1));
+            let _ = write!(line, " — at path {}", path_text(&placed.path));
+            line
+        }),
+    );
+    push_refs_note(out, refs_valid, budget);
     Ok(())
 }
 
@@ -2514,6 +2956,7 @@ fn render_subtree(
     nodes: &[Placed<'_>],
     narrow: &Narrow,
     refs_valid: bool,
+    budget: usize,
 ) -> anyhow::Result<()> {
     let base = narrow_base(nodes, narrow.at.as_ref())?;
     let base_depth = base.1;
@@ -2521,9 +2964,11 @@ fn render_subtree(
         .iter()
         .filter(|placed| inside_look(placed, &base, narrow.depth))
         .collect::<Vec<_>>();
+    let total_shown = shown.len();
     let _ = writeln!(
         out,
-        "[Narrow: {} beneath {} — {} of {} nodes; it covers part of the surface only]",
+        "[Narrow: {} beneath {} — {total_shown} of {total} nodes; it covers part of the surface \
+         only]",
         match narrow.depth {
             Some(depth) => format!("{depth} {}", counted(depth, "level", "levels")),
             None => "the subtree".to_string(),
@@ -2531,28 +2976,58 @@ fn render_subtree(
         match &narrow.at {
             Some(locator) => path_text(&locator.path),
             None => "the surface root".to_string(),
-        },
-        shown.len(),
-        total
+        }
     );
-    for placed in shown {
-        push_node_line(
-            out,
-            placed.node,
-            placed.depth - base_depth,
-            refs_valid.then_some(placed.index + 1),
-        );
-        out.push('\n');
-    }
-    push_refs_note(out, refs_valid);
+    let reserve = if refs_valid { 0 } else { NO_REFS_NOTE.len() } + NARROW_FOOTER_RESERVE;
+    push_bounded_lines(
+        out,
+        total_shown,
+        budget,
+        reserve,
+        shown.into_iter().map(|placed| {
+            node_line(
+                placed.node,
+                placed.depth - base_depth,
+                refs_valid.then_some(placed.index + 1),
+            )
+        }),
+    );
+    push_refs_note(out, refs_valid, budget);
     Ok(())
 }
 
-fn push_refs_note(out: &mut String, refs_valid: bool) {
-    if !refs_valid {
-        out.push_str(
-            "[No refs: they expire with the turn that made them — run observe for refs to act on]\n",
+/// Append as many of `total` lines as fit in `budget`, then say how many were omitted and how to
+/// narrow further.
+fn push_bounded_lines(
+    out: &mut String,
+    total: usize,
+    budget: usize,
+    reserve: usize,
+    lines: impl Iterator<Item = String>,
+) {
+    let mut shown = 0usize;
+    for line in lines {
+        if out.len() + line.len() + 1 + reserve > budget {
+            break;
+        }
+        out.push_str(&line);
+        out.push('\n');
+        shown += 1;
+    }
+    if shown < total {
+        let hint = format!(
+            "[Narrow: showing {shown} of {total} — narrow further with observe ref=<eN>, \
+             depth=<levels> or kind=<role>]\n"
         );
+        if out.len() + hint.len() <= budget {
+            out.push_str(&hint);
+        }
+    }
+}
+
+fn push_refs_note(out: &mut String, refs_valid: bool, budget: usize) {
+    if !refs_valid && out.len() + NO_REFS_NOTE.len() <= budget {
+        out.push_str(NO_REFS_NOTE);
     }
 }
 
@@ -2571,6 +3046,7 @@ struct PrintedNode<'a> {
     value: Option<String>,
     value_cut: bool,
     path: Vec<usize>,
+    index: usize,
 }
 
 impl PrintedNode<'_> {
@@ -2578,6 +3054,15 @@ impl PrintedNode<'_> {
         match &self.node.name {
             Some(name) => format!("{} \"{name}\"", self.kind),
             None => self.kind.to_string(),
+        }
+    }
+
+    /// The element's label, with its current ref when the view hands refs out.
+    fn label(&self, with_refs: bool) -> String {
+        if with_refs {
+            format!("[e{}] {}", self.index + 1, self.describe())
+        } else {
+            self.describe()
         }
     }
 
@@ -2610,6 +3095,7 @@ fn printed_nodes(root: &UiNode) -> Vec<PrintedNode<'_>> {
                 value,
                 value_cut,
                 path: placed.path,
+                index: placed.index,
             }
         })
         .collect()
@@ -2694,21 +3180,28 @@ fn diff_trees<'a>(before: &'a [PrintedNode<'a>], after: &'a [PrintedNode<'a>]) -
     changes
 }
 
-pub(crate) fn render_changes(look: &Look, now: &Observation, counts: Counts) -> String {
+const CHANGES_TRUNCATION_RESERVE: usize = 180;
+const SECTION_OMISSION_RESERVE: usize = 64;
+
+pub(crate) fn render_changes(
+    look: &Look,
+    now: &Observation,
+    counts: Counts,
+    with_refs: bool,
+    budget: usize,
+) -> String {
     let before = printed_nodes(&look.obs.root);
     let after = printed_nodes(&now.root);
     let changes = diff_trees(&before, &after);
-    let mut out = surface_header(
-        &now.app_name,
-        now.window_title.as_deref(),
-        &now.surface,
-        counts,
-    );
-    // The comparison states every ceiling the read it compares reached.
     let values_cut = after.iter().filter(|node| node.value_cut).count();
-    for statement in now.truncation.statements(values_cut) {
-        out.push_str(&statement);
-        out.push('\n');
+    let mut out = observation_header(now, counts, values_cut);
+    let surface_change = geometry_change(&look.obs.surface, &now.surface);
+    if let Some(change) = &surface_change {
+        let _ = writeln!(
+            out,
+            "[Surface {change} since the observation taken {}]",
+            look_age(look.taken_at)
+        );
     }
     let _ = writeln!(
         out,
@@ -2722,110 +3215,182 @@ pub(crate) fn render_changes(look: &Look, now: &Observation, counts: Counts) -> 
         changes.actions_changed.len(),
         changes.refocused.len()
     );
+    let no_refs_footer = "[No refs: a change answer compares, it does not hand out references — \
+                           run observe for refs to act on]\n";
     if changes.is_empty() {
         let _ = writeln!(
             out,
-            "nothing changed on this surface since the observation taken {}",
+            "{} since the observation taken {}",
+            if surface_change.is_some() {
+                "the tree is unchanged on this surface"
+            } else {
+                "nothing changed on this surface"
+            },
             look_age(look.taken_at)
         );
+        let footer = if with_refs {
+            "[Refs refreshed — the tree is unchanged, so earlier refs still match]\n"
+        } else {
+            no_refs_footer
+        };
+        if out.len() + footer.len() <= budget {
+            out.push_str(footer);
+        }
+        if out.len() > budget {
+            return crate::util::cut_bytes(&out, budget);
+        }
         return out;
     }
-    push_changes(&mut out, &changes);
-    out.push_str(
-        "[No refs: a change answer compares, it does not hand out references — run observe for \
-         refs to act on]\n",
-    );
+    let footer = if with_refs {
+        "[Refs refreshed for the elements listed; any other ref may have shifted — run observe \
+         for a full ref list]\n"
+    } else {
+        no_refs_footer
+    };
+    let limit = budget.saturating_sub(footer.len() + CHANGES_TRUNCATION_RESERVE);
+    if let Some(omitted) = push_changes(&mut out, &changes, with_refs, limit) {
+        let line = format!(
+            "[Changes truncated: {omitted} entries omitted — output budget reached; run observe \
+             changed or narrow with depth/kind]\n"
+        );
+        if out.len() + line.len() <= budget.saturating_sub(footer.len()) {
+            out.push_str(&line);
+        }
+    }
+    if out.len() + footer.len() <= budget {
+        out.push_str(footer);
+    }
+    if out.len() > budget {
+        return crate::util::cut_bytes(&out, budget);
+    }
     out
 }
 
-fn push_changes(out: &mut String, changes: &Changes<'_>) {
-    push_change_section(
-        out,
+#[expect(clippy::too_many_lines)] // the six change sections read as one table
+fn push_changes(
+    out: &mut String,
+    changes: &Changes<'_>,
+    with_refs: bool,
+    limit: usize,
+) -> Option<usize> {
+    let counts = [
+        changes.appeared.len(),
+        changes.disappeared.len(),
+        changes.moved.len(),
+        changes.revalued.len(),
+        changes.actions_changed.len(),
+        changes.refocused.len(),
+    ];
+    let titles = [
         "appeared",
-        changes
-            .appeared
-            .iter()
-            .map(|node| format!("{}{}", node.describe(), node.where_text())),
-    );
-    push_change_section(
-        out,
         "disappeared",
-        changes
-            .disappeared
-            .iter()
-            .map(|node| format!("{}{}", node.describe(), node.where_text())),
-    );
-    push_change_section(
-        out,
         "moved",
-        changes.moved.iter().map(|moved| {
-            format!(
-                "{} from ({}, {}) to ({}, {})",
-                moved.node.describe(),
-                moved.from.0,
-                moved.from.1,
-                moved.to.0,
-                moved.to.1
-            )
-        }),
-    );
-    push_change_section(
-        out,
         "changed value",
-        changes.revalued.iter().map(|(old, new)| {
-            let shown = |value: Option<&str>| match value {
-                Some(value) => format!("\"{value}\""),
-                None => "no value".to_string(),
-            };
-            format!(
-                "{} — {} → {}",
-                new.describe(),
-                shown(old.value.as_deref()),
-                shown(new.value.as_deref())
-            )
-        }),
-    );
-    push_change_section(
-        out,
         "changed actions",
-        changes.actions_changed.iter().map(|(old, new)| {
-            format!(
-                "{} — actions [{}] → [{}]",
-                new.describe(),
-                old.node.actions.join(","),
-                new.node.actions.join(",")
-            )
-        }),
-    );
-    push_change_section(
-        out,
         "changed focus",
-        changes.refocused.iter().map(|node| {
-            format!(
-                "{} is {}",
-                node.describe(),
-                if node.node.focused {
-                    "focused now"
-                } else {
-                    "no longer focused"
-                }
-            )
-        }),
-    );
-}
-
-fn push_change_section(out: &mut String, title: &str, lines: impl Iterator<Item = String>) {
-    let lines = lines.collect::<Vec<_>>();
-    if lines.is_empty() {
-        return;
+    ];
+    for (index, (title, count)) in titles.iter().zip(counts).enumerate() {
+        if count == 0 {
+            continue;
+        }
+        let header = format!("{title}:\n");
+        if out.len() + header.len() + SECTION_OMISSION_RESERVE > limit {
+            let omitted: usize = counts[index..].iter().sum();
+            return Some(omitted);
+        }
+        out.push_str(&header);
+        let lines: Vec<String> = match index {
+            0 => changes
+                .appeared
+                .iter()
+                .map(|node| format!("{}{}", node.label(with_refs), node.where_text()))
+                .collect(),
+            1 => changes
+                .disappeared
+                .iter()
+                .map(|node| format!("{}{}", node.describe(), node.where_text()))
+                .collect(),
+            2 => changes
+                .moved
+                .iter()
+                .map(|moved| {
+                    format!(
+                        "{} from ({}, {}) to ({}, {})",
+                        moved.node.label(with_refs),
+                        moved.from.0,
+                        moved.from.1,
+                        moved.to.0,
+                        moved.to.1
+                    )
+                })
+                .collect(),
+            3 => changes
+                .revalued
+                .iter()
+                .map(|(old, new)| {
+                    let shown = |value: Option<&str>| match value {
+                        Some(value) => format!("\"{value}\""),
+                        None => "no value".to_string(),
+                    };
+                    format!(
+                        "{} — {} → {}",
+                        new.label(with_refs),
+                        shown(old.value.as_deref()),
+                        shown(new.value.as_deref())
+                    )
+                })
+                .collect(),
+            4 => changes
+                .actions_changed
+                .iter()
+                .map(|(old, new)| {
+                    format!(
+                        "{} — actions [{}] → [{}]",
+                        new.label(with_refs),
+                        old.node.actions.join(","),
+                        new.node.actions.join(",")
+                    )
+                })
+                .collect(),
+            _ => changes
+                .refocused
+                .iter()
+                .map(|node| {
+                    format!(
+                        "{} is {}",
+                        node.label(with_refs),
+                        if node.node.focused {
+                            "focused now"
+                        } else {
+                            "no longer focused"
+                        }
+                    )
+                })
+                .collect(),
+        };
+        let mut shown = 0usize;
+        let mut budget_stopped = false;
+        for line in lines.iter().take(MAX_LISTED) {
+            if out.len() + line.len() + 3 + SECTION_OMISSION_RESERVE > limit {
+                budget_stopped = true;
+                break;
+            }
+            let _ = writeln!(out, "  {line}");
+            shown += 1;
+        }
+        let omitted = lines.len() - shown;
+        if omitted > 0 {
+            let note = if budget_stopped {
+                format!("  … and {omitted} more (output budget reached)\n")
+            } else {
+                format!("  … and {omitted} more\n")
+            };
+            if out.len() + note.len() <= limit {
+                out.push_str(&note);
+            }
+        }
     }
-    let _ = writeln!(out, "{title}:");
-    for line in lines.iter().take(MAX_LISTED) {
-        let _ = writeln!(out, "  {line}");
-    }
-    if lines.len() > MAX_LISTED {
-        let _ = writeln!(out, "  … and {} more", lines.len() - MAX_LISTED);
-    }
+    None
 }
 
 #[must_use]
@@ -2844,6 +3409,102 @@ pub(crate) fn geometry_change(before: &SurfaceGeometry, now: &SurfaceGeometry) -
             "moved by ({dx:.1}, {dy:.1}) and resized from {}x{} to {}x{}",
             before.width, before.height, now.width, now.height
         )),
+    }
+}
+
+/// Report whether the element under any normalized point differs between two observations of the
+/// same surface, comparing the deepest containing node by normalized role and name.
+#[must_use]
+pub(crate) fn point_target_change(
+    before: &Observation,
+    after: &Observation,
+    points: &[(f64, f64)],
+) -> Option<String> {
+    let mut changes = Vec::new();
+    for &(nx, ny) in points {
+        let before_node = normalized_local(nx, ny, &before.surface)
+            .and_then(|(x, y)| deepest_at_point(&before.root, x, y));
+        let after_node = normalized_local(nx, ny, &after.surface)
+            .and_then(|(x, y)| deepest_at_point(&after.root, x, y));
+        if !same_target(before_node, after_node) {
+            changes.push(format!(
+                "the element under ({nx}, {ny}) changed from {} to {}",
+                describe_target(before_node),
+                describe_target(after_node)
+            ));
+        }
+    }
+    (!changes.is_empty()).then(|| changes.join("; "))
+}
+
+fn normalized_local(nx: f64, ny: f64, surface: &SurfaceGeometry) -> Option<(f64, f64)> {
+    if !nx.is_finite()
+        || !ny.is_finite()
+        || !surface.width.is_finite()
+        || !surface.height.is_finite()
+        || surface.width <= 0.0
+        || surface.height <= 0.0
+    {
+        return None;
+    }
+    Some((
+        nx / NORMALIZED_MAX * surface.width,
+        ny / NORMALIZED_MAX * surface.height,
+    ))
+}
+
+fn deepest_at_point(root: &UiNode, x: f64, y: f64) -> Option<&UiNode> {
+    fn walk<'a>(
+        node: &'a UiNode,
+        x: f64,
+        y: f64,
+        depth: usize,
+        best: &mut Option<(usize, &'a UiNode)>,
+    ) {
+        let contains = matches!(
+            node.frame,
+            Some((fx, fy, fw, fh))
+                if fx.is_finite()
+                    && fy.is_finite()
+                    && fw.is_finite()
+                    && fh.is_finite()
+                    && fw > 0.0
+                    && fh > 0.0
+                    && x >= fx
+                    && x < fx + fw
+                    && y >= fy
+                    && y < fy + fh
+        );
+        if contains && best.as_ref().is_none_or(|(seen, _)| depth >= *seen) {
+            *best = Some((depth, node));
+        }
+        for child in &node.children {
+            walk(child, x, y, depth + 1, best);
+        }
+    }
+    let mut best = None;
+    walk(root, x, y, 0, &mut best);
+    best.map(|(_, node)| node)
+}
+
+fn same_target(a: Option<&UiNode>, b: Option<&UiNode>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => {
+            normalized_role(&a.role).eq_ignore_ascii_case(normalized_role(&b.role))
+                && a.name == b.name
+        }
+        _ => false,
+    }
+}
+
+fn describe_target(node: Option<&UiNode>) -> String {
+    match node {
+        None => "nothing".to_string(),
+        Some(node) => match &node.name {
+            Some(name) => format!("{} \"{name}\"", normalized_role(&node.role)),
+            None => normalized_role(&node.role).to_string(),
+        },
     }
 }
 
@@ -3690,5 +4351,200 @@ mod tests {
             matches!(&unconfirmed, Impact::Unconfirmed(note) if note == "abandoned; the probe failed"),
             "an unconfirmed outcome stays unconfirmed"
         );
+    }
+
+    #[test]
+    fn mark_elements_draws_refs_and_counts_marks() {
+        let mut obs = framed_observation();
+        obs.root.frame = Some((0.0, 0.0, 800.0, 600.0));
+        obs.root.children[0].frame = Some((10.0, 10.0, 80.0, 24.0));
+        obs.root.children[1].children[0].frame = Some((10.0, 50.0, 80.0, 24.0));
+        let budget = CaptureBudget::default();
+        let mut cap = Capture::alloc(&budget, "mark test", 160, 120).unwrap();
+        assert!(cap.rgba.iter().all(|&b| b == 0));
+        let (marked, eligible) = mark_elements(&mut cap, &obs);
+        assert_eq!((marked, eligible), (2, 2));
+        assert!(
+            cap.rgba.iter().any(|&b| b != 0),
+            "the rectangle and label drew pixels"
+        );
+
+        let mut plain = obs.clone();
+        plain.root.children[0].actions.clear();
+        plain.root.children[0].role = "AXGroup".to_string();
+        plain.root.children[1].children[0].actions.clear();
+        plain.root.children[1].children[0].role = "AXGroup".to_string();
+        let mut cap2 = Capture::alloc(&budget, "mark test 2", 160, 120).unwrap();
+        assert_eq!(mark_elements(&mut cap2, &plain), (0, 0));
+        assert!(cap2.rgba.iter().all(|&b| b == 0));
+    }
+
+    #[test]
+    fn bounded_tree_falls_back_to_a_compact_interactive_list() {
+        let mut obs = sample_observation();
+        obs.root.children.clear();
+        for i in 0..150 {
+            let mut child = leaf(
+                "AXButton",
+                &format!("Button {i} with a reasonably long name"),
+            );
+            child.frame = Some((
+                10.0 + f64::from(i % 10) * 70.0,
+                10.0 + f64::from(i / 10) * 30.0,
+                60.0,
+                24.0,
+            ));
+            child.value = Some(format!("value {i}"));
+            obs.root.children.push(child);
+        }
+        let budget = 1200;
+        let text = render_tree_bounded(&obs, counts(&obs.root), budget);
+        assert!(text.len() <= budget, "len {} > {budget}", text.len());
+        assert!(text.contains("[Compact:"), "{text}");
+        assert!(text.contains("interactive elements"), "{text}");
+        assert!(text.contains("[e2]"), "the first button is ref e2: {text}");
+        assert!(text.contains("Narrow with observe"), "{text}");
+        assert!(text.contains("observe"), "{text}");
+        assert!(text.contains("depth") && text.contains("kind"), "{text}");
+
+        let small = sample_observation();
+        let full = render_tree(&small, counts(&small.root));
+        assert_eq!(
+            render_tree_bounded(&small, counts(&small.root), full.len()),
+            full
+        );
+
+        let mut huge = sample_observation();
+        huge.root.children[0].name = Some("N".repeat(4000));
+        huge.root.children[0].value = Some("V".repeat(4000));
+        let text = render_tree_bounded(&huge, counts(&huge.root), 300);
+        assert!(text.len() <= 300, "len {} > 300", text.len());
+    }
+
+    #[test]
+    fn bounded_changes_include_refs_and_respect_budget() {
+        let before = framed_observation();
+        let before_counts = counts(&before.root);
+        let mut after = before.clone();
+        after.root.children[0].frame = Some((20.0, 10.0, 80.0, 24.0));
+        after.root.children[0].value = Some("pressed".to_string());
+        after.root.children[0].actions = vec!["open".to_string()];
+        after.root.children[0].focused = true;
+        after.root.children[1].children.clear();
+        let mut appeared = leaf("AXButton", "Apply");
+        appeared.frame = Some((200.0, 200.0, 80.0, 24.0));
+        after.root.children.push(appeared);
+        let look = Look {
+            target: TargetSpec::Focused,
+            obs: before,
+            counts: before_counts,
+            taken_at: Instant::now(),
+        };
+        let text = render_changes(&look, &after, counts(&after.root), true, 5000);
+        for section in [
+            "appeared:",
+            "disappeared:",
+            "moved:",
+            "changed value:",
+            "changed actions:",
+            "changed focus:",
+        ] {
+            assert!(text.contains(section), "missing {section}: {text}");
+        }
+        assert!(text.contains("[e2]"), "{text}");
+        assert!(text.contains("Refs refreshed"), "{text}");
+        let disappeared = text
+            .split("disappeared:")
+            .nth(1)
+            .and_then(|rest| rest.lines().nth(1))
+            .unwrap_or("");
+        assert!(
+            !disappeared.contains("[e"),
+            "a disappeared element has no new ref: {disappeared}"
+        );
+        let plain = render_changes(&look, &after, counts(&after.root), false, 5000);
+        assert!(!plain.contains("[e"), "changed prints no refs: {plain}");
+        let mut moved = look.obs.clone();
+        moved.surface.x += 25.0;
+        let moved_text = render_changes(&look, &moved, counts(&moved.root), true, 5000);
+        assert!(
+            moved_text.contains("Surface moved by"),
+            "a surface move is reported: {moved_text}"
+        );
+        assert!(
+            !moved_text.contains("nothing changed on this surface"),
+            "a moved surface is not reported as unchanged: {moved_text}"
+        );
+
+        let mut big = after.clone();
+        for i in 0..200 {
+            let mut node = leaf("AXButton", &format!("Added {i}"));
+            node.frame = Some((f64::from(i), 0.0, 10.0, 10.0));
+            big.root.children.push(node);
+        }
+        let text = render_changes(&look, &big, counts(&big.root), true, 1000);
+        assert!(text.len() <= 1000, "len {} > 1000", text.len());
+        assert!(
+            text.contains("omitted") || text.contains("more"),
+            "an honest omitted count: {text}"
+        );
+    }
+
+    #[test]
+    fn point_target_change_reports_the_element_under_a_point() {
+        let before = framed_observation();
+        let ok_point = (50.0 / 800.0 * NORMALIZED_MAX, 22.0 / 600.0 * NORMALIZED_MAX);
+        let cancel_point = (50.0 / 800.0 * NORMALIZED_MAX, 62.0 / 600.0 * NORMALIZED_MAX);
+        assert_eq!(point_target_change(&before, &before, &[ok_point]), None);
+        let mut after = before.clone();
+        after.root.children[0].name = Some("Changed".to_string());
+        let change = point_target_change(&before, &after, &[ok_point]).expect("name changed");
+        assert!(
+            change.contains("OK") && change.contains("Changed"),
+            "{change}"
+        );
+        let mut after2 = before.clone();
+        after2.root.children[1].children[0].frame = Some((300.0, 300.0, 80.0, 24.0));
+        let change = point_target_change(&before, &after2, &[cancel_point]).expect("target moved");
+        assert!(
+            change.contains("Cancel") && change.contains("Sample"),
+            "{change}"
+        );
+    }
+
+    #[test]
+    fn bounded_narrow_stops_within_budget() {
+        let mut obs = sample_observation();
+        obs.root.children.clear();
+        for i in 0..100 {
+            let mut child = leaf("AXButton", &format!("Button {i}"));
+            child.frame = Some((10.0, 10.0 + f64::from(i) * 10.0, 80.0, 20.0));
+            obs.root.children.push(child);
+        }
+        let look = Look {
+            target: TargetSpec::Focused,
+            counts: counts(&obs.root),
+            obs,
+            taken_at: Instant::now(),
+        };
+        let narrow = Narrow {
+            at: None,
+            depth: None,
+            kind: Some("button".to_string()),
+        };
+        let budget = 1200;
+        let text = render_narrow(&look, &narrow, true, budget).unwrap();
+        assert!(text.len() <= budget, "len {} > {budget}", text.len());
+        assert!(text.contains("elements of kind \"button\""), "{text}");
+        assert!(
+            text.contains("showing ") && text.contains("of 100"),
+            "{text}"
+        );
+        assert!(text.contains("narrow further"), "{text}");
+        assert!(text.contains("[e2]"), "refs are kept: {text}");
+        let text = render_narrow(&look, &narrow, false, budget).unwrap();
+        assert!(text.len() <= budget);
+        assert!(!text.contains("[e"), "{text}");
+        assert!(text.contains("No refs"), "{text}");
     }
 }

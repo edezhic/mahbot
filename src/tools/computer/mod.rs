@@ -14,7 +14,8 @@
 //! `apps` and `windows` answer with opaque ids that later actions take as a target; an id names
 //! that surface for the whole session, and a reset ([`end_session`]) or restart ends them. Every
 //! use re-checks the surface: a gone one is `surface-gone`, an unknown id says so, and element refs
-//! expire with the turn that minted them.
+//! expire with the turn that minted them and are replaced by each fresh observation (including a
+//! post-action one).
 //!
 //! # Bounded by the product, not the machine
 //!
@@ -74,6 +75,8 @@ enum ComputerAction {
         depth: Option<usize>,
         kind: Option<String>,
         changed: Option<bool>,
+        screenshot: Option<bool>,
+        mark: Option<bool>,
     },
     Screenshot {
         target: Option<String>,
@@ -145,6 +148,7 @@ fn wire_name(action: &ComputerAction) -> String {
 
 const EXPECTED_ACTION_SHAPE: &str = "one of: {\"observe\":{\"target\":\"a1\"}}, \
     {\"observe\":{\"changed\":true}}, {\"observe\":{\"ref\":\"e3\",\"kind\":\"button\"}}, \
+    {\"observe\":{\"target\":\"a1\",\"screenshot\":true,\"mark\":true}}, \
     {\"screenshot\":{\"target\":\"screen\"}}, \
     {\"zoom\":{\"target\":\"a1\",\"region\":[x0,y0,x1,y1]}}, {\"apps\":{}}, \
     {\"windows\":{\"app\":\"Safari\"}}, \
@@ -166,14 +170,16 @@ static ACTION_ENTRIES: LazyLock<Vec<Value>> = LazyLock::new(|| {
     vec![
         super::action_entry_schema(
             "observe",
-            "Read a surface tree.",
+            "Read a surface tree; optionally capture it and mark refs.",
             &[],
             &json!({
                 "target": {"type": "string"},
                 "ref": {"type": "string"},
                 "depth": {"type": "integer", "minimum": 1, "maximum": core::MAX_TREE_DEPTH},
                 "kind": {"type": "string"},
-                "changed": {"type": "boolean"}
+                "changed": {"type": "boolean"},
+                "screenshot": {"type": "boolean"},
+                "mark": {"type": "boolean"}
             }),
         ),
         super::action_entry_schema(
@@ -308,9 +314,18 @@ fn validate_action(action: &ComputerAction) -> anyhow::Result<()> {
             depth,
             kind,
             changed,
+            screenshot,
+            mark,
         } => {
             check_opt_arg("target", target.as_deref())?;
-            check_observation(reference.as_deref(), *depth, kind.as_deref(), *changed)?;
+            check_observation(
+                reference.as_deref(),
+                *depth,
+                kind.as_deref(),
+                *changed,
+                *screenshot,
+                *mark,
+            )?;
         }
         ComputerAction::Screenshot { target } => check_opt_arg("target", target.as_deref())?,
         ComputerAction::Zoom { target, region } => {
@@ -377,12 +392,15 @@ fn validate_action(action: &ComputerAction) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The three arguments that narrow an observation, and the one that replaces it with a change.
+/// The three arguments that narrow an observation, the one that replaces it with a change, and the
+/// two that add a capture to a full observation.
 fn check_observation(
     reference: Option<&str>,
     depth: Option<usize>,
     kind: Option<&str>,
     changed: Option<bool>,
+    screenshot: Option<bool>,
+    mark: Option<bool>,
 ) -> anyhow::Result<()> {
     check_opt_arg("ref", reference)?;
     check_opt_arg("kind", kind)?;
@@ -397,6 +415,21 @@ fn check_observation(
             "observe takes changed on its own: it answers what differs from the recorded look, \
              which a ref, depth or kind would narrow — drop them, or drop changed to look at \
              part of the tree"
+        );
+    }
+    if mark == Some(true) && screenshot == Some(false) {
+        anyhow::bail!(
+            "observe takes mark with a screenshot — mark: true draws the refs onto the capture, \
+             so screenshot cannot be false; drop screenshot or set it true"
+        );
+    }
+    if (screenshot == Some(true) || mark == Some(true))
+        && (reference.is_some() || depth.is_some() || kind.is_some() || changed.unwrap_or(false))
+    {
+        anyhow::bail!(
+            "observe takes screenshot and mark on a full observation only — they capture the \
+             whole surface, which ref, depth, kind or changed would narrow; drop them, or drop \
+             screenshot/mark to narrow the tree"
         );
     }
     Ok(())
@@ -559,7 +592,15 @@ fn build_action_from_siblings(name: &str, args: &Value) -> Result<(Value, Option
     ))
 }
 
+#[cfg(test)]
+static TEST_BACKEND: LazyLock<std::sync::Mutex<Option<&'static dyn Backend>>> =
+    LazyLock::new(|| std::sync::Mutex::new(None));
+
 fn backend() -> &'static dyn Backend {
+    #[cfg(test)]
+    if let Some(backend) = *TEST_BACKEND.lock().unwrap_poison() {
+        return backend;
+    }
     #[cfg(target_os = "linux")]
     {
         &linux::LINUX_BACKEND
@@ -620,7 +661,8 @@ pub(crate) fn capture_known_available() -> bool {
 static ACTION_LOCK: LazyLock<tokio::sync::Mutex<()>> =
     LazyLock::new(|| tokio::sync::Mutex::new(()));
 
-/// The last screenshot/zoom of each agent, keyed by [`core::agent_key`].
+/// The pending image of each agent (a screenshot, zoom or combined observation), keyed by
+/// [`core::agent_key`].
 static CAPTURES: LazyLock<std::sync::Mutex<HashMap<String, PathBuf>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
@@ -692,61 +734,35 @@ impl Tool for ComputerTool {
     }
 
     async fn execute(&self, _ws: &Workspace, args: Value) -> anyhow::Result<String> {
-        let action_value = args
-            .get("action")
-            .cloned()
-            .ok_or_else(|| anyhow::anyhow!(corrective_action_error(&args)))?;
-        let (action_value, normalized_note) =
-            normalize_action(action_value, &args).map_err(anyhow::Error::msg)?;
-        if let Some(note) = normalized_note {
-            super::log_normalization_note("computer", &note);
-        }
-
-        check_action_fields(&action_value)?;
-        let action: ComputerAction = serde_json::from_value(action_value).map_err(|e| {
-            anyhow::anyhow!(
-                "Invalid computer action arguments. Expected action to be {EXPECTED_ACTION_SHAPE}. \
-                 Serde error: {e}"
-            )
-        })?;
-        validate_action(&action)?;
-
-        debug!(action = ?action, "computer action");
-
-        // A session that cannot receive the call is refused before the lock: it costs no wait.
-        if needs_desktop(&action) {
-            ensure_interactive_desktop().await?;
-        }
-
-        // Serialize every GUI-touching action so concurrent agent runs can't race.
-        let result = {
-            let _lock = ACTION_LOCK.lock().await;
-            dispatch(&action).await
-        };
-        // A failure that confirmed the surface gone drops the id, so the table follows only what
-        // exists.
-        if let Err(err) = &result {
-            forget_confirmed_gone(&action, err);
-        }
-        let delivered = result.map_err(|e| framework_next_step(&action, e))?;
-        let answer = answer(delivered).await;
-        Ok(answer)
+        let action = prepare_action(&args).await?;
+        let _lock = ACTION_LOCK.lock().await;
+        run_action(&action).await
     }
 
     /// The tool's text is a real result, so annotations are appended rather than replacing it.
     async fn execute_with_payloads(
         &self,
-        ws: &crate::Workspace,
+        _ws: &crate::Workspace,
         args: serde_json::Value,
     ) -> anyhow::Result<crate::tools::ToolOutput> {
-        let text = self.execute(ws, args.clone()).await?;
-        let (text, image_payloads) = match captured_payload(&args).await {
-            Ok(Some(payload)) => (text, vec![payload]),
-            Ok(None) => (text, Vec::new()),
-            Err(e) => (
-                format!("{text}\nno image could be attached to this result: {e}"),
-                Vec::new(),
-            ),
+        let action = prepare_action(&args).await?;
+        // The capture path is taken under the same lock that produced it: concurrent calls in one
+        // round cannot attach each other's file.
+        let (text, capture) = {
+            let _lock = ACTION_LOCK.lock().await;
+            let text = run_action(&action).await?;
+            let capture = take_capture_path(&action);
+            (text, capture)
+        };
+        let (text, image_payloads) = match capture {
+            Some(path) => match capture_payload(&path).await {
+                Ok(payload) => (text, vec![payload]),
+                Err(e) => (
+                    format!("{text}\nno image could be attached to this result: {e}"),
+                    Vec::new(),
+                ),
+            },
+            None => (text, Vec::new()),
         };
         Ok(crate::tools::ToolOutput {
             text,
@@ -757,40 +773,87 @@ impl Tool for ComputerTool {
     }
 }
 
-/// The image a `screenshot`/`zoom` call produced, or `None` for every other action.
-async fn captured_payload(
-    args: &serde_json::Value,
-) -> anyhow::Result<Option<crate::tools::ImagePayload>> {
-    let Some(action_value) = args.get("action").cloned() else {
-        return Ok(None);
-    };
-    let Ok((action_value, _)) = normalize_action(action_value, args) else {
-        return Ok(None);
-    };
-    let Ok(action) = serde_json::from_value::<ComputerAction>(action_value) else {
-        return Ok(None);
-    };
-    if !matches!(
-        action,
-        ComputerAction::Screenshot { .. } | ComputerAction::Zoom { .. }
-    ) {
-        return Ok(None);
-    }
-    let Some(path) = CAPTURES
-        .lock()
-        .unwrap_poison()
-        .get(&core::agent_key())
+/// Validate one call's arguments and desktop gate before the action lock is taken: a bad call
+/// costs a round trip, never a wait behind another call.
+async fn prepare_action(args: &Value) -> anyhow::Result<ComputerAction> {
+    let action_value = args
+        .get("action")
         .cloned()
-    else {
-        // Unreachable: a capture records its file before it can return success.
-        return Ok(None);
+        .ok_or_else(|| anyhow::anyhow!(corrective_action_error(args)))?;
+    let (action_value, normalized_note) =
+        normalize_action(action_value, args).map_err(anyhow::Error::msg)?;
+    if let Some(note) = normalized_note {
+        super::log_normalization_note("computer", &note);
+    }
+    check_action_fields(&action_value)?;
+    let action: ComputerAction = serde_json::from_value(action_value).map_err(|e| {
+        anyhow::anyhow!(
+            "Invalid computer action arguments. Expected action to be {EXPECTED_ACTION_SHAPE}. \
+             Serde error: {e}"
+        )
+    })?;
+    validate_action(&action)?;
+    debug!(action = ?action, "computer action");
+    if needs_desktop(&action) {
+        ensure_interactive_desktop().await?;
+    }
+    Ok(action)
+}
+
+/// Run one validated action under [`ACTION_LOCK`]: dispatch, answer, stale refresh and the
+/// post-action observation are one serialized call.
+async fn run_action(action: &ComputerAction) -> anyhow::Result<String> {
+    let result = match dispatch(action).await {
+        Ok(delivered) => Ok(answer(delivered).await),
+        Err(err) => {
+            if let Some((target, reference)) = ref_action_target(action)
+                && core::is_stale_element(&err)
+            {
+                Ok(refresh_stale_ref(target, reference, err).await)
+            } else {
+                Err(err)
+            }
+        }
     };
-    let meta = crate::util::local_image_to_compressed_data_uri_with_meta(&path).await?;
-    Ok(Some(crate::tools::ImagePayload::from_compressed_meta(
-        &path,
+    // A failure that confirmed the surface gone drops the id, so the table follows only what
+    // exists.
+    if let Err(err) = &result {
+        forget_confirmed_gone(action, err);
+    }
+    result.map_err(|e| framework_next_step(action, e))
+}
+
+/// An observation's effective `(screenshot, mark)` flags: `mark` implies a screenshot.
+fn observe_capture_flags(screenshot: Option<bool>, mark: Option<bool>) -> (bool, bool) {
+    let mark = mark.unwrap_or(false);
+    (screenshot.unwrap_or(false) || mark, mark)
+}
+
+fn action_wants_image(action: &ComputerAction) -> bool {
+    match action {
+        ComputerAction::Screenshot { .. } | ComputerAction::Zoom { .. } => true,
+        ComputerAction::Observe {
+            screenshot, mark, ..
+        } => observe_capture_flags(*screenshot, *mark).0,
+        _ => false,
+    }
+}
+
+/// Take this call's capture path; the file is unique to the call that just produced it.
+fn take_capture_path(action: &ComputerAction) -> Option<PathBuf> {
+    if !action_wants_image(action) {
+        return None;
+    }
+    CAPTURES.lock().unwrap_poison().remove(&core::agent_key())
+}
+
+async fn capture_payload(path: &std::path::Path) -> anyhow::Result<crate::tools::ImagePayload> {
+    let meta = crate::util::local_image_to_compressed_data_uri_with_meta(path).await?;
+    Ok(crate::tools::ImagePayload::from_compressed_meta(
+        path,
         meta,
         crate::tools::ImagePayloadSource::Computer,
-    )))
+    ))
 }
 
 /// Whether an action needs the interactive desktop; listing, windows and `wait` do not.
@@ -870,20 +933,25 @@ async fn dispatch(action: &ComputerAction) -> anyhow::Result<Delivered> {
     match action {
         ComputerAction::Apps {} => Ok(Delivered::Read(apps().await?)),
         ComputerAction::Windows { app } => Ok(Delivered::Read(windows(app.as_deref()).await?)),
-        // An observation spills its own tree; every answer passes through the boundary.
+        // Observations render within the output budget; every answer passes through the boundary.
         ComputerAction::Observe {
             target,
             reference,
             depth,
             kind,
             changed,
+            screenshot,
+            mark,
         } => {
+            let (screenshot, mark) = observe_capture_flags(*screenshot, *mark);
             observe(
                 target.as_deref(),
                 reference.as_deref(),
                 *depth,
                 kind.clone(),
                 changed.unwrap_or(false),
+                screenshot,
+                mark,
             )
             .await
         }
@@ -953,7 +1021,10 @@ async fn press(keys: &str) -> anyhow::Result<Delivered> {
 
 /// A drag states both ends of its gesture in the surface's own points.
 async fn drag(from: (f64, f64), to: (f64, f64), target: Option<&str>) -> anyhow::Result<Delivered> {
-    let surface = resolve_in_place(target).await?;
+    let surface = resolve_surface(target).await?;
+    if let Some(report) = guard_coordinate_action(&surface, &[from, to]).await {
+        return Ok(Delivered::Read(report));
+    }
     let gesture = core::RawInput::Drag { from, to };
     let actuation = deliver_aimed(&surface, gesture.clone()).await?;
     let mut text = match &actuation.placed {
@@ -1015,18 +1086,99 @@ fn unpinned_clause(target: &TargetSpec, input: &core::RawInput) -> &'static str 
     }
 }
 
-/// The final text of one call: what it did, and what could be observed after it, never the effect.
+/// Settle time before reading the surface back after input: the window needs a moment to repaint.
+const POST_ACTION_SETTLE: Duration = Duration::from_millis(100);
+
+/// The final text of one call: what it did, and the surface's resulting state after it.
 async fn answer(delivered: Delivered) -> String {
     match delivered {
         Delivered::Read(text) => text,
         Delivered::Global(text) => {
-            let focus = focus_text(None).await;
-            format!("{text}\n[After: no surface addressed — {focus}]")
+            // A global action addresses no surface: read back the last observed one, else the
+            // focused window, without changing which surface is current.
+            let surface = match core::last_surface() {
+                Some(surface) => Some(surface),
+                None => resolve_surface(None).await.ok(),
+            };
+            if let Some(surface) = surface {
+                match post_action_observe(&surface).await {
+                    Ok(obs) => observation_report(
+                        format!(
+                            "{text}\n[After: no surface addressed — {} now shows:]\n",
+                            surface.describe()
+                        ),
+                        &surface,
+                        obs,
+                    ),
+                    Err(note) => {
+                        let focus = focus_text(None).await;
+                        format!("{text}\n[After: no surface addressed — {focus}; {note}]")
+                    }
+                }
+            } else {
+                let focus = focus_text(None).await;
+                format!("{text}\n[After: no surface addressed — {focus}]")
+            }
         }
-        Delivered::OnSurface { text, surface } => {
-            let focus = focus_text(Some(&surface)).await;
-            let state = surface_state(&surface).await;
-            format!("{text}\n[After: {} — {focus}; {state}]", surface.describe())
+        Delivered::OnSurface { text, surface } => match post_action_observe(&surface).await {
+            Ok(obs) => observation_report(
+                format!(
+                    "{text}\n[After: {} — resulting state:]\n",
+                    surface.describe()
+                ),
+                &surface,
+                obs,
+            ),
+            Err(note) => {
+                let focus = focus_text(Some(&surface)).await;
+                let state = surface_state(&surface).await;
+                format!(
+                    "{text}\n[After: {} — could not observe the surface after the action: \
+                     {note}; {focus}; {state}]",
+                    surface.describe()
+                )
+            }
+        },
+    }
+}
+
+/// Render a fresh observation against the remembered look (or as a bounded tree) and record it
+/// without moving the surface a target-less call addresses.
+fn render_and_record(surface: &TargetSpec, obs: core::Observation, budget: usize) -> String {
+    let counts = core::counts(&obs.root);
+    let rendered = if let Some(look) = core::with_look(surface) {
+        core::render_changes(&look, &obs, counts, true, budget)
+    } else {
+        core::render_tree_bounded(&obs, counts, budget)
+    };
+    record_observation_unpinned(surface, obs, counts);
+    rendered
+}
+
+/// Fit a prefix and the refreshed observation that follows it into one tool output, keeping the
+/// observation intact by giving it whatever budget the prefix leaves.
+fn observation_report(prefix: String, surface: &TargetSpec, obs: core::Observation) -> String {
+    let max_prefix = TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(800);
+    let prefix = if prefix.len() > max_prefix {
+        crate::util::cut_bytes(&prefix, max_prefix)
+    } else {
+        prefix
+    };
+    let budget = TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(prefix.len());
+    format!("{prefix}{}", render_and_record(surface, obs, budget))
+}
+
+/// Observe a surface after an action, refreshing its refs and remembered look without moving the
+/// surface a target-less call addresses.
+async fn post_action_observe(surface: &TargetSpec) -> Result<core::Observation, String> {
+    tokio::time::sleep(POST_ACTION_SETTLE).await;
+    match backend().observe(surface).await {
+        Ok(obs) => Ok(obs),
+        Err(err) => {
+            if core::is_surface_gone(&err) {
+                forget_gone_surface(None, Some(surface));
+            }
+            Err(crate::util::cut_bytes(&err.to_string(), 400))
         }
     }
 }
@@ -1128,17 +1280,143 @@ fn forget_confirmed_gone(action: &ComputerAction, err: &anyhow::Error) {
         } => core::resolve_ref(reference).ok().map(|(_, target)| target),
         _ => None,
     };
-    // The surface to forget: the ref's, else the named id's, else that application's records.
-    if let Some(surface) = by_ref.or_else(|| named.and_then(|arg| core::get_target(arg.trim()))) {
-        core::forget_look(&surface);
+    let surface = by_ref.or_else(|| named.and_then(|arg| core::get_target(arg.trim())));
+    forget_gone_surface(named, surface.as_ref());
+}
+
+/// Drop the remembered look and the target ids a gone surface leaves behind.
+fn forget_gone_surface(named: Option<&str>, surface: Option<&TargetSpec>) {
+    if let Some(surface) = surface {
+        core::forget_look(surface);
+        core::forget_target_of(surface);
     } else if let Some(arg) = named {
         core::forget_look_of_app_argument(arg);
     } else if let Some(surface) = core::last_surface() {
         core::forget_look(&surface);
+        core::forget_target_of(&surface);
     }
     if let Some(id) = named {
         core::forget_target(id.trim());
     }
+}
+
+/// The target argument and ref of an actuating ref action, if this is one.
+fn ref_action_target(action: &ComputerAction) -> Option<(Option<&str>, &str)> {
+    match action {
+        ComputerAction::Click {
+            target,
+            reference: Some(reference),
+            ..
+        }
+        | ComputerAction::Type {
+            target,
+            reference: Some(reference),
+            ..
+        } => Some((target.as_deref(), reference.as_str())),
+        _ => None,
+    }
+}
+
+/// Report a ref action refused as stale and refresh the surface: observe it, render the current
+/// state with refs, record it, and return the report carrying that refreshed state. A refusal is
+/// a successful refresh, not a failed tool call: its refs are current and ready to act on.
+async fn refresh_stale_ref(target: Option<&str>, reference: &str, err: anyhow::Error) -> String {
+    let reason = err.to_string();
+    let mut surface = core::resolve_ref(reference).ok().map(|(_, target)| target);
+    if surface.is_none()
+        && let Some(target) = target
+    {
+        surface = resolve_surface(Some(target)).await.ok();
+    }
+    if surface.is_none() {
+        surface = core::last_surface();
+    }
+    let Some(surface) = surface else {
+        return format!(
+            "{reason} — nothing was sent; the surface could not be resolved to refresh its \
+             observation — run observe for current refs"
+        );
+    };
+    match backend().observe(&surface).await {
+        Ok(obs) => observation_report(
+            format!(
+                "{reason} — nothing was sent; refreshed observation of {} with current refs:\n",
+                surface.describe()
+            ),
+            &surface,
+            obs,
+        ),
+        Err(refresh_err) => {
+            if core::is_surface_gone(&refresh_err) {
+                forget_gone_surface(target, Some(&surface));
+            }
+            format!(
+                "{reason} — nothing was sent; the surface could not be observed to refresh refs: {}",
+                crate::util::cut_bytes(&refresh_err.to_string(), 300)
+            )
+        }
+    }
+}
+
+/// Guard a coordinate action against a changed surface: `Some(report)` means nothing was sent
+/// because the state changed under the target, and the report carries a refreshed observation.
+/// An unchanged surface gets a fresh recorded observation before the input is sent, so the
+/// post-action diff shows the action's own effect.
+async fn guard_coordinate_action(surface: &TargetSpec, points: &[(f64, f64)]) -> Option<String> {
+    let look = core::with_look(surface)?;
+    if matches!(surface, TargetSpec::Screen) {
+        return None;
+    }
+    let obs = match backend().observe(surface).await {
+        Ok(obs) => obs,
+        Err(err) => {
+            if core::is_unsupported(&err) {
+                return None;
+            }
+            // A tree we could not read does not block the action unless the surface itself moved.
+            if let Ok(now) = backend().surface_geometry(surface).await
+                && let Some(change) = core::geometry_change(&look.obs.surface, &now)
+            {
+                return Some(
+                    core::taxonomy_error(
+                        core::ERR_STALE_ELEMENT,
+                        format!(
+                            "the surface {change} since the observation taken {} — nothing was \
+                             sent; run observe to read its current state and refs",
+                            core::look_age(look.taken_at)
+                        ),
+                    )
+                    .to_string(),
+                );
+            }
+            return None;
+        }
+    };
+    let geometry = core::geometry_change(&look.obs.surface, &obs.surface);
+    let point_change = core::point_target_change(&look.obs, &obs, points);
+    if geometry.is_none() && point_change.is_none() {
+        let counts = core::counts(&obs.root);
+        record_observation_unpinned(surface, obs, counts);
+        return None;
+    }
+    let mut reasons = Vec::new();
+    if let Some(change) = geometry {
+        reasons.push(format!("the surface {change}"));
+    }
+    if let Some(change) = point_change {
+        reasons.push(change);
+    }
+    Some(observation_report(
+        format!(
+            "{}: the surface changed since the observation taken {} — {}; nothing was sent, and \
+             the refreshed observation below has current refs:\n",
+            core::ERR_STALE_ELEMENT,
+            core::look_age(look.taken_at),
+            reasons.join("; ")
+        ),
+        surface,
+        obs,
+    ))
 }
 
 async fn apps() -> anyhow::Result<String> {
@@ -1391,19 +1669,24 @@ fn ensure_ref_target_match(
     Ok(())
 }
 
+/// Bytes reserved for a combined observation's screenshot summary line.
+const SCREENSHOT_NOTE_RESERVE: usize = 640;
+
 /// Read a surface — the whole of it, part of what is already known, or what changed.
 ///
-/// A **full** observation is the one thing that records a surface: it pins the surface a later
-/// target-less call addresses, mints the refs, and replaces the remembered look. A **narrow** look
-/// reads the remembered look and replaces nothing; a **change** answer compares against it, and
-/// with no remembered look it is an ordinary full observation. A failed observation replaces
-/// nothing.
+/// A **full** observation records a surface: it pins the surface a later target-less call
+/// addresses, mints the refs, and replaces the remembered look (post-action observations and
+/// stale refreshes do the same). A **narrow** look reads the remembered look and replaces nothing;
+/// a **change** answer compares against it, and with no remembered look it is an ordinary full
+/// observation. A failed observation replaces nothing.
 async fn observe(
     target: Option<&str>,
     reference: Option<&str>,
     depth: Option<usize>,
     kind: Option<String>,
     changed: bool,
+    screenshot: bool,
+    mark: bool,
 ) -> anyhow::Result<Delivered> {
     // The surface a ref names is the one it was observed on; every other form resolves concretely.
     let (surface, at) = match reference {
@@ -1423,22 +1706,44 @@ async fn observe(
         let refs_valid = core::refs_belong_to(&surface);
         // The record is shared, so the view is rendered with no lock held.
         let Some(look) = core::with_look(&surface) else {
-            return Ok(Delivered::Read(spill(&format!(
+            let message = format!(
                 "nothing to narrow — {}; run observe on it, or drop ref, depth and kind to read \
                  it now",
                 no_look()
-            ))));
+            );
+            return Ok(Delivered::Read(crate::util::cut_bytes(
+                &message,
+                TOOL_OUTPUT_BUDGET_BYTES,
+            )));
         };
-        let answer = core::render_narrow(&look, &narrow, refs_valid)?;
-        return Ok(Delivered::Read(spill(&answer)));
+        let answer = core::render_narrow(&look, &narrow, refs_valid, TOOL_OUTPUT_BUDGET_BYTES)?;
+        return Ok(Delivered::Read(answer));
     }
 
     let obs = backend().observe(&surface).await?;
     let counts = core::counts(&obs.root);
     // Rendered before the observation is remembered: the record owns the tree.
-    let full = render_full(&obs, counts);
+    let budget = if screenshot {
+        TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(SCREENSHOT_NOTE_RESERVE)
+    } else {
+        TOOL_OUTPUT_BUDGET_BYTES
+    };
+    let mut full = render_full(&obs, counts, budget);
+    if screenshot {
+        let mark_obs = mark.then_some(&obs);
+        match capture_on(&surface, None, mark_obs).await {
+            Ok(summary) => append_note_bounded(&mut full, &summary, TOOL_OUTPUT_BUDGET_BYTES),
+            Err(err) => {
+                let note = format!(
+                    "[screenshot failed: {}]",
+                    crate::util::cut_bytes(&err.to_string(), 400)
+                );
+                append_note_bounded(&mut full, &note, TOOL_OUTPUT_BUDGET_BYTES);
+            }
+        }
+    }
     record_observation(&surface, obs, counts);
-    Ok(Delivered::Read(spill(&full)))
+    Ok(Delivered::Read(full))
 }
 
 /// The change answer, or an ordinary full observation when there is nothing to compare against.
@@ -1446,31 +1751,66 @@ async fn observe_changed(surface: &TargetSpec) -> anyhow::Result<String> {
     let obs = backend().observe(surface).await?;
     let counts = core::counts(&obs.root);
     if let Some(look) = core::with_look(surface) {
-        return Ok(spill(&core::render_changes(&look, &obs, counts)));
+        return Ok(core::render_changes(
+            &look,
+            &obs,
+            counts,
+            false,
+            TOOL_OUTPUT_BUDGET_BYTES,
+        ));
     }
-    let mut output = render_full(&obs, counts);
-    let _ = writeln!(
-        output,
+    let note = format!(
         "nothing to compare against — {}; it is now recorded and its refs are the ones to act on",
         no_look()
     );
+    let mut output = render_full(
+        &obs,
+        counts,
+        TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(note.len() + 2),
+    );
+    append_note_bounded(&mut output, &note, TOOL_OUTPUT_BUDGET_BYTES);
     record_observation(surface, obs, counts);
-    Ok(spill(&output))
+    Ok(output)
 }
 
 /// Record a full observation: the surface, the refs, and the remembered look, all in one place.
 fn record_observation(surface: &TargetSpec, obs: core::Observation, counts: core::Counts) {
     core::set_last_surface(surface.clone());
+    record_observation_unpinned(surface, obs, counts);
+}
+
+/// Record a read-back without moving the surface a target-less call addresses (post-action
+/// observations, coordinate guards and stale refreshes).
+fn record_observation_unpinned(surface: &TargetSpec, obs: core::Observation, counts: core::Counts) {
     core::store_observation(surface.clone(), &obs);
     core::remember_look(surface, obs, counts);
 }
 
-/// The full observation as the model reads it, with the thin-surface hint.
-fn render_full(obs: &core::Observation, counts: core::Counts) -> String {
-    let mut output = core::render_tree(obs, counts);
-    if counts.interactive < core::AX_THIN_INTERACTIVE_ELEMENTS {
-        let _ = writeln!(
-            output,
+/// Append a note within the output budget, cutting it honestly if the remaining room is short.
+fn append_note_bounded(output: &mut String, note: &str, budget: usize) {
+    let needs_newline = !output.is_empty() && !output.ends_with('\n');
+    let prefix = usize::from(needs_newline);
+    if output.len() + prefix + note.len() <= budget {
+        if needs_newline {
+            output.push('\n');
+        }
+        output.push_str(note);
+        output.push('\n');
+        return;
+    }
+    let available = budget.saturating_sub(output.len() + prefix);
+    if available >= 4 {
+        if needs_newline {
+            output.push('\n');
+        }
+        output.push_str(&crate::util::cut_bytes(note, available.saturating_sub(1)));
+    }
+}
+
+/// The full observation as the model reads it, within `budget`, with the thin-surface hint.
+fn render_full(obs: &core::Observation, counts: core::Counts, budget: usize) -> String {
+    let hint = (counts.interactive < core::AX_THIN_INTERACTIVE_ELEMENTS).then(|| {
+        format!(
             "surface exposes few actionable elements — {} interactive of {} nodes read: {}",
             counts.interactive,
             counts.nodes,
@@ -1486,14 +1826,17 @@ fn render_full(obs: &core::Observation, counts: core::Counts) -> String {
                     "act on the references it lists, or use apps/windows for another surface"
                 }
             }
-        );
+        )
+    });
+    let hint_reserve = hint.as_ref().map_or(0, |hint| hint.len() + 2);
+    let mut output = core::render_tree_bounded(obs, counts, budget.saturating_sub(hint_reserve));
+    if let Some(hint) = hint {
+        append_note_bounded(&mut output, &hint, budget);
+    }
+    if output.len() > budget {
+        return crate::util::cut_bytes(&output, budget);
     }
     output
-}
-
-/// Hand the answer to the spill budget.
-fn spill(output: &str) -> String {
-    crate::tools::shell::try_spill_to_file(output.to_string(), TOOL_OUTPUT_BUDGET_BYTES)
 }
 
 async fn click(
@@ -1527,6 +1870,9 @@ async fn click(
     };
     // A concrete surface: its own points map the point and name it.
     let target = resolve_surface(target).await?;
+    if let Some(report) = guard_coordinate_action(&target, &[(x, y)]).await {
+        return Ok(Delivered::Read(report));
+    }
     let input = core::RawInput::Click {
         point: (x, y),
         button: button.unwrap_or(MouseButton::Left),
@@ -1582,7 +1928,10 @@ async fn type_text(
         });
     }
     // Typing without a ref goes to whatever holds the focus; the surface is resolved once.
-    let surface = resolve_in_place(target).await?;
+    let surface = resolve_surface(target).await?;
+    if let Some(report) = guard_coordinate_action(&surface, &[]).await {
+        return Ok(Delivered::Read(report));
+    }
     let input = core::RawInput::TypeText {
         text: text.to_string(),
     };
@@ -1632,7 +1981,10 @@ async fn scroll(
             actuation.impact,
         )));
     };
-    let surface = resolve_in_place(target).await?;
+    let surface = resolve_surface(target).await?;
+    if let Some(report) = guard_coordinate_action(&surface, &[point]).await {
+        return Ok(Delivered::Read(report));
+    }
     let input = core::RawInput::Scroll {
         point: Some(point),
         direction,
@@ -1701,13 +2053,25 @@ async fn cursor() -> anyhow::Result<String> {
 async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Result<String> {
     // One resolution for the whole call: captured, mapped and pinned are the same surface.
     let target = resolve_surface(target).await?;
+    capture_on(&target, region, None).await
+}
+
+/// The shared capture path over an already-resolved surface: clear any earlier pending capture,
+/// capture, optionally mark observed refs, crop, encode, and record the new file for attachment.
+async fn capture_on(
+    surface: &TargetSpec,
+    region: Option<&Region>,
+    mark_obs: Option<&core::Observation>,
+) -> anyhow::Result<String> {
+    // A failed optional capture must never leave an older screenshot to be attached instead.
+    CAPTURES.lock().unwrap_poison().remove(&core::agent_key());
     // A still is the read a hidden desktop makes lie: the window would come back blank or stale.
-    ensure_active_desktop(&target).await?;
+    ensure_active_desktop(surface).await?;
     // One allowance for everything this call holds at once — frame, composite and crop.
     let budget = core::CaptureBudget::default();
 
-    let capture_result = backend().capture(&target, &budget).await;
-    let cap = match capture_result {
+    let capture_result = backend().capture(surface, &budget).await;
+    let mut cap = match capture_result {
         Ok(cap) => {
             // A successful capture proves the channel works: always refresh the cache.
             set_capture_cache(true);
@@ -1725,6 +2089,7 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
             return Err(e);
         }
     };
+    let mark_summary = mark_obs.map(|obs| core::mark_elements(&mut cap, obs));
 
     // The region is mapped into the capture's own pixels, never another surface's.
     let (cropped, rect_opt) = match region {
@@ -1741,7 +2106,7 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
     let (cw, ch) = (cropped.width, cropped.height);
     let path = encode_png(cropped)?;
     // A capture that produced pixels is an observation of that surface.
-    core::set_last_surface(target.clone());
+    core::set_last_surface(surface.clone());
     // Stash the capture under the owning agent id.
     CAPTURES
         .lock()
@@ -1755,12 +2120,34 @@ async fn capture(target: Option<&str>, region: Option<&Region>) -> anyhow::Resul
     let rect_note = rect_opt.map_or_else(String::new, |(x, y, w, h)| {
         format!(" (cropped rect {x},{y},{w},{h})")
     });
+    let mark_note = mark_summary.map_or_else(String::new, mark_note);
     let summary = format!(
-        "{kind} of {}: {cw}x{ch} — {}{rect_note}",
-        target.describe(),
+        "{kind} of {}: {cw}x{ch} — {}{rect_note}{mark_note}",
+        surface.describe(),
         path.display()
     );
     Ok(summary)
+}
+
+fn mark_note((marked, eligible): (usize, usize)) -> String {
+    if eligible == 0 {
+        " (elements marked: 0 — no interactive elements in bounds to mark)".to_string()
+    } else if marked == 0 {
+        format!(
+            " (elements marked: 0 of {eligible} — element frames could not be scaled onto the \
+             capture)"
+        )
+    } else if eligible > core::MAX_MARKED_ELEMENTS {
+        format!(
+            " (elements marked: {marked} of {eligible} — capped to the first {} interactive \
+             elements)",
+            core::MAX_MARKED_ELEMENTS
+        )
+    } else if marked < eligible {
+        format!(" (elements marked: {marked} of {eligible})")
+    } else {
+        format!(" (elements marked: {marked})")
+    }
 }
 
 /// Encode a capture to PNG on disk, returning the nonce path under the managed `computer/` dir.
@@ -1987,6 +2374,358 @@ mod tests {
 
         let tagged = json!({"action": {"click": {"x": 1, "y": 1}}, "foo": 2});
         assert!(normalize_action(tagged["action"].clone(), &tagged).is_err());
+    }
+
+    /// A combined observation carries a screenshot and ref marks only on a full observation.
+    #[test]
+    fn observe_screenshot_and_mark_are_validated() {
+        let observe = ACTION_ENTRIES
+            .iter()
+            .find(|entry| entry["properties"].get("observe").is_some())
+            .expect("the observe schema entry");
+        let props = &observe["properties"]["observe"]["properties"];
+        assert!(props.get("screenshot").is_some(), "{props}");
+        assert!(props.get("mark").is_some(), "{props}");
+
+        for payload in [
+            json!({"screenshot": true}),
+            json!({"mark": true}),
+            json!({"screenshot": true, "mark": true}),
+            json!({"screenshot": false, "mark": false}),
+            json!({"screenshot": false, "depth": 2}),
+        ] {
+            assert!(
+                validate_action(&parsed_action("observe", payload.clone())).is_ok(),
+                "{payload} should be accepted"
+            );
+        }
+        let err = refusal(&parsed_action(
+            "observe",
+            json!({"screenshot": false, "mark": true}),
+        ));
+        assert!(err.contains("screenshot"), "{err}");
+        for payload in [
+            json!({"screenshot": true, "depth": 2}),
+            json!({"mark": true, "kind": "button"}),
+            json!({"screenshot": true, "changed": true}),
+            json!({"mark": true, "ref": "e1"}),
+        ] {
+            let err = refusal(&parsed_action("observe", payload.clone()));
+            assert!(
+                err.contains("full observation"),
+                "{payload} should be refused: {err}"
+            );
+        }
+    }
+
+    #[test]
+    fn mark_note_names_the_mark_cap() {
+        let note = mark_note((180, 250));
+        assert!(note.contains("first 200"), "{note}");
+        assert_eq!(mark_note((2, 2)), " (elements marked: 2)");
+    }
+
+    #[derive(Default)]
+    struct FakeState {
+        observation: Option<core::Observation>,
+        geometry: Option<core::SurfaceGeometry>,
+        gone: bool,
+        capture_ok: bool,
+    }
+
+    static FAKE_STATE: LazyLock<std::sync::Mutex<FakeState>> =
+        LazyLock::new(|| std::sync::Mutex::new(FakeState::default()));
+    static FAKE_BACKEND: FakeBackend = FakeBackend;
+
+    struct FakeBackend;
+
+    impl FakeBackend {
+        fn state() -> std::sync::MutexGuard<'static, FakeState> {
+            FAKE_STATE.lock().unwrap_poison()
+        }
+    }
+
+    struct FakeBackendGuard;
+
+    impl Drop for FakeBackendGuard {
+        fn drop(&mut self) {
+            *TEST_BACKEND.lock().unwrap_poison() = None;
+            *FakeBackend::state() = FakeState::default();
+            *CAPTURE_CACHE.lock().unwrap_poison() = None;
+        }
+    }
+
+    fn fake_backend(state: FakeState) -> FakeBackendGuard {
+        *FakeBackend::state() = state;
+        *TEST_BACKEND.lock().unwrap_poison() = Some(&FAKE_BACKEND);
+        FakeBackendGuard
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for FakeBackend {
+        fn is_supported(&self) -> bool {
+            true
+        }
+        async fn desktop_unavailable(&self) -> Option<String> {
+            None
+        }
+        async fn capture_available(&self) -> bool {
+            true
+        }
+        fn capture_unavailable_error(&self) -> anyhow::Error {
+            anyhow::anyhow!("capture unavailable")
+        }
+        async fn list_apps(&self) -> anyhow::Result<core::AppListing> {
+            Ok(core::AppListing::default())
+        }
+        async fn list_windows(
+            &self,
+            _app: Option<&core::AppInfo>,
+        ) -> anyhow::Result<core::WindowListing> {
+            Ok(core::WindowListing::default())
+        }
+        async fn surface_window(
+            &self,
+            _target: &core::TargetSpec,
+        ) -> anyhow::Result<core::WindowInfo> {
+            anyhow::bail!("not used")
+        }
+        async fn surface_geometry(
+            &self,
+            _target: &core::TargetSpec,
+        ) -> anyhow::Result<core::SurfaceGeometry> {
+            Self::state()
+                .geometry
+                .ok_or_else(|| anyhow::anyhow!("no geometry"))
+        }
+        async fn observe(&self, _target: &core::TargetSpec) -> anyhow::Result<core::Observation> {
+            let state = Self::state();
+            if state.gone {
+                return Err(core::surface_gone("TestApp"));
+            }
+            state
+                .observation
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("no observation"))
+        }
+        async fn act_on_element(
+            &self,
+            _target: &core::TargetSpec,
+            _locator: &core::Locator,
+            _act: core::ElementAct,
+        ) -> anyhow::Result<core::Impact> {
+            anyhow::bail!("not used")
+        }
+        async fn raw_input(
+            &self,
+            _target: &core::TargetSpec,
+            _input: core::RawInput,
+        ) -> anyhow::Result<core::Actuation> {
+            anyhow::bail!("not used")
+        }
+        async fn cursor_position(&self) -> anyhow::Result<(f64, f64)> {
+            Ok((0.0, 0.0))
+        }
+        async fn capture(
+            &self,
+            _target: &core::TargetSpec,
+            budget: &core::CaptureBudget,
+        ) -> anyhow::Result<core::Capture> {
+            if !Self::state().capture_ok {
+                anyhow::bail!("capture failed");
+            }
+            core::Capture::alloc(budget, "fake capture", 4, 4)
+        }
+    }
+
+    fn fake_observation(x: f64) -> core::Observation {
+        let child = core::UiNode {
+            role: "AXButton".to_string(),
+            name: Some("OK".to_string()),
+            value: None,
+            frame: Some((10.0, 10.0, 80.0, 24.0)),
+            actions: vec!["press".to_string()],
+            focused: false,
+            children: Vec::new(),
+        };
+        let root = core::UiNode {
+            role: "AXWindow".to_string(),
+            name: Some("Sample".to_string()),
+            value: None,
+            frame: Some((0.0, 0.0, 800.0, 600.0)),
+            actions: Vec::new(),
+            focused: true,
+            children: vec![child],
+        };
+        core::Observation {
+            app_name: "TestApp".to_string(),
+            window_title: Some("Sample".to_string()),
+            surface: core::SurfaceGeometry {
+                x,
+                y: 0.0,
+                width: 800.0,
+                height: 600.0,
+            },
+            root,
+            truncation: core::Truncation::default(),
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn answer_reports_and_records_post_action_state() {
+        let _backend = fake_backend(FakeState {
+            observation: Some(fake_observation(0.0)),
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-observe-test".to_string()), async {
+                let surface = core::TargetSpec::Focused;
+                let text = answer(Delivered::OnSurface {
+                    text: "clicked".to_string(),
+                    surface,
+                })
+                .await;
+                assert!(text.contains("[After:"), "{text}");
+                assert!(text.contains("[e2]"), "{text}");
+                assert!(core::resolve_ref("e2").is_ok(), "refs were recorded");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn post_action_observe_drops_a_target_confirmed_gone() {
+        let _backend = fake_backend(FakeState {
+            gone: true,
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-post-gone-test".to_string()), async {
+                let target = core::TargetSpec::Window {
+                    app_pid: Some(7),
+                    app_name: "Beta".to_string(),
+                    key: core::WindowKey::new("k1"),
+                    label: "K1".to_string(),
+                };
+                let id = core::store_window_targets(std::slice::from_ref(&target))[0].clone();
+                let obs = fake_observation(0.0);
+                let counts = core::counts(&obs.root);
+                core::store_observation(target.clone(), &obs);
+                core::remember_look(&target, obs, counts);
+                let text = answer(Delivered::OnSurface {
+                    text: "clicked".to_string(),
+                    surface: target.clone(),
+                })
+                .await;
+                assert!(text.contains("could not observe"), "{text}");
+                assert!(
+                    core::get_target(&id).is_none(),
+                    "dead target id was dropped"
+                );
+                assert!(core::with_look(&target).is_none(), "dead look was dropped");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn coordinate_guard_refuses_a_changed_surface_and_refreshes_it() {
+        let surface = core::TargetSpec::Focused;
+        let before = fake_observation(0.0);
+        let counts = core::counts(&before.root);
+        let _backend = fake_backend(FakeState {
+            observation: Some(fake_observation(20.0)),
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-guard-test".to_string()), async {
+                record_observation_unpinned(&surface, before, counts);
+                let report = guard_coordinate_action(&surface, &[(10.0, 10.0)])
+                    .await
+                    .expect("the moved surface is refused");
+                assert!(report.starts_with(core::ERR_STALE_ELEMENT), "{report}");
+                assert!(report.contains("moved by"), "{report}");
+                assert!(report.contains("Refs refreshed"), "{report}");
+                assert!(core::resolve_ref("e2").is_ok(), "refs were refreshed");
+                assert!(
+                    guard_coordinate_action(&surface, &[(10.0, 10.0)])
+                        .await
+                        .is_none(),
+                    "the refreshed look matches the current surface"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn stale_refresh_drops_a_target_confirmed_gone() {
+        let _backend = fake_backend(FakeState {
+            gone: true,
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-refresh-test".to_string()), async {
+                let target = core::TargetSpec::Window {
+                    app_pid: Some(7),
+                    app_name: "Beta".to_string(),
+                    key: core::WindowKey::new("k1"),
+                    label: "K1".to_string(),
+                };
+                let id = core::store_window_targets(std::slice::from_ref(&target))[0].clone();
+                let obs = fake_observation(0.0);
+                let counts = core::counts(&obs.root);
+                core::store_observation(target.clone(), &obs);
+                core::remember_look(&target, obs, counts);
+                let err = core::taxonomy_error(core::ERR_STALE_ELEMENT, "ref e1 changed");
+                let report = refresh_stale_ref(Some(&id), "e1", err).await;
+                assert!(report.contains("could not be observed"), "{report}");
+                assert!(
+                    core::get_target(&id).is_none(),
+                    "dead target id was dropped"
+                );
+                assert!(core::with_look(&target).is_none(), "dead look was dropped");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn capture_paths_are_taken_by_the_capture_call_and_cleared_on_failure() {
+        let _backend = fake_backend(FakeState {
+            capture_ok: true,
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-capture-test".to_string()), async {
+                let surface = core::TargetSpec::Focused;
+                let summary = capture_on(&surface, None, None)
+                    .await
+                    .expect("capture succeeds");
+                assert!(summary.contains("screenshot of"), "{summary}");
+                let key = core::agent_key();
+                assert!(CAPTURES.lock().unwrap_poison().contains_key(&key));
+                let action = parsed_action("observe", json!({"screenshot": true}));
+                let path = take_capture_path(&action).expect("the capture path is taken");
+                assert!(!CAPTURES.lock().unwrap_poison().contains_key(&key));
+                let _ = std::fs::remove_file(path);
+
+                CAPTURES
+                    .lock()
+                    .unwrap_poison()
+                    .insert(key.clone(), PathBuf::from("stale.png"));
+                *FakeBackend::state() = FakeState {
+                    capture_ok: false,
+                    ..FakeState::default()
+                };
+                assert!(capture_on(&surface, None, None).await.is_err());
+                assert!(
+                    !CAPTURES.lock().unwrap_poison().contains_key(&key),
+                    "a failed capture clears the previous path"
+                );
+            })
+            .await;
     }
 
     /// The gate refuses only on the platform's positive answer, naming the window.

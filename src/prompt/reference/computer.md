@@ -6,7 +6,7 @@ Every point and region is normalized 0–1000 of the surface the call names. A r
 
 ## Actions
 
-- `observe` — read a surface's tree and mint element refs (`e1`, `e2`, …). `target` names the surface; `ref` narrows to the subtree beneath an element; `depth` narrows to that many levels; `kind` narrows to one kind, matched against the kinds it prints; `changed` answers what differs from the remembered look.
+- `observe` — read a surface's tree and mint element refs (`e1`, `e2`, …). `target` names the surface; `ref` narrows to the subtree beneath an element; `depth` narrows to that many levels; `kind` narrows to one kind, matched against the kinds it prints; `changed` answers what differs from the remembered look; `screenshot: true` adds a capture of the same surface, and `mark: true` (which implies `screenshot`) draws the interactive elements' refs onto it — both apply to a full observation only.
 - `screenshot` — capture a surface as an image; `target` names it.
 - `zoom` — capture a crop; `region` is required and `target` names the surface.
 - `apps` — list applications with their ids.
@@ -29,9 +29,9 @@ An observation's header names its surface.
 
 ## Observations and refs
 
-A full `observe` is the only thing that records a surface and mints refs; refs expire at the next full `observe` or with the end of the turn, whichever comes first. A ref belongs to the surface it was observed on and is acted on only if it still matches what that observation showed — its kind, its name and its place on the surface.
+A full `observe` records a surface and mints refs; the post-action observation that follows an actuating call, the preflight refresh before a coordinate action and the refresh a stale-state refusal carries also replace the remembered look and the refs. Refs are one per-agent set: any observation that records a surface replaces them, even one of another surface, and the end of the turn expires them. A ref belongs to the surface it was observed on and is acted on only if it still matches the latest recorded observation — its kind, its name and its place on the surface.
 
-A narrow look reads what the tool already holds rather than the surface: it says it covers part of the surface, and a surface never fully observed has nothing to narrow. `changed` reports what appeared, disappeared, moved and changed, and how old the comparison is. Neither replaces that look or the refs built from it, and a change answer prints no refs.
+A narrow look reads what the tool already holds rather than the surface: it says it covers part of the surface, and a surface with no remembered look has nothing to narrow. `changed` reports what appeared, disappeared, moved and changed, and how old the comparison is. Neither replaces that look or the refs built from it, and a change answer prints no refs.
 
 A tree shows at most 120 characters of a value and 200 of a name or title, cut with an ellipsis and counted in the header.
 
@@ -43,6 +43,8 @@ In a `windows` listing, `[focused]` marks the focused window of the application 
 
 ## Results
 
-Beyond the observation itself, an actuating call names the focused element and — for an action that addressed a surface — that surface and whether it sits where the remembered observation found it.
+Beyond the observation itself, an actuating call returns the addressed surface's resulting state: a diff with current refs against the remembered look when there was one, else a fresh bounded observation. Those refs are minted and current, so the next action can use them without a separate `observe`. A global action (`press`, point-less `scroll`) best-effort observes the last surface or focused window without changing which surface is current; if the surface cannot be observed after an action the answer says so and falls back to the focused element and surface geometry.
+
+A stale-state refusal sends nothing. A ref refused as stale, or a coordinate action whose surface moved or whose target element changed under the point, returns `stale-element` with a refreshed observation and current refs; if the surface cannot be observed while its geometry shows it moved, the refusal says so and asks for a fresh `observe` instead of carrying one.
 
 `applied but unconfirmed` means part of the input may have landed and the platform cannot say how much: check the target's state before acting again, so a repeated click is not a second click.
