@@ -1235,22 +1235,16 @@ pub fn register_running_agent(
     ws: &crate::Workspace,
     work: crate::work_unit::WorkUnit,
 ) -> u64 {
-    crate::agent::registry::AGENT_REGISTRY
-        .register(
-            agent_id.to_string(),
-            role.to_string(),
-            None,
-            ws,
-            Arc::new(crate::stop::Stop::default()),
-            work,
-            None,
-        )
-        .0
+    RunningAgent::register_holder(agent_id, role, ws, work).0
 }
 
-/// A running agent registered by [`register_running_agent`] and deregistered when the guard drops,
+/// A running agent registered by [`RunningAgent::register`] and deregistered when the guard drops,
 /// so a panicking test never leaves its run in the shared registry for the next one to see.
-pub struct RunningAgent(String, u64);
+pub struct RunningAgent(
+    String,
+    u64,
+    Arc<arc_swap::ArcSwap<crate::session::TranscriptSnapshot>>,
+);
 
 impl RunningAgent {
     pub fn register(
@@ -1259,10 +1253,37 @@ impl RunningAgent {
         ws: &crate::Workspace,
         work: crate::work_unit::WorkUnit,
     ) -> Self {
-        Self(
+        let (generation, transcript) = Self::register_holder(agent_id, role, ws, work);
+        Self(agent_id.to_string(), generation, transcript)
+    }
+
+    fn register_holder(
+        agent_id: &str,
+        role: crate::Role,
+        ws: &crate::Workspace,
+        work: crate::work_unit::WorkUnit,
+    ) -> (
+        u64,
+        Arc<arc_swap::ArcSwap<crate::session::TranscriptSnapshot>>,
+    ) {
+        crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.to_string(),
-            register_running_agent(agent_id, role, ws, work),
+            role.to_string(),
+            None,
+            ws,
+            Arc::new(crate::stop::Stop::default()),
+            work,
+            None,
         )
+    }
+
+    /// Publish a live transcript snapshot for this run, as its session does on every step.
+    pub fn publish(&self, history: Vec<crate::ChatMessage>, at: chrono::DateTime<chrono::Utc>) {
+        self.2.store(Arc::new(crate::session::TranscriptSnapshot {
+            history,
+            token_count: None,
+            updated_at: Some(at),
+        }));
     }
 }
 

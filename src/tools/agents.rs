@@ -683,17 +683,11 @@ impl AgentsTool {
             .iter()
             .map(|handle| handle.agent_id.clone())
             .collect();
-        // The latest action of every live agent that is not reporting activity of its own: a branch
-        // row names what it last did, exactly as a job row does, and one logs read covers both.
-        let quiet: Vec<String> = handles
+        let live_by_id: HashMap<&str, &crate::agent::registry::AgentHandle> = handles
             .iter()
-            .filter(|handle| handle.activity.is_none())
-            .map(|handle| handle.agent_id.clone())
+            .map(|handle| (handle.agent_id.as_str(), handle))
             .collect();
-        let crate::jobs::ActiveJobs {
-            jobs: active,
-            latest: latest_calls,
-        } = crate::jobs::active_jobs(&quiet).await?;
+        let active = crate::jobs::active_jobs().await?;
         // What this holder may own: the live agents and the conversations of the jobs that can
         // still move. A confined holder reads its ownership once for all of them.
         let mut candidates: Vec<String> = live.iter().cloned().collect();
@@ -703,20 +697,19 @@ impl AgentsTool {
                 .flat_map(|job| job.conversations.iter().cloned()),
         );
         let owned = self.own_work(&candidates).await?;
-        let mut active_rows = self.agent_rows(&handles, &owned, &latest_calls);
+        let mut active_rows = self.agent_rows(&handles, &owned);
         active_rows.extend(self.model_call_rows());
         Ok(ActiveListing {
             active: sorted_rows(active_rows),
-            jobs: sorted_rows(self.job_rows(&active, &live)),
+            jobs: sorted_rows(self.job_rows(&active, &live, &live_by_id)),
         })
     }
 
-    /// The visible live agents' rows, with the latest recorded call of each quiet one.
+    /// The visible live agents' rows, each with its live state from its transcript snapshot.
     fn agent_rows(
         &self,
         handles: &[crate::agent::registry::AgentHandle],
         owned: &HashSet<String>,
-        latest_calls: &HashMap<String, crate::jobs::LatestCall>,
     ) -> Vec<ListingRow> {
         handles
             .iter()
@@ -724,11 +717,7 @@ impl AgentsTool {
             .map(|handle| {
                 let branch = crate::address::AgentAddress::parse(&handle.agent_id)
                     .and_then(|address| address.branch_identifier().map(str::to_string));
-                let call = handle
-                    .activity
-                    .is_none()
-                    .then(|| latest_calls.get(&handle.agent_id))
-                    .flatten();
+                let state = crate::agent::live_state::live_state(handle);
                 ListingRow {
                     kind: RowKind::Agent,
                     emoji: role_emoji(&handle.role),
@@ -737,15 +726,11 @@ impl AgentsTool {
                         .clone()
                         .unwrap_or_else(|| handle.role.clone()),
                     workspace: handle.workspace_name.clone(),
-                    activity: handle
-                        .activity
-                        .clone()
-                        .or_else(|| call.map(|call| call.tool.clone()))
-                        .unwrap_or_default(),
+                    activity: state.action,
                     branch,
                     ticket: handle.work.ticket_id().map(str::to_string),
                     account: crate::util::none_if_empty(&caller_user(&handle.agent_id)),
-                    activity_at: call.and_then(|call| parse_timestamp(&call.recorded_at)),
+                    activity_at: state.at,
                     started_at: Some(handle.started_at),
                     agent_id: handle.agent_id.clone(),
                     job_id: String::new(),
@@ -779,11 +764,13 @@ impl AgentsTool {
             .collect()
     }
 
-    /// The visible dispatched jobs that are not already listed as a live agent.
+    /// The visible dispatched jobs that are not already listed as a live agent. A job with a live
+    /// agent shows that agent's live state; one without keeps its recorded latest call.
     fn job_rows(
         &self,
         active: &[crate::jobs::ActiveJob],
         live: &HashSet<String>,
+        live_by_id: &HashMap<&str, &crate::agent::registry::AgentHandle>,
     ) -> Vec<ListingRow> {
         // A `turn` dispatch whose conversation is listed as a live agent is that agent, not a
         // second entry beside it. A round keeps its row even while its analysts are live: its id is
@@ -797,30 +784,43 @@ impl AgentsTool {
                     &job.row.user_name,
                 ) && !job.is_live_agent(live)
             })
-            .map(|job| ListingRow {
-                kind: RowKind::Job,
-                emoji: job_emoji(&job.row.kind),
-                label: job.label.to_string(),
-                workspace: job.row.workspace_name.clone(),
-                activity: job
-                    .latest
-                    .as_ref()
-                    .map(|call| call.tool.clone())
-                    .unwrap_or_default(),
-                branch: None,
-                ticket: job
-                    .row
-                    .ticket_id
-                    .clone()
-                    .filter(|ticket| !ticket.is_empty()),
-                account: crate::util::none_if_empty(&job.row.user_name),
-                activity_at: job
-                    .latest
-                    .as_ref()
-                    .and_then(|call| parse_timestamp(&call.recorded_at)),
-                started_at: parse_timestamp(&job.row.created_at),
-                agent_id: String::new(),
-                job_id: job.row.id.clone(),
+            .map(|job| {
+                let state = job
+                    .conversations
+                    .iter()
+                    .filter_map(|id| live_by_id.get(id.as_str()))
+                    .map(|handle| crate::agent::live_state::live_state(handle))
+                    .max_by_key(|state| state.at);
+                let (activity, activity_at) = match state {
+                    Some(state) => (state.action, state.at),
+                    None => (
+                        job.latest
+                            .as_ref()
+                            .map(|call| call.tool.clone())
+                            .unwrap_or_default(),
+                        job.latest
+                            .as_ref()
+                            .and_then(|call| parse_timestamp(&call.recorded_at)),
+                    ),
+                };
+                ListingRow {
+                    kind: RowKind::Job,
+                    emoji: job_emoji(&job.row.kind),
+                    label: job.label.to_string(),
+                    workspace: job.row.workspace_name.clone(),
+                    activity,
+                    branch: None,
+                    ticket: job
+                        .row
+                        .ticket_id
+                        .clone()
+                        .filter(|ticket| !ticket.is_empty()),
+                    account: crate::util::none_if_empty(&job.row.user_name),
+                    activity_at,
+                    started_at: parse_timestamp(&job.row.created_at),
+                    agent_id: String::new(),
+                    job_id: job.row.id.clone(),
+                }
             })
             .collect()
     }
@@ -1451,7 +1451,7 @@ struct ListingRow {
     /// Who: the role label, the job's kind or the model call's purpose.
     label: String,
     workspace: String,
-    /// What it is doing: the live activity or the latest tool call; empty when there is nothing.
+    /// What it is doing: a live agent's live state, a job's latest call; empty when there is none.
     activity: String,
     /// The branch identifier, when the entry is a branch.
     branch: Option<String>,
@@ -1459,7 +1459,7 @@ struct ListingRow {
     ticket: Option<String>,
     /// The owning account, when the address or record names one.
     account: Option<String>,
-    /// When the shown activity happened, when it is a recorded tool call.
+    /// When the shown activity happened or was last updated.
     activity_at: Option<DateTime<Utc>>,
     /// When the entry started or was created.
     started_at: Option<DateTime<Utc>>,
@@ -1483,15 +1483,19 @@ struct ActiveListing {
 }
 
 impl ListingRow {
-    /// The newest timestamp this row has: its recorded call, else its start.
+    /// The newest timestamp this row has, for ordering: its activity, else its start.
     fn at(&self) -> Option<DateTime<Utc>> {
         self.activity_at.or(self.started_at)
     }
 
-    /// The relative age of [`Self::at`], when it is known.
+    /// The relative age this row prints. A live agent's is its live activity's; its run start is
+    /// not what it is doing now.
     fn age(&self, now: DateTime<Utc>) -> Option<String> {
-        self.at()
-            .map(|at| format_age(now.signed_duration_since(at)))
+        let at = match self.kind {
+            RowKind::Agent => self.activity_at?,
+            RowKind::ModelCall | RowKind::Job => self.at()?,
+        };
+        Some(format_age(now.signed_duration_since(at)))
     }
 }
 
@@ -1638,7 +1642,7 @@ fn render_tool_row(row: &ListingRow, now: DateTime<Utc>) -> String {
     }
 }
 
-/// The tool row's "what it is doing" text: the activity and, for a recorded call, its relative age.
+/// The tool row's "what it is doing" text: the activity and, when its time is known, its age.
 fn tool_activity(row: &ListingRow, now: DateTime<Utc>) -> String {
     if row.activity.is_empty() {
         return String::new();
@@ -3915,7 +3919,7 @@ mod tests {
         .await
         .expect("the round's analyst");
 
-        let jobs = crate::jobs::active_jobs(&[]).await.expect("the list").jobs;
+        let jobs = crate::jobs::active_jobs().await.expect("the list");
         let job = jobs
             .iter()
             .find(|job| job.row.id == round)
@@ -3938,7 +3942,7 @@ mod tests {
             crate::outcome::Outcome::Running,
         )
         .await;
-        let jobs = crate::jobs::active_jobs(&[]).await.expect("the list").jobs;
+        let jobs = crate::jobs::active_jobs().await.expect("the list");
         let job = jobs
             .iter()
             .find(|job| job.row.id == dispatch)
@@ -4037,8 +4041,48 @@ mod tests {
         );
     }
 
-    /// The listing shows a dispatched job and a live branch each with the latest action of its own
-    /// conversation — the record's pointer, not the empty `target_agent_id` a handover record carries.
+    /// An assistant tool-call frame as the native history stores it.
+    fn assistant_tool_call(tool: &str) -> crate::ChatMessage {
+        let body = serde_json::json!({
+            "content": serde_json::Value::Null,
+            "tool_calls": [{
+                "id": "call_1",
+                "name": tool,
+                "arguments": "{}",
+            }],
+        });
+        crate::ChatMessage::assistant(body.to_string())
+    }
+
+    /// The listing line carrying `needle`, for asserting on one row without other tests' rows.
+    fn row_line<'a>(listing: &'a str, needle: &str) -> &'a str {
+        listing
+            .lines()
+            .find(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("no row for {needle}: {listing}"))
+    }
+
+    /// Record a tool call in the durable tool-call history for `agent_id`.
+    async fn record_tool_call(agent_id: &str, tool: &str, recorded_at: &str) {
+        crate::logs::LOG_STORE
+            .get()
+            .expect("the logs store")
+            .conn
+            .execute(
+                "INSERT INTO tool_calls (agent_id, role, tool_name, recorded_at) \
+                 VALUES (?1, 'Worker', ?2, ?3)",
+                crate::db::params![
+                    agent_id.to_string(),
+                    tool.to_string(),
+                    recorded_at.to_string()
+                ],
+            )
+            .await
+            .expect("the call record");
+    }
+
+    /// A job without a live agent keeps its recorded latest call; a live branch row names its
+    /// branch and what it is doing now.
     #[tokio::test]
     async fn the_listing_carries_every_rows_latest_action() {
         let _guard = crate::util::test::STORE_LOCK.lock().await;
@@ -4055,61 +4099,183 @@ mod tests {
         )
         .await;
         let job_call_at = crate::db::now();
-        crate::logs::LOG_STORE
-            .get()
-            .expect("the logs store")
-            .conn
-            .execute(
-                "INSERT INTO tool_calls (agent_id, role, tool_name, recorded_at) \
-                 VALUES (?1, 'Worker', 'shell', ?2)",
-                crate::db::params![branch, job_call_at.clone()],
-            )
-            .await
-            .expect("the call record");
+        record_tool_call(&branch, "shell", &job_call_at).await;
 
         let listed = AgentsTool::admin().list().await.expect("the listing");
-        assert!(listed.contains(&format!("- job `{id}`")), "got: {listed}");
+        let row = row_line(&listed, &format!("- job `{id}`"));
         assert!(
-            listed.contains("latest: shell") && listed.contains("ago"),
+            row.contains("latest: shell") && row.contains("ago"),
             "the record conversation's latest action is carried with a relative time: {listed}"
         );
         assert!(
-            !listed.contains(&job_call_at),
+            !row.contains(&job_call_at),
             "the raw timestamp is never printed: {listed}"
         );
 
-        // A live branch row carries its latest action too, not only a job row: the listing shows
-        // active agents and jobs together.
         let live_branch = crate::address::AgentAddress::worker_branch("listing-live").id();
-        let _running = crate::util::test::RunningAgent::register(
+        let running = crate::util::test::RunningAgent::register(
             &live_branch,
             Role::Worker,
             &crate::workspace::test_ws("agents-listing-live"),
             crate::work_unit::WorkUnit::Turn,
         );
-        let branch_call_at = crate::db::now();
-        crate::logs::LOG_STORE
-            .get()
-            .expect("the logs store")
-            .conn
-            .execute(
-                "INSERT INTO tool_calls (agent_id, role, tool_name, recorded_at) \
-                 VALUES (?1, 'Worker', 'edit', ?2)",
-                crate::db::params![live_branch.clone(), branch_call_at.clone()],
-            )
-            .await
-            .expect("the branch's call record");
+        let step_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+        running.publish(
+            vec![
+                crate::ChatMessage::user("do the work"),
+                assistant_tool_call("edit"),
+            ],
+            step_at,
+        );
         let listed = AgentsTool::admin().list().await.expect("the listing");
+        let row = row_line(&listed, &live_branch);
         assert!(
-            listed.contains(&format!("`{live_branch}`"))
-                && listed.contains("branch listing-live")
-                && listed.contains("edit ")
-                && listed.contains("ago"),
-            "a live branch row names its branch and what it last did: {listed}"
+            row.contains("branch listing-live") && row.contains("edit 5s ago"),
+            "a live branch row names its branch and its live step: {listed}"
+        );
+    }
+
+    /// A live agent shows the newest tool step of its current turn from its live session snapshot,
+    /// with the step's own fresh age — never a stale call recorded in the tool-call history.
+    #[tokio::test]
+    async fn a_live_agent_shows_its_live_step_not_its_recorded_call() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        open_test_log_store().await;
+        let branch = crate::address::AgentAddress::worker_branch("live-step").id();
+        let running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Engineer,
+            &crate::workspace::test_ws("agents-live-step"),
+            crate::work_unit::WorkUnit::Turn,
+        );
+        let step_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+        running.publish(
+            vec![
+                crate::ChatMessage::user("do the work"),
+                assistant_tool_call("edit"),
+            ],
+            step_at,
+        );
+        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        record_tool_call(&branch, "shell", &stale_at).await;
+
+        let listed = AgentsTool::admin().list().await.expect("the listing");
+        let row = row_line(&listed, &branch);
+        assert!(
+            row.contains("edit 5s ago"),
+            "the live step is shown with its own fresh age: {listed}"
         );
         assert!(
-            !listed.contains(&branch_call_at),
-            "the raw timestamp is never printed: {listed}"
+            !row.contains("shell") && !row.contains("2h ago"),
+            "the recorded call is not the live row's source: {listed}"
+        );
+    }
+
+    /// A live agent whose current turn has no step yet shows its live state, never the previous
+    /// turn's step.
+    #[tokio::test]
+    async fn a_live_agent_with_no_step_yet_shows_its_live_state() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        open_test_log_store().await;
+        let branch = crate::address::AgentAddress::worker_branch("no-step").id();
+        let running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Engineer,
+            &crate::workspace::test_ws("agents-no-step"),
+            crate::work_unit::WorkUnit::Turn,
+        );
+        let step_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+        running.publish(
+            vec![
+                crate::ChatMessage::user("first"),
+                assistant_tool_call("read"),
+                crate::ChatMessage::user("second"),
+            ],
+            step_at,
+        );
+        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        record_tool_call(&branch, "shell", &stale_at).await;
+
+        let listed = AgentsTool::admin().list().await.expect("the listing");
+        let row = row_line(&listed, &branch);
+        assert!(
+            row.contains("working 5s ago"),
+            "the live state carries the snapshot's fresh time: {listed}"
+        );
+        assert!(
+            !row.contains("read") && !row.contains("shell") && !row.contains("2h ago"),
+            "neither the previous turn's step nor the recorded call is shown: {listed}"
+        );
+    }
+
+    /// A dispatched job with a live agent shows that agent's live state; the recorded call is only
+    /// the fallback of a job with no live agent.
+    #[tokio::test]
+    async fn a_job_with_a_live_agent_shows_the_agents_live_state() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_management_test_stores().await;
+        open_test_log_store().await;
+        let conn = &crate::session::store().conn;
+        let round = "agents_live_round";
+        let analyst = crate::address::AgentAddress::analyze_slot(
+            "agents_ws",
+            round,
+            0,
+            Role::Analyst.as_str(),
+        )
+        .id();
+        crate::jobs::spawn_job(
+            conn,
+            round,
+            "the round's question",
+            "agents_ws",
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            Role::Assistant,
+            &[],
+            &crate::jobs::SpawnChild::Analyze,
+            crate::jobs::Dispatch::default(),
+        )
+        .await
+        .expect("the round's row");
+        crate::jobs::upsert_job_agent(
+            conn,
+            round,
+            &analyst,
+            crate::jobs::AgentKind::Analyst,
+            "the round's question",
+            None,
+        )
+        .await
+        .expect("the round's analyst");
+        let running = crate::util::test::RunningAgent::register(
+            &analyst,
+            Role::Analyst,
+            &crate::workspace::test_ws("agents_live_round_ws"),
+            crate::work_unit::WorkUnit::research(round, "the round's question"),
+        );
+        let step_at = chrono::Utc::now() - chrono::Duration::seconds(5);
+        running.publish(
+            vec![
+                crate::ChatMessage::user("the round's question"),
+                assistant_tool_call("search"),
+            ],
+            step_at,
+        );
+        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        record_tool_call(&analyst, "shell", &stale_at).await;
+
+        let listed = AgentsTool::admin().list().await.expect("the listing");
+        let row = row_line(&listed, &format!("- job `{round}`"));
+        assert!(
+            row.contains("latest: search 5s ago"),
+            "the job row shows its live agent's state: {listed}"
+        );
+        assert!(
+            !row.contains("shell") && !row.contains("2h ago"),
+            "the recorded call is not shown while the agent is live: {listed}"
         );
     }
 
@@ -4141,24 +4307,15 @@ mod tests {
         )
         .await;
         let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
-        crate::logs::LOG_STORE
-            .get()
-            .expect("the logs store")
-            .conn
-            .execute(
-                "INSERT INTO tool_calls (agent_id, role, tool_name, recorded_at) \
-                 VALUES (?1, 'Worker', 'edit', ?2)",
-                crate::db::params![branch.clone(), stale_at],
-            )
-            .await
-            .expect("the stale call record");
+        record_tool_call(&branch, "edit", &stale_at).await;
 
         let listed = AgentsTool::admin().list().await.expect("the listing");
         drop(activity);
         crate::agent::registry::AGENT_REGISTRY.deregister(&branch, generation);
-        assert!(listed.contains("summarizing"), "{listed}");
+        let row = row_line(&listed, &branch);
+        assert!(row.contains("summarizing"), "{listed}");
         assert!(
-            !listed.contains("2h ago"),
+            !row.contains("2h ago") && !row.contains("edit"),
             "the stale tool-call age is not shown beside the activity label: {listed}"
         );
     }
@@ -4385,8 +4542,9 @@ mod tests {
             "{admin}"
         );
         assert!(
-            admin.contains("🤖 assistant in personal:liliana · 1m ago"),
-            "the personal workspace already names the account: {admin}"
+            admin.contains("🤖 assistant in personal:liliana\n"),
+            "the personal workspace already names the account, and a live agent with no activity \
+             carries no run-start age: {admin}"
         );
         assert!(
             admin.contains("💬 `ws-7` dispatched message (liliana) in ws — edit · 12s ago"),

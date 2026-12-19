@@ -428,6 +428,7 @@ impl Session {
             let snapshot = TranscriptSnapshot {
                 history: self.history.clone(),
                 token_count: self.token_length,
+                updated_at: Some(chrono::Utc::now()),
             };
             holder.store(Arc::new(snapshot));
             crate::runtime_events::publish();

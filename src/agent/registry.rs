@@ -62,6 +62,8 @@ pub(crate) struct AgentHandle {
     pub generation: u64,
     /// Live activity label for non-tool LLM phases, taken at `list()` time.
     pub activity: Option<String>,
+    /// When the live activity label was set — the label's own freshness.
+    pub activity_since: Option<DateTime<Utc>>,
     /// Whether a workspace-pause freeze was signalled: a frozen agent stops at its next round
     /// boundary, so its Sessions row stays in place.
     pub paused: bool,
@@ -161,6 +163,7 @@ impl AgentRegistry {
             started_at: Utc::now(),
             generation,
             activity: None,
+            activity_since: None,
             paused: false,
         };
         let transcript = Arc::new(ArcSwap::from_pointee(TranscriptSnapshot::default()));
@@ -202,6 +205,7 @@ impl AgentRegistry {
                 && let Some(run) = entry.live.as_mut()
             {
                 run.handle.activity = Some(label.to_string());
+                run.handle.activity_since = Some(Utc::now());
                 publish();
             }
         }
@@ -219,6 +223,7 @@ impl AgentRegistry {
             && let Some(run) = entry.live.as_mut()
         {
             run.handle.activity = None;
+            run.handle.activity_since = None;
             publish();
         }
     }
@@ -777,6 +782,7 @@ mod tests {
         holder.store(Arc::new(TranscriptSnapshot {
             history: Vec::new(),
             token_count: Some(tokens),
+            updated_at: None,
         }));
     }
 

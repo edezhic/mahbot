@@ -18,7 +18,6 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 
-use crate::ChatRole;
 use crate::agent::registry::{AgentHandle, NonAgentCallHandle};
 use crate::gui::dialog;
 use crate::gui::session_view::{
@@ -27,6 +26,7 @@ use crate::gui::session_view::{
 };
 use crate::gui::theme;
 use crate::gui::widgets;
+use crate::session::ledger::{current_turn_entries, is_user_turn_boundary};
 use crate::work_unit::WorkUnit;
 use chrono::{DateTime, Utc};
 
@@ -967,24 +967,6 @@ struct TraceGroup<'a> {
     steps: Vec<TraceStep<'a>>,
 }
 
-/// A real user turn boundary: a User message that is neither an injected tool-result image nor an
-/// empty resume signal.
-fn is_user_turn_boundary(entry: &SessionEntry) -> bool {
-    matches!(entry, SessionEntry::Message { role: ChatRole::User, content, .. }
-    if content.as_deref().is_some_and(|c| {
-        !c.trim().is_empty() && !c.starts_with(crate::util::INJECTED_IMAGE_TAG)
-    }))
-}
-
-/// The slice of the ledger belonging to the CURRENT user turn; with no boundary, all of it.
-fn current_turn_entries(entries: &[SessionEntry]) -> &[SessionEntry] {
-    let start = entries
-        .iter()
-        .rposition(is_user_turn_boundary)
-        .map_or(0, |i| i + 1);
-    &entries[start..]
-}
-
 /// Project the shared session ledger into an agent's trace groups.
 ///
 /// A new narration starts a group and is its first step; consecutive narrationless rounds
@@ -1230,6 +1212,7 @@ mod tests {
             started_at: Utc::now(),
             generation: 1,
             activity: None,
+            activity_since: None,
             paused: false,
         }
     }
@@ -1328,10 +1311,7 @@ mod tests {
         crate::jobs::open_chain_record(&chain)
             .await
             .expect("the chain's row");
-        let jobs = crate::jobs::active_jobs(&[])
-            .await
-            .expect("the active jobs")
-            .jobs;
+        let jobs = crate::jobs::active_jobs().await.expect("the active jobs");
         let row = jobs
             .into_iter()
             .find(|job| job.row.id == chain.id)

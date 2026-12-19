@@ -7,6 +7,7 @@ pub(crate) mod control_token_strip;
 pub mod dead_session;
 pub(crate) mod image_cap;
 pub(crate) mod image_strip;
+pub(crate) mod ledger;
 mod manager;
 pub(crate) mod personal_changes;
 pub(crate) mod transcript;

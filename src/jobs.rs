@@ -2549,17 +2549,10 @@ pub(crate) fn is_dispatch_kind(kind: &str) -> bool {
     dispatch_label(kind).is_some()
 }
 
-/// Every dispatched job that can still move, each with the conversations it names and the latest
-/// action of every row the listing shows — its own and `also`, the live agents beside it. One logs
-/// read covers them all, whatever the length of the list: the page polls it every second.
-pub(crate) struct ActiveJobs {
-    pub jobs: Vec<ActiveJob>,
-    /// The latest action of every conversation read, keyed by agent id — the live rows' half of the
-    /// same read, which the caller shows beside the jobs.
-    pub latest: HashMap<String, LatestCall>,
-}
-
-pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
+/// Every dispatched job that can still move, each with the conversations it names and its latest
+/// recorded action. One logs read covers them all, whatever the length of the list: the page polls
+/// it every second.
+pub(crate) async fn active_jobs() -> Result<Vec<ActiveJob>> {
     let conn = &crate::session::store().conn;
     let rows = list_active_jobs(conn).await?;
     let ids: Vec<String> = rows.iter().map(|job| job.id.clone()).collect();
@@ -2580,7 +2573,6 @@ pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
     let conversations: Vec<String> = jobs
         .iter()
         .flat_map(|job| job.conversations.iter().cloned())
-        .chain(also.iter().cloned())
         .collect();
     let latest = latest_calls(&conversations).await;
     for job in &mut jobs {
@@ -2591,7 +2583,7 @@ pub(crate) async fn active_jobs(also: &[String]) -> Result<ActiveJobs> {
             .max_by_key(|call| call.id)
             .cloned();
     }
-    Ok(ActiveJobs { jobs, latest })
+    Ok(jobs)
 }
 
 /// Every conversation a record names: the one a round reports to, a record's answering conversation

@@ -7,6 +7,7 @@
 //! refcount bump, and the snapshot stays valid across an `.await`.
 
 use crate::ChatMessage;
+use chrono::{DateTime, Utc};
 
 /// A point-in-time view of a running agent's live transcript; `token_count` is the LIVE session
 /// length, not a finalized-only figure.
@@ -14,4 +15,6 @@ use crate::ChatMessage;
 pub struct TranscriptSnapshot {
     pub history: Vec<ChatMessage>,
     pub token_count: Option<u64>,
+    /// When this snapshot was last published — the time of its newest step.
+    pub updated_at: Option<DateTime<Utc>>,
 }

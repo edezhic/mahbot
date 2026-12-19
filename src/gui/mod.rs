@@ -1357,10 +1357,8 @@ impl Dashboard {
             },
             // The one list `agents` `list` prints, read on the page's own clock: the record of
             // dispatched jobs is not in a live registry, so it cannot arrive by broadcast.
-            running::RunningMessage::Tick => Task::perform(crate::jobs::active_jobs(&[]), |jobs| {
-                Message::RunningAgents(running::RunningMessage::Jobs(
-                    jobs.map(|listed| listed.jobs).unwrap_or_default(),
-                ))
+            running::RunningMessage::Tick => Task::perform(crate::jobs::active_jobs(), |jobs| {
+                Message::RunningAgents(running::RunningMessage::Jobs(jobs.unwrap_or_default()))
             }),
             running::RunningMessage::Jobs(jobs) => {
                 self.running_jobs = jobs;

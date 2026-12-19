@@ -20,6 +20,7 @@ use crate::{Agent, ChatMessage, ChatRequest, ChatResponse, Tool, ToolCall};
 
 mod dispatch_wait;
 pub(crate) mod extraction;
+pub(crate) mod live_state;
 pub mod maintainer;
 pub mod message_router;
 pub mod registry;
