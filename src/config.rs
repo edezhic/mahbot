@@ -723,8 +723,8 @@ pub async fn load_or_init() -> Result<()> {
 }
 
 /// The built-in priority lists for the default chat model, highest priority first, one per slot.
-const DEFAULT_CHAT_MODEL_MANAGER_ROUTING: &str = "deepinfra/fp8,relace,morph/fp8";
-const DEFAULT_CHAT_MODEL_WORKER_ROUTING: &str = "together/spot,sail-research/fp4,anyscale";
+const DEFAULT_CHAT_MODEL_MANAGER_ROUTING: &str = "cloudflare,pareto-inference/fp8,deepinfra/fp8";
+const DEFAULT_CHAT_MODEL_WORKER_ROUTING: &str = "cloudflare,pareto-inference/fp8,deepinfra/fp8";
 
 /// The media models' provider pins, checked by hand against OpenRouter's endpoint directory.
 const MEDIA_MODEL_ROUTINGS: &[(&str, &str)] = &[
@@ -1226,11 +1226,11 @@ mod tests {
         assert_eq!(reload.worker_model(), "deepseek/deepseek-v4.1-flash-1214");
         assert_eq!(
             default_slot_routing(ModelSlot::Manager, DEFAULT_CHAT_MODEL),
-            Some("deepinfra/fp8,relace,morph/fp8")
+            Some("cloudflare,pareto-inference/fp8,deepinfra/fp8")
         );
         assert_eq!(
             default_slot_routing(ModelSlot::Worker, DEFAULT_CHAT_MODEL),
-            Some("together/spot,sail-research/fp4,anyscale")
+            Some("cloudflare,pareto-inference/fp8,deepinfra/fp8")
         );
         for other in [
             "deepseek/deepseek-v4.1-flash-1017",

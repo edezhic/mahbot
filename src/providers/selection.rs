@@ -460,7 +460,7 @@ mod tests {
         assert_eq!(pick(ModelSlot::Worker, model), None);
         assert_eq!(
             pick(ModelSlot::Manager, crate::config::DEFAULT_CHAT_MODEL).as_deref(),
-            Some("deepinfra/fp8"),
+            Some("cloudflare"),
             "the built-in default answers once the slot list is gone"
         );
     }
