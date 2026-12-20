@@ -18,12 +18,15 @@
 //! cannot work here.
 //!
 //! Telemetry is off on both channels the vendor honours, its skill tree is never installed or
-//! registered, and its update machinery is left alone ([`install`] keeps a copy current). Only
-//! `render` and `lint` are reachable. Every run gets the product's install directory as its working
-//! directory, never the owner's workspace: bun would load `<cwd>/.env` and `<cwd>/bunfig.toml` from
-//! it otherwise. A composition is always an absolute path. A render has no wall-clock ceiling — its
-//! length is the composition's — while the memory watchdog, capture bounds and leftover policy
-//! still apply ([`crate::tools::shell`]).
+//! registered, its update and auto-install machinery is disabled ([`install`] keeps a copy current),
+//! and its cache lives under the product's configuration directory. Every capability the product
+//! exposes goes through this module: `check`, `render`, `timeline`, `transcribe`, `tts`, `audio`,
+//! `normalize-audio` and `remove-background`. Every run gets the product's install directory as its
+//! working directory, never the owner's workspace: bun would load `<cwd>/.env` and
+//! `<cwd>/bunfig.toml` from it otherwise. A composition is always an absolute path. The product sets
+//! no overall wall-clock ceiling for a render — its length is the composition's — while the
+//! renderer's own readiness and protocol timeouts, the memory watchdog, capture bounds and leftover
+//! policy still apply ([`crate::tools::shell`]).
 //!
 //! A render's verdict is its artifact: a file the product's own ffprobe reads is the result,
 //! whatever the exit status or printed envelope, and a run that wrote no such file is a failure
@@ -71,10 +74,18 @@ pub(crate) enum Quality {
     Draft,
     Looks,
     Delivery,
+    Standard,
+    High,
 }
 
 impl Quality {
-    pub(crate) const ALL: [Self; 3] = [Self::Draft, Self::Looks, Self::Delivery];
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Draft,
+        Self::Looks,
+        Self::Delivery,
+        Self::Standard,
+        Self::High,
+    ];
 
     pub(crate) fn parse(value: &str) -> Option<Self> {
         Self::ALL
@@ -87,6 +98,8 @@ impl Quality {
             Self::Draft => "draft",
             Self::Looks => "looks",
             Self::Delivery => "delivery",
+            Self::Standard => "standard",
+            Self::High => "high",
         }
     }
 }
@@ -97,10 +110,29 @@ pub(crate) struct RenderRequest<'a> {
     /// The caller has already reserved this name with an empty file, so the renderer's overwrite
     /// replaces the reservation and nothing else.
     pub output: &'a Path,
+    pub controls: RenderControls<'a>,
+}
+
+/// The validated render controls one `render` call carries.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct RenderControls<'a> {
     pub format: Format,
     pub quality: Quality,
     pub fps: Option<&'a str>,
     pub resolution: Option<&'a str>,
+    pub video_bitrate: Option<&'a str>,
+    pub crf: Option<u32>,
+    pub prores_profile: Option<&'a str>,
+    pub keyframe_interval: Option<f64>,
+    pub max_bitrate: Option<&'a str>,
+    pub buffer_size: Option<&'a str>,
+    pub chroma_subsampling: Option<&'a str>,
+    /// `false` turns authored page motion blur off; `true` leaves the composition's setting alone.
+    pub page_motion_blur: bool,
+    pub workers: Option<&'a str>,
+    pub hdr: bool,
+    pub sdr: bool,
+    pub variables: Option<&'a serde_json::Value>,
 }
 
 /// What a run needs: the bun that starts the vendor, and the environment over the product's own.
@@ -119,11 +151,19 @@ async fn runtime() -> Result<Runtime, String> {
         .await
         .map_err(|reason| format!("the renderer could not be installed: {reason}"))?;
     // The vendor honours both spellings of the opt-out; its skill tree is never installed by us.
-    let extra = vec![
+    let mut extra: Vec<(OsString, OsString)> = vec![
         ("HYPERFRAMES_NO_TELEMETRY".into(), "1".into()),
         ("DO_NOT_TRACK".into(), "1".into()),
         ("HYPERFRAMES_SKIP_SKILLS".into(), "1".into()),
+        ("HYPERFRAMES_NO_UPDATE_CHECK".into(), "1".into()),
+        ("HYPERFRAMES_NO_AUTO_INSTALL".into(), "1".into()),
     ];
+    // Models and optional packages live under the product's configuration directory.
+    if let Ok(config_dir) = crate::config::default_config_dir() {
+        let cache = config_dir.join("hyperframes").join("cache");
+        let _ = std::fs::create_dir_all(&cache);
+        extra.push(("HYPERFRAMES_CACHE_DIR".into(), cache.into_os_string()));
+    }
     Ok(Runtime {
         bun,
         extra,
@@ -131,12 +171,27 @@ async fn runtime() -> Result<Runtime, String> {
     })
 }
 
-/// `runtime` plus a render's ffmpeg pair and browser, resolved in the order gaps are reported.
-async fn render_runtime() -> Result<Runtime, String> {
+/// `runtime` plus the product's own ffmpeg pair: audio, transcription and media processing need
+/// them, but not a browser.
+async fn ffmpeg_runtime() -> Result<Runtime, String> {
     let mut runtime = runtime().await?;
     let bin = crate::ffmpeg::binaries()
         .await
         .map_err(|reason| format!("the product's own FFmpeg payload is unavailable: {reason}"))?;
+    runtime.extra.push((
+        "HYPERFRAMES_FFMPEG_PATH".into(),
+        bin.ffmpeg.into_os_string(),
+    ));
+    runtime.extra.push((
+        "HYPERFRAMES_FFPROBE_PATH".into(),
+        bin.ffprobe.into_os_string(),
+    ));
+    Ok(runtime)
+}
+
+/// `runtime` plus the product's ffmpeg pair and browser, resolved in the order gaps are reported.
+async fn render_runtime() -> Result<Runtime, String> {
+    let mut runtime = ffmpeg_runtime().await?;
     let shell = browser::ensure_shell()
         .await
         .map_err(|unavailable| match unavailable {
@@ -147,14 +202,6 @@ async fn render_runtime() -> Result<Runtime, String> {
                 format!("the renderer's browser could not be checked: {reason}")
             }
         })?;
-    runtime.extra.push((
-        "HYPERFRAMES_FFMPEG_PATH".into(),
-        bin.ffmpeg.into_os_string(),
-    ));
-    runtime.extra.push((
-        "HYPERFRAMES_FFPROBE_PATH".into(),
-        bin.ffprobe.into_os_string(),
-    ));
     runtime.extra.push((
         "HYPERFRAMES_BROWSER_PATH".into(),
         shell.binary.clone().into_os_string(),
@@ -178,6 +225,10 @@ fn scratch(dir: &Path) -> Result<tempfile::TempDir, String> {
 }
 
 const DOWNLOAD_TIMEOUT: Duration = Duration::from_mins(30);
+
+/// A media-processing run's ceiling: transcription, speech synthesis, audio analysis and background
+/// removal can take minutes on a long file.
+const MEDIA_TIMEOUT: Duration = Duration::from_mins(30);
 
 /// Twice [`DOWNLOAD_TIMEOUT`], so a scratch tree older than this cannot be a download still
 /// running.
@@ -236,9 +287,52 @@ async fn run(
     )
 }
 
+/// Run one vendor subcommand under the package's read guard: the entry point is read after the
+/// guard, so a swap cannot replace it mid-run.
+async fn invoke(
+    runtime: &Runtime,
+    command: &str,
+    rest: Vec<String>,
+    timeout: Option<Duration>,
+) -> Result<ProgramOutcome, String> {
+    let (_held, entry) = install::hold_for_run().await?;
+    let mut args = vec![entry.to_string_lossy().into_owned(), command.to_string()];
+    args.extend(rest);
+    run(&runtime.bun, &args, &runtime.extra, timeout).await
+}
+
+/// Invoke a vendor subcommand and turn a non-zero exit or a product stop into its failure message.
+async fn invoke_ok(
+    runtime: &Runtime,
+    command: &str,
+    rest: Vec<String>,
+    timeout: Option<Duration>,
+    subject: &str,
+) -> Result<ProgramOutcome, String> {
+    let outcome = invoke(runtime, command, rest, timeout).await?;
+    if !outcome.success || outcome.stopped() {
+        return Err(run_failure(&outcome, subject, timeout));
+    }
+    Ok(outcome)
+}
+
+/// A clean exit can still carry the vendor's failure envelope.
+fn refuse_failure_envelope(outcome: &ProgramOutcome, subject: &str) -> Result<(), String> {
+    if let Some(failure) = failure_envelope(&outcome.output) {
+        return Err(envelope_failure(&failure, subject));
+    }
+    Ok(())
+}
+
 /// What failed, in this module's voice, when the renderer says nothing structured; `CHECK` too.
 const RENDER: &str = "the render";
 const CHECK: &str = "the check";
+const TIMELINE: &str = "the timeline";
+const TRANSCRIBE: &str = "the transcription";
+const SPEECH: &str = "the speech generation";
+const AUDIO: &str = "the audio analysis";
+const LOUDNESS: &str = "the loudness normalisation";
+const CUTOUT: &str = "the background removal";
 
 /// The composition as the vendor's argument parser sees it: a relative path, so a file named
 /// `-scene.html` cannot be read as a flag.
@@ -268,11 +362,10 @@ enum Artifact {
     Unchecked(String),
 }
 
-/// Render one composition into `request.output`. A failed call leaves whatever the render wrote in
-/// place.
-pub(crate) async fn render(request: RenderRequest<'_>) -> Result<Rendered, String> {
-    let runtime = render_runtime().await?;
-    let (_held, entry) = install::hold_for_run().await?;
+/// The vendor's argument vector for one render: fixed order so the call is reproducible and
+/// testable.
+fn render_args(entry: &Path, request: &RenderRequest<'_>) -> Vec<String> {
+    let controls = request.controls;
     let mut args = vec![
         entry.to_string_lossy().into_owned(),
         "render".to_string(),
@@ -285,22 +378,76 @@ pub(crate) async fn render(request: RenderRequest<'_>) -> Result<Rendered, Strin
     args.push("-o".to_string());
     args.push(request.output.to_string_lossy().into_owned());
     args.push("--format".to_string());
-    args.push(request.format.spelling().to_string());
+    args.push(controls.format.spelling().to_string());
     args.push("--quality".to_string());
-    args.push(request.quality.spelling().to_string());
-    if let Some(fps) = request.fps {
+    args.push(controls.quality.spelling().to_string());
+    if let Some(fps) = controls.fps {
         args.push("--fps".to_string());
         args.push(fps.to_string());
     }
-    if let Some(resolution) = request.resolution {
+    if let Some(resolution) = controls.resolution {
         args.push("--resolution".to_string());
         args.push(resolution.to_string());
+    }
+    if let Some(video_bitrate) = controls.video_bitrate {
+        args.push("--video-bitrate".to_string());
+        args.push(video_bitrate.to_string());
+    }
+    if let Some(crf) = controls.crf {
+        args.push("--crf".to_string());
+        args.push(crf.to_string());
+    }
+    if let Some(prores_profile) = controls.prores_profile {
+        args.push("--prores-profile".to_string());
+        args.push(prores_profile.to_string());
+    }
+    if let Some(keyframe_interval) = controls.keyframe_interval {
+        args.push("--keyframe-interval".to_string());
+        args.push(keyframe_interval.to_string());
+    }
+    if let Some(max_bitrate) = controls.max_bitrate {
+        args.push("--max-bitrate".to_string());
+        args.push(max_bitrate.to_string());
+    }
+    if let Some(buffer_size) = controls.buffer_size {
+        args.push("--buffer-size".to_string());
+        args.push(buffer_size.to_string());
+    }
+    if let Some(chroma_subsampling) = controls.chroma_subsampling {
+        args.push("--chroma-subsampling".to_string());
+        args.push(chroma_subsampling.to_string());
+    }
+    if !controls.page_motion_blur {
+        args.push("--page-motion-blur".to_string());
+        args.push("off".to_string());
+    }
+    if let Some(workers) = controls.workers {
+        args.push("--workers".to_string());
+        args.push(workers.to_string());
+    }
+    if controls.hdr {
+        args.push("--hdr".to_string());
+    }
+    if controls.sdr {
+        args.push("--sdr".to_string());
+    }
+    if let Some(variables) = controls.variables {
+        args.push("--variables".to_string());
+        args.push(variables.to_string());
     }
     // The capture path this browser cannot run; a flag, not an environment variable, so a release
     // that stops honouring it fails visibly.
     args.push("--experimental-fast-capture=false".to_string());
     args.push("--json".to_string());
+    args
+}
 
+/// Render one composition into `request.output`. A failed call leaves whatever the render wrote in
+/// place.
+pub(crate) async fn render(request: RenderRequest<'_>) -> Result<Rendered, String> {
+    let runtime = render_runtime().await?;
+    let (_held, entry) = install::hold_for_run().await?;
+    let args = render_args(&entry, &request);
     let outcome = run(&runtime.bun, &args, &runtime.extra, None).await?;
     // The file decides, not the run: it existed before the run started (reserved), so it is a
     // result only if the render replaced it.
@@ -464,11 +611,12 @@ fn render_failure(outcome: &ProgramOutcome, output: &Path) -> String {
     crate::util::cut_bytes(&message, MESSAGE_BUDGET_BYTES)
 }
 
-pub(crate) struct LintReport {
+pub(crate) struct CheckReport {
     pub(crate) errors: usize,
     pub(crate) warnings: usize,
     pub(crate) infos: usize,
     pub(crate) files: usize,
+    pub(crate) browser_skipped: bool,
     pub(crate) findings: Vec<Finding>,
 }
 
@@ -482,20 +630,28 @@ pub(crate) struct Finding {
     pub(crate) line: Option<u64>,
 }
 
-pub(crate) async fn lint(target: &Path) -> Result<LintReport, String> {
-    let runtime = runtime().await?;
-    let (_held, entry) = install::hold_for_run().await?;
-    let args = vec![
-        entry.to_string_lossy().into_owned(),
-        "lint".to_string(),
-        target.to_string_lossy().into_owned(),
-        "--json".to_string(),
-    ];
+pub(crate) struct TtsFacts {
+    pub(crate) duration_seconds: Option<f64>,
+}
+
+pub(crate) struct BackgroundFacts {
+    pub(crate) frames: Option<u64>,
+    pub(crate) duration_seconds: Option<f64>,
+}
+
+pub(crate) async fn check(target: &Path) -> Result<CheckReport, String> {
+    let runtime = render_runtime().await?;
     // A check reads and answers, so it is held to the ordinary ceiling — a wedged check must not
     // hold the tool call forever.
     let ceiling = crate::tools::shell::DEFAULT_SHELL_TIMEOUT;
-    let outcome = run(&runtime.bun, &args, &runtime.extra, Some(ceiling)).await?;
-    if let Some(report) = lint_report(&outcome.output) {
+    let outcome = invoke(
+        &runtime,
+        "check",
+        vec![target.to_string_lossy().into_owned(), "--json".to_string()],
+        Some(ceiling),
+    )
+    .await?;
+    if let Some(report) = check_report(&outcome.output) {
         return Ok(report);
     }
     // A run the product stopped has no verdict of its own, so it is reported as the stop it was.
@@ -504,15 +660,419 @@ pub(crate) async fn lint(target: &Path) -> Result<LintReport, String> {
     }
     // A failure envelope is the diagnosis whatever the exit status: the vendor answers a clean run
     // with one when it could not check anything.
-    if let Some(failure) = failure_envelope(&outcome.output) {
-        return Err(envelope_failure(&failure, CHECK));
-    }
+    refuse_failure_envelope(&outcome, CHECK)?;
     if outcome.success {
         return Err(format!(
             "{CHECK} exited clean but printed no report this tool could read"
         ));
     }
     Err(run_failure(&outcome, CHECK, Some(ceiling)))
+}
+
+/// Print the project's tracks and clips as text.
+pub(crate) async fn timeline(target: &Path) -> Result<String, String> {
+    let runtime = ffmpeg_runtime().await?;
+    let ceiling = crate::tools::shell::DEFAULT_SHELL_TIMEOUT;
+    let outcome = invoke_ok(
+        &runtime,
+        "timeline",
+        vec![target.to_string_lossy().into_owned()],
+        Some(ceiling),
+        TIMELINE,
+    )
+    .await?;
+    Ok(outcome.output.trim().to_string())
+}
+
+/// Measure where sound lands, its onsets, loudness and silence.
+pub(crate) async fn audio_analysis(input: &Path, only: Option<&str>) -> Result<String, String> {
+    let runtime = ffmpeg_runtime().await?;
+    let mut args = vec![input.to_string_lossy().into_owned()];
+    if let Some(only) = only {
+        args.push("--only".to_string());
+        args.push(only.to_string());
+    }
+    let outcome = invoke_ok(&runtime, "audio", args, Some(MEDIA_TIMEOUT), AUDIO).await?;
+    Ok(outcome.output.trim().to_string())
+}
+
+/// Transcribe speech into a summary line and the transcript text.
+pub(crate) async fn transcribe(input: &Path, language: Option<&str>) -> Result<String, String> {
+    let runtime = ffmpeg_runtime().await?;
+    let dir = tempfile::Builder::new()
+        .prefix("hyperframes-transcribe-")
+        .tempdir_in(crate::temp::shell_tmpdir())
+        .map_err(|error| {
+            format!(
+                "the transcription's temporary directory could not be created ({})",
+                error.kind()
+            )
+        })?;
+    let mut args = vec![
+        input.to_string_lossy().into_owned(),
+        "--dir".to_string(),
+        dir.path().to_string_lossy().into_owned(),
+    ];
+    if let Some(language) = language {
+        args.push("--language".to_string());
+        args.push(language.to_string());
+    }
+    args.push("--json".to_string());
+    let outcome = invoke_ok(
+        &runtime,
+        "transcribe",
+        args,
+        Some(MEDIA_TIMEOUT),
+        TRANSCRIBE,
+    )
+    .await?;
+    refuse_failure_envelope(&outcome, TRANSCRIBE)?;
+    let Some(summary) = json_answer(&outcome.output) else {
+        return Err(format!(
+            "{TRANSCRIBE} exited clean but printed no summary this tool could read"
+        ));
+    };
+    let transcript =
+        std::fs::read_to_string(dir.path().join("transcript.json")).unwrap_or_default();
+    Ok(compose_transcript(&summary, &transcript))
+}
+
+/// Generate speech audio from text.
+pub(crate) async fn tts(
+    text: &str,
+    output: &Path,
+    voice: Option<&str>,
+    speed: Option<f64>,
+    lang: Option<&str>,
+) -> Result<TtsFacts, String> {
+    let runtime = runtime().await?;
+    let script = tempfile::Builder::new()
+        .prefix("hyperframes-tts-")
+        .suffix(".txt")
+        .tempfile_in(crate::temp::shell_tmpdir())
+        .map_err(|error| {
+            format!(
+                "the speech generation's temporary file could not be created ({})",
+                error.kind()
+            )
+        })?;
+    std::fs::write(script.path(), text)
+        .map_err(|error| format!("the speech text could not be written ({})", error.kind()))?;
+    let mut args = vec![
+        "--text-file".to_string(),
+        script.path().to_string_lossy().into_owned(),
+        "--output".to_string(),
+        output.to_string_lossy().into_owned(),
+    ];
+    if let Some(voice) = voice {
+        args.push("--voice".to_string());
+        args.push(voice.to_string());
+    }
+    if let Some(speed) = speed {
+        args.push("--speed".to_string());
+        args.push(speed.to_string());
+    }
+    if let Some(lang) = lang {
+        args.push("--lang".to_string());
+        args.push(lang.to_string());
+    }
+    args.push("--json".to_string());
+    let outcome = invoke_ok(&runtime, "tts", args, Some(MEDIA_TIMEOUT), SPEECH).await?;
+    refuse_failure_envelope(&outcome, SPEECH)?;
+    let summary = json_answer(&outcome.output);
+    let duration_seconds = summary
+        .as_ref()
+        .and_then(|summary| summary.get("durationSeconds"))
+        .and_then(serde_json::Value::as_f64);
+    verify_output(output, SPEECH).await?;
+    Ok(TtsFacts { duration_seconds })
+}
+
+/// Set one clip's loudness in a project folder.
+pub(crate) async fn normalize_audio(
+    project: &Path,
+    target: &str,
+    reference: Option<&str>,
+    lufs: Option<f64>,
+    write: bool,
+) -> Result<String, String> {
+    let runtime = ffmpeg_runtime().await?;
+    let mut args = vec![
+        project.to_string_lossy().into_owned(),
+        "--target".to_string(),
+        target.to_string(),
+    ];
+    if let Some(reference) = reference {
+        args.push("--reference".to_string());
+        args.push(reference.to_string());
+    }
+    if let Some(lufs) = lufs {
+        args.push("--lufs".to_string());
+        args.push(lufs.to_string());
+    }
+    if write {
+        args.push("--write".to_string());
+    }
+    args.push("--json".to_string());
+    let ceiling = crate::tools::shell::DEFAULT_SHELL_TIMEOUT;
+    let outcome = invoke_ok(&runtime, "normalize-audio", args, Some(ceiling), LOUDNESS).await?;
+    Ok(outcome.output.trim().to_string())
+}
+
+/// Remove the background from a video or image into a transparent file.
+pub(crate) async fn remove_background(
+    input: &Path,
+    output: &Path,
+    quality: Option<&str>,
+) -> Result<BackgroundFacts, String> {
+    let runtime = ffmpeg_runtime().await?;
+    let mut args = vec![
+        input.to_string_lossy().into_owned(),
+        "--output".to_string(),
+        output.to_string_lossy().into_owned(),
+    ];
+    if let Some(quality) = quality {
+        args.push("--quality".to_string());
+        args.push(quality.to_string());
+    }
+    args.push("--json".to_string());
+    let outcome = invoke_ok(
+        &runtime,
+        "remove-background",
+        args,
+        Some(MEDIA_TIMEOUT),
+        CUTOUT,
+    )
+    .await?;
+    refuse_failure_envelope(&outcome, CUTOUT)?;
+    let summary = json_answer(&outcome.output);
+    let frames = summary
+        .as_ref()
+        .and_then(|summary| summary.get("framesProcessed"))
+        .and_then(serde_json::Value::as_u64);
+    let duration_seconds = summary
+        .as_ref()
+        .and_then(|summary| summary.get("durationSeconds"))
+        .and_then(serde_json::Value::as_f64);
+    verify_output(output, CUTOUT).await?;
+    Ok(BackgroundFacts {
+        frames,
+        duration_seconds,
+    })
+}
+
+/// A standalone composition file as a temporary project folder the vendor accepts: the file is
+/// copied to `index.html` and its siblings are copied beside it, so relative assets resolve inside
+/// the temporary project. Symlinks and heavy build/dependency folders are skipped, and the copy is
+/// bounded so a composition in a huge folder cannot fill the temp root.
+pub(crate) async fn standalone_project(file: &Path) -> Result<tempfile::TempDir, String> {
+    let file = file.to_path_buf();
+    tokio::task::spawn_blocking(move || standalone_project_blocking(&file))
+        .await
+        .map_err(|error| {
+            format!("the composition's temporary project could not be prepared ({error})")
+        })?
+}
+
+fn standalone_project_blocking(file: &Path) -> Result<tempfile::TempDir, String> {
+    let tmp = temporary_project()?;
+    std::fs::copy(file, tmp.path().join("index.html")).map_err(|error| {
+        format!(
+            "the composition could not be copied into a temporary project ({})",
+            error.kind()
+        )
+    })?;
+    if let Some(parent) = file.parent() {
+        let entries = std::fs::read_dir(parent).map_err(|error| {
+            format!(
+                "the composition's folder could not be read ({})",
+                error.kind()
+            )
+        })?;
+        let mut budget = CopyBudget::default();
+        for entry in entries {
+            let entry = entry.map_err(|error| {
+                format!(
+                    "the composition's folder could not be read ({})",
+                    error.kind()
+                )
+            })?;
+            let name = entry.file_name();
+            if skipped_project_entry(&name) || entry.path() == file {
+                continue;
+            }
+            copy_tree(&entry.path(), &tmp.path().join(&name), &mut budget).map_err(|error| {
+                format!(
+                    "the composition's sibling {} could not be placed in a temporary project ({error})",
+                    name.to_string_lossy(),
+                )
+            })?;
+        }
+    }
+    Ok(tmp)
+}
+
+/// A copy of a real project folder for an inspection that may not write into the original.
+pub(crate) async fn copy_project(project: &Path) -> Result<tempfile::TempDir, String> {
+    let project = project.to_path_buf();
+    tokio::task::spawn_blocking(move || copy_project_blocking(&project))
+        .await
+        .map_err(|error| format!("the project's temporary copy could not be prepared ({error})"))?
+}
+
+fn copy_project_blocking(project: &Path) -> Result<tempfile::TempDir, String> {
+    let tmp = temporary_project()?;
+    let entries = std::fs::read_dir(project)
+        .map_err(|error| format!("the project could not be read ({})", error.kind()))?;
+    let mut budget = CopyBudget::default();
+    for entry in entries {
+        let entry =
+            entry.map_err(|error| format!("the project could not be read ({})", error.kind()))?;
+        let name = entry.file_name();
+        if skipped_project_entry(&name) {
+            continue;
+        }
+        copy_tree(&entry.path(), &tmp.path().join(&name), &mut budget).map_err(|error| {
+            format!(
+                "the project's entry {} could not be copied into a temporary project ({error})",
+                name.to_string_lossy(),
+            )
+        })?;
+    }
+    Ok(tmp)
+}
+
+/// Heavy folders a composition's temporary project never needs.
+const SKIPPED_PROJECT_ENTRIES: [&str; 4] = [".hyperframes", ".git", "node_modules", "target"];
+/// Bounds on one temporary project copy: a composition in a huge folder must not fill the temp root.
+const MAX_PROJECT_COPY_FILES: usize = 20_000;
+const MAX_PROJECT_COPY_BYTES: u64 = 512 * 1024 * 1024;
+
+#[derive(Default)]
+struct CopyBudget {
+    files: usize,
+    bytes: u64,
+}
+
+fn temporary_project() -> Result<tempfile::TempDir, String> {
+    tempfile::Builder::new()
+        .prefix("hyperframes-project-")
+        .tempdir_in(crate::temp::shell_tmpdir())
+        .map_err(|error| {
+            format!(
+                "the temporary project could not be created ({})",
+                error.kind()
+            )
+        })
+}
+
+fn skipped_project_entry(name: &std::ffi::OsStr) -> bool {
+    name.to_str()
+        .is_some_and(|name| SKIPPED_PROJECT_ENTRIES.contains(&name))
+}
+
+fn copy_tree(from: &Path, to: &Path, budget: &mut CopyBudget) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(from)?;
+    let kind = meta.file_type();
+    if kind.is_symlink() {
+        return Ok(());
+    }
+    if kind.is_dir() {
+        std::fs::create_dir_all(to)?;
+        for entry in std::fs::read_dir(from)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            if skipped_project_entry(&name) {
+                continue;
+            }
+            copy_tree(&entry.path(), &to.join(name), budget)?;
+        }
+        return Ok(());
+    }
+    if !kind.is_file() {
+        return Ok(());
+    }
+    let files = budget.files.saturating_add(1);
+    let bytes = budget.bytes.saturating_add(meta.len());
+    if files > MAX_PROJECT_COPY_FILES || bytes > MAX_PROJECT_COPY_BYTES {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!(
+                "the project copy would exceed {} files or {} MiB",
+                MAX_PROJECT_COPY_FILES,
+                MAX_PROJECT_COPY_BYTES / (1024 * 1024)
+            ),
+        ));
+    }
+    budget.files = files;
+    budget.bytes = bytes;
+    std::fs::copy(from, to).map(|_| ())
+}
+
+async fn verify_output(output: &Path, subject: &str) -> Result<(), String> {
+    let non_empty = tokio::fs::metadata(output)
+        .await
+        .is_ok_and(|meta| meta.is_file() && meta.len() > 0);
+    if !non_empty {
+        return Err(format!(
+            "{subject} reported success but wrote no non-empty file at {}",
+            output.display()
+        ));
+    }
+    Ok(())
+}
+
+fn compose_transcript(summary: &serde_json::Value, transcript: &str) -> String {
+    let text = transcript_text(transcript).unwrap_or_default();
+    let body = if text.trim().is_empty() {
+        "(no speech detected)".to_string()
+    } else {
+        text.trim().to_string()
+    };
+    format!("{}\n\n{body}", transcribe_summary(summary))
+}
+
+fn transcribe_summary(summary: &serde_json::Value) -> String {
+    let mut parts = Vec::new();
+    if let Some(words) = summary.get("wordCount").and_then(serde_json::Value::as_u64) {
+        parts.push(format!(
+            "{words} {}",
+            if words == 1 { "word" } else { "words" }
+        ));
+    }
+    if let Some(duration) = summary
+        .get("durationSeconds")
+        .and_then(serde_json::Value::as_f64)
+    {
+        parts.push(format!("{duration:.1} s"));
+    }
+    if let Some(engine) = text(summary, "engine").filter(|value| !value.trim().is_empty()) {
+        parts.push(format!("engine {}", engine.trim()));
+    }
+    if let Some(language) =
+        text(summary, "detectedLanguage").filter(|value| !value.trim().is_empty())
+    {
+        parts.push(format!("language {}", language.trim()));
+    }
+    if parts.is_empty() {
+        "Transcribed.".to_string()
+    } else {
+        format!("Transcribed {}.", parts.join(", "))
+    }
+}
+
+/// The words of the renderer's normalized transcript (`[{id, text, start, end}]`) as one line.
+fn transcript_text(transcript: &str) -> Option<String> {
+    let words: Vec<serde_json::Value> = serde_json::from_str(transcript).ok()?;
+    Some(
+        words
+            .iter()
+            .filter_map(|word| text(word, "text"))
+            .map(|text| text.trim().to_string())
+            .filter(|text| !text.is_empty())
+            .collect::<Vec<_>>()
+            .join(" "),
+    )
 }
 
 /// The vendor's JSON answer out of a run's combined output, where stdout arrives before stderr's
@@ -538,44 +1098,45 @@ fn json_answer(output: &str) -> Option<serde_json::Value> {
     None
 }
 
-fn lint_report(output: &str) -> Option<LintReport> {
+fn check_report(output: &str) -> Option<CheckReport> {
+    const SECTIONS: [&str; 7] = [
+        "lint", "runtime", "layout", "motion", "contrast", "craft", "audio",
+    ];
     let answer = json_answer(output)?;
-    let failed = answer.get("ok").and_then(serde_json::Value::as_bool) == Some(false)
-        && answer
-            .get("filesScanned")
-            .and_then(serde_json::Value::as_u64)
-            == Some(0);
-    if answer.get("error").is_some() || failed {
+    if answer.get("error").is_some() {
         return None;
     }
-    let is_report = [
-        "errorCount",
-        "warningCount",
-        "infoCount",
-        "filesScanned",
-        "findings",
-    ]
-    .iter()
-    .any(|key| answer.get(key).is_some());
+    let is_report = SECTIONS.iter().any(|section| {
+        answer
+            .get(*section)
+            .is_some_and(serde_json::Value::is_object)
+    }) || answer.get("browserSkipped").is_some();
     if !is_report {
         return None;
     }
-    let count = |key: &str| {
+    let count = |value: &serde_json::Value, key: &str| {
         usize::try_from(
-            answer
+            value
                 .get(key)
                 .and_then(serde_json::Value::as_u64)
                 .unwrap_or(0),
         )
         .unwrap_or_default()
     };
-    let findings = answer
-        .get("findings")
-        .and_then(serde_json::Value::as_array)
-        .map(|findings| {
-            findings
-                .iter()
-                .map(|finding| Finding {
+    let mut errors = 0;
+    let mut warnings = 0;
+    let mut infos = 0;
+    let mut findings = Vec::new();
+    for section in SECTIONS {
+        let Some(value) = answer.get(section) else {
+            continue;
+        };
+        errors += count(value, "errorCount");
+        warnings += count(value, "warningCount");
+        infos += count(value, "infoCount");
+        if let Some(list) = value.get("findings").and_then(serde_json::Value::as_array) {
+            findings.extend(list.iter().map(|finding| {
+                Finding {
                     severity: text(finding, "severity").unwrap_or_default(),
                     code: text(finding, "code").unwrap_or_default(),
                     message: text(finding, "message")
@@ -584,17 +1145,26 @@ fn lint_report(output: &str) -> Option<LintReport> {
                     fix: text(finding, "fixHint")
                         .map(|fix| without_remedies(&fix))
                         .filter(|fix| !fix.is_empty()),
-                    file: text(finding, "file"),
+                    file: text(finding, "sourceFile").or_else(|| text(finding, "file")),
                     line: finding.get("line").and_then(serde_json::Value::as_u64),
-                })
-                .collect()
-        })
+                }
+            }));
+        }
+    }
+    let files = answer
+        .get("lint")
+        .map(|lint| count(lint, "filesScanned"))
         .unwrap_or_default();
-    Some(LintReport {
-        errors: count("errorCount"),
-        warnings: count("warningCount"),
-        infos: count("infoCount"),
-        files: count("filesScanned"),
+    let browser_skipped = answer
+        .get("browserSkipped")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    Some(CheckReport {
+        errors,
+        warnings,
+        infos,
+        files,
+        browser_skipped,
         findings,
     })
 }
@@ -620,6 +1190,21 @@ fn machine_side_gap(message: &str) -> Option<&'static str> {
         return Some(
             "the product's own browser build could not start, which is a machine-side gap \
              rather than a composition problem",
+        );
+    }
+    if lower.contains("text-to-speech")
+        || lower.contains("kokoro-onnx")
+        || lower.contains("soundfile")
+    {
+        return Some(
+            "the machine's Python 3 lacks the kokoro-onnx and soundfile packages speech synthesis \
+             needs, which is a machine-side gap rather than a composition problem",
+        );
+    }
+    if lower.contains("whisper-cpp") {
+        return Some(
+            "the renderer's speech-recognition runtime is unavailable on this machine, which is \
+             a machine-side gap rather than a composition problem",
         );
     }
     None
@@ -779,15 +1364,17 @@ const SEPARATORS: [char; 6] = [' ', ';', ',', ':', '—', '-'];
 const CONDITIONALS: [&str; 3] = ["if ", "when ", "unless "];
 
 /// The words making `hyperframes <word>` a command line rather than the product's name in a
-/// sentence. None is reachable through this tool, so a hint naming one sends the reader to a CLI
-/// this product does not expose. The list is the root of the CLI as HyperFrames 0.8.216 published
-/// it.
-const VENDOR_COMMANDS: [&str; 49] = [
+/// sentence. The vendor CLI is not reachable as a command — every capability goes through this
+/// tool — so a hint naming one still sends the reader nowhere. The list is the root of the CLI as
+/// HyperFrames 0.10.49 published it.
+const VENDOR_COMMANDS: [&str; 58] = [
     "add",
     "audio",
     "auth",
+    "auto",
     "beats",
     "benchmark",
+    "billing",
     "browser",
     "capture",
     "catalog",
@@ -798,6 +1385,7 @@ const VENDOR_COMMANDS: [&str; 49] = [
     "cloudrun",
     "compare",
     "compositions",
+    "diff",
     "docs",
     "doctor",
     "events",
@@ -812,8 +1400,10 @@ const VENDOR_COMMANDS: [&str; 49] = [
     "lambda",
     "layout",
     "lint",
+    "measure",
     "media-treatment",
     "media-use",
+    "memory",
     "models",
     "normalize-audio",
     "open",
@@ -823,12 +1413,16 @@ const VENDOR_COMMANDS: [&str; 49] = [
     "publish",
     "remove-background",
     "render",
+    "reverse",
+    "share",
     "skills",
     "snapshot",
     "telemetry",
+    "templates",
     "timeline",
     "transcribe",
     "tts",
+    "update",
     "upgrade",
     "usage",
     "validate",
@@ -845,7 +1439,7 @@ const INSTRUCTIONS: [&str; 6] = [
     "scaffold ",
 ];
 
-const REMEDIES: [&str; 9] = [
+const REMEDIES: [&str; 10] = [
     "apt install",
     "apt-get install",
     "brew install",
@@ -853,6 +1447,7 @@ const REMEDIES: [&str; 9] = [
     "bunx ",
     "npm i",
     "npx ",
+    "pip install",
     "yarn add",
     "--docker",
 ];
@@ -934,7 +1529,9 @@ fn without_advice(line: &str) -> Option<String> {
     if kept.is_empty() {
         // Every clause was an instruction — unless the line only carries one inside a sentence the
         // filter could not split, where the printed line is the only answer.
-        return (!opens_as_instruction(&opening(line))).then(|| line.to_string());
+        let opened = opening(line);
+        return (!opens_as_instruction(&opened) && !cites_vendor_reference(&opened))
+            .then(|| line.to_string());
     }
     // What is left must read as the vendor's own line, not a piece of one: an unbalanced bracket
     // means a clause inside a parenthesis was dropped.
@@ -1024,7 +1621,12 @@ fn parenthetical_end(line: &str, at: usize) -> Option<usize> {
 /// that describes what happened is kept, even one mentioning an install.
 fn is_advice(clause: &str) -> bool {
     let clause = opening(clause);
-    opens_as_instruction(&clause) || carries_remedy(&clause)
+    opens_as_instruction(&clause) || carries_remedy(&clause) || cites_vendor_reference(&clause)
+}
+
+/// A pointer to the vendor's skill references, which the product never installs.
+fn cites_vendor_reference(clause: &str) -> bool {
+    clause.starts_with("see ") && clause.contains("references/")
 }
 
 /// Whether text opens as an instruction: the verbs a reader is told to act on, or a vendor command
@@ -1160,14 +1762,14 @@ mod tests {
 
     #[test]
     fn a_failure_envelope_is_not_read_as_a_clean_report() {
-        // What the vendor prints when lint cannot run at all: zeroed report fields beside an
+        // What the vendor prints when check cannot run at all: zeroed report fields beside an
         // `error`. Read as a report, it would say "no problems found in 0 files" right before a
         // failing render.
         let output = "{\n  \"ok\": false,\n  \"error\": {\"code\": \"runtime_error\", \
                       \"message\": \"No composition found in /w\"},\n  \"findings\": [],\n  \
                       \"errorCount\": 0,\n  \"warningCount\": 0,\n  \"infoCount\": 0,\n  \
                       \"filesScanned\": 0\n}\n";
-        assert!(lint_report(output).is_none(), "got: {output}");
+        assert!(check_report(output).is_none(), "got: {output}");
         let message = run_failure(&failed(output), "the check", None);
         assert!(
             message.starts_with("runtime_error: No composition found in /w"),
@@ -1333,5 +1935,206 @@ mod tests {
             "got {} bytes",
             message.len()
         );
+    }
+
+    #[test]
+    fn a_check_report_sums_every_section_and_keeps_the_findings() {
+        let output = r##"{"ok":false,"strict":false,"browserSkipped":false,
+          "lint":{"ok":false,"errorCount":1,"warningCount":1,"infoCount":0,"filesScanned":2,
+            "findings":[{"code":"root_missing_dimensions","severity":"error","message":"Missing dimensions. Run npx hyperframes init; see references/review.md.","sourceFile":"index.html","line":4,"fixHint":"Set data-width."}]},
+          "runtime":{"ok":false,"errorCount":1,"warningCount":0,"infoCount":0,
+            "findings":[{"code":"runtime_error","severity":"error","message":"Page threw","selector":"#root","sourceFile":"compositions/scene.html","time":1.5,"fixHint":"Fix the script."}]},
+          "layout":{"ok":true,"errorCount":0,"warningCount":2,"infoCount":1,"findings":[]},
+          "motion":{"ok":true,"errorCount":0,"warningCount":0,"infoCount":0,"findings":[]},
+          "contrast":{"ok":true,"errorCount":0,"warningCount":0,"infoCount":0,"findings":[]},
+          "craft":{"ok":true,"errorCount":0,"warningCount":1,"infoCount":0,"findings":[]},
+          "audio":{"ok":true,"errorCount":0,"warningCount":0,"infoCount":0,"findings":[]}}
+        "##;
+        let report = check_report(output).expect("parsed");
+        assert_eq!(report.errors, 2);
+        assert_eq!(report.warnings, 4);
+        assert_eq!(report.infos, 1);
+        assert_eq!(report.files, 2);
+        assert!(!report.browser_skipped);
+        assert_eq!(report.findings.len(), 2);
+        assert_eq!(report.findings[0].code, "root_missing_dimensions");
+        assert_eq!(report.findings[0].file.as_deref(), Some("index.html"));
+        assert_eq!(report.findings[0].line, Some(4));
+        assert!(!report.findings[0].message.contains("npx"));
+        assert!(!report.findings[0].message.contains("references/"));
+        assert_eq!(report.findings[0].fix.as_deref(), Some("Set data-width."));
+        assert_eq!(
+            report.findings[1].file.as_deref(),
+            Some("compositions/scene.html")
+        );
+        assert_eq!(report.findings[1].fix.as_deref(), Some("Fix the script."));
+    }
+
+    #[test]
+    fn a_skipped_browser_check_is_reported_not_read_as_clean() {
+        let output = r#"{"ok":false,"strict":false,"browserSkipped":true,
+          "lint":{"ok":false,"errorCount":1,"warningCount":0,"infoCount":0,"filesScanned":1,"findings":[]}}"#;
+        let report = check_report(output).expect("parsed");
+        assert!(report.browser_skipped);
+        assert_eq!(report.errors, 1);
+        assert_eq!(report.files, 1);
+    }
+
+    #[test]
+    fn render_args_carry_every_control_in_a_stable_order() {
+        let variables = serde_json::json!({"title": "Q4 Report", "theme": "dark"});
+        let request = RenderRequest {
+            project: Path::new("/work/project"),
+            composition: Some("compositions/intro.html"),
+            output: Path::new("/work/out/clip.mp4"),
+            controls: RenderControls {
+                format: Format::Mp4,
+                quality: Quality::High,
+                fps: Some("30000/1001"),
+                resolution: None,
+                video_bitrate: Some("10M"),
+                crf: None,
+                prores_profile: Some("hq"),
+                keyframe_interval: Some(2.5),
+                max_bitrate: Some("8M"),
+                buffer_size: Some("16M"),
+                chroma_subsampling: Some("444"),
+                page_motion_blur: false,
+                workers: Some("4"),
+                hdr: false,
+                sdr: true,
+                variables: Some(&variables),
+            },
+        };
+        let args = render_args(Path::new("/vendor/hyperframes.mjs"), &request);
+        let head: Vec<&str> = args[..7].iter().map(String::as_str).collect();
+        assert_eq!(
+            head,
+            vec![
+                "/vendor/hyperframes.mjs",
+                "render",
+                "/work/project",
+                "-c",
+                "compositions/intro.html",
+                "-o",
+                "/work/out/clip.mp4",
+            ]
+        );
+        let position = |flag: &str| {
+            args.iter()
+                .position(|argument| argument == flag)
+                .unwrap_or_else(|| panic!("missing {flag} in {args:?}"))
+        };
+        let expected = [
+            "--format",
+            "--quality",
+            "--fps",
+            "--video-bitrate",
+            "--prores-profile",
+            "--keyframe-interval",
+            "--max-bitrate",
+            "--buffer-size",
+            "--chroma-subsampling",
+            "--page-motion-blur",
+            "--workers",
+            "--sdr",
+            "--variables",
+            "--experimental-fast-capture=false",
+            "--json",
+        ];
+        let positions: Vec<usize> = expected.iter().map(|flag| position(flag)).collect();
+        assert!(
+            positions.windows(2).all(|pair| pair[0] < pair[1]),
+            "stable order: {positions:?}"
+        );
+        assert_eq!(
+            args[position("--quality") + 1],
+            "high",
+            "quality passes its own spelling through"
+        );
+        assert_eq!(args[position("--page-motion-blur") + 1], "off");
+        assert_eq!(args[position("--variables") + 1], variables.to_string());
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some("--json"),
+            "the JSON flag closes the vector"
+        );
+    }
+
+    #[test]
+    fn transcript_text_reads_the_renderers_normalized_words() {
+        let normalized = r#"[{"id":"w0","text":"One","start":0.0,"end":0.4},{"id":"w1","text":"two.","start":0.4,"end":0.8}]"#;
+        assert_eq!(transcript_text(normalized).as_deref(), Some("One two."));
+        let summary = serde_json::json!({
+            "wordCount": 3,
+            "durationSeconds": 4.0,
+            "engine": "whisper",
+            "detectedLanguage": "en"
+        });
+        let answer = compose_transcript(&summary, normalized);
+        assert!(
+            answer.starts_with(
+                "Transcribed 3 words, 4.0 s, engine whisper, language en.\n\nOne two."
+            ),
+            "got: {answer}"
+        );
+        assert!(
+            compose_transcript(&summary, "[]").ends_with("(no speech detected)"),
+            "an empty transcript says so"
+        );
+    }
+
+    #[tokio::test]
+    async fn standalone_project_copies_the_file_and_its_siblings() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scene.html"), "<div>scene</div>").unwrap();
+        std::fs::write(dir.path().join("logo.png"), b"png").unwrap();
+        std::fs::create_dir_all(dir.path().join(".hyperframes")).unwrap();
+        let project = standalone_project(&dir.path().join("scene.html"))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(project.path().join("index.html")).unwrap(),
+            "<div>scene</div>"
+        );
+        assert_eq!(
+            std::fs::read(project.path().join("logo.png")).unwrap(),
+            b"png"
+        );
+        assert!(
+            !std::fs::symlink_metadata(project.path().join("logo.png"))
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "a sibling is a real copy so the vendor accepts its realpath"
+        );
+        assert!(!project.path().join(".hyperframes").exists());
+        assert!(!project.path().join("scene.html").exists());
+    }
+
+    #[tokio::test]
+    async fn standalone_project_skips_symlinks_and_heavy_folders() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("scene.html"), "<div>scene</div>").unwrap();
+        std::fs::create_dir_all(dir.path().join("target")).unwrap();
+        std::fs::write(dir.path().join("target/big"), b"x").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(dir.path(), dir.path().join("loop")).unwrap();
+        let project = standalone_project(&dir.path().join("scene.html"))
+            .await
+            .unwrap();
+        assert!(!project.path().join("target").exists());
+        #[cfg(unix)]
+        assert!(!project.path().join("loop").exists());
+    }
+
+    #[tokio::test]
+    async fn copy_project_refuses_a_copy_over_the_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("index.html"), "x").unwrap();
+        let big = std::fs::File::create(dir.path().join("big.bin")).unwrap();
+        big.set_len(MAX_PROJECT_COPY_BYTES + 1).unwrap();
+        let error = copy_project(dir.path()).await.unwrap_err();
+        assert!(error.contains("would exceed"), "{error}");
     }
 }

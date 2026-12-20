@@ -1,11 +1,6 @@
 //! PhotoCraft (`photocraft-cli`, published as ArtCraft): the vendor's stateless headless image
-//! editor, the product's managed copy of it, and the thin layer that drives it. One document is
-//! opened, a chain of the vendor's own commands is applied in order, and the result is saved.
-//!
-//! Nothing is pinned — the copy in use is compared with the vendor's newest release at start-up and
-//! installed on first use — so vendor fixes reach users without a product release. The vendor is
-//! alpha and guarantees no compatibility for command ids, so a command it no longer knows surfaces
-//! as a clear failure here, never as a silent no-op.
+//! editor and the thin layer that drives it. One document is opened, a chain of the vendor's own
+//! commands is applied in order, and the result is saved.
 //!
 //! Every invocation runs through [`run`]; [`drive`] answers with the vendor's own output and turns
 //! a non-zero exit into the failure, while [`batch`] reads the outcome itself because a report
@@ -13,11 +8,13 @@
 //! containment and memory watchdog, from the install root as its working directory — never the
 //! caller's — with no wall-clock ceiling and no cap on canvas size, input size or run time. Every
 //! invocation that opens a document carries `--approve-high-memory`, so the watchdog is the only
-//! real bound. Paths are not confined, and no invocation carries the vendor's in-place mode, so an
-//! existing file is never modified in place.
+//! real bound. Paths are not confined, and no invocation carries the vendor's in-place mode, so the
+//! document the tool opened is never saved over in place; a chain command that writes files itself
+//! writes where it is told.
 //!
-//! Every answer is capped at [`MAX_ANSWER_BYTES`] before the product's own tool-output cut, so what
-//! a model receives is the product's own shortened answer rather than a raw omission marker.
+//! Every generated answer is capped at [`MAX_ANSWER_BYTES`] before the product's own tool-output
+//! cut, so what a model receives is the product's own shortened answer rather than a raw omission
+//! marker; the reference document is returned whole.
 
 use std::path::{Path, PathBuf};
 
@@ -44,6 +41,52 @@ pub(crate) struct Step {
     pub(crate) params: Option<serde_json::Value>,
 }
 
+/// The export settings shared by `convert`, `run` and `batch`.
+#[expect(clippy::struct_excessive_bools)] // independent vendor flags, not states
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ExportOptions {
+    pub(crate) format: Option<String>,
+    pub(crate) quality: Option<u32>,
+    pub(crate) metadata: Option<String>,
+    pub(crate) tiff_layers: bool,
+    pub(crate) tiff_compression: Option<String>,
+    pub(crate) tiff_transparency: Option<String>,
+    pub(crate) tiff_pyramid: bool,
+    pub(crate) tga_bits: Option<u32>,
+    pub(crate) dpx_bits: Option<u32>,
+    pub(crate) dds_compression: Option<String>,
+    pub(crate) dds_mipmaps: bool,
+    pub(crate) jpeg_format: Option<String>,
+    pub(crate) pcraft_full_composite: bool,
+    pub(crate) no_maximize_compatibility: bool,
+    pub(crate) gpu: Option<bool>,
+}
+
+/// The PDF import settings: resolution and the 1-based page selection.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct PdfImport {
+    pub(crate) dpi: Option<u32>,
+    pub(crate) pages: Option<String>,
+}
+
+/// The batch-only settings beside its export options.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct BatchOptions {
+    pub(crate) export: ExportOptions,
+    pub(crate) recursive: bool,
+    pub(crate) naming: Option<String>,
+    pub(crate) start_serial: Option<u32>,
+    pub(crate) stop_on_error: bool,
+    pub(crate) error_log: Option<PathBuf>,
+}
+
+/// What a `batch` plays: a chain serialized into a temporary recipe file, or an existing actions
+/// file passed to the vendor as it is.
+pub(crate) enum ActionsSource<'a> {
+    Chain(&'a [Step]),
+    File(&'a Path),
+}
+
 /// A batch's answer and whether the vendor failed on any file. The report is the answer either way;
 /// the flag is what a command-line caller exits non-zero on.
 #[derive(Debug)]
@@ -57,19 +100,77 @@ pub use install::install_on_start;
 /// Open `input`, apply `chain` in order, save to `output`. An empty chain is the vendor's
 /// `convert`; with no input at all, `canvas` is the vendor's `--new` parameters and the document is
 /// created from nothing.
+///
+/// A PDF opened with `chain` steps and PDF import options is imported into a temporary `.pcraft`
+/// document first, because `run` has no PDF import flags; the chain then runs on that document.
 pub(crate) async fn run_chain(
     input: Option<&Path>,
     canvas: Option<&serde_json::Value>,
     chain: &[Step],
     output: &Path,
+    export: &ExportOptions,
+    pdf: &PdfImport,
 ) -> anyhow::Result<String> {
-    drive(&chain_args(input, canvas, chain, output)).await
+    if needs_pdf_preconvert(input, chain, pdf) {
+        use anyhow::Context as _;
+
+        let input = input.expect("a PDF pre-convert has an input");
+        let dir = tempfile::Builder::new()
+            .prefix("photocraft-")
+            .tempdir_in(crate::temp::shell_tmpdir())
+            .context("the PDF import's temporary directory could not be created")?;
+        let imported = dir.path().join("import.pcraft");
+        let import_args = pdf_import_args(input, &imported, pdf);
+        drive(&import_args).await?;
+        let chain_argv = chain_args(
+            Some(&imported),
+            None,
+            chain,
+            output,
+            export,
+            &PdfImport::default(),
+        );
+        return drive(&chain_argv).await;
+    }
+    drive(&chain_args(input, canvas, chain, output, export, pdf)).await
+}
+
+/// Whether `run_chain` must import the PDF into a temporary `.pcraft` before running the chain:
+/// only a PDF input with steps and PDF import options.
+fn needs_pdf_preconvert(input: Option<&Path>, chain: &[Step], pdf: &PdfImport) -> bool {
+    let Some(input) = input else {
+        return false;
+    };
+    !chain.is_empty()
+        && (pdf.dpi.is_some() || pdf.pages.is_some())
+        && crate::util::extension_of(input).is_some_and(|extension| extension == "pdf")
+}
+
+/// The argv of the temporary PDF import: `convert <input> <imported.pcraft>` with the PDF flags
+/// that were given.
+fn pdf_import_args(input: &Path, imported: &Path, pdf: &PdfImport) -> Vec<String> {
+    let mut args = vec!["convert".to_string(), path_arg(input), path_arg(imported)];
+    push_pdf_args(&mut args, pdf);
+    args.push(APPROVE_HIGH_MEMORY.to_string());
+    args
+}
+
+/// Append the PDF import flags that were given, in the vendor's order.
+fn push_pdf_args(args: &mut Vec<String>, pdf: &PdfImport) {
+    if let Some(dpi) = pdf.dpi {
+        args.push("--pdf-dpi".to_string());
+        args.push(dpi.to_string());
+    }
+    if let Some(pages) = &pdf.pages {
+        args.push("--pdf-pages".to_string());
+        args.push(pages.clone());
+    }
 }
 
 /// The document's size, mode, depth and layers as the vendor reports them, with the container
 /// format its own name gives added as one field: the vendor's `info` carries none.
-pub(crate) async fn inspect(input: &Path) -> anyhow::Result<String> {
-    let answer = drive(&inspect_args(input)).await?;
+pub(crate) async fn inspect(input: &Path, detail: bool) -> anyhow::Result<String> {
+    let answer = drive(&inspect_args(input, detail)).await?;
     Ok(inspection_answer(&answer, input))
 }
 
@@ -293,22 +394,28 @@ fn no_commands(filter: Option<&str>) -> String {
     }
 }
 
-/// Apply `chain` to every file in the `input` folder, writing into the `output` folder.
+/// Apply the actions source (a chain serialized into a recipe, or an existing actions file) to
+/// every file in the `input` folder, writing into the `output` folder.
 ///
 /// The vendor reports a batch line by line — `ok    <input> -> <output>` per produced file and
 /// `FAIL  <input>: <reason>` per file it could not do — with `<n> succeeded, <m> failed` as the
 /// last line of its stdout when it ran the folder to the end. That summary decides between an
 /// answer and a failure here.
 pub(crate) async fn batch(
-    chain: &[Step],
+    actions: ActionsSource<'_>,
+    action: Option<&str>,
     input: &Path,
     output: &Path,
-    format: Option<&str>,
-    quality: Option<u32>,
-    tiff_layers: bool,
+    options: &BatchOptions,
 ) -> anyhow::Result<BatchReport> {
-    let (_recipe_dir, recipe) = recipe_file(chain)?;
-    let argv = batch_args(&recipe, input, output, format, quality, tiff_layers);
+    let (_recipe_dir, recipe) = match actions {
+        ActionsSource::Chain(chain) => {
+            let (dir, path) = recipe_file(chain)?;
+            (Some(dir), path)
+        }
+        ActionsSource::File(path) => (None, path.to_path_buf()),
+    };
+    let argv = batch_args(&recipe, action, input, output, options);
     let outcome = run(&argv).await?;
     let written = files_written(output).await;
     batch_outcome(&outcome, &written, output).map_err(anyhow::Error::msg)
@@ -720,30 +827,97 @@ fn is_tiff(format: &str) -> bool {
 /// watchdog the only cap on how big an input may be.
 const APPROVE_HIGH_MEMORY: &str = "--approve-high-memory";
 
+/// The export flags shared by `convert`, `run` and `batch`, in the vendor's order. `tiff_output`
+/// keeps the layers of a TIFF destination even when the caller did not ask for `tiff_layers`: the
+/// vendor flattens a TIFF without it.
+fn export_args(options: &ExportOptions, tiff_output: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if let Some(format) = &options.format {
+        args.push("--format".to_string());
+        args.push(format.clone());
+    }
+    if let Some(quality) = options.quality {
+        args.push("--quality".to_string());
+        args.push(quality.to_string());
+    }
+    if let Some(metadata) = &options.metadata {
+        args.push("--metadata".to_string());
+        args.push(metadata.clone());
+    }
+    if options.tiff_layers || tiff_output {
+        args.push("--tiff-layers".to_string());
+    }
+    if let Some(compression) = &options.tiff_compression {
+        args.push("--tiff-compression".to_string());
+        args.push(compression.clone());
+    }
+    if let Some(transparency) = &options.tiff_transparency {
+        args.push("--tiff-transparency".to_string());
+        args.push(transparency.clone());
+    }
+    if options.tiff_pyramid {
+        args.push("--tiff-pyramid".to_string());
+    }
+    if let Some(bits) = options.tga_bits {
+        args.push("--tga-bits".to_string());
+        args.push(bits.to_string());
+    }
+    if let Some(bits) = options.dpx_bits {
+        args.push("--dpx-bits".to_string());
+        args.push(bits.to_string());
+    }
+    if let Some(compression) = &options.dds_compression {
+        args.push("--dds-compression".to_string());
+        args.push(compression.clone());
+    }
+    if options.dds_mipmaps {
+        args.push("--dds-mipmaps".to_string());
+    }
+    if let Some(format) = &options.jpeg_format {
+        args.push("--jpeg-format".to_string());
+        args.push(format.clone());
+    }
+    if options.pcraft_full_composite {
+        args.push("--pcraft-full-composite".to_string());
+    }
+    if options.no_maximize_compatibility {
+        args.push("--no-maximize-compatibility".to_string());
+    }
+    match options.gpu {
+        Some(true) => args.push("--gpu".to_string()),
+        Some(false) => args.push("--no-gpu".to_string()),
+        None => {}
+    }
+    args
+}
+
 /// The argv of one chain over one document, or over a canvas created from nothing: the vendor's
 /// `run`, the document — or `--new` and the canvas — one `--cmd` per step with its `--params` when
 /// it has any, then the destination. With no steps and a document it is the vendor's `convert`; a
 /// canvas has no file to open, so it always goes through `run`. Every path is absolute: the vendor
 /// resolves a relative one against its working directory, the install root.
 ///
-/// A TIFF destination carries `--tiff-layers` on both paths: the vendor flattens a TIFF without it,
-/// silently dropping the layers a `.tiff` destination is chosen to keep.
+/// `convert` carries the PDF import flags; `run` has none, and `run_chain` imports a PDF first when
+/// the caller gave both steps and PDF options. A TIFF destination carries `--tiff-layers` on both
+/// paths.
 fn chain_args(
     input: Option<&Path>,
     canvas: Option<&serde_json::Value>,
     chain: &[Step],
     output: &Path,
+    export: &ExportOptions,
+    pdf: &PdfImport,
 ) -> Vec<String> {
-    let tiff = crate::util::extension_of(output).is_some_and(|extension| is_tiff(&extension));
     let output_arg = path_arg(output);
+    let output_tiff =
+        crate::util::extension_of(output).is_some_and(|extension| is_tiff(&extension));
     if let (Some(input), None) = (input, canvas)
         && chain.is_empty()
     {
         let mut args = vec!["convert".to_string(), path_arg(input), output_arg];
+        push_pdf_args(&mut args, pdf);
+        args.extend(export_args(export, output_tiff));
         args.push(APPROVE_HIGH_MEMORY.to_string());
-        if tiff {
-            args.push("--tiff-layers".to_string());
-        }
         return args;
     }
     let mut args = match (input, canvas) {
@@ -761,22 +935,22 @@ fn chain_args(
     }
     args.push("--out".to_string());
     args.push(output_arg);
+    let effective_tiff = export.format.as_deref().map_or(output_tiff, is_tiff);
+    args.extend(export_args(export, effective_tiff));
     args.push(APPROVE_HIGH_MEMORY.to_string());
-    if tiff {
-        args.push("--tiff-layers".to_string());
-    }
     args
 }
 
 /// The argv of one `info`. `--compact` prints the document as one line instead of a pretty tree: a
-/// layered document's tree runs past what one answer can hold.
-fn inspect_args(input: &Path) -> Vec<String> {
-    vec![
-        "info".to_string(),
-        path_arg(input),
-        "--compact".to_string(),
-        APPROVE_HIGH_MEMORY.to_string(),
-    ]
+/// layered document's tree runs past what one answer can hold. `--detail` adds text and paragraph
+/// runs, anti-aliasing and full layer-effect settings.
+fn inspect_args(input: &Path, detail: bool) -> Vec<String> {
+    let mut args = vec!["info".to_string(), path_arg(input), "--compact".to_string()];
+    if detail {
+        args.push("--detail".to_string());
+    }
+    args.push(APPROVE_HIGH_MEMORY.to_string());
+    args
 }
 
 /// The argv of one `commands`: narrowed by the vendor's own `--filter` when the caller has one, and
@@ -791,37 +965,50 @@ fn listing_args(filter: Option<&str>) -> Vec<String> {
     args
 }
 
-/// The argv of one `batch`: the recipe, the two folders, the optional flags that were given, and
-/// `--tiff-layers` whenever the output is TIFF, because the vendor flattens a TIFF without it. The
-/// vendor's `--in-place` is never among them.
+/// The argv of one `batch`: the actions file, the optional action name, the two folders, the
+/// optional batch controls, and the export flags — with `--tiff-layers` whenever the output is
+/// TIFF, because the vendor flattens a TIFF without it. The vendor's `--in-place` is never among
+/// them.
 fn batch_args(
-    recipe: &Path,
+    actions: &Path,
+    action: Option<&str>,
     input: &Path,
     output: &Path,
-    format: Option<&str>,
-    quality: Option<u32>,
-    tiff_layers: bool,
+    options: &BatchOptions,
 ) -> Vec<String> {
     let mut args = vec![
         "batch".to_string(),
         "--actions".to_string(),
-        path_arg(recipe),
-        "--in".to_string(),
-        path_arg(input),
-        "--out".to_string(),
-        path_arg(output),
+        path_arg(actions),
     ];
-    if let Some(format) = format {
-        args.push("--format".to_string());
-        args.push(format.to_string());
+    if let Some(action) = action {
+        args.push("--action".to_string());
+        args.push(action.to_string());
     }
-    if let Some(quality) = quality {
-        args.push("--quality".to_string());
-        args.push(quality.to_string());
+    args.push("--in".to_string());
+    args.push(path_arg(input));
+    args.push("--out".to_string());
+    args.push(path_arg(output));
+    if options.recursive {
+        args.push("--recursive".to_string());
     }
-    if tiff_layers || format.is_some_and(is_tiff) {
-        args.push("--tiff-layers".to_string());
+    if let Some(naming) = &options.naming {
+        args.push("--naming".to_string());
+        args.push(naming.clone());
     }
+    if let Some(start_serial) = options.start_serial {
+        args.push("--start-serial".to_string());
+        args.push(start_serial.to_string());
+    }
+    if options.stop_on_error {
+        args.push("--stop-on-error".to_string());
+    }
+    if let Some(error_log) = &options.error_log {
+        args.push("--error-log".to_string());
+        args.push(path_arg(error_log));
+    }
+    let tiff_output = options.export.format.as_deref().is_some_and(is_tiff);
+    args.extend(export_args(&options.export, tiff_output));
     args.push(APPROVE_HIGH_MEMORY.to_string());
     args
 }
@@ -1007,8 +1194,10 @@ mod tests {
     fn a_chain_runs_its_steps_in_order_before_the_output() {
         let input = Some(Path::new("/work/plate.psd"));
         let output = Path::new("/work/out.png");
+        let export = ExportOptions::default();
+        let pdf = PdfImport::default();
         assert_eq!(
-            chain_args(input, None, &[], output),
+            chain_args(input, None, &[], output, &export, &pdf),
             [
                 "convert",
                 "/work/plate.psd",
@@ -1017,7 +1206,14 @@ mod tests {
             ]
         );
         assert_eq!(
-            chain_args(input, None, &[step("autocrop", None)], output),
+            chain_args(
+                input,
+                None,
+                &[step("autocrop", None)],
+                output,
+                &export,
+                &pdf
+            ),
             [
                 "run",
                 "/work/plate.psd",
@@ -1036,7 +1232,9 @@ mod tests {
                     step("resize", Some(json!({"width": 800}))),
                     step("sharpen", None),
                 ],
-                output
+                output,
+                &export,
+                &pdf
             ),
             [
                 "run",
@@ -1049,6 +1247,227 @@ mod tests {
                 "sharpen",
                 "--out",
                 "/work/out.png",
+                "--approve-high-memory"
+            ]
+        );
+    }
+
+    #[test]
+    fn export_options_become_their_vendor_flags_in_order() {
+        let options = ExportOptions {
+            format: Some("tiff".to_string()),
+            quality: Some(82),
+            metadata: Some("scrub".to_string()),
+            tiff_layers: true,
+            tiff_compression: Some("lzw".to_string()),
+            tiff_transparency: Some("off".to_string()),
+            tiff_pyramid: true,
+            tga_bits: Some(32),
+            dpx_bits: Some(12),
+            dds_compression: Some("bc3".to_string()),
+            dds_mipmaps: true,
+            jpeg_format: Some("progressive".to_string()),
+            pcraft_full_composite: true,
+            no_maximize_compatibility: true,
+            gpu: Some(true),
+        };
+        assert_eq!(
+            export_args(&options, false),
+            [
+                "--format",
+                "tiff",
+                "--quality",
+                "82",
+                "--metadata",
+                "scrub",
+                "--tiff-layers",
+                "--tiff-compression",
+                "lzw",
+                "--tiff-transparency",
+                "off",
+                "--tiff-pyramid",
+                "--tga-bits",
+                "32",
+                "--dpx-bits",
+                "12",
+                "--dds-compression",
+                "bc3",
+                "--dds-mipmaps",
+                "--jpeg-format",
+                "progressive",
+                "--pcraft-full-composite",
+                "--no-maximize-compatibility",
+                "--gpu",
+            ]
+        );
+        let plain = ExportOptions {
+            gpu: Some(false),
+            ..ExportOptions::default()
+        };
+        assert_eq!(export_args(&plain, false), ["--no-gpu"]);
+        // A TIFF destination keeps its layers even when the caller did not ask.
+        assert_eq!(export_args(&plain, true), ["--tiff-layers", "--no-gpu"]);
+    }
+
+    #[test]
+    fn pdf_flags_ride_on_convert_and_a_chained_run_imports_first() {
+        let input = Some(Path::new("/work/scan.pdf"));
+        let output = Path::new("/work/out.png");
+        let pdf = PdfImport {
+            dpi: Some(150),
+            pages: Some("2-7".to_string()),
+        };
+        assert_eq!(
+            chain_args(input, None, &[], output, &ExportOptions::default(), &pdf),
+            [
+                "convert",
+                "/work/scan.pdf",
+                "/work/out.png",
+                "--pdf-dpi",
+                "150",
+                "--pdf-pages",
+                "2-7",
+                "--approve-high-memory"
+            ]
+        );
+        assert_eq!(
+            pdf_import_args(
+                Path::new("/work/scan.pdf"),
+                Path::new("/tmp/photocraft-x/import.pcraft"),
+                &pdf
+            ),
+            [
+                "convert",
+                "/work/scan.pdf",
+                "/tmp/photocraft-x/import.pcraft",
+                "--pdf-dpi",
+                "150",
+                "--pdf-pages",
+                "2-7",
+                "--approve-high-memory"
+            ]
+        );
+        let chain = [step("autocrop", None)];
+        assert!(needs_pdf_preconvert(input, &chain, &pdf));
+        assert!(!needs_pdf_preconvert(input, &[], &pdf));
+        assert!(!needs_pdf_preconvert(
+            Some(Path::new("/work/plate.psd")),
+            &chain,
+            &pdf
+        ));
+        assert!(!needs_pdf_preconvert(input, &chain, &PdfImport::default()));
+    }
+
+    #[test]
+    fn a_run_chain_takes_its_tiff_layers_from_the_effective_format() {
+        let output = Path::new("/work/out.png");
+        let export = ExportOptions {
+            format: Some("tiff".to_string()),
+            ..ExportOptions::default()
+        };
+        let args = chain_args(
+            None,
+            Some(&json!({"width": 800, "height": 600})),
+            &[step("autocrop", None)],
+            output,
+            &export,
+            &PdfImport::default(),
+        );
+        assert_eq!(
+            args,
+            [
+                "run",
+                "--new",
+                "{\"width\":800,\"height\":600}",
+                "--cmd",
+                "autocrop",
+                "--out",
+                "/work/out.png",
+                "--format",
+                "tiff",
+                "--tiff-layers",
+                "--approve-high-memory"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_batch_carries_every_control_and_export_option_in_order() {
+        let options = BatchOptions {
+            export: ExportOptions {
+                format: Some("tif".to_string()),
+                quality: Some(70),
+                metadata: Some("none".to_string()),
+                tiff_compression: Some("zip".to_string()),
+                gpu: Some(false),
+                ..ExportOptions::default()
+            },
+            recursive: true,
+            naming: Some("{name}_{serial}.{ext}".to_string()),
+            start_serial: Some(5),
+            stop_on_error: true,
+            error_log: Some(PathBuf::from("/work/errors.txt")),
+        };
+        assert_eq!(
+            batch_args(
+                Path::new("/work/actions.json"),
+                Some("Portrait"),
+                Path::new("/work/in"),
+                Path::new("/work/out"),
+                &options
+            ),
+            [
+                "batch",
+                "--actions",
+                "/work/actions.json",
+                "--action",
+                "Portrait",
+                "--in",
+                "/work/in",
+                "--out",
+                "/work/out",
+                "--recursive",
+                "--naming",
+                "{name}_{serial}.{ext}",
+                "--start-serial",
+                "5",
+                "--stop-on-error",
+                "--error-log",
+                "/work/errors.txt",
+                "--format",
+                "tif",
+                "--quality",
+                "70",
+                "--metadata",
+                "none",
+                "--tiff-layers",
+                "--tiff-compression",
+                "zip",
+                "--no-gpu",
+                "--approve-high-memory"
+            ]
+        );
+    }
+
+    #[test]
+    fn inspect_asks_for_detail_only_when_it_was_requested() {
+        let input = Path::new("/work/plate.psd");
+        assert_eq!(
+            inspect_args(input, false),
+            [
+                "info",
+                "/work/plate.psd",
+                "--compact",
+                "--approve-high-memory"
+            ]
+        );
+        assert_eq!(
+            inspect_args(input, true),
+            [
+                "info",
+                "/work/plate.psd",
+                "--compact",
+                "--detail",
                 "--approve-high-memory"
             ]
         );

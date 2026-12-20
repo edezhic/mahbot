@@ -13,7 +13,7 @@ const PREFIX: &str = "reference/";
 const POINTER_ASSET: &str = "tool/reference_pointer.md";
 
 /// Tools whose own `reference` action returns their detail.
-const SELF_SERVING: &[&str] = &["config", "workspace", "hyperframes"];
+const SELF_SERVING: &[&str] = &["config", "workspace", "hyperframes", "photocraft"];
 
 #[must_use]
 pub(crate) fn text(tool: &str) -> Option<String> {
@@ -229,12 +229,25 @@ mod tests {
         match schema {
             serde_json::Value::Object(map) => map.iter().any(|(key, value)| {
                 (key == "action"
-                    && value
+                    && (value
                         .get("enum")
                         .and_then(serde_json::Value::as_array)
                         .is_some_and(|values| {
                             values.iter().any(|v| v.as_str() == Some("reference"))
-                        }))
+                        })
+                        || value
+                            .get("oneOf")
+                            .and_then(serde_json::Value::as_array)
+                            .is_some_and(|entries| {
+                                entries.iter().any(|entry| {
+                                    entry
+                                        .get("properties")
+                                        .and_then(serde_json::Value::as_object)
+                                        .is_some_and(|properties| {
+                                            properties.contains_key("reference")
+                                        })
+                                })
+                            })))
                     || declares_reference_action(value)
             }),
             serde_json::Value::Array(values) => values.iter().any(declares_reference_action),

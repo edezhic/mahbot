@@ -1,4 +1,4 @@
-The composition format in full: project shape, the attributes that carry timing, scene files, variables, media, fonts, and the lint codes the checker reports. Read this before a composition that is more than a title card.
+The composition format in full: project shape, the attributes that carry timing, scene files, variables, media, fonts, sound and look controls, and the findings the check gate reports. Read this before a composition that is more than a title card.
 
 ## Project shape
 
@@ -41,7 +41,7 @@ Every timed element is `class="clip"` with `data-start` and `data-duration`, in 
 | `data-playback-rate` | Constant source-speed multiplier. |
 | `data-has-audio="true"` | Keeps a `<video>`'s own sound. A timed `<video>` with neither this nor `muted` fails lint. |
 | `data-volume`, `data-fade-in`, `data-fade-out` | Gain (`1` is 0 dB, up to `3.98` = +12 dB) and linear edge fades, multiplied on top of the gain. |
-| The vendor's layout family — `data-layout-name`, `data-layout-check`, `data-layout-ignore`, the `data-layout-allow-*` waivers (`-overflow`, `-overlap`, `-occlusion`, `-caption-zone`, `-orbit`), `data-layout-boundary`, `data-layout-bleed` | Read only by the vendor's `inspect`, `check`, `layout` and `snapshot` commands. This tool runs `render` and `lint`, so none of them changes anything it produces. |
+| The vendor's layout family — `data-layout-name`, `data-layout-check`, `data-layout-ignore`, the `data-layout-allow-*` waivers (`-overflow`, `-overlap`, `-occlusion`, `-caption-zone`, `-orbit`), `data-layout-boundary`, `data-layout-bleed` | Read by the vendor's `check`, which the tool's `inspect` runs; they waive or affect check findings, not render output. |
 
 - A `<video>` or `<audio>` without `data-duration` plays its full length; an `<img>` without one lasts 3 s.
 - A host's `data-duration` is the scene's slot: a shorter scene timeline holds its last frame, and a slot shorter than the scene goes blank at its end.
@@ -89,7 +89,7 @@ The `<html>` element of a composition may declare a schema:
 ]'>
 ```
 
-`window.__hyperframes.getVariables()` inside the composition returns the merged values: declared defaults first, then a host's `data-variable-values` for that mount. A top-level composition gets only its defaults — this tool does not pass render-time variable overrides.
+`window.__hyperframes.getVariables()` inside the composition returns the merged values: declared defaults first, then a host's `data-variable-values` for that mount, then the render's `variables` argument for a top-level composition. `render`'s `variables` is a JSON object merged over the defaults; per-mount `data-variable-values` still override the defaults for that scene host.
 
 ## Media, sound and fonts
 
@@ -99,6 +99,16 @@ The `<html>` element of a composition may declare a schema:
 - A family installed on the machine resolves by name. These the renderer bundles, so they resolve with no network at all: Inter, Roboto, Montserrat, Poppins, Outfit, Nunito, Oswald, League Gothic, Archivo Black, Space Mono, IBM Plex Mono, JetBrains Mono, EB Garamond, Playfair Display, Source Code Pro, Noto Sans JP, Open Sans, Lato. Bebas Neue is aliased to the bundled League Gothic: it resolves offline, but it renders as League Gothic, never as Bebas Neue. Any other family — Anton, Lora, Pacifico, Permanent Marker and Fira Code among them — is fetched from Google at render time, so it needs a working connection, and `inspect` reports `font_family_without_font_face` for it unless the composition declares it with an `@font-face` or a Google Fonts `<link>`. Embedding the file in `assets/fonts/` and declaring it is what makes a family work offline.
 - Asset paths are `assets/...`, relative to the composition file, never absolute.
 
+## Sound, speed and look
+
+- **Automation**: `data-automation` on a `<video>` or `<audio>` carries both `volume` and `rate` lanes. A `rate` lane ramps playback speed: `{"version":1,"lanes":[{"target":"rate","points":[{"t":0,"v":1},{"t":2,"v":0.4}]}]}`. `t` is seconds from the clip's start and `v` is 0.1–10 (0.85–1.15 for speech); the lane overrides `data-playback-rate`.
+- **Volume automation**: a `volume` lane in `data-automation` shapes ducking and envelopes and multiplies `data-volume`. `data-volume` is gain (`1` is 0 dB, up to `3.98` is +12 dB), and `data-fade-in` / `data-fade-out` are linear edge fades in seconds. A lane holds its first value back to the clip's start and its last value to its end; `curve` (−1 to 1) bends the segment leaving a point. Do not also tween `volume` with GSAP on a track that has a volume lane or `data-volume`.
+- **Audio effects**: `data-fx-chain` is the audio effects chain, a JSON chain applied in signal order: `{"version":1,"nodes":[{"type":"highpass","id":"n1","params":{"frequency":80}},{"type":"limiter","id":"n3","params":{"limit":-1}}]}`. Effects include `gain`, `highpass`, `lowpass`, `peaking`, `lowshelf`, `highshelf`, `compressor`, `limiter`, `gate`, `saturate`, `delay`, `reverb`, `chorus`, `phaser` and `bitcrush`; an `id` is what an `fx.<nodeId>.<param>` automation lane targets, and `enabled: false` bypasses a node.
+- **Colour grading**: `data-color-grading` is the per-media colour grading attribute on a `<video>`, `<img>` or `<canvas>`, e.g. `data-color-grading='{"preset":"warm-daylight","intensity":1}'`. It grades the whole element in SDR.
+- **Shader transitions**: shader transitions use `HyperShader.init(...)` or `window.__hf.transitions` from script; the renderer recognizes both. A palette fill on the composition root is dropped when the video has shader transitions or HDR media; put the background on a full-bleed child.
+- **Captions**: one sub-composition host with `data-track-kind="captions"` holds every caption group. `transcribe` supplies the transcript text to build groups from; keep one group visible at a time and keep captions inside the safe area.
+- **Motion blur**: `data-motion-blur="on"` on the composition root opts in; `data-motion-blur-shutter` sets the shutter angle in degrees (0–720, default 240), `data-motion-blur-events="on"` runs timeline callbacks while blur looks for movers, and `data-motion-blur="off"` opts a subtree out. `render`'s `page_motion_blur: false` renders without the composition's blur.
+
 ## Motion that reads as intended
 
 - One move is one tween: a fast move takes 0.3–0.6 s with a long-tailed ease-out, and the landing takes longer than the leaving.
@@ -107,9 +117,9 @@ The `<html>` element of a composition may declare a schema:
 - Exit in one motion — never slide, stop, then leave.
 - A still composition (a card, a lower third that only fades in) needs no more than the entrance; mark it `data-no-timeline` only if there is no timeline at all.
 
-## Lint codes you will meet first
+## Check findings you will meet first
 
-`inspect` reports these by code, with a message and a fix. The common ones:
+`inspect` runs the full check gate (lint, runtime, layout, motion, contrast, craft and audio) and reports these by code, with a message and a fix. The common ones:
 
 | Code | Fix |
 | --- | --- |

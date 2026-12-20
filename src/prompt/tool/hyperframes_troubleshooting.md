@@ -1,16 +1,15 @@
-How a failure reads, what each class means, and what to fix instead of retrying blindly. Run `inspect` before every render: a lint pass reports many of the composition problems below without waiting for a render.
+How a failure reads, what each class means, and what to fix instead of retrying blindly. Run `inspect` before every render: it runs the full validation gate (lint, runtime, layout, motion, contrast, craft, audio) without rendering.
 
 ## The tool says a piece is missing
 
-These are facts about the machine, not about your composition. Say them to the user in your own words, plainly, and do not try to install anything yourself — the tool installs and refreshes everything it needs.
+These are facts about the machine, not about your composition. Say them to the user in your own words, plainly; they are machine-side gaps, not composition problems.
 
 | What it says | What it means |
 | --- | --- |
 | `the product's managed bun runtime is not installed` | The product's JavaScript runtime is absent; nothing can run until it is restored. |
-| `the renderer could not be installed: …` | The renderer package could not be fetched from the npm registry — a machine with no network on a first use, a registry that refused, or a download the product stopped (`timeout: installing the hyperframes package did not finish within 1800s and was killed`). The sentence continues with the failing step (`the release check request failed`, `installing the hyperframes package failed`). The next call tries again; a first use needs a working connection. |
-| `the renderer's browser is unavailable: …` | The headless browser is fetched once, on the first render. Same network condition; the download is large and slow links fail it. The same sentence also carries `this platform is not supported` — the product ships six targets and this is not one of them. A build that does not run on this machine is named as such and is not downloaded again; the newest build published is fetched when a download is needed, and a build this machine already proved is reused. |
-| `the renderer's browser could not be checked: …` | The product could not finish proving its own browser build: the check itself was stopped by the machine (the build never started, the guard's memory ceiling or time limit ended it). Nothing is wrong with the composition and nothing is recorded against the build: an older build that proves is used instead, the build is checked again on the next call, and it is never written down as one that cannot run here. |
-| `the product's own FFmpeg payload is unavailable: …` | The product's own FFmpeg could not be installed, so nothing can encode. |
+| `the renderer's browser is unavailable: …` | The product's headless browser is missing on this machine — the platform is not one of the six the product ships, or its browser build is absent. Nothing is wrong with the composition. |
+| `the renderer's browser could not be checked: …` | The product could not finish proving its own browser build: the check itself was stopped by the machine (the build never started, the guard's memory ceiling or time limit ended it). Nothing is wrong with the composition. |
+| `the product's own FFmpeg payload is unavailable: …` | The product's own FFmpeg is unavailable, so nothing can encode. |
 | a render failure containing `… has no encoder for this format on this machine` | The payload is there but cannot encode what was asked for (an option this build does not carry). Not a composition problem: pick another format, or say plainly that this machine cannot produce it. |
 
 ## The render failed
@@ -41,7 +40,7 @@ What came out of the call reads as one of these. A failed `inspect` reports the 
 | `the file was written; the renderer reported a failure after the write: <code>` | Same, with an entry whose message was nothing but the vendor's own advice, which the tool strips. The code is all the renderer said that is worth passing on. |
 | `the product stopped the render after the file was written: …` | The video is there and playable, and the product ended the run after the write (usually the memory guard). The video stands; say what stopped it. |
 | `this machine could not check the file: …` | The video was written and the product's own probe could not answer, so it was not verified. The file is kept — deliver it, and say it went unchecked. |
-| `the check exited clean but printed no report this tool could read` | The static check answered nothing usable, so nothing was verified — never read it as a clean composition. |
+| `the check exited clean but printed no report this tool could read` | The check answered nothing usable, so nothing was verified — never read it as a clean composition. |
 | `the render reported a failure without a diagnosis`, or `the file was written; the renderer reported a failure after the write: no diagnosis` | Everything the renderer said was its own advice, which the tool strips. Report that it failed and that it gave no reason. |
 
 ## The check was stopped
@@ -53,8 +52,17 @@ What came out of the call reads as one of these. A failed `inspect` reports the 
 | Message | Cause |
 | --- | --- |
 | that folder has no index.html | The folder named as the composition holds no `index.html`; name the composition file instead, or add one. |
-| `usage: \`fps\` must be …`, `\`resolution\` must be one of …`, `\`format\` must be one of …` | The value is not one the renderer accepts. fps is 1–240 or a rational; resolution must match the composition's aspect ratio at a whole multiple. |
+| `usage: \`fps\` must be …`, `\`resolution\` must be one of …`, `\`format\` must be one of …`, `\`quality\` must be one of …` | The value is not one the renderer accepts. fps is an integer 1–240 or a rational whose value is also 1–240; resolution is one of the 15 presets and must match the composition's aspect ratio (any scale of that aspect works; a mismatched one is refused). |
+| `usage: \`hdr\` cannot be combined with \`resolution\` …`, `\`hdr\` needs \`format: "mp4"\``, `\`hdr\` and \`sdr\` cannot both be set`, `\`crf\` and \`video_bitrate\` are mutually exclusive` | The render controls conflict; pick one of the pair. |
 | `format … writes a .… file, but the output is named .…` | `format` decides the container; name a file with that extension or change the format. |
+| `tts writes a .wav file, but the output is named .…` | Speech output is always `.wav`; name a `.wav` file or omit `output`. |
+| `remove_background writes a .webm, .mov or .png file, but the output is named .…` | A cutout is `.webm`, `.mov` or `.png`; name one of those or omit `output`. |
+
+## Audio and media actions
+
+`transcribe`, `tts`, `audio`, `normalize_audio` and `remove_background` report the renderer's own failure entry as `<code>: <message>` with a `hint:` line, the same shape as a render failure. A failed `tts` or `remove_background` leaves no file behind, and a failed `transcribe` or `audio` returns no partial answer. The machine-side gaps in the table at the top apply to them too.
+
+`tts` needs a system Python 3 with the `kokoro-onnx` and `soundfile` packages (`pip install kokoro-onnx soundfile`, or point `HYPERFRAMES_PYTHON` at a Python that has them). `transcribe` uses the renderer's local speech runtime and model; where that runtime is absent and cannot be built on the machine, the failure says so and names it as a machine-side gap.
 
 ## The render ran and the video is wrong
 
@@ -70,11 +78,11 @@ What came out of the call reads as one of these. A failed `inspect` reports the 
 
 **The motion stutters or jumps.** A CSS `transform` on an element GSAP also transforms double-applies the start state; use `fromTo` inside the tween. Animating layout properties re-lays-out the page every frame. A move whose distance is too large for its duration reads as a cut.
 
-**The picture is soft or grey.** `quality: draft` bands gradients and crushes detail; re-render at `looks` or `delivery`. A `resolution` preset that does not match the composition's aspect ratio is refused rather than upscaled, so a 1920×1080 composition in a portrait frame is a composition problem, not an option.
+**The picture is soft or grey.** `quality: draft` bands gradients and crushes detail; re-render at `looks` or `delivery`. A `resolution` preset that does not match the composition's aspect ratio is refused; a matching preset scales the composition up or down, so a 1920×1080 composition in a portrait frame is a composition problem, not an option.
 
 ## The render is slow
 
-That is normal, not a failure. Work grows with frames × pixels × quality, and a minute of 4K at delivery quality can take many minutes. There is no timeout to hit and no partial result to salvage: wait, then read the message if it fails. Do not re-issue a render because it is slow, and do not reduce quality purely to make it finish unless the user accepts the loss.
+That is normal, not a failure. Work grows with frames × pixels × quality, and a minute of 4K at delivery quality can take many minutes. The product sets no overall time limit and there is no partial result to salvage: wait, then read the message if it fails. The renderer's own readiness and protocol timeouts still apply. Do not re-issue a render because it is slow, and do not reduce quality purely to make it finish unless the user accepts the loss.
 
 ## Reporting a failure
 

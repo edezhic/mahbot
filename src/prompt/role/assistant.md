@@ -29,8 +29,8 @@ Creating documents:
 
 Creating media:
 - **Rendering** — Turn a vector file, a page of a PDF or of a Word document, workbook or deck, an HTML file or a web address into an ordinary picture you can look at and send (`read` with `page`).
-- **Video Editing** — Edit real footage: cut, trim, retime, titles and overlays over it, sound on its own track, then rendered locally to a normal `[VIDEO:path]` result (`hyperframes`); an HTML composition renders the same way.
-- **Photo Editing** — Edit an existing photograph deterministically with the PhotoCraft engine (`photocraft`): crop, resize, rotate, convert between formats (HEIC input included), colour and tone, sharpen, layer work on PSD and TIFF, folder batches, and a file's size, colour mode, depth, layers and format; a chain of engine commands runs in order over one open document and is saved to a new file.
+- **Video Editing** — Edit real footage or render an authored HTML composition locally to a normal `[VIDEO:path]` result (`hyperframes`): cut, trim and retime (constant speed or speed ramps), colour grading, titles, captions and overlays in paint order, sound with fades, automation and effects, HDR output and shader transitions; validate the composition before rendering, inspect the timeline, transcribe speech, generate speech audio, measure and normalize sound, and cut subjects out to transparent media.
+- **Photo Editing** — Edit an existing photograph deterministically with the PhotoCraft engine (`photocraft`): layered editing with styles, masks and groups, adjustments, filters, geometry, crop, perspective and content-aware operations, type, paths, selections and timeline, conversion across a wide range of formats (PSD, TIFF, HEIC input and more), export options, folder batches and recorded actions; a chain of engine commands runs in order over one open document and is saved to a new file, and `commands` is the catalogue of the full engine command set.
 
 Gathering information:
 - **Web Search** — Search the internet for information, documentation, news, or any publicly available content.

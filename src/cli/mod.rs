@@ -84,8 +84,13 @@ Usage:
                          Produce or edit a clip with the RUNNING product's video
                          tool
   mahbot photocraft <operation> [flags]
-                         Edit photographs and other images with the RUNNING
-                         product's PhotoCraft engine
+                         Edit images deterministically with the RUNNING product's
+                         PhotoCraft engine — layered editing with styles, masks and
+                         groups, adjustments, filters, geometry, crop, perspective
+                         and content-aware work, type, paths, selections and
+                         timeline operations, wide format conversion, export
+                         options, folder batches and recorded actions;
+                         'mahbot photocraft reference' lists every action and field
 
 Options:
   -h, --help             Print this help and exit
@@ -1363,36 +1368,65 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "photocraft",
         tool: "photocraft",
-        reference: None,
-        purpose: "Edit an existing image with the running product's own PhotoCraft engine",
+        reference: Some("reference/photocraft.md"),
+        purpose: "Edit images deterministically with the running product's PhotoCraft engine — \
+                  layered editing with styles, masks and groups, adjustments, filters, geometry, \
+                  crop, perspective and content-aware work, type, paths, selections and timeline \
+                  operations, wide format conversion, export options, folder batches and recorded \
+                  actions",
         surface: Surface::Operations(&[
             Operation {
+                action: Some("reference"),
+                purpose: "Print every action and field of this surface",
+                flags: &[],
+            },
+            Operation {
                 action: Some("commands"),
-                purpose: "List the vendor commands a chain can name, optionally narrowed",
+                purpose: "List the engine's full command registry a chain can name, optionally \
+                          narrowed by --filter",
                 flags: &[PHOTOCRAFT_FILTER_FLAG],
             },
             Operation {
                 action: Some("inspect"),
                 purpose: "Report a document's size, colour mode, depth, layers and the format its \
-                          name gives",
-                flags: &[PHOTOCRAFT_INPUT_FLAG],
+                          name gives; --detail adds text runs, anti-aliasing and full layer effects",
+                flags: &[PHOTOCRAFT_INPUT_FLAG, PHOTOCRAFT_DETAIL_FLAG],
             },
             Operation {
                 action: Some("run"),
-                purpose: "Run a chain of vendor commands over one document — or over a new canvas \
-                          named by --canvas — into a new file",
+                purpose: "Run a chain of engine commands over one document — or over a new canvas \
+                          named by --canvas — with export options and PDF import options, into a \
+                          new file",
                 flags: &[
                     PHOTOCRAFT_INPUT_FLAG,
                     PHOTOCRAFT_CANVAS_FLAG,
                     PHOTOCRAFT_OUTPUT_FLAG,
                     PHOTOCRAFT_CHAIN_FLAG,
                     OUTPUT_DIR_FLAG,
+                    PHOTOCRAFT_FORMAT_FLAG,
+                    PHOTOCRAFT_QUALITY_FLAG,
+                    PHOTOCRAFT_METADATA_FLAG,
+                    PHOTOCRAFT_TIFF_LAYERS_FLAG,
+                    PHOTOCRAFT_TIFF_COMPRESSION_FLAG,
+                    PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG,
+                    PHOTOCRAFT_TIFF_PYRAMID_FLAG,
+                    PHOTOCRAFT_TGA_BITS_FLAG,
+                    PHOTOCRAFT_DPX_BITS_FLAG,
+                    PHOTOCRAFT_DDS_COMPRESSION_FLAG,
+                    PHOTOCRAFT_DDS_MIPMAPS_FLAG,
+                    PHOTOCRAFT_JPEG_FORMAT_FLAG,
+                    PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG,
+                    PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG,
+                    PHOTOCRAFT_GPU_FLAG,
+                    PHOTOCRAFT_PDF_DPI_FLAG,
+                    PHOTOCRAFT_PDF_PAGES_FLAG,
                 ],
             },
             Operation {
                 action: Some("batch"),
-                purpose: "Run one chain over every document in a folder, writing the results into \
-                          the folder --output names",
+                purpose: "Apply a chain, format conversion or recorded actions file to every \
+                          document in a folder, with export options, recursion, naming, \
+                          stop-on-error and an error log, writing into --output",
                 flags: &[
                     PHOTOCRAFT_INPUT_FLAG,
                     PHOTOCRAFT_OUTPUT_FLAG,
@@ -1400,6 +1434,25 @@ pub(crate) const FAMILIES: &[Family] = &[
                     PHOTOCRAFT_FORMAT_FLAG,
                     PHOTOCRAFT_QUALITY_FLAG,
                     PHOTOCRAFT_TIFF_LAYERS_FLAG,
+                    PHOTOCRAFT_ACTIONS_FLAG,
+                    PHOTOCRAFT_ACTION_NAME_FLAG,
+                    PHOTOCRAFT_METADATA_FLAG,
+                    PHOTOCRAFT_TIFF_COMPRESSION_FLAG,
+                    PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG,
+                    PHOTOCRAFT_TIFF_PYRAMID_FLAG,
+                    PHOTOCRAFT_TGA_BITS_FLAG,
+                    PHOTOCRAFT_DPX_BITS_FLAG,
+                    PHOTOCRAFT_DDS_COMPRESSION_FLAG,
+                    PHOTOCRAFT_DDS_MIPMAPS_FLAG,
+                    PHOTOCRAFT_JPEG_FORMAT_FLAG,
+                    PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG,
+                    PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG,
+                    PHOTOCRAFT_GPU_FLAG,
+                    PHOTOCRAFT_RECURSIVE_FLAG,
+                    PHOTOCRAFT_NAMING_FLAG,
+                    PHOTOCRAFT_START_SERIAL_FLAG,
+                    PHOTOCRAFT_STOP_ON_ERROR_FLAG,
+                    PHOTOCRAFT_ERROR_LOG_FLAG,
                 ],
             },
         ]),
@@ -1995,7 +2048,7 @@ const PHOTOCRAFT_OUTPUT_FLAG: Flag = Flag {
     arg: "output",
     kind: FlagKind::Output,
     purpose: "The file to write, which must not already exist, or with a batch the folder to \
-              write into",
+              write into (new or empty); missing parent folders are created",
 };
 
 const PHOTOCRAFT_CHAIN_FLAG: Flag = Flag {
@@ -2024,20 +2077,156 @@ const PHOTOCRAFT_FILTER_FLAG: Flag = Flag {
 const PHOTOCRAFT_FORMAT_FLAG: Flag = Flag {
     arg: "format",
     kind: FlagKind::Value,
-    purpose: "The extension to write, like 'jpg' or 'png'; with no --chain it is what a folder-wide \
+    purpose: "The output format extension: names a fresh output's extension, and with --output \
+              must match its extension; with a batch and no --chain or --actions it is what a \
               conversion writes",
 };
 
 const PHOTOCRAFT_QUALITY_FLAG: Flag = Flag {
     arg: "quality",
     kind: FlagKind::Number,
-    purpose: "The encoder quality, 1 to 100",
+    purpose: "JPEG or WebP encoder quality, 1 to 100",
 };
 
 const PHOTOCRAFT_TIFF_LAYERS_FLAG: Flag = Flag {
     arg: "tiff_layers",
     kind: FlagKind::Present,
     purpose: "Keep layers in TIFF output — a `format` of tif or tiff keeps them anyway",
+};
+
+const PHOTOCRAFT_DETAIL_FLAG: Flag = Flag {
+    arg: "detail",
+    kind: FlagKind::Present,
+    purpose: "Also list every text run and paragraph run, anti-aliasing and full layer-effect \
+              settings",
+};
+
+const PHOTOCRAFT_METADATA_FLAG: Flag = Flag {
+    arg: "metadata",
+    kind: FlagKind::Value,
+    purpose: "Flat export metadata: all keeps XMP, text and EXIF; none omits XMP and text; scrub \
+              also omits EXIF",
+};
+
+const PHOTOCRAFT_TIFF_COMPRESSION_FLAG: Flag = Flag {
+    arg: "tiff_compression",
+    kind: FlagKind::Value,
+    purpose: "TIFF compression: none, lzw or zip",
+};
+
+const PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG: Flag = Flag {
+    arg: "tiff_transparency",
+    kind: FlagKind::Value,
+    purpose: "TIFF Save Transparency: on keeps transparency, off composites over white",
+};
+
+const PHOTOCRAFT_TIFF_PYRAMID_FLAG: Flag = Flag {
+    arg: "tiff_pyramid",
+    kind: FlagKind::Present,
+    purpose: "Also write a TIFF image pyramid",
+};
+
+const PHOTOCRAFT_TGA_BITS_FLAG: Flag = Flag {
+    arg: "tga_bits",
+    kind: FlagKind::Number,
+    purpose: "TGA bits per pixel: 24 or 32",
+};
+
+const PHOTOCRAFT_DPX_BITS_FLAG: Flag = Flag {
+    arg: "dpx_bits",
+    kind: FlagKind::Number,
+    purpose: "DPX bits per sample: 8, 10, 12 or 16",
+};
+
+const PHOTOCRAFT_DDS_COMPRESSION_FLAG: Flag = Flag {
+    arg: "dds_compression",
+    kind: FlagKind::Value,
+    purpose: "DDS texture compression: none, bc1, bc2 or bc3",
+};
+
+const PHOTOCRAFT_DDS_MIPMAPS_FLAG: Flag = Flag {
+    arg: "dds_mipmaps",
+    kind: FlagKind::Present,
+    purpose: "Also write a DDS texture's full mip chain",
+};
+
+const PHOTOCRAFT_JPEG_FORMAT_FLAG: Flag = Flag {
+    arg: "jpeg_format",
+    kind: FlagKind::Value,
+    purpose: "A JPEG's scans: baseline, optimized or progressive",
+};
+
+const PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG: Flag = Flag {
+    arg: "pcraft_full_composite",
+    kind: FlagKind::Present,
+    purpose: "Request the flattened canvas-size composite in .pcraft output",
+};
+
+const PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG: Flag = Flag {
+    arg: "no_maximize_compatibility",
+    kind: FlagKind::Present,
+    purpose: "Write a layered PSD/PSB without the merged image (Maximize Compatibility off)",
+};
+
+const PHOTOCRAFT_GPU_FLAG: Flag = Flag {
+    arg: "gpu",
+    kind: FlagKind::Present,
+    purpose: "Prefer GPU rendering, falling back to CPU; --gpu=false forces CPU",
+};
+
+const PHOTOCRAFT_PDF_DPI_FLAG: Flag = Flag {
+    arg: "pdf_dpi",
+    kind: FlagKind::Number,
+    purpose: "PDF import resolution in DPI (default 300)",
+};
+
+const PHOTOCRAFT_PDF_PAGES_FLAG: Flag = Flag {
+    arg: "pdf_pages",
+    kind: FlagKind::Value,
+    purpose: "PDF pages to import, 1-based: '3' or '2-7' (default all)",
+};
+
+const PHOTOCRAFT_ACTIONS_FLAG: Flag = Flag {
+    arg: "actions",
+    kind: FlagKind::Path,
+    purpose: "An existing actions file to play: a .atn, actions.json or droplet",
+};
+
+const PHOTOCRAFT_ACTION_NAME_FLAG: Flag = Flag {
+    arg: "action_name",
+    kind: FlagKind::Value,
+    purpose: "With --actions: which named action of the set to play",
+};
+
+const PHOTOCRAFT_RECURSIVE_FLAG: Flag = Flag {
+    arg: "recursive",
+    kind: FlagKind::Present,
+    purpose: "Include images in subfolders; every result goes straight into --output, so a later \
+              file of the same name replaces an earlier one",
+};
+
+const PHOTOCRAFT_NAMING_FLAG: Flag = Flag {
+    arg: "naming",
+    kind: FlagKind::Value,
+    purpose: "Name each result with tokens such as {name}, {serial}, {date} and {ext}",
+};
+
+const PHOTOCRAFT_START_SERIAL_FLAG: Flag = Flag {
+    arg: "start_serial",
+    kind: FlagKind::Number,
+    purpose: "First serial number used by --naming (1-4294967295)",
+};
+
+const PHOTOCRAFT_STOP_ON_ERROR_FLAG: Flag = Flag {
+    arg: "stop_on_error",
+    kind: FlagKind::Present,
+    purpose: "Stop after the first failed input",
+};
+
+const PHOTOCRAFT_ERROR_LOG_FLAG: Flag = Flag {
+    arg: "error_log",
+    kind: FlagKind::UncheckedPath,
+    purpose: "Write failed inputs and reasons to this text file; missing parent folders are created",
 };
 
 /// The `user` argument of the account actions, shared by the five that take it so they cannot
@@ -3853,6 +4042,7 @@ mod tests {
         match family.surface {
             Surface::Operations(operations) => operations
                 .iter()
+                .filter(|operation| static_text(family, operation).is_none())
                 .map(|operation| CommandLine {
                     called: format!("{} {}", family.word, operation_word(family, operation)),
                     tool: family.tool,
@@ -4088,10 +4278,11 @@ mod tests {
     }
 
     /// Each family's `reference` operation prints its own surface and nothing else: the settings
-    /// text for `config`, the workspaces text for `workspace` — the same bytes each tool's
-    /// `reference` action answers with, since both are the one embedded asset.
-    #[test]
-    fn each_reference_operation_prints_its_own_surface() {
+    /// text for `config`, the workspaces text for `workspace`, the photocraft reference for
+    /// `photocraft` — the same bytes each tool's `reference` action answers with, since both are
+    /// the one embedded asset.
+    #[tokio::test]
+    async fn each_reference_operation_prints_its_own_surface() {
         let reference = |word: &str| -> String {
             let family = family_of(word);
             static_text(family, operation(word, REFERENCE))
@@ -4107,6 +4298,23 @@ mod tests {
             reference("workspace"),
             crate::settings::workspace_reference(),
             "'mahbot workspace reference' must print the workspaces reference"
+        );
+        let ws = crate::workspace::test_ws("photocraft-reference");
+        let tools = admin_toolset();
+        let tool = crate::tools::find_tool(&tools, "photocraft")
+            .expect("the admin Assistant must hold 'photocraft'");
+        let answered = crate::Tool::execute(tool, &ws, serde_json::json!({"action": "reference"}))
+            .await
+            .expect("the photocraft reference action answers");
+        assert_eq!(
+            reference("photocraft"),
+            answered,
+            "'mahbot photocraft reference' must print what the tool's reference action answers"
+        );
+        assert_eq!(
+            reference("photocraft"),
+            crate::prompt::load_prompt("reference/photocraft.md"),
+            "'mahbot photocraft reference' must print the photocraft reference"
         );
         assert_ne!(
             reference("config"),
