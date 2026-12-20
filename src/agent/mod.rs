@@ -184,17 +184,20 @@ tokio::task_local! {
     pub(crate) static CURRENT_TOOL_OUTPUT_DIR: Option<std::path::PathBuf>;
 }
 
-/// Maximum number of completed tool rounds before the agent loop bails out.
+/// Tool rounds in one run before a mid-run summarization and round-counter restart.
 ///
 /// A tool round is the LLM call(s) that returned tool calls plus execution and commit of that
 /// group. The counter increments only after a committed group; the final-answer call and the
-/// image-rejection and control-token repair `continue`s do not, so an agent can make more LLM calls
-/// than this cap.
+/// image-rejection and control-token repair `continue`s do not. There is no hard round limit: the
+/// run summarizes, restarts the counter, and continues.
 ///
 /// **DO NOT REDUCE without benchmarking against real ticket tool-round distributions.** 1000 is
-/// deliberate: legitimate work consumes hundreds of rounds and hitting the cap is EXTREMELY rare —
-/// a safety net. Lowering it fails long-running agents mid-task.
-const MAX_TOOL_ROUNDS: usize = 1000;
+/// deliberate: legitimate work consumes hundreds of rounds before this restart fires.
+const MIDRUN_SUMMARY_ROUNDS: usize = 1000;
+
+/// Tool rounds skipped after a failed mid-run summarization before it is tried again, so a failure
+/// does not re-fire a full-context summarization call on every round.
+const MIDRUN_SUMMARY_COOLDOWN_ROUNDS: usize = 50;
 
 /// Retry-exhaustion marker carried by the context of an exhausted `llm_call`/`summarize`.
 const RETRY_EXHAUSTION_MARKER: &str = "exhausted retry budget";
@@ -895,20 +898,14 @@ impl Agent {
 
         self.inject_outstanding_comments(resume, messages).await;
 
-        // Mandatory: destructive over-threshold compaction is SKIPPED on resumed turns AND on turns
-        // that just settled dangling results — the pre-crash trail must survive (do NOT infer
-        // resume from an empty message), and compacting right after settling would drop the settled
-        // result.
-        if !resume && !self.settled_tool_results {
-            self.maybe_summarize(turn_start).await;
-        }
+        let midrun_cooldown = self.pre_turn_summarize(turn_start, resume).await;
 
         let shutdown = crate::shutdown::shutdown_token();
         let response_result = tokio::select! {
             () = shutdown.cancelled() => {
                 Err(anyhow::anyhow!("Shutting down"))
             }
-            result = self.llm_loop() => result,
+            result = self.llm_loop(midrun_cooldown) => result,
         };
 
         // Always finalize, even on global shutdown: persist progress.
@@ -1031,8 +1028,10 @@ impl Agent {
         })
     }
 
-    async fn llm_loop(&mut self) -> anyhow::Result<String> {
+    async fn llm_loop(&mut self, initial_cooldown: usize) -> anyhow::Result<String> {
         let mut tool_rounds = 0usize;
+        let mut midrun_summary_cooldown = initial_cooldown;
+        let mut first_call_notified = false;
         loop {
             if self.is_cancelled() {
                 anyhow::bail!("Agent cancelled");
@@ -1052,24 +1051,26 @@ impl Agent {
             // Shutdown/drain: checked at round top, after the previous group's commit, so the
             // current group completes and no new LLM call starts.
             Self::bail_on_shutdown()?;
-            if tool_rounds >= MAX_TOOL_ROUNDS {
-                anyhow::bail!(
-                    "Agent exceeded maximum of {MAX_TOOL_ROUNDS} tool rounds \
-                         — model may be stuck in a tool-calling loop"
-                );
-            }
 
             // Messages arrive as user messages with a descriptive prefix, so the model understands
             // their source. Awaited results are injected at the same round boundary.
             self.drain_incoming_messages().await;
             self.drain_awaited_results().await?;
 
+            // Mid-run compaction: summarize and restart the round counter instead of stopping at
+            // the round cap or letting the context grow past the mid-run token threshold.
+            if self
+                .maybe_compact_midrun(tool_rounds, &mut midrun_summary_cooldown)
+                .await
+            {
+                tool_rounds = 0;
+            }
+
             // Leader-stagger signal: fired after the FIRST LLM call completes, success or failure —
             // fail-open; Notify's stored permit covers a fire-before-wait race.
             let llm_result = self.llm_call().await;
-            if tool_rounds == 0
-                && let Some(notify) = &self.first_call_notify
-            {
+            if !first_call_notified && let Some(notify) = &self.first_call_notify {
+                first_call_notified = true;
                 notify.notify_one();
             }
 
@@ -2222,15 +2223,21 @@ impl Agent {
     }
 
     /// Summarise the session history. KV-cache: the request is built once and re-sent verbatim, so
-    /// every attempt is byte-identical except the provider.
+    /// every attempt is byte-identical except the provider. `mid_run` appends the mid-task
+    /// instructions so the summary is a working state the agent resumes from.
     ///
     /// A tool call is not a summary: it carries no text, so it is re-asked (`SUMMARIZE_ATTEMPTS` in
-    /// total) and never executed. Exhaustion raises the empty-response error, so
-    /// [`Self::maybe_summarize`] fails open.
-    pub(crate) async fn summarize(&mut self) -> anyhow::Result<String> {
+    /// total) and never executed. Exhaustion raises the empty-response error, so callers fail open.
+    pub(crate) async fn summarize(&mut self, mid_run: bool) -> anyhow::Result<String> {
         let _activity = self.activity_guard("summarizing");
         let mut history = self.session.history().to_vec();
-        history.push(crate::ChatMessage::user(self.role.summary_prompt()));
+        let mut prompt = self.role.summary_prompt();
+        if mid_run {
+            prompt.push('\n');
+            prompt.push_str(crate::prompt::load_prompt("context/summary_midrun.md").trim_end());
+            prompt.push('\n');
+        }
+        history.push(crate::ChatMessage::user(prompt));
 
         let mut request = self.build_chat_request(history.clone(), "summarize");
         let policy = crate::retry::RetryPolicy::current();
@@ -2269,11 +2276,28 @@ impl Agent {
         anyhow::bail!("summarization produced empty response")
     }
 
+    /// Run the pre-turn compaction when eligible and return the mid-run cooldown it starts.
+    ///
+    /// Mandatory: the PRE-TURN compaction is SKIPPED on resumed turns AND on turns that just settled
+    /// dangling results — the pre-crash trail must survive (do NOT infer resume from an empty
+    /// message), and compacting right after settling would drop the settled result. A resumed
+    /// over-threshold session still compacts mid-run once its run continues. A pre-turn failure
+    /// starts the mid-run trigger in cooldown so the same session is not re-summarized at round 0.
+    async fn pre_turn_summarize(&mut self, turn_start: usize, resume: bool) -> usize {
+        if resume || self.settled_tool_results {
+            return 0;
+        }
+        match self.maybe_summarize(turn_start).await {
+            SummarizeOutcome::Failed => MIDRUN_SUMMARY_COOLDOWN_ROUNDS,
+            SummarizeOutcome::Applied | SummarizeOutcome::NotTriggered => 0,
+        }
+    }
+
     /// Check the summarization triggers and summarise if necessary: the provider-reported session
     /// token length over [`SUMMARIZATION_THRESHOLD`], or [`SUMMARIZATION_IMAGE_COUNT`] distinct
     /// data-URI images. A FAILED call never updates the recorded length, and a `None` length only
     /// disables the token trigger.
-    async fn maybe_summarize(&mut self, turn_start: usize) {
+    async fn maybe_summarize(&mut self, turn_start: usize) -> SummarizeOutcome {
         let token_length = self.session.token_length();
         let image_count = session_image_marker_count(self.session.history());
         tracing::debug!(
@@ -2284,7 +2308,7 @@ impl Agent {
             "Session token length / image count",
         );
         let Some(trigger) = summarization_trigger(token_length, image_count) else {
-            return;
+            return SummarizeOutcome::NotTriggered;
         };
         tracing::info!(
             agent_id = %self.agent_id,
@@ -2293,9 +2317,53 @@ impl Agent {
             image_count,
             "Session exceeded summarization trigger ({trigger})",
         );
-        match self.summarize().await {
+        if self
+            .summarize_and_compact(crate::session::SummaryRetention::TurnStart(turn_start))
+            .await
+        {
+            SummarizeOutcome::Applied
+        } else {
+            SummarizeOutcome::Failed
+        }
+    }
+
+    /// Compact mid-run when due. Returns `true` when the run restarted its round counter, and sets
+    /// `cooldown` after a failed attempt so the next one waits instead of re-firing every round.
+    async fn maybe_compact_midrun(&mut self, tool_rounds: usize, cooldown: &mut usize) -> bool {
+        if *cooldown > 0 {
+            *cooldown -= 1;
+            return false;
+        }
+        let Some(trigger) = midrun_summarization_trigger(tool_rounds, self.session.token_length())
+        else {
+            return false;
+        };
+        tracing::info!(
+            agent_id = %self.agent_id,
+            role = %self.role,
+            tool_rounds,
+            token_length = self.session.token_length(),
+            "Mid-run summarization triggered ({trigger})",
+        );
+        if self
+            .summarize_and_compact(crate::session::SummaryRetention::MidRun)
+            .await
+        {
+            true
+        } else {
+            *cooldown = MIDRUN_SUMMARY_COOLDOWN_ROUNDS;
+            false
+        }
+    }
+
+    /// Summarize and apply the compaction with `retention`; fail-open, returning `false` when the
+    /// summarization or the persist failed and the full history remains.
+    async fn summarize_and_compact(&mut self, retention: crate::session::SummaryRetention) -> bool {
+        let mid_run = matches!(retention, crate::session::SummaryRetention::MidRun);
+        let applied = match self.summarize(mid_run).await {
             Ok(summary) => {
-                self.session
+                let applied = self
+                    .session
                     .apply_summary(
                         &self.agent_id,
                         &summary,
@@ -2303,20 +2371,32 @@ impl Agent {
                         &self.role,
                         &self.work,
                         &self.user_name,
-                        turn_start,
+                        retention,
                     )
                     .await;
+                if !applied {
+                    tracing::warn!(
+                        agent_id = %self.agent_id,
+                        role = %self.role,
+                        "Compacted history was not persisted — continuing with full history"
+                    );
+                }
+                applied
             }
             Err(e) => {
                 tracing::warn!(
+                    agent_id = %self.agent_id,
+                    role = %self.role,
                     error_chain = %crate::util::failure_detail(&format!("{e:#}"), "summarization failure"),
                     "Summarization failed — continuing with full history"
                 );
+                false
             }
-        }
+        };
         // The ladder may move the run off a dead provider; written here because a cancelled or
         // draining turn ends without another model call.
         self.persist_provider().await;
+        applied
     }
 
     /// Compact a long-lived chat role's session (Assistant, Manager, custom) right after its reply
@@ -2337,6 +2417,14 @@ impl Agent {
     }
 }
 
+/// Outcome of a turn-boundary summarization check.
+enum SummarizeOutcome {
+    NotTriggered,
+    Applied,
+    /// Summarization or compaction failed open; the full history remains.
+    Failed,
+}
+
 /// Which trigger fires, if any: strict `>` for the token threshold but `>=` for the image count —
 /// the asymmetry is deliberate.
 #[must_use]
@@ -2345,6 +2433,23 @@ fn summarization_trigger(token_length: Option<u64>, image_count: usize) -> Optio
         Some("token threshold")
     } else if image_count >= crate::session::SUMMARIZATION_IMAGE_COUNT {
         Some("image count")
+    } else {
+        None
+    }
+}
+
+/// Whether a mid-run compaction is due: the session context is strictly above the mid-run token
+/// threshold, or the run reached [`MIDRUN_SUMMARY_ROUNDS`] tool rounds. Mid-run has no image
+/// trigger — turn-boundary summarization owns that one.
+#[must_use]
+fn midrun_summarization_trigger(
+    tool_rounds: usize,
+    token_length: Option<u64>,
+) -> Option<&'static str> {
+    if token_length.is_some_and(|t| t > crate::session::MIDRUN_SUMMARIZATION_THRESHOLD) {
+        Some("mid-run token threshold")
+    } else if tool_rounds >= MIDRUN_SUMMARY_ROUNDS {
+        Some("tool round threshold")
     } else {
         None
     }
@@ -2963,6 +3068,22 @@ mod tests {
         agent.agent_id = agent_id.to_string();
         agent.workspace = std::sync::Arc::new(ws);
         agent
+    }
+
+    /// A native assistant tool-call frame followed by nothing: callers pair it with tool results.
+    fn tool_frame(id: &str, name: &str) -> ChatMessage {
+        ChatMessage::assistant(
+            crate::providers::reasoning::assistant_replay_payload(
+                None,
+                &[ToolCall {
+                    id: id.to_string(),
+                    name: name.to_string(),
+                    arguments: serde_json::json!({}),
+                }],
+                None,
+            )
+            .to_string(),
+        )
     }
 
     #[test]
@@ -3908,7 +4029,7 @@ mod tests {
 
         let mut agent = make_agent(vec![]);
         let err = agent
-            .summarize()
+            .summarize(false)
             .await
             .expect_err("continuation must exhaust");
         let rendered = format!("{err:#}");
@@ -4036,6 +4157,141 @@ mod tests {
                 "an over-image-count {role} session must compact here too"
             );
         }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(active_models, provider, drain)]
+    async fn midrun_token_threshold_summarizes_compacts_and_continues() {
+        crate::util::test::init_test_stores().await;
+        seed_empty_catalogs();
+        let _policy_guard = install_test_retry_policy(crate::retry::tiny_test_policy());
+
+        let agent_id = "e2e_midrun_token_compaction";
+        let mut messages = vec![
+            ChatMessage::system("role description"),
+            ChatMessage::user("implement the feature"),
+        ];
+        for i in 0..30 {
+            messages.push(tool_frame(&format!("call_{i}"), "shell"));
+            messages.push(ChatMessage::tool_result(
+                &format!("call_{i}"),
+                &format!("result {i}"),
+            ));
+        }
+        crate::session::Session::default()
+            .persist_messages(agent_id, &messages)
+            .await
+            .unwrap();
+        crate::session::store()
+            .set_token_length(
+                agent_id,
+                Some(crate::session::MIDRUN_SUMMARIZATION_THRESHOLD + 1),
+            )
+            .await
+            .unwrap();
+
+        let fake = std::sync::Arc::new(FakeProvider::new().ok("the mid-run summary").ok("done"));
+        let provider: std::sync::Arc<dyn crate::Provider> = fake.clone();
+        let _provider_guard = install_fake_provider(provider);
+
+        let mut agent = make_agent_with_role(vec![], crate::Role::Engineer);
+        agent.agent_id = agent_id.to_string();
+        let resp = agent
+            .work(&["continue"], true)
+            .await
+            .expect("mid-run compaction must not fail the run");
+        assert_eq!(resp, "done");
+
+        let requests = fake.request_messages.lock().unwrap().clone();
+        assert_eq!(requests.len(), 2, "summarize call, then the continued run");
+        assert!(
+            requests[0].contains("MID-TASK"),
+            "the mid-run summary prompt must carry the mid-task instructions"
+        );
+
+        let history = agent.session.history();
+        assert!(
+            history
+                .iter()
+                .any(|m| m.role == crate::ChatRole::System
+                    && m.content.contains("the mid-run summary")),
+            "the summary replaces the old history"
+        );
+        assert!(
+            !history.iter().any(|m| m.content.contains("result 0")),
+            "old tool traffic is dropped from the compacted history"
+        );
+        assert!(
+            history.iter().any(|m| m.content.contains("result 29")),
+            "the recent tool rounds survive as the resume state"
+        );
+        assert_eq!(
+            agent.session.token_length(),
+            None,
+            "compaction clears the recorded session length"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(active_models, provider, drain)]
+    async fn failed_midrun_summarization_fails_open_and_cools_down() {
+        crate::util::test::init_test_stores().await;
+        seed_empty_catalogs();
+        let _policy_guard = install_test_retry_policy(crate::retry::tiny_test_policy());
+
+        let agent_id = "e2e_midrun_summary_fail_open";
+        crate::session::Session::default()
+            .persist_messages(
+                agent_id,
+                &[
+                    ChatMessage::system("role description"),
+                    ChatMessage::user("keep working"),
+                ],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .set_token_length(
+                agent_id,
+                Some(crate::session::MIDRUN_SUMMARIZATION_THRESHOLD + 1),
+            )
+            .await
+            .unwrap();
+
+        let fake = std::sync::Arc::new(
+            FakeProvider::new()
+                .err(
+                    crate::retry::FailureClass::InvalidRequest,
+                    "context length exceeded",
+                )
+                .ok_tool_call("unknown_tool")
+                .ok("done"),
+        );
+        let provider: std::sync::Arc<dyn crate::Provider> = fake.clone();
+        let _provider_guard = install_fake_provider(provider);
+
+        let mut agent = make_agent_with_role(vec![], crate::Role::Engineer);
+        agent.agent_id = agent_id.to_string();
+        let resp = agent
+            .work(&["continue"], true)
+            .await
+            .expect("a failed summarization must never fail the run");
+        assert_eq!(resp, "done");
+
+        let requests = fake.request_messages.lock().unwrap().clone();
+        assert_eq!(
+            requests.len(),
+            3,
+            "failed summarize, tool round, answer — the cooldown blocks a per-round retry"
+        );
+        assert!(
+            !agent
+                .session
+                .history()
+                .iter()
+                .any(|m| m.content.contains("Previous conversation summary")),
+            "the full history is kept when summarization fails"
+        );
     }
 
     /// The picture-cap gate derives its count from the loaded history the request is built from:
@@ -4361,8 +4617,10 @@ mod tests {
     }
 
     #[test]
-    fn summarization_trigger_decides_reason() {
-        use crate::session::{SUMMARIZATION_IMAGE_COUNT, SUMMARIZATION_THRESHOLD};
+    fn summarization_triggers_decide_reason() {
+        use crate::session::{
+            MIDRUN_SUMMARIZATION_THRESHOLD, SUMMARIZATION_IMAGE_COUNT, SUMMARIZATION_THRESHOLD,
+        };
         let just_below = SUMMARIZATION_IMAGE_COUNT - 1;
         assert_eq!(summarization_trigger(None, just_below), None);
         assert_eq!(
@@ -4385,6 +4643,31 @@ mod tests {
         assert_eq!(
             summarization_trigger(Some(1), SUMMARIZATION_IMAGE_COUNT),
             Some("image count")
+        );
+
+        assert_eq!(midrun_summarization_trigger(0, None), None);
+        assert_eq!(
+            midrun_summarization_trigger(MIDRUN_SUMMARY_ROUNDS - 1, None),
+            None
+        );
+        assert_eq!(
+            midrun_summarization_trigger(MIDRUN_SUMMARY_ROUNDS, None),
+            Some("tool round threshold")
+        );
+        assert_eq!(
+            midrun_summarization_trigger(0, Some(MIDRUN_SUMMARIZATION_THRESHOLD)),
+            None
+        );
+        assert_eq!(
+            midrun_summarization_trigger(0, Some(MIDRUN_SUMMARIZATION_THRESHOLD + 1)),
+            Some("mid-run token threshold")
+        );
+        assert_eq!(
+            midrun_summarization_trigger(
+                MIDRUN_SUMMARY_ROUNDS,
+                Some(MIDRUN_SUMMARIZATION_THRESHOLD + 1)
+            ),
+            Some("mid-run token threshold")
         );
     }
 

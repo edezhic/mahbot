@@ -36,8 +36,23 @@ pub(crate) const SUMMARIZATION_THRESHOLD: u64 = 200_000;
 /// the only limit ever observed (30). Both count a prefix-gate superset, so never undercount.
 pub(crate) const SUMMARIZATION_IMAGE_COUNT: usize = 20;
 
+/// Mid-run token threshold: a run whose session context (the same provider-reported
+/// `input_tokens + output_tokens` gauge as [`SUMMARIZATION_THRESHOLD`]) is strictly above this
+/// compacts and continues instead of letting the context grow without bound.
+pub(crate) const MIDRUN_SUMMARIZATION_THRESHOLD: u64 = 700_000;
+
 /// Latest user / assistant messages kept per side after compaction.
 const RETENTION_PER_SIDE: usize = 3;
+
+/// Recent messages a mid-run compaction keeps, widened to complete tool rounds.
+const MIDRUN_RETENTION_MESSAGES: usize = 20;
+
+/// Which retention window a compaction keeps: everything from the turn's start (turn-boundary
+/// compaction) or the recent complete tool rounds (mid-run compaction).
+pub(crate) enum SummaryRetention {
+    TurnStart(usize),
+    MidRun,
+}
 
 /// Tool calls of a native assistant history frame, from [`decode_native_history_message`].
 /// `Some([])` (present-but-empty) differs from `None` (not a frame, decode failure); retention,
@@ -95,6 +110,66 @@ fn select_retention_window(history: &[ChatMessage], keep_from: usize) -> Vec<Cha
     selected.sort_by_key(|(idx, _)| *idx);
     selected.dedup_by_key(|(idx, _)| *idx);
     selected.into_iter().map(|(_, m)| m.clone()).collect()
+}
+
+/// The tail a mid-run compaction keeps: the last [`MIDRUN_RETENTION_MESSAGES`] messages after the
+/// system block, widened backwards to the assistant tool-call frame of any included tool result so
+/// tool-call/result pairing stays valid, plus the current turn's envelope-bound user rows — durable
+/// turn identity and pending-envelope bindings live there, and delivery settlement and recovery
+/// query by them. A mid-run turn has no turn start to keep — the whole turn is the work being
+/// summarised — so the recent tail is the state the agent resumes from.
+#[must_use]
+fn select_midrun_retention_window(history: &[ChatMessage]) -> Vec<ChatMessage> {
+    let tail_start = history
+        .iter()
+        .rposition(|msg| msg.role == ChatRole::System)
+        .map_or(0, |idx| idx + 1);
+    let mut start = history
+        .len()
+        .saturating_sub(MIDRUN_RETENTION_MESSAGES)
+        .max(tail_start);
+    // Never cut between a tool result (or its injected image) and the frame it answers.
+    while start > tail_start
+        && (history[start].role == ChatRole::Tool
+            || history[start]
+                .content
+                .starts_with(crate::util::INJECTED_IMAGE_TAG))
+    {
+        start -= 1;
+    }
+
+    let mut retained_indices: Vec<usize> = Vec::new();
+    let current_turn = history
+        .iter()
+        .rev()
+        .filter(|msg| msg.role == ChatRole::User)
+        .find_map(|msg| msg.turn_id.as_deref());
+    if let Some(turn) = current_turn {
+        let mut first_user = None;
+        for (idx, msg) in history[tail_start..start].iter().enumerate() {
+            if msg.role != ChatRole::User || msg.turn_id.as_deref() != Some(turn) {
+                continue;
+            }
+            let idx = tail_start + idx;
+            first_user.get_or_insert(idx);
+            if msg.pending_job_id.is_some() || msg.round_job_id.is_some() {
+                retained_indices.push(idx);
+            }
+        }
+        if let Some(first) = first_user
+            && !retained_indices.contains(&first)
+        {
+            retained_indices.push(first);
+        }
+    }
+    retained_indices.sort_unstable();
+    retained_indices.dedup();
+    let mut retained: Vec<ChatMessage> = retained_indices
+        .into_iter()
+        .map(|idx| history[idx].clone())
+        .collect();
+    retained.extend_from_slice(&history[start..]);
+    retained
 }
 
 /// Render the local datetime in the user-message timestamp format.
@@ -3451,6 +3526,103 @@ mod tests {
             .map(|m| m.content)
             .collect();
         assert_eq!(contents, ["prompt", "u1", "C1"]);
+    }
+
+    fn tool_frame(id: &str) -> ChatMessage {
+        ChatMessage::assistant(
+            crate::providers::reasoning::assistant_replay_payload(
+                None,
+                &[ToolCall {
+                    id: id.to_string(),
+                    name: "shell".to_string(),
+                    arguments: serde_json::json!({}),
+                }],
+                None,
+            )
+            .to_string(),
+        )
+    }
+
+    #[test]
+    fn midrun_retention_keeps_recent_complete_tool_rounds_without_system_blocks() {
+        let mut history = vec![ChatMessage::system("context"), ChatMessage::user("task")];
+        for i in 0..20 {
+            history.push(tool_frame(&format!("call_{i}")));
+            history.push(ChatMessage::tool_result(&format!("call_{i}"), "result"));
+        }
+        let retained = select_midrun_retention_window(&history);
+        assert!(!retained.iter().any(|m| m.role == ChatRole::System));
+        assert!(
+            is_tool_call_frame(&retained[0]),
+            "the tail starts at the tool-call frame, never at an orphan tool result"
+        );
+        assert_eq!(retained.len(), MIDRUN_RETENTION_MESSAGES);
+    }
+
+    #[test]
+    fn midrun_retention_pulls_in_the_frame_when_the_cut_lands_on_a_result() {
+        let mut history = vec![ChatMessage::system("context"), ChatMessage::user("task")];
+        for i in 0..7 {
+            history.push(tool_frame(&format!("call_{i}")));
+            let results = if i == 6 { 4 } else { 3 };
+            for j in 0..results {
+                history.push(ChatMessage::tool_result(&format!("call_{i}_{j}"), "result"));
+            }
+        }
+        let cut = history.len() - MIDRUN_RETENTION_MESSAGES;
+        assert_eq!(
+            history[cut].role,
+            ChatRole::Tool,
+            "fixture must land the cut on a tool result"
+        );
+        let retained = select_midrun_retention_window(&history);
+        assert!(
+            is_tool_call_frame(&retained[0]),
+            "cutting inside a frame's results must pull its assistant frame back in"
+        );
+        assert_eq!(retained.len(), MIDRUN_RETENTION_MESSAGES + 1);
+    }
+
+    #[test]
+    fn midrun_retention_keeps_the_current_turns_envelope_bound_user_rows() {
+        let mut launch = ChatMessage::user("implement the feature");
+        launch.turn_id = Some("turn-1".to_string());
+        launch.pending_job_id = Some("pending-1".to_string());
+        let mut injected = ChatMessage::user("a comment arrived mid-turn");
+        injected.turn_id = Some("turn-1".to_string());
+        injected.pending_job_id = Some("pending-2".to_string());
+        let mut old_image =
+            ChatMessage::user("<injected-tool-result-image>\n[IMAGE:data:image/png;base64,x]");
+        old_image.turn_id = Some("turn-1".to_string());
+        let mut history = vec![ChatMessage::system("context"), launch, old_image, injected];
+        for i in 0..30 {
+            history.push(tool_frame(&format!("call_{i}")));
+            history.push(ChatMessage::tool_result(&format!("call_{i}"), "result"));
+        }
+        let retained = select_midrun_retention_window(&history);
+        assert_eq!(retained[0].content, "implement the feature");
+        assert_eq!(retained[1].content, "a comment arrived mid-turn");
+        assert!(
+            !retained
+                .iter()
+                .any(|m| m.content.contains("<injected-tool-result-image>")),
+            "an old unbound user row is dropped with the rest of the history"
+        );
+        assert!(is_tool_call_frame(&retained[2]));
+    }
+
+    #[test]
+    fn midrun_retention_keeps_short_histories_and_skips_the_system_block() {
+        let history = vec![
+            ChatMessage::system("context"),
+            ChatMessage::user("task"),
+            ChatMessage::assistant("answer"),
+        ];
+        let retained = select_midrun_retention_window(&history);
+        assert_eq!(
+            retained.iter().map(|m| m.role).collect::<Vec<_>>(),
+            vec![ChatRole::User, ChatRole::Assistant]
+        );
     }
 }
 

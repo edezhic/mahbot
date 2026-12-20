@@ -643,12 +643,14 @@ impl Session {
     }
 
     /// Replace the in-memory and persisted history with a compacted version: a fresh system prompt,
-    /// the `summary_text`, the latest [`super::RETENTION_PER_SIDE`] user/assistant messages (tool
-    /// traffic excluded), plus every message from `turn_start` on. The messages this compaction
-    /// deletes are dumped via [`super::compaction_dump`] and the path appended to the summary; a
-    /// dump failure is fail-open. KV-cache: the Agent calls this with byte-identical parameters so
-    /// the provider reuses the cached prefix. On a persist failure the full in-memory history is
-    /// kept.
+    /// the `summary_text`, and the retention window `retention` names — the latest
+    /// [`super::RETENTION_PER_SIDE`] user/assistant messages (tool traffic excluded) plus everything
+    /// from the turn's start, or the recent complete tool rounds for a mid-run compaction. The
+    /// messages this compaction deletes are dumped via [`super::compaction_dump`] and the path
+    /// appended to the summary; a dump failure is fail-open. KV-cache: the Agent calls this with
+    /// byte-identical parameters so the provider reuses the cached prefix. Returns `true` when the
+    /// compacted history was persisted and applied; on a persist failure the full in-memory history
+    /// is kept and `false` returned.
     #[expect(clippy::too_many_arguments)]
     pub(crate) async fn apply_summary(
         &mut self,
@@ -658,8 +660,8 @@ impl Session {
         role: &Role,
         work: &crate::work_unit::WorkUnit,
         user_name: &str,
-        turn_start: usize,
-    ) {
+        retention: super::SummaryRetention,
+    ) -> bool {
         let (mut compacted, snapshot) = Self::build_context_messages(
             ws,
             role,
@@ -674,7 +676,14 @@ impl Session {
 
         // Append the summary, then the retained turns in chronological order.
         let prefix = load_prompt("context/summary_prefix.md");
-        let retained = crate::session::select_retention_window(&self.history, turn_start);
+        let retained = match retention {
+            super::SummaryRetention::TurnStart(turn_start) => {
+                crate::session::select_retention_window(&self.history, turn_start)
+            }
+            super::SummaryRetention::MidRun => {
+                crate::session::select_midrun_retention_window(&self.history)
+            }
+        };
         // Dump what this compaction deletes BEFORE persisting, so the path rides in the persisted
         // summary; a persist failure orphans the dump (accepted).
         let dump_path = super::compaction_dump::dump_deleted_messages(
@@ -712,7 +721,7 @@ impl Session {
                 error = %e,
                 "Failed to persist compacted session after summarization"
             );
-            return;
+            return false;
         }
         self.history = compacted;
         self.persisted_len = self.history.len();
@@ -726,6 +735,7 @@ impl Session {
             let merged = Self::merge_active_models_snapshot(agent_id, &snapshot).await;
             Self::persist_active_models_snapshot(agent_id, &merged).await;
         }
+        true
     }
 
     // Flush any unpersisted history tail and advance the persisted prefix. No-op on an empty tail,
