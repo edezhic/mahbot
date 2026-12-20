@@ -53,7 +53,7 @@ impl DiscoveryClient {
 
     /// GET `path`, resolved against the API base unless already absolute (prepending it would
     /// double it); a non-2xx body (≤500 chars) becomes an error carrying status and body.
-    async fn fetch_json(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+    pub(crate) async fn fetch_json(&self, path: &str) -> anyhow::Result<serde_json::Value> {
         let url = if path.starts_with("http") {
             path.to_string()
         } else {
@@ -159,6 +159,9 @@ pub(crate) struct EndpointsResponse {
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct EndpointsData {
+    /// The model's permaslug as the endpoints listing reports it; the ZDR list is keyed by it.
+    #[serde(default)]
+    pub id: Option<String>,
     #[serde(default)]
     pub endpoints: Vec<EndpointInfo>,
 }
@@ -167,6 +170,9 @@ pub(crate) struct EndpointsData {
 pub(crate) struct EndpointInfo {
     /// Provider-pinning slug used in `provider.order`.
     pub tag: String,
+    /// The permaslug this endpoint belongs to, when the listing states it per row.
+    #[serde(default)]
+    pub model_id: Option<String>,
     pub name: String,
     pub provider_name: String,
     #[serde(default)]
@@ -357,6 +363,11 @@ mod tests {
             }
         });
         let parsed: EndpointsResponse = serde_json::from_value(json).expect("fixture must parse");
+        assert_eq!(
+            parsed.data.id.as_deref(),
+            Some("deepseek/deepseek-v4-flash-0731")
+        );
+        assert_eq!(parsed.data.endpoints[0].model_id, None);
         assert_eq!(parsed.data.endpoints[0].status.as_deref(), Some("0"));
         assert_eq!(parsed.data.endpoints[1].status.as_deref(), Some("-2"));
         assert_eq!(parsed.data.endpoints[2].status, None);

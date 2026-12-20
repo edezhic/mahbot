@@ -427,6 +427,7 @@ mod tests {
     fn ep_ctx(tag: &str, context: Option<i64>, status: &str) -> EndpointInfo {
         EndpointInfo {
             tag: tag.to_string(),
+            model_id: None,
             name: tag.to_string(),
             provider_name: tag.to_string(),
             context_length: context,

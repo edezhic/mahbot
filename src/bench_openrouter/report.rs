@@ -1,9 +1,9 @@
 //! Report artifacts for `mahbot bench-openrouter` full runs: four per run under
 //! `<output-dir>/bench-openrouter/<run-ts>/` — `report.json` (run meta, one entry per discovered
-//! endpoint, artifact paths), `summary.md` (meta table, counts and privacy notes, endpoint table,
-//! methodology, abort note), `providers.json` (the verbatim discovery snapshot with the key
-//! redacted, plus a derived `privacy` section) and `manifest.json` (scrubbed argv + env + config +
-//! outcome; the key is ALWAYS scrubbed).
+//! endpoint, artifact paths), `summary.md` (meta table, counts and privacy/ZDR notes, endpoint
+//! table, methodology, abort note), `providers.json` (the verbatim discovery snapshot with the key
+//! redacted, plus derived `privacy` and `zdr` sections) and `manifest.json` (scrubbed argv + env +
+//! config + outcome; the key is ALWAYS scrubbed).
 //!
 //! `<output-dir>` defaults to `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of different
 //! models take separate folders and locks; every artifact is mirrored into
@@ -24,6 +24,7 @@ use crate::bench_openrouter::select::{
     MAX_SELECTED_ENDPOINTS, SelectionDecision, USAGE_MIX_CACHED, USAGE_MIX_INPUT, USAGE_MIX_OUTPUT,
     blended_price_per_token, cache_read_price, usage_mix_json,
 };
+use crate::bench_openrouter::zdr::{self, ZdrSnapshot};
 use crate::bench_openrouter::{
     BenchOptions, WARMUP_ROUNDS, discovery::parse_price, rounds_per_provider,
 };
@@ -212,6 +213,8 @@ pub(crate) struct RunMeta {
 /// The structured report (pure): one entry per endpoint, its cache-hold the run's bucket, else
 /// `"not measured"`.
 #[must_use]
+// The 9-arg signature carries the report's independent per-run inputs; bundling would obscure them.
+#[expect(clippy::too_many_arguments)]
 pub(crate) fn build_report(
     meta: &RunMeta,
     endpoints: &[EndpointInfo],
@@ -219,6 +222,8 @@ pub(crate) fn build_report(
     decisions: &[SelectionDecision],
     image_probe: &ImageProbeOutcome,
     privacy: &PrivacySnapshot,
+    zdr: &ZdrSnapshot,
+    zdr_model_id: &str,
     output_dir: &Path,
 ) -> serde_json::Value {
     let by_tag: HashMap<&str, &ProviderRun> = providers
@@ -241,6 +246,8 @@ pub(crate) fn build_report(
                 .results
                 .get(idx)
                 .expect("image probe results parallel the discovered endpoints");
+            let zdr_reading =
+                zdr.value_for(ep.model_id.as_deref().unwrap_or(zdr_model_id), &ep.tag);
             json!({
                 "tag": ep.tag,
                 "selected": decision.selected,
@@ -250,6 +257,8 @@ pub(crate) fn build_report(
                 "static_price_usd_per_1b": static_price_usd_per_1b(ep.pricing.as_ref()),
                 "cache_hold": cache_hold,
                 "privacy_opt_in_required": privacy.value_for(&ep.tag).as_str(),
+                "zdr": zdr_reading.as_str(),
+                "zdr_safety_retention": zdr_reading.safety_retention(),
             })
         })
         .collect();
@@ -283,6 +292,7 @@ pub(crate) fn build_report(
             "exit_code": meta.exit_code,
             "usage_mix": usage_mix_json(),
             "privacy_source": privacy_source,
+            "zdr_source": zdr.source_label(),
             "ladder_completed": ladder_completed,
             "endpoints_healthy": endpoints_healthy,
             "endpoints_selected": endpoints_selected,
@@ -348,6 +358,9 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     let privacy_source = run["privacy_source"]
         .as_str()
         .expect("build_report writes run.privacy_source");
+    let zdr_source = run["zdr_source"]
+        .as_str()
+        .expect("build_report writes run.zdr_source");
     let endpoints_healthy = run["endpoints_healthy"]
         .as_u64()
         .expect("build_report writes run.endpoints_healthy");
@@ -359,6 +372,12 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
         let _ = writeln!(
             out,
             "Privacy source unavailable: every row reads `unknown` for privacy opt-in.\n"
+        );
+    }
+    if zdr_source == zdr::UNAVAILABLE {
+        let _ = writeln!(
+            out,
+            "ZDR endpoint list unavailable: every row reads `unknown` for ZDR.\n"
         );
     }
     // A capped run must not look like one where every endpoint was measured.
@@ -396,9 +415,9 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     }
     let _ = writeln!(
         out,
-        "| Provider (tag) | Static price ($/1B) | Cache hold | Image support | Selection | Privacy opt-in |"
+        "| Provider (tag) | Static price ($/1B) | Cache hold | Image support | Selection | Privacy opt-in | ZDR |"
     );
-    let _ = writeln!(out, "|---|---|---|---|---|---|");
+    let _ = writeln!(out, "|---|---|---|---|---|---|---|");
     // Same contract as the run keys: a missing row key is a contract break.
     let providers = report["providers"]
         .as_array()
@@ -420,9 +439,15 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
         let opt_in = p["privacy_opt_in_required"]
             .as_str()
             .expect("build_report writes row.privacy_opt_in_required");
+        let zdr_reading = p["zdr"].as_str().expect("build_report writes row.zdr");
+        let zdr_cell = if p["zdr_safety_retention"].as_bool() == Some(true) {
+            format!("{zdr_reading} (safety retention)")
+        } else {
+            zdr_reading.to_string()
+        };
         let _ = writeln!(
             out,
-            "| {tag} | {price} | {hold} | {image_support} | {selection} | {opt_in} |"
+            "| {tag} | {price} | {hold} | {image_support} | {selection} | {opt_in} | {zdr_cell} |"
         );
     }
     let _ = writeln!(out);
@@ -465,7 +490,12 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
          serving provider is verified against the endpoint names (drift retried once, then \
          pin_drift).\n\
          - Retries: bounded (<=3 attempts), fixed sleeps (Retry-After clamped to 5-60 s, else 5 \
-         s), never jittered — jitter would corrupt the gap measurement.",
+         s), never jittered — jitter would corrupt the gap measurement.\n\
+         - ZDR: informational only — matched exactly on (model_id, tag) against OpenRouter's ZDR \
+         endpoint list (`/endpoints/zdr`). `yes` means the endpoint is listed, `no` that the list \
+         was obtained without it, `unknown` that the list could not be obtained. A listed endpoint \
+         marked `(safety retention)` (`safety_retention=true`) may retain prompts for abuse \
+         prevention. No ZDR routing parameter is sent and selection is unaffected.",
         cached_pct = USAGE_MIX_CACHED * 100.0,
         input_pct = USAGE_MIX_INPUT * 100.0,
         output_pct = USAGE_MIX_OUTPUT * 100.0,
@@ -497,12 +527,13 @@ pub(crate) fn static_price_usd_per_1b(pricing: Option<&Pricing>) -> Option<f64> 
     Some((price * PRICE_SCALE).round() / PRICE_SCALE)
 }
 
-/// The discovery snapshot for `providers.json`: the key flagged redacted, plus a derived `privacy`
-/// section of per-slug entries, so the rest stays a verbatim upstream record.
+/// The discovery snapshot for `providers.json`: the key flagged redacted, plus derived `privacy`
+/// and `zdr` sections, so the rest stays a verbatim upstream record.
 #[must_use]
 pub(crate) fn providers_snapshot_json(
     snapshot: &DiscoverySnapshot,
     privacy: &PrivacySnapshot,
+    zdr: &ZdrSnapshot,
 ) -> serde_json::Value {
     let entries: Vec<serde_json::Value> = privacy
         .entries
@@ -512,6 +543,19 @@ pub(crate) fn providers_snapshot_json(
                 "tag": entry.tag,
                 "trains": entry.trains,
                 "publishes": entry.publishes,
+            })
+        })
+        .collect();
+    let zdr_entries: Vec<serde_json::Value> = zdr
+        .entries
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|entry| {
+            json!({
+                "model_id": entry.model_id,
+                "tag": entry.tag,
+                "safety_retention": entry.safety_retention,
             })
         })
         .collect();
@@ -525,6 +569,10 @@ pub(crate) fn providers_snapshot_json(
             "source": privacy.source_label(),
             "entries": entries,
         },
+        "zdr": {
+            "source": zdr.source_label(),
+            "entries": zdr_entries,
+        },
     })
 }
 
@@ -532,6 +580,7 @@ pub(crate) fn providers_snapshot_json(
 mod tests {
     use super::*;
     use crate::bench_openrouter::privacy::PolicyEntry as PrivacyEntry;
+    use crate::bench_openrouter::zdr::ZdrEntry as ZdrListEntry;
 
     /// The manifest leaves the machine, so the key must never appear in it, bare or in an
     /// `--api-key=…` spelling.
@@ -656,11 +705,29 @@ mod tests {
         }
     }
 
+    fn zdr() -> ZdrSnapshot {
+        ZdrSnapshot {
+            entries: Some(vec![
+                ZdrListEntry {
+                    model_id: "acme/m1".to_string(),
+                    tag: "acme-a".to_string(),
+                    safety_retention: true,
+                },
+                ZdrListEntry {
+                    model_id: "acme/m1".to_string(),
+                    tag: "acme-c".to_string(),
+                    safety_retention: false,
+                },
+            ]),
+        }
+    }
+
     /// The row contract: one object per endpoint with `tag` / `selected` / `selection_reason` /
     /// `image_support` / `image_support_detail` / `static_price_usd_per_1b` / `cache_hold` /
-    /// `privacy_opt_in_required`. The rows are the production cases: measured, selected but
-    /// truncated, excluded for lacking image support.
+    /// `privacy_opt_in_required` / `zdr` / `zdr_safety_retention`. The rows are the production
+    /// cases: measured, selected but truncated, excluded for lacking image support.
     #[test]
+    #[expect(clippy::too_many_lines)] // one sequential contract check across all three rows
     fn report_carries_the_artifact_contract() {
         let endpoints = vec![
             endpoint("acme-a", &pricing()),
@@ -694,6 +761,8 @@ mod tests {
             &decisions,
             &probe,
             &privacy(),
+            &zdr(),
+            "acme/m1",
             Path::new("/tmp/out/run"),
         );
 
@@ -702,6 +771,7 @@ mod tests {
             json!({"cached": 0.98, "input": 0.01, "output": 0.01})
         );
         assert_eq!(report["run"]["privacy_source"], "provider");
+        assert_eq!(report["run"]["zdr_source"], "openrouter");
         assert_eq!(report["run"]["ladder_completed"], false);
         // All three passed the static health gate; the third is excluded for lacking image
         // support, not for health.
@@ -729,7 +799,9 @@ mod tests {
                 "selected",
                 "selection_reason",
                 "static_price_usd_per_1b",
-                "tag"
+                "tag",
+                "zdr",
+                "zdr_safety_retention"
             ],
             "the row carries exactly the contracted keys"
         );
@@ -740,10 +812,14 @@ mod tests {
         assert_eq!(rows[0]["static_price_usd_per_1b"], 296.0);
         assert_eq!(rows[0]["cache_hold"], "≥1h");
         assert_eq!(rows[0]["privacy_opt_in_required"], "yes");
+        assert_eq!(rows[0]["zdr"], "yes");
+        assert_eq!(rows[0]["zdr_safety_retention"], true);
         // Selected but cut short: the suffix says so.
         assert_eq!(rows[1]["selected"], true);
         assert_eq!(rows[1]["cache_hold"], "≥30m (ladder truncated)");
         assert_eq!(rows[1]["privacy_opt_in_required"], "no");
+        assert_eq!(rows[1]["zdr"], "no");
+        assert!(rows[1]["zdr_safety_retention"].is_null());
         // No pricing → null, rendered `n/a`.
         assert!(rows[1]["static_price_usd_per_1b"].is_null());
         // Excluded for lacking image support: the report says why and keeps the probe detail.
@@ -753,6 +829,8 @@ mod tests {
         assert_eq!(rows[2]["image_support_detail"], "HTTP 400: image rejected");
         assert_eq!(rows[2]["cache_hold"], "not measured");
         assert_eq!(rows[2]["privacy_opt_in_required"], "unknown");
+        assert_eq!(rows[2]["zdr"], "yes");
+        assert_eq!(rows[2]["zdr_safety_retention"], false);
 
         let summary = build_summary_md(&meta(), &report);
         assert!(
@@ -760,8 +838,15 @@ mod tests {
             "{summary}"
         );
         assert!(
-            summary
-                .contains("| acme-c | 296.00 | not measured | unsupported | lacks image support |"),
+            summary.contains(
+                "| acme-a | 296.00 | ≥1h | supported | selected | yes | yes (safety retention) |"
+            ),
+            "{summary}"
+        );
+        assert!(
+            summary.contains(
+                "| acme-c | 296.00 | not measured | unsupported | lacks image support | unknown | yes |"
+            ),
             "{summary}"
         );
     }
@@ -788,7 +873,7 @@ mod tests {
         );
     }
 
-    /// An unavailable privacy source is a visible line above the table.
+    /// An unavailable privacy or ZDR source is a visible line above the table.
     #[test]
     fn summary_names_an_unavailable_privacy_source() {
         let report = build_report(
@@ -798,17 +883,60 @@ mod tests {
             &decisions(&[true]),
             &image_probe(vec![ImageSupport::Supported]),
             &PrivacySnapshot::unavailable(),
+            &ZdrSnapshot::unavailable(),
+            "acme/m1",
             Path::new("/tmp/out/run"),
         );
         assert_eq!(report["run"]["privacy_source"], "unavailable");
+        assert_eq!(report["run"]["zdr_source"], "unavailable");
         assert_eq!(report["providers"][0]["privacy_opt_in_required"], "unknown");
+        assert_eq!(report["providers"][0]["zdr"], "unknown");
+        assert!(report["providers"][0]["zdr_safety_retention"].is_null());
         let summary = build_summary_md(&meta(), &report);
-        let note = summary
+        let privacy_note = summary
             .find("Privacy source unavailable")
-            .expect("the summary says the source is unavailable");
+            .expect("the summary says the privacy source is unavailable");
+        let zdr_note = summary
+            .find("ZDR endpoint list unavailable")
+            .expect("the summary says the ZDR list is unavailable");
         let table = summary
             .find("| Provider (tag)")
             .expect("the summary carries the endpoint table");
-        assert!(note < table, "the note is above the table: {summary}");
+        assert!(
+            privacy_note < table && zdr_note < table,
+            "the notes are above the table: {summary}"
+        );
+    }
+
+    /// `providers.json` keeps the obtained ZDR list beside the privacy snapshot.
+    #[test]
+    fn providers_snapshot_carries_the_zdr_section() {
+        let snapshot = DiscoverySnapshot {
+            fetched_at: "2026-11-14T00:00:00.000Z".to_string(),
+            catalog: Vec::new(),
+            endpoints: serde_json::from_value(json!({"data": {"endpoints": []}}))
+                .expect("endpoints fixture"),
+            key: serde_json::from_value(json!({})).expect("key fixture"),
+            raw_models_json: json!({"data": []}),
+            raw_endpoints_json: json!({"data": {"endpoints": []}}),
+            raw_key_json: json!({"data": {}}),
+        };
+        let providers = providers_snapshot_json(&snapshot, &privacy(), &zdr());
+        assert_eq!(providers["zdr"]["source"], "openrouter");
+        assert_eq!(
+            providers["zdr"]["entries"].as_array().map(Vec::len),
+            Some(2)
+        );
+        assert_eq!(providers["zdr"]["entries"][0]["model_id"], "acme/m1");
+        assert_eq!(providers["zdr"]["entries"][0]["tag"], "acme-a");
+        assert_eq!(providers["zdr"]["entries"][0]["safety_retention"], true);
+
+        let unavailable =
+            providers_snapshot_json(&snapshot, &privacy(), &ZdrSnapshot::unavailable());
+        assert_eq!(unavailable["zdr"]["source"], "unavailable");
+        assert_eq!(
+            unavailable["zdr"]["entries"].as_array().map(Vec::len),
+            Some(0)
+        );
     }
 }

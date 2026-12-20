@@ -462,6 +462,7 @@ mod tests {
     fn endpoint() -> EndpointInfo {
         EndpointInfo {
             tag: "acme/fp8".to_string(),
+            model_id: None,
             name: "Acme".to_string(),
             provider_name: "Acme Provider".to_string(),
             context_length: Some(200_000),

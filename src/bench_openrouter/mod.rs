@@ -6,14 +6,14 @@
 //! opened directly (`ReadOnly|NoLock`), and a probe that cannot tell refuses.
 //!
 //! `--dry-run` runs the full discovery and cost-based selection, then emits the canonical plan JSON
-//! with ZERO chat-completions calls and no privacy fetch. The default mode first probes each
+//! with ZERO chat-completions calls and no privacy or ZDR fetch. The default mode first probes each
 //! candidate endpoint's image-input support (unless the model itself does not accept images),
 //! filters out endpoints that reject images, then runs the TTL-ladder executor — one task per
 //! selected provider — and writes the report artifacts under
 //! `<output-dir>/bench-openrouter/<run-ts>/` plus a `latest/` mirror. The report lists, per
 //! discovered endpoint, its static price per 1B tokens, the cache-hold result, its image-support
-//! probe result, whether it was selected for measurement and whether using it needs a non-default
-//! data-sharing setting. A full ladder sleeps over an hour and a half, so start it detached;
+//! probe result, whether it was selected for measurement, whether using it needs a non-default
+//! data-sharing setting and whether it is ZDR-compatible. A full ladder sleeps over an hour and a half, so start it detached;
 //! [`run::RUN_DEADLINE_MINS`] bounds it and [`run::OUTER_TIMEOUT`] the process.
 //!
 //! Without `--output-dir` the default is `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of
@@ -36,6 +36,7 @@ mod privacy;
 pub(crate) mod report;
 pub(crate) mod run;
 mod select;
+mod zdr;
 
 use crate::bench_openrouter::discovery::{
     DiscoveryClient, DiscoverySnapshot, EndpointInfo, ModelCatalogEntry, Pricing, discover,
@@ -553,8 +554,9 @@ Exit codes:
      bucket ('does not cache', a TTL hold like '(5s, 30s]' or '≥1h', 'not
      measured', or a truncation form '≥X (ladder truncated)' / 'not measured
      (ladder truncated)'), its image-support probe result (endpoints that
-     reject image input are excluded from selection) and whether using it needs
-     a non-default data-sharing setting. A run whose rows are marked truncated
+     reject image input are excluded from selection), whether using it needs
+     a non-default data-sharing setting and whether it is ZDR-compatible (with
+     safety retention noted). A run whose rows are marked truncated
      still exits 0: truncation is carried by the artifacts, not by the exit code.
   1  Hard failure (bad key, unaffordable estimate, discovery failure, lock
      held, artifact write failure). A full-run abort (spend cap / deadline /
@@ -674,6 +676,7 @@ struct DiscoveryPreamble {
     key_source: &'static str,
     snapshot: DiscoverySnapshot,
     model: ResolvedModel,
+    client: DiscoveryClient,
 }
 
 async fn discover_preamble(
@@ -691,6 +694,7 @@ async fn discover_preamble(
         key_source,
         snapshot,
         model,
+        client,
     })
 }
 
@@ -735,6 +739,7 @@ async fn dry_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) ->
         key_source,
         snapshot,
         model,
+        client: _,
     } = preamble;
     let bundle = build_selection(opts, &snapshot, &[]);
     if let Some(msg) = affordability_preflight(&snapshot, bundle.total_est) {
@@ -775,6 +780,7 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         key_source,
         snapshot,
         model: resolved,
+        client: discovery_client,
     } = preamble;
 
     // Preliminary selection gates "nothing to benchmark" before any spend. Affordability is
@@ -796,9 +802,9 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         }
     };
 
-    // The privacy fetch runs once, after discovery and before the run, so every artifact on any
-    // exit path carries a privacy source. It is fail-soft: a dead page yields the unavailable
-    // snapshot.
+    // The privacy and ZDR fetches run once, after discovery and before the run, so every artifact
+    // on any exit path carries their sources. Both are fail-soft: a dead source yields the
+    // unavailable snapshot.
     let endpoint_tags: Vec<String> = snapshot
         .endpoints
         .data
@@ -807,6 +813,15 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         .map(|ep| ep.tag.clone())
         .collect();
     let privacy = privacy::resolve(resolved.page_id(), &endpoint_tags).await;
+    let zdr = zdr::resolve(&discovery_client).await;
+    // The ZDR list is keyed by the permaslug the endpoints listing reports, not the requested id.
+    let zdr_model_id = snapshot
+        .endpoints
+        .data
+        .id
+        .as_deref()
+        .filter(|id| !id.is_empty())
+        .unwrap_or_else(|| resolved.page_id());
 
     let run_started = std::time::Instant::now();
     let run_ts = chrono::Utc::now();
@@ -979,10 +994,12 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         &bundle.decisions,
         &image_probe,
         &privacy,
+        &zdr,
+        zdr_model_id,
         &run_dir,
     );
     let summary_md = report::build_summary_md(&meta, &report_json);
-    let providers_json = report::providers_snapshot_json(&snapshot, &privacy);
+    let providers_json = report::providers_snapshot_json(&snapshot, &privacy, &zdr);
     let manifest = report::build_manifest(
         &std::env::args().collect::<Vec<_>>(),
         opts,
@@ -1360,7 +1377,8 @@ mod tests {
     }
 
     /// The plan follows the same capped rule as the run and uses the report's price name and per-1B
-    /// scale, so it cannot advertise a target the run would not use; it carries no privacy field.
+    /// scale, so it cannot advertise a target the run would not use; it carries no privacy or ZDR
+    /// field.
     #[test]
     fn plan_selection_is_capped_and_priced_per_billion() {
         let opts = test_options();
@@ -1380,11 +1398,13 @@ mod tests {
         assert_eq!(entry["static_price_usd_per_1b"], 296.0);
         assert!(entry.get("static_price_usd_per_m").is_none());
 
-        for key in ["privacy", "privacy_source"] {
+        for key in ["privacy", "privacy_source", "zdr", "zdr_source"] {
             assert!(plan.get(key).is_none(), "the plan carries no {key}");
         }
         for entry in plan["providers"].as_array().expect("providers array") {
-            assert!(entry.get("privacy_opt_in_required").is_none());
+            for key in ["privacy_opt_in_required", "zdr", "zdr_safety_retention"] {
+                assert!(entry.get(key).is_none(), "the plan carries no {key}");
+            }
         }
     }
 
