@@ -644,6 +644,14 @@ fn append_exit_annotation(output_path: &Path, status: std::process::ExitStatus) 
             use std::io::Write;
             let _ = writeln!(f, "\n{note}");
         }
+        // The run-end cleanup removes the output file while the detached waiter may still be
+        // polling the child; a missing file is that expected race, not a failure.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            tracing::debug!(
+                path = %output_path.display(),
+                "Background output file already removed by run-end cleanup — exit annotation skipped"
+            );
+        }
         Err(e) => {
             tracing::warn!(
                 path = %output_path.display(),

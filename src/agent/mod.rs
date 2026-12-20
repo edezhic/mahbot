@@ -2310,7 +2310,7 @@ impl Agent {
         let Some(trigger) = summarization_trigger(token_length, image_count) else {
             return SummarizeOutcome::NotTriggered;
         };
-        tracing::info!(
+        tracing::debug!(
             agent_id = %self.agent_id,
             role = %self.role,
             token_length,
@@ -2338,7 +2338,7 @@ impl Agent {
         else {
             return false;
         };
-        tracing::info!(
+        tracing::debug!(
             agent_id = %self.agent_id,
             role = %self.role,
             tool_rounds,

@@ -266,14 +266,22 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
             |cutoff| async move {
                 // Stale-job purge FIRST: protected sessions become eligible for the session TTL
                 // only after their job rows go.
-                let purged = mahbot::jobs::purge_stale_jobs(&cutoff).await?;
-                let cleaned = mahbot::session::cleanup_old_transient_sessions().await?;
+                let purged = mahbot::jobs::purge_stale_jobs(&cutoff)
+                    .await
+                    .map_err(|e| e.context("purge stale jobs"))?;
+                let cleaned = mahbot::session::cleanup_old_transient_sessions()
+                    .await
+                    .map_err(|e| e.context("clean up old transient sessions"))?;
                 // A named branch is user-facing: it expires on its own week-long clock, and only
                 // once no live agent, launched job or deferred envelope still holds it.
-                let branches = mahbot::session::cleanup_stale_branches().await?;
+                let branches = mahbot::session::cleanup_stale_branches()
+                    .await
+                    .map_err(|e| e.context("clean up stale branches"))?;
                 // Media keep-detection, after the purge so the jobs state is final. Research run
                 // folders are NOT swept here.
-                let media = mahbot::media_sweep::sweep_media().await?;
+                let media = mahbot::media_sweep::sweep_media()
+                    .await
+                    .map_err(|e| e.context("sweep media"))?;
                 Ok(purged + cleaned + branches + media)
             },
         ),
@@ -1251,7 +1259,7 @@ where
         match cleanup(cutoff).await {
             Ok(n) if n > 0 => tracing::debug!(deleted = n, "{label}: deleted old entries"),
             Ok(_) => tracing::debug!("{label}: nothing to delete"),
-            Err(e) => warn!(error = %e, "{label} failed"),
+            Err(e) => warn!(error = %format!("{e:#}"), "{label} failed: {e}"),
         }
     }
 }

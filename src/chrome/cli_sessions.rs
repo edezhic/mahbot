@@ -39,7 +39,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
-use tracing::{debug, info, warn};
+use tracing::{debug, info};
 
 use crate::chrome::lock_json::LockedJson;
 use crate::tools::chrome_daemon::SessionRecovery;
@@ -338,7 +338,7 @@ pub(crate) async fn sweep_expired() {
                 ledger.remove(&name);
                 // The record is gone, so the session is: drop the pin with it.
                 crate::chrome::profile::forget(&name);
-                warn!(
+                info!(
                     session = %name,
                     "idle chrome session close not confirmed — dropping its record"
                 );

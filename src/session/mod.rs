@@ -2130,11 +2130,12 @@ fn forget_swept(agent_id: &str, workspace: Option<&str>) {
 /// The subset of the candidate sessions that stay protected: ticket stage sessions (engineer and
 /// sanitation, the `~custom` role suffix included) whose ticket is not terminal. A round slot folds
 /// `_{idx}_{suffix}` into its ticket key and is never caught by the rule. Fail-closed: a missing
-/// ticket row or an unreadable phase keeps the session protected.
+/// ticket row or an unreadable phase keeps the session protected; a stale-snapshot conflict is
+/// propagated so the cleanup rolls back and retries.
 async fn protected_stage_sessions(
     tx: &TxGuard<'_>,
     candidates: &[(String, Option<String>)],
-) -> std::collections::HashSet<String> {
+) -> Result<std::collections::HashSet<String>> {
     let mut stage_candidates = Vec::new();
     for (agent_id, _) in candidates {
         let Some(address) = crate::address::AgentAddress::parse(agent_id) else {
@@ -2150,7 +2151,7 @@ async fn protected_stage_sessions(
         ));
     }
     if stage_candidates.is_empty() {
-        return std::collections::HashSet::new();
+        return Ok(std::collections::HashSet::new());
     }
     let mut keys: Vec<String> = Vec::with_capacity(stage_candidates.len() * 2);
     for (_, ticket, base) in &stage_candidates {
@@ -2171,15 +2172,17 @@ async fn protected_stage_sessions(
         .await
     {
         Ok(rows) => rows,
+        // The transaction's snapshot is stale: propagate so the cleanup rolls back and retries.
+        Err(e) if db::is_busy_snapshot_error(&e) => return Err(e.into()),
         Err(e) => {
             tracing::warn!(
                 error = %e,
                 "Stage-session phase read failed — keeping the stage sessions protected"
             );
-            return stage_candidates
+            return Ok(stage_candidates
                 .into_iter()
                 .map(|(agent_id, _, _)| agent_id.clone())
-                .collect();
+                .collect());
         }
     };
     let phases: std::collections::HashMap<String, Option<crate::pipeline::board::TicketPhase>> =
@@ -2203,7 +2206,7 @@ async fn protected_stage_sessions(
             protected.insert(agent_id.clone());
         }
     }
-    protected
+    Ok(protected)
 }
 
 /// Delete transient (background-only) sessions inactive past [`TRANSIENT_SESSION_TTL_HOURS`],
@@ -2217,7 +2220,6 @@ async fn protected_stage_sessions(
 pub async fn cleanup_old_transient_sessions() -> Result<u64> {
     let cutoff = (Utc::now() - ChronoDuration::hours(TRANSIENT_SESSION_TTL_HOURS)).to_rfc3339();
     let session_store = store();
-    let tx = session_store.conn.begin_tx().await?;
 
     let likes = crate::address::TRANSIENT_AGENT_ID_PREFIXES
         .iter()
@@ -2226,56 +2228,64 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
         .join(" OR ");
     let prefix_patterns = format!("({likes})");
 
-    let mut build_params = vec![Value::Text(cutoff)];
-    build_params.extend(
-        crate::address::TRANSIENT_AGENT_ID_PREFIXES
-            .iter()
-            .map(|prefix| Value::Text(format!("{prefix}%"))),
-    );
-    // A session with a live agent is never purged: a stage or maintainer waiting for its rounds
-    // and workers keeps it.
-    let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
-    let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
-    build_params.extend(live_params);
+    let (deleted, purged) = db::with_busy_snapshot_retry(&session_store.conn, |tx| {
+        let cutoff = cutoff.clone();
+        let prefix_patterns = prefix_patterns.clone();
+        Box::pin(async move {
+            let mut build_params = vec![Value::Text(cutoff)];
+            build_params.extend(
+                crate::address::TRANSIENT_AGENT_ID_PREFIXES
+                    .iter()
+                    .map(|prefix| Value::Text(format!("{prefix}%"))),
+            );
+            // A session with a live agent is never purged: a stage or maintainer waiting for its
+            // rounds and workers keeps it.
+            let (live_in, live_params) =
+                crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
+            let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
+            build_params.extend(live_params);
 
-    // Both tables go in one transaction, and the purged rows' launch folders are released with
-    // them: the purge ends a conversation without `delete`, so it forgets everything `delete`
-    // forgets and the transcript snapshot `delete` leaves to the run.
-    let safety_predicate = format!(
-        "last_activity < ? AND {prefix_patterns} AND {PROTECTED_SESSION_PREDICATE} \
-         AND {PROTECTED_SESSION_GUARD}{live_predicate}"
-    );
+            // Both tables go in one transaction, and the purged rows' launch folders are released
+            // with them: the purge ends a conversation without `delete`, so it forgets everything
+            // `delete` forgets and the transcript snapshot `delete` leaves to the run.
+            let safety_predicate = format!(
+                "last_activity < ? AND {prefix_patterns} AND {PROTECTED_SESSION_PREDICATE} \
+                 AND {PROTECTED_SESSION_GUARD}{live_predicate}"
+            );
 
-    // The launch folders of the rows about to go: a one-off custom-role run's engine is referenced
-    // by nothing else, and this bulk purge ends such a session without `delete`.
-    let candidates: Vec<(String, Option<String>)> = tx
-        .query(
-            &format!(
-                "SELECT agent_id, workspace_name FROM session_metadata WHERE {safety_predicate}"
-            ),
-            build_params.clone(),
-        )
-        .await?
-        .iter()
-        .filter_map(|row| {
-            let agent_id = row.get::<String>(0).ok()?;
-            let workspace = row.get::<Option<String>>(1).ok().flatten();
-            Some((agent_id, workspace))
+            // The launch folders of the rows about to go: a one-off custom-role run's engine is
+            // referenced by nothing else, and this bulk purge ends such a session without `delete`.
+            let candidates: Vec<(String, Option<String>)> = tx
+                .query(
+                    &format!(
+                        "SELECT agent_id, workspace_name FROM session_metadata WHERE {safety_predicate}"
+                    ),
+                    build_params.clone(),
+                )
+                .await?
+                .iter()
+                .filter_map(|row| {
+                    let agent_id = row.get::<String>(0).ok()?;
+                    let workspace = row.get::<Option<String>>(1).ok().flatten();
+                    Some((agent_id, workspace))
+                })
+                .collect();
+            let protected = protected_stage_sessions(tx, &candidates).await?;
+            let purged: Vec<(String, Option<String>)> = candidates
+                .into_iter()
+                .filter(|(agent_id, _)| !protected.contains(agent_id))
+                .collect();
+
+            let ids: Vec<Value> = purged
+                .iter()
+                .map(|(agent_id, _)| Value::Text(agent_id.clone()))
+                .collect();
+            let deleted =
+                delete_conversations_tx(tx, &ids, &build_params, &safety_predicate).await?;
+            Ok((deleted, purged))
         })
-        .collect();
-    let protected = protected_stage_sessions(&tx, &candidates).await;
-    let purged: Vec<(String, Option<String>)> = candidates
-        .into_iter()
-        .filter(|(agent_id, _)| !protected.contains(agent_id))
-        .collect();
-
-    let ids: Vec<Value> = purged
-        .iter()
-        .map(|(agent_id, _)| Value::Text(agent_id.clone()))
-        .collect();
-    let deleted = delete_conversations_tx(&tx, &ids, &build_params, &safety_predicate).await?;
-
-    tx.commit().await?;
+    })
+    .await?;
 
     for (agent_id, workspace) in purged {
         forget_swept(&agent_id, workspace.as_deref());
@@ -2302,62 +2312,71 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
 pub async fn cleanup_stale_branches() -> Result<u64> {
     let cutoff = (Utc::now() - ChronoDuration::days(BRANCH_SESSION_TTL_DAYS)).to_rfc3339();
     let session_store = store();
-    let tx = session_store.conn.begin_tx().await?;
 
-    // The two branch families as SQL prefilters — the exact shape is decided in Rust, through the
-    // one addressing type, so `role_{name}` (no identifier) can never be swept by a LIKE accident.
-    let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
-    let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
-    let mut select_params = vec![Value::Text(cutoff)];
-    select_params.extend(live_params.iter().cloned());
-    let safety_predicate = format!(
-        "last_activity < ? AND (agent_id LIKE 'worker_%' OR agent_id LIKE 'role_%:%') \
-         AND {PROTECTED_SESSION_GUARD}{live_predicate}"
-    );
+    let (deleted, stale, ids_params) =
+        db::with_busy_snapshot_retry(&session_store.conn, |tx| {
+            let cutoff = cutoff.clone();
+            Box::pin(async move {
+            // The two branch families as SQL prefilters — the exact shape is decided in Rust,
+            // through the one addressing type, so `role_{name}` (no identifier) can never be swept
+            // by a LIKE accident.
+            let (live_in, live_params) =
+                crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
+            let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
+            let mut select_params = vec![Value::Text(cutoff.clone())];
+            select_params.extend(live_params.iter().cloned());
+            let safety_predicate = format!(
+                "last_activity < ? AND (agent_id LIKE 'worker_%' OR agent_id LIKE 'role_%:%') \
+                 AND {PROTECTED_SESSION_GUARD}{live_predicate}"
+            );
 
-    let stale: Vec<(String, Option<String>)> = tx
-        .query(
-            &format!(
-                "SELECT agent_id, workspace_name FROM session_metadata WHERE {safety_predicate}"
-            ),
-            select_params,
-        )
-        .await?
-        .iter()
-        .filter_map(|row| {
-            let agent_id = row.get::<String>(0).ok()?;
-            let is_branch = crate::address::AgentAddress::parse(&agent_id)
-                .is_some_and(|address| address.is_branch());
-            is_branch.then(|| (agent_id, row.get::<Option<String>>(1).ok().flatten()))
+            let stale: Vec<(String, Option<String>)> = tx
+                .query(
+                    &format!(
+                        "SELECT agent_id, workspace_name FROM session_metadata WHERE {safety_predicate}"
+                    ),
+                    select_params,
+                )
+                .await?
+                .iter()
+                .filter_map(|row| {
+                    let agent_id = row.get::<String>(0).ok()?;
+                    let is_branch = crate::address::AgentAddress::parse(&agent_id)
+                        .is_some_and(|address| address.is_branch());
+                    is_branch.then(|| (agent_id, row.get::<Option<String>>(1).ok().flatten()))
+                })
+                .collect();
+
+            let ids_params: Vec<Value> = stale
+                .iter()
+                .map(|(agent_id, _)| Value::Text(agent_id.clone()))
+                .collect();
+            // The row-based guard is re-applied at the DELETE, not only at the SELECT: a branch
+            // that started running between the two reads must not be removed from under its agent.
+            // The live-agent list is the snapshot taken above; an agent that registers later is
+            // caught by the `agents` row it writes. The guard also excludes a branch with a
+            // waiting envelope, so no `pending_jobs` delete is needed.
+            let guard = format!("{PROTECTED_SESSION_GUARD}{live_predicate}");
+            let deleted = delete_conversations_tx(tx, &ids_params, &live_params, &guard).await?;
+            if !stale.is_empty() {
+                let numbered = (1..=ids_params.len())
+                    .map(|index| format!("?{index}"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let job_predicate =
+                    format!("target_agent_id IN ({numbered}) AND status <> 'launched'");
+                // The swept branches' own records go with them; a launched row is never touched,
+                // so a round that started between the two reads keeps its record.
+                tx.execute(
+                    &format!("DELETE FROM jobs WHERE {job_predicate}"),
+                    ids_params.clone(),
+                )
+                .await?;
+            }
+            Ok((deleted, stale, ids_params))
+            })
         })
-        .collect();
-
-    let ids_params: Vec<Value> = stale
-        .iter()
-        .map(|(agent_id, _)| Value::Text(agent_id.clone()))
-        .collect();
-    // The row-based guard is re-applied at the DELETE, not only at the SELECT: a branch that
-    // started running between the two reads must not be removed from under its agent. The
-    // live-agent list is the snapshot taken above; an agent that registers later is caught by the
-    // `agents` row it writes. The guard also excludes a branch with a waiting envelope, so no
-    // `pending_jobs` delete is needed.
-    let guard = format!("{PROTECTED_SESSION_GUARD}{live_predicate}");
-    let deleted = delete_conversations_tx(&tx, &ids_params, &live_params, &guard).await?;
-    if !stale.is_empty() {
-        let numbered = (1..=ids_params.len())
-            .map(|index| format!("?{index}"))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let job_predicate = format!("target_agent_id IN ({numbered}) AND status <> 'launched'");
-        // The swept branches' own records go with them; a launched row is never touched, so a
-        // round that started between the two reads keeps its record.
-        tx.execute(
-            &format!("DELETE FROM jobs WHERE {job_predicate}"),
-            ids_params.clone(),
-        )
         .await?;
-    }
-    tx.commit().await?;
 
     // One read after the commit decides what to forget; a fault there must not turn a committed
     // sweep into an error, so nothing is forgotten and the committed count is returned.

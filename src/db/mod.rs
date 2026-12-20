@@ -513,6 +513,23 @@ pub(crate) fn is_store_error(e: &anyhow::Error) -> bool {
         .any(|cause| cause.downcast_ref::<turso::Error>().is_some())
 }
 
+/// True when the engine reported a stale snapshot (`BusySnapshot`) that must be rolled back and
+/// retried.
+pub(crate) fn is_busy_snapshot_error(err: &turso::Error) -> bool {
+    matches!(err, turso::Error::BusySnapshot(_))
+}
+
+/// True when `e` or any cause beneath it is the engine's stale-snapshot conflict
+/// ([`turso::Error::BusySnapshot`]): a concurrent WAL checkpoint invalidated the transaction's
+/// snapshot, and the engine leaves the transaction open.
+pub(crate) fn is_busy_snapshot(e: &anyhow::Error) -> bool {
+    e.chain().any(|cause| {
+        cause
+            .downcast_ref::<turso::Error>()
+            .is_some_and(is_busy_snapshot_error)
+    })
+}
+
 /// A store that exists but is not positively recognised as usable: the service refuses to start and
 /// leaves its files exactly as they are — nothing created, modified, renamed or deleted, no schema,
 /// migration or admin account built.
@@ -2090,12 +2107,19 @@ impl TxGuard<'_> {
     }
 
     pub async fn commit(mut self) -> turso::Result<()> {
-        self.conn.execute("COMMIT", ()).await?;
-        // Clear the flags so Drop does not roll back a committed tx, and the read entry stops
-        // refusing this task's reads.
-        self.has_dangling_tx = None;
+        let result = self.conn.execute("COMMIT", ()).await;
+        // A failed COMMIT can leave the transaction open (`BusySnapshot`): roll it back while the
+        // connection is still held so Drop does not arm the deferred-rollback warning. The engine
+        // can report autocommit while the transaction is still open, so attempt ROLLBACK
+        // unconditionally. A failed rollback keeps the arm for the next access to retry.
+        let closed = result.is_ok() || self.conn.execute("ROLLBACK", ()).await.is_ok();
+        if closed {
+            // Clear the flags so Drop does not roll back a committed tx, and the read entry stops
+            // refusing this task's reads.
+            self.has_dangling_tx = None;
+        }
         self.release_task_record();
-        Ok(())
+        result.map(|_| ())
     }
 
     pub async fn rollback(mut self) -> turso::Result<()> {
@@ -3707,6 +3731,72 @@ pub(crate) async fn with_tx_outcome(
     }
 }
 
+/// Retries a transaction that lost its snapshot to the periodic WAL checkpoint
+/// ([`turso::Error::BusySnapshot`]); the checkpoint is quick, so a short bounded backoff absorbs
+/// the race.
+const BUSY_SNAPSHOT_RETRIES: usize = 4;
+const BUSY_SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// Run `work` in a transaction on `conn`, retrying the whole transaction on the engine's
+/// stale-snapshot conflict ([`turso::Error::BusySnapshot`]). Each failed attempt is rolled back
+/// explicitly — the engine leaves the transaction open on that error — so the deferred-rollback
+/// warning is never armed by a retry. Any other error returns immediately.
+///
+/// `work` returns a boxed future because async closures cannot be higher-ranked over the
+/// transaction guard while remaining `Send`.
+pub(crate) async fn with_busy_snapshot_retry<T, F>(
+    conn: &Connection,
+    mut work: F,
+) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: for<'a, 'b> FnMut(
+        &'a TxGuard<'b>,
+    )
+        -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>,
+{
+    let mut remaining = BUSY_SNAPSHOT_RETRIES;
+    loop {
+        let tx = match conn.begin_tx().await {
+            Ok(tx) => tx,
+            Err(e) if is_busy_snapshot_error(&e) && remaining > 0 => {
+                remaining -= 1;
+                tokio::time::sleep(BUSY_SNAPSHOT_RETRY_DELAY).await;
+                continue;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        let outcome = match work(&tx).await {
+            Ok(value) => tx
+                .commit()
+                .await
+                .map(|()| value)
+                .map_err(anyhow::Error::from),
+            Err(e) => {
+                if let Err(rollback_err) = tx.rollback().await {
+                    return Err(
+                        e.context(format!("transaction rollback also failed: {rollback_err}"))
+                    );
+                }
+                Err(e)
+            }
+        };
+        match outcome {
+            Ok(value) => return Ok(value),
+            Err(e) if is_busy_snapshot(&e) && remaining > 0 => {
+                remaining -= 1;
+                tracing::debug!(
+                    attempt = BUSY_SNAPSHOT_RETRIES - remaining,
+                    error = %format!("{e:#}"),
+                    "Transaction hit BusySnapshot — rolled back, retrying"
+                );
+                tokio::time::sleep(BUSY_SNAPSHOT_RETRY_DELAY).await;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
 #[must_use]
 fn family_stamp() -> String {
     format!(
@@ -4220,6 +4310,44 @@ mod tests {
         assert!(
             orphan_tx_autocommit(&conn).await,
             "the connection must be in autocommit before it is reused"
+        );
+    }
+
+    /// A transaction that loses its snapshot to a concurrent WAL checkpoint is retried after an
+    /// explicit rollback: the first attempt's writes are gone, the retry commits, and the
+    /// deferred-rollback arm is never set.
+    #[tokio::test]
+    async fn busy_snapshot_transaction_is_rolled_back_and_retried() {
+        let (_tmp, conn) = open_orphan_tx_store().await;
+        let mut attempts = 0;
+        let committed = with_busy_snapshot_retry(&conn, |tx| {
+            attempts += 1;
+            let attempt = attempts;
+            Box::pin(async move {
+                tx.execute("INSERT INTO t VALUES (1)", ()).await?;
+                if attempt == 1 {
+                    return Err(anyhow::Error::new(turso::Error::BusySnapshot(
+                        "snapshot stale".to_string(),
+                    )));
+                }
+                Ok(attempt)
+            })
+        })
+        .await
+        .expect("the retry must succeed");
+        assert_eq!(committed, 2);
+        assert_eq!(
+            orphan_tx_rows(&conn).await,
+            vec![1],
+            "the first attempt's insert must have been rolled back"
+        );
+        assert!(
+            !conn.has_dangling_tx.load(Ordering::SeqCst),
+            "a retried transaction must not arm the deferred rollback"
+        );
+        assert!(
+            orphan_tx_autocommit(&conn).await,
+            "the connection must be back in autocommit"
         );
     }
 

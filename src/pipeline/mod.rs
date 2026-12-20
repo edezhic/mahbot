@@ -497,7 +497,7 @@ async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
             .claim_backlog_for_analysis(&ws.name, now.clone(), grace_cutoff)
             .await
     {
-        info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
+        debug!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
     }
     if staffing.runnable(TicketPhase::InDevelopment)
         && board()
@@ -506,7 +506,7 @@ async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
             .unwrap_or(true)
         && let Ok(Some(ticket)) = board().claim_queued_for_development(&ws.name, now).await
     {
-        info!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
+        debug!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
     }
 }
 
@@ -747,7 +747,7 @@ async fn comment_and_transition_or_bail(
     ) {
         return;
     }
-    info!(ticket = %ticket_id, target = %target, "{message}");
+    debug!(ticket = %ticket_id, target = %target, "{message}");
 }
 
 #[must_use]
@@ -1789,7 +1789,7 @@ async fn bounce_to_development(
                 MAX_BOUNCES,
             );
         } else {
-            info!(
+            debug!(
                 ticket = %ticket.id,
                 target = %target,
                 "{log_label} failed — engineer re-dispatched via the puller on a fresh attempt",

@@ -577,7 +577,7 @@ async fn execute_round(
     let command_count = commands.as_ref().map_or(0, |c| {
         c.commands().iter().filter(|(_, cmd)| cmd.is_some()).count()
     });
-    info!(
+    debug!(
         ticket = %ticket.id,
         "Dispatching {reviewer_count} reviewer(s), {tester_count} tester(s) and {command_count} project command(s) in parallel",
     );

@@ -1233,7 +1233,7 @@ fn sweep_warn_transition(cause: SweepWarn) {
              response) — deferring to the next sweep"
         ),
         SweepWarn::Deferred => {
-            warn!("tab sweep: group not clean within budget — deferring to the next sweep");
+            info!("tab sweep: group not clean within budget — deferring to the next sweep");
         }
     }
 }

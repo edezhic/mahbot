@@ -763,7 +763,7 @@ pub(crate) async fn run_grouping_repair(
             ..Default::default()
         })
         .collect();
-    tracing::info!(
+    tracing::debug!(
         purpose,
         workspace = %ws.name,
         groups = state.frozen_groups.len(),

@@ -4022,13 +4022,18 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
     }
 
     // DELETE FROM jobs (CASCADE removes the job's roster rows).
-    let tx = conn.begin_tx().await?;
-    let mut deleted = 0usize;
-    for id in &purge_ids {
-        delete_job_tx(&tx, id).await?;
-        deleted += 1;
-    }
-    tx.commit().await?;
+    let deleted = db::with_busy_snapshot_retry(conn, |tx| {
+        let purge_ids = purge_ids.clone();
+        Box::pin(async move {
+            let mut deleted = 0usize;
+            for id in &purge_ids {
+                delete_job_tx(tx, id).await?;
+                deleted += 1;
+            }
+            Ok(deleted)
+        })
+    })
+    .await?;
     if deleted > 0 {
         tracing::debug!(deleted, "Purged stale jobs");
     }

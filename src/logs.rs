@@ -635,9 +635,11 @@ fn log_entry_from_row(row: &Row) -> anyhow::Result<LogEntry> {
 /// seconds.
 ///
 /// `pdf_extract`, `usvg`/`resvg` and `iced` are held to ERROR: each warns per input about a
-/// caller's file or about progress the product never produces.
-pub(crate) const DEFAULT_LOG_FILTER: &str =
-    "info,turso_core=warn,tantivy=warn,fff=off,pdf_extract=error,usvg=off,resvg=off,iced=error";
+/// caller's file or about progress the product never produces. `rmcp::service` is held to WARN:
+/// its client lifecycle events (initialization, serve finished, task cancelled) are INFO noise on
+/// every call, while its real warnings and errors stay visible.
+pub(crate) const DEFAULT_LOG_FILTER: &str = "info,turso_core=warn,tantivy=warn,fff=off,pdf_extract=error,usvg=off,resvg=off,iced=error,\
+     rmcp::service=warn";
 
 /// The production layer stack: the JSON log layer, with the log filter applied PER LAYER, plus the
 /// engine-cause capture layer ([`crate::db::checkpoint_cause`]), which a global filter would
@@ -1559,6 +1561,34 @@ mod tests {
         assert!(
             written.contains(KEPT),
             "the dependency's errors must still reach the log layer: {written}"
+        );
+    }
+
+    /// `rmcp::service` lifecycle INFO is held to WARN: its initialization/serve/cancel events are
+    /// noise on every MCP call, while its warnings still reach the store.
+    #[test]
+    fn the_default_filter_holds_rmcp_service_to_warn() {
+        const TARGET: &str = "rmcp::service";
+        const DROPPED: &str = "Service initialized as client";
+        const KEPT: &str = "an rmcp warning";
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let _guard = tracing::subscriber::set_default(log_layers(
+            make_log_writer(tx),
+            EnvFilter::new(DEFAULT_LOG_FILTER),
+        ));
+        tracing::info!(target: TARGET, "{DROPPED}");
+        tracing::warn!(target: TARGET, "{KEPT}");
+        let mut written = String::new();
+        while let Ok(line) = rx.try_recv() {
+            written.push_str(&line);
+        }
+        assert!(
+            !written.contains(DROPPED),
+            "rmcp::service lifecycle INFO must not reach the log layer: {written}"
+        );
+        assert!(
+            written.contains(KEPT),
+            "rmcp::service warnings must still reach the log layer: {written}"
         );
     }
 }
