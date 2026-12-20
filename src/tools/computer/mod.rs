@@ -2,8 +2,8 @@
 //!
 //! The platform-agnostic core lives in [`core`]; [`linux`], [`macos`], [`windows`] and [`stub`]
 //! implement the backend. All GUI actions are serialized through a process-wide lock. macOS privacy
-//! grants belong to the terminal the daemon started from; Windows refuses elevated windows and
-//! cannot reach the secure desktop.
+//! grants belong to MahBot itself; Windows refuses elevated windows and cannot reach the secure
+//! desktop.
 //!
 //! The agent-facing description is `src/prompt/tool/computer.md` plus the running platform's own
 //! file ([`PLATFORM_DESCRIPTION`]); a caveat that matters only when a call goes wrong belongs in
@@ -3668,8 +3668,11 @@ async fn capture_on(
         format!(" (cropped rect {x},{y},{w},{h})")
     });
     let mark_note = mark_summary.map_or_else(String::new, mark_note);
+    let caveat_note = backend()
+        .capture_caveat(surface)
+        .map_or_else(String::new, |note| format!(" ({note})"));
     let summary = format!(
-        "{kind} of {}: {cw}x{ch} — {}{rect_note}{mark_note}",
+        "{kind} of {}: {cw}x{ch} — {}{rect_note}{mark_note}{caveat_note}",
         surface.describe(),
         path.display()
     );
@@ -4143,6 +4146,7 @@ mod tests {
         geometry: Option<core::SurfaceGeometry>,
         gone: bool,
         capture_ok: bool,
+        capture_caveat: Option<&'static str>,
         capture_changes: bool,
         capture_block_ms: std::collections::VecDeque<u64>,
         act_unsupported: bool,
@@ -4341,6 +4345,9 @@ mod tests {
             }
             Ok(capture)
         }
+        fn capture_caveat(&self, _target: &core::TargetSpec) -> Option<&'static str> {
+            Self::state().capture_caveat
+        }
     }
 
     fn fake_observation(x: f64) -> core::Observation {
@@ -4498,8 +4505,10 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(computer_backend)]
     async fn capture_paths_are_taken_by_the_capture_call_and_cleared_on_failure() {
+        let caveat = "a crop of the full-screen capture, so occluders appear";
         let _backend = fake_backend(FakeState {
             capture_ok: true,
+            capture_caveat: Some(caveat),
             ..FakeState::default()
         });
         crate::agent::CURRENT_TOOL_AGENT_ID
@@ -4509,6 +4518,7 @@ mod tests {
                     .await
                     .expect("capture succeeds");
                 assert!(summary.contains("screenshot of"), "{summary}");
+                assert!(summary.contains(&format!(" ({caveat})")), "{summary}");
                 let key = core::agent_key();
                 assert!(CAPTURES.lock().unwrap_poison().contains_key(&key));
                 let action = parsed_action("observe", json!({"screenshot": true}));

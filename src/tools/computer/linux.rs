@@ -26,8 +26,9 @@
 //!
 //! A window's identity is its AT-SPI object reference (`unique bus name|object path`): a stored key
 //! resolves to that very window or fails. A window still is a crop of the screen capture, since
-//! only that shows the current visible pixels; AT-SPI extents are reconciled with the pixel space
-//! by `core::a11y_scale`, and on Wayland an unreconcilable pair refuses the still.
+//! only that shows the current visible pixels — occluders included, which the answer says — and
+//! AT-SPI extents are reconciled with the pixel space by `core::a11y_scale`; on Wayland an
+//! unreconcilable pair refuses the still.
 //!
 //! Mahbot's own window publishes no AT-SPI surface: no enumeration, no element tree, no still.
 //!
@@ -3973,11 +3974,28 @@ impl Backend for LinuxBackend {
             }
         }
     }
+
+    fn capture_caveat(&self, target: &TargetSpec) -> Option<&'static str> {
+        (!matches!(target, TargetSpec::Screen)).then_some(
+            "a crop of the full-screen capture, so occluders appear — use observe for the \
+             window's own content",
+        )
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_still_says_it_is_a_screen_capture_crop() {
+        assert!(LINUX_BACKEND.capture_caveat(&TargetSpec::Screen).is_none());
+        let note = LINUX_BACKEND
+            .capture_caveat(&TargetSpec::Focused)
+            .expect("a window still carries the crop caveat");
+        assert!(note.contains("crop of the full-screen capture"), "{note}");
+        assert!(note.contains("occluders appear"), "{note}");
+    }
 
     #[test]
     fn surface_union_handles_negative_origins() {

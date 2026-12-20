@@ -2100,6 +2100,13 @@ impl EntryPoint {
     pub fn is_service_child(&self) -> bool {
         matches!(self, Self::GrepEngine | Self::EnvDump)
     }
+
+    /// Whether this entry point is the long-lived service, as opposed to a command that runs its
+    /// own frontend and exits.
+    #[must_use]
+    pub fn is_daemon(&self) -> bool {
+        matches!(self, Self::Daemon | Self::Paused | Self::LoginStart)
+    }
 }
 
 /// Resolve a launch's first word to the entry point it names, or `None` when this build has no such

@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleIdentifier</key>
+	<string>com.mahbot.app</string>
+	<key>CFBundleName</key>
+	<string>MahBot</string>
+	<key>CFBundleDisplayName</key>
+	<string>MahBot</string>
+	<key>CFBundleExecutable</key>
+	<string>mahbot</string>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>14.0</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>NSAccessibilityUsageDescription</key>
+	<string>MahBot observes and controls the desktop through its computer tool when the assistant is asked to act on it.</string>
+	<key>NSScreenCaptureUsageDescription</key>
+	<string>MahBot captures screens and windows for its computer tool when the assistant is asked to see the desktop.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>MahBot listens for voice commands and transcribes speech when voice control is enabled.</string>
+	<key>NSAppleEventsUsageDescription</key>
+	<string>MahBot sends AppleEvents only when an assistant's task asks it to control another application.</string>
+	<key>NSDesktopFolderUsageDescription</key>
+	<string>MahBot reads and writes files in your Desktop folder when a workspace or task names them.</string>
+	<key>NSDocumentsFolderUsageDescription</key>
+	<string>MahBot reads and writes files in your Documents folder when a workspace or task names them.</string>
+	<key>NSDownloadsFolderUsageDescription</key>
+	<string>MahBot reads and writes files in your Downloads folder when a workspace or task names them.</string>
+</dict>
+</plist>

@@ -27,10 +27,11 @@
 //! and verified to be the window the server would deliver to ([`ensure_window_receives`]); one
 //! that cannot be brought forward fails with nothing sent.
 //!
-//! A bare binary has no privacy identity: macOS attributes every grant to the RESPONSIBLE PROCESS —
-//! here the terminal the daemon was started from, which a detached daemon keeps. The owner grants
-//! Accessibility, input sending and Screen Recording to it once, and the grants survive rebuilds
-//! and self-updates.
+//! Accessibility, input sending and Screen Recording belong to MahBot itself: its embedded
+//! `Info.plist` gives it its own bundle identity and the daemon re-execs as its own responsible
+//! process ([`crate::macos_identity`]). The owner grants them to MahBot in System Settings; a
+//! release keeps that grant across updates, while a locally rebuilt binary's ad hoc signature
+//! changes and may need it renewed.
 //!
 //! An AX request addressed to mahbot's own window is answered inside this process, on its main
 //! thread; from a worker thread raising it or acting on an element traps the process with SIGTRAP
@@ -243,8 +244,7 @@ impl Grant {
         }
     }
 
-    /// Ask the system to show its grant dialog, attributed to the responsible process (the
-    /// terminal).
+    /// Ask the system to show its grant dialog, attributed to MahBot itself.
     fn request(self) {
         let (done, wait) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
@@ -314,11 +314,11 @@ fn ensure(grant: Grant) -> anyhow::Result<()> {
 
 /// The actionable diagnosis for a missing grant: what is unavailable and where to grant it.
 fn permission_error(grant: Grant) -> anyhow::Error {
-    let app = responsible_app();
+    let app = crate::macos_identity::DISPLAY_NAME;
     let consequence = match grant {
         Grant::Accessibility => {
-            "Nothing was observed or acted on. The grant covers every process started from that \
-             terminal, this daemon's own shell commands included."
+            "Nothing was observed or acted on. The grant covers MahBot and the processes it \
+             starts, this daemon's own shell commands included."
         }
         Grant::Input => {
             "Clicks, typing and key chords stay unavailable; reading the accessibility tree does \
@@ -327,50 +327,16 @@ fn permission_error(grant: Grant) -> anyhow::Error {
         Grant::ScreenRecording => {
             "Restart mahbot before it applies — macOS gives this grant only to a newly started \
              process. Stills stay unavailable meanwhile; observe and act keep working. macOS asks \
-             for this grant again periodically by design — grant it again the same way. Every \
-             process started from that terminal shares it."
+             for this grant again periodically by design — grant it again the same way."
         }
     };
     core::permission_denied(format!(
-        "{} is not granted to {app}. macOS attributes privacy grants to the terminal this \
-         daemon was started from, not to the binary itself — open System Settings → Privacy & \
-         Security → {} and enable {app}. {consequence}",
+        "{} is not granted to {app}. Open System Settings → Privacy & Security → {} and enable \
+         {app} — if {app} is not listed there, restart it so it runs with its own identity, then \
+         grant it. {consequence}",
         grant.what(),
         grant.pane(),
     ))
-}
-
-/// The terminal macOS holds this daemon's grants against; the inherited `__CFBundleIdentifier` /
-/// `TERM_PROGRAM` still names it once the daemon detaches.
-fn responsible_app() -> String {
-    let non_empty = |key: &str| {
-        std::env::var(key)
-            .ok()
-            .map(|value| value.trim().to_string())
-            .filter(|value| !value.is_empty())
-    };
-    if let Some(bundle_id) = non_empty("__CFBundleIdentifier") {
-        // The running application's localized name is what System Settings shows.
-        let resolved = objc2::rc::autoreleasepool(|_pool| {
-            let id = NSString::from_str(&bundle_id);
-            catching_foreign("resolve the responsible application", || {
-                Ok(
-                    NSRunningApplication::runningApplicationsWithBundleIdentifier(&id)
-                        .iter()
-                        .find_map(|app| {
-                            app.localizedName()
-                                .map(|name| name.to_string())
-                                .filter(|name| !name.is_empty())
-                        }),
-                )
-            })
-        })
-        .inspect_err(|e| tracing::warn!("computer use: {e:#}"))
-        .ok()
-        .flatten();
-        return resolved.unwrap_or(bundle_id);
-    }
-    non_empty("TERM_PROGRAM").unwrap_or_else(|| "the terminal you started mahbot from".to_string())
 }
 
 /// ScreenCaptureKit stills need macOS 14; below it no SCK symbol is touched.
@@ -1355,7 +1321,7 @@ fn app_name_for_pid(pid: u32) -> String {
 }
 
 /// The frontmost application's AX element; the system-wide element's own focus attributes answer
-/// `kAXErrorCannotComplete` to a terminal-held grant.
+/// `kAXErrorCannotComplete` until Accessibility is granted to MahBot.
 fn frontmost_app() -> Result<CFRetained<AXUIElement>, anyhow::Error> {
     let pid = frontmost_pid().ok_or_else(|| {
         core::taxonomy_error(
@@ -4121,6 +4087,17 @@ mod tests {
         // Either half missing leaves the question open, never a refusal.
         assert_eq!(off_every_shown_space(&[], &[1]), None);
         assert_eq!(off_every_shown_space(&[2], &[]), None);
+    }
+
+    #[test]
+    fn a_missing_grant_names_mahbot_itself() {
+        let text = permission_error(Grant::ScreenRecording).to_string();
+        assert!(text.contains("not granted to MahBot"), "{text}");
+        assert!(
+            text.contains("Privacy & Security → Screen Recording"),
+            "{text}"
+        );
+        assert!(!text.contains("terminal"), "{text}");
     }
 
     #[test]

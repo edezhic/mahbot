@@ -235,6 +235,16 @@ jobs:
           MACOSX_DEPLOYMENT_TARGET: ${{ matrix.target_os == 'macos' && '14.0' || '' }}
         run: cargo build --release --locked --target ${{ matrix.target }}
 
+      # The embedded Info.plist gives the binary its bundle identifier; an ad-hoc signature with an
+      # identifier-only designated requirement makes that identifier MahBot's stable code identity,
+      # so macOS TCC attaches privacy grants to MahBot across updates.
+      - name: Sign the macOS binary ad hoc
+        if: runner.os == 'macOS'
+        run: |
+          codesign --force --sign - --identifier com.mahbot.app \
+            -r='designated => identifier "com.mahbot.app"' \
+            "target/${{ matrix.target }}/release/mahbot"
+
       # The loader dependencies of the file this leg just built, read from the file
       # and from the lockfile it was built against — never from the source. Nothing
       # is rebuilt: `cargo tree --locked` reports the same resolution the build used,

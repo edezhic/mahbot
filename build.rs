@@ -1,11 +1,15 @@
-//! Build script: the Windows-only steps Cargo leaves out — the icon and the structured-exception
-//! shim; other targets return early.
+//! Build script: platform steps Cargo leaves out — Windows' icon and structured-exception shim,
+//! and macOS' application identity; other targets return early.
 //!
 //! The icon is the *file's* own, read by Explorer and the Start menu, not the program.
 //! A missing resource compiler only warns and ships the generic icon.
 //!
 //! The shim is C: Rust cannot catch a structured exception and a foreign fault kills the process,
 //! so a compile failure fails the build.
+//!
+//! The macOS plist is embedded in the binary (`__TEXT,__info_plist`) because the single-file
+//! release has no `.app` bundle: it gives MahBot its own bundle identifier and privacy-usage
+//! strings, so TCC grants belong to MahBot rather than its launcher.
 
 /// The artwork's path.
 const ICON_ICO: &str = "assets/mb-icon.ico";
@@ -13,18 +17,41 @@ const ICON_ICO: &str = "assets/mb-icon.ico";
 /// The shim's path.
 const SEH_C: &str = "src/tools/computer/windows/seh.c";
 
+/// The macOS application identity embedded in the binary.
+const MACOS_INFO_PLIST: &str = "assets/MahBot-Info.plist";
+
 fn main() {
     // Read from the package, not generated.
     println!("cargo::rerun-if-changed={ICON_ICO}");
 
-    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return;
+    match std::env::var("CARGO_CFG_TARGET_OS").as_deref() {
+        Ok("windows") => {
+            if let Err(reason) = embed_icon() {
+                println!(
+                    "cargo::warning=MahBot's icon is missing from this Windows build: {reason}"
+                );
+            }
+            compile_seh();
+        }
+        Ok("macos") => embed_macos_identity(),
+        _ => {}
     }
+}
 
-    if let Err(reason) = embed_icon() {
-        println!("cargo::warning=MahBot's icon is missing from this Windows build: {reason}");
+/// Embeds [`MACOS_INFO_PLIST`] in the `mahbot` binary's `__TEXT,__info_plist` section.
+fn embed_macos_identity() {
+    println!("cargo::rerun-if-changed={MACOS_INFO_PLIST}");
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR is set by Cargo");
+    let plist = std::path::Path::new(&manifest).join(MACOS_INFO_PLIST);
+    assert!(
+        plist.is_file(),
+        "MahBot's macOS identity plist is missing: {}",
+        plist.display()
+    );
+    for arg in ["-sectcreate", "__TEXT", "__info_plist"] {
+        println!("cargo::rustc-link-arg-bin=mahbot={arg}");
     }
-    compile_seh();
+    println!("cargo::rustc-link-arg-bin=mahbot={}", plist.display());
 }
 
 /// Embeds [`ICON_ICO`] as the executable's icon.

@@ -4028,6 +4028,12 @@ pub(crate) trait Backend: Send + Sync {
     }
     async fn capture(&self, target: &TargetSpec, budget: &CaptureBudget)
     -> anyhow::Result<Capture>;
+    /// What a still of `target` actually shows beyond the surface itself, when this platform's
+    /// capture cannot isolate it — carried in the answer so the pixels are never presented as more
+    /// than they are.
+    fn capture_caveat(&self, _target: &TargetSpec) -> Option<&'static str> {
+        None
+    }
 }
 
 #[cfg(test)]

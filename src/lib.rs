@@ -167,6 +167,9 @@ pub(crate) mod guest_report;
 // The nightly memory inventory: an assistant whose memory or notes pass the tidy trigger is asked
 // to review and organise them.
 pub mod memory_inventory;
+// MahBot's own macOS privacy identity: its grants belong to the product, not its launcher.
+#[cfg(target_os = "macos")]
+pub mod macos_identity;
 // Asking the OS not to throttle a daemon whose window is never visible.
 pub mod power;
 // Start at login: the product's own registration with the operating system.

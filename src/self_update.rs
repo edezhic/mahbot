@@ -2277,6 +2277,34 @@ mod tests {
         }
     }
 
+    /// MahBot's bundle identifier is one fact across the embedded plist, its Rust constant and the
+    /// release workflow's ad-hoc signing step; drift would split TCC grants from the product.
+    #[test]
+    fn the_macos_identity_is_spelled_the_same_everywhere() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let read = |name: &str| std::fs::read_to_string(root.join(name)).expect("part of the tree");
+        let bundle_id = "com.mahbot.app";
+        let plist = read("assets/MahBot-Info.plist");
+        assert!(
+            plist.contains(&format!("<string>{bundle_id}</string>")),
+            "the embedded Info.plist must carry CFBundleIdentifier {bundle_id}"
+        );
+        let identity = read("src/macos_identity.rs");
+        assert!(
+            identity.contains(&format!("pub const BUNDLE_ID: &str = \"{bundle_id}\";")),
+            "macos_identity::BUNDLE_ID must be {bundle_id}"
+        );
+        let workflow = read(".github/workflows/release.yml");
+        assert!(
+            workflow.contains(&format!("--identifier {bundle_id}")),
+            "release.yml must sign macOS binaries as {bundle_id}"
+        );
+        assert!(
+            workflow.contains(&format!("-r='designated => identifier \"{bundle_id}\"'")),
+            "release.yml must pin {bundle_id} as the designated requirement"
+        );
+    }
+
     /// The installer's acceptance harness is a release step, not an optional script: the only place
     /// the shipped registration meets a real systemd, so a workflow that stopped naming it would
     /// drop the gate silently. The name is read in the workflow's header.

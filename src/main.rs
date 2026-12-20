@@ -766,13 +766,6 @@ fn main() -> Result<()> {
     mahbot::pin_speech_environment();
     // The one TLS crypto provider, installed before anything can build a client (idempotent).
     mahbot::util::http::install_crypto_provider();
-    // The hand-off marker belongs to this launch alone: cleared before any thread exists, so a
-    // spawned shell cannot hand it down — a `mahbot` started from it is an ordinary launch,
-    // refused at once rather than waiting out the hand-off.
-    mahbot::self_update::take_handoff_marker();
-    // The launcher's markers describe this launch alone: removed before any thread exists.
-    let launch_marker = mahbot::detach::take_launch_marker();
-    let ready_fd = mahbot::detach::take_ready_fd();
 
     // An argument that cannot be read as text names no entry point and must not be echoed — it may
     // hold a secret. Refused before the ladder reads anything: the text-only reader would panic.
@@ -788,6 +781,23 @@ fn main() -> Result<()> {
     let Some(entry) = mahbot::cli::entry_point(std::env::args().nth(1).as_deref()) else {
         std::process::exit(mahbot::cli::refuse_unknown_entry_point());
     };
+
+    // A macOS daemon claims its own privacy identity before any launcher marker is consumed, so
+    // the re-exec keeps the readiness pipe and the launch's provenance.
+    #[cfg(target_os = "macos")]
+    let identity_failure = if entry.is_daemon() {
+        mahbot::macos_identity::ensure_own_identity().err()
+    } else {
+        None
+    };
+
+    // The hand-off marker belongs to this launch alone: cleared before any thread exists, so a
+    // spawned shell cannot hand it down — a `mahbot` started from it is an ordinary launch,
+    // refused at once rather than waiting out the hand-off.
+    mahbot::self_update::take_handoff_marker();
+    // The launcher's markers describe this launch alone: removed before any thread exists.
+    let launch_marker = mahbot::detach::take_launch_marker();
+    let ready_fd = mahbot::detach::take_ready_fd();
 
     // The death recorders exist before anything can panic or fault, and before the storage root is
     // needed. A process the running service spawns for its own use is not the service.
@@ -901,6 +911,18 @@ fn main() -> Result<()> {
     // with it; the durable record in `<root>/trace.log` keeps such a step recoverable.
     let storage_root = mahbot::config::default_config_dir()
         .map_err(|e| mahbot::boot::record_startup_failure("config::default_config_dir", e))?;
+
+    #[cfg(target_os = "macos")]
+    if let Some(reason) = identity_failure {
+        mahbot::util::print_stderr(&format!(
+            "mahbot: could not claim its own macOS privacy identity: {reason}"
+        ));
+        let _ = mahbot::boot::record_launch_failure(
+            &storage_root,
+            "macos_identity::ensure_own_identity",
+            anyhow::anyhow!("{reason}"),
+        );
+    }
 
     // Started from a terminal, the service detaches here: the prompt comes back and it runs in a
     // session of its own with none of the shell's streams; what it prints is captured into
