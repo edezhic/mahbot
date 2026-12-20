@@ -52,6 +52,7 @@
 )]
 
 mod capture;
+mod clipboard;
 mod input;
 mod seh;
 mod thread;
@@ -63,10 +64,17 @@ use self::window::SECURE_DESKTOP_REASON;
 use super::core::{
     self, Actuation, AppInfo, AppListing, Backend, Capture, CaptureBudget, ElementAct,
     FocusedElement, Impact, Locator, Observation, RawInput, SurfaceGeometry, TargetSpec,
-    WindowInfo, WindowListing,
+    WindowInfo, WindowListing, WindowOp,
 };
 use async_trait::async_trait;
 use std::time::Duration;
+use windows::Win32::Foundation::{LPARAM, WPARAM};
+use windows::Win32::UI::Shell::ShellExecuteW;
+use windows::Win32::UI::WindowsAndMessaging::{
+    PostMessageW, SW_MAXIMIZE, SW_MINIMIZE, SW_RESTORE, SW_SHOWNORMAL, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SetWindowPos, ShowWindow, WM_CLOSE,
+};
+use windows::core::PCWSTR;
 
 // One bound per call shape, sized for what that shape pays: the common path plus ONE provider
 // transaction, since a provider stalling on more than one call can reach the job deadline.
@@ -212,6 +220,159 @@ impl Backend for WindowsBackend {
             target: target.cloned(),
         };
         thread::submit(call, LIST_TIMEOUT).await.ok().flatten()
+    }
+
+    async fn element_center(
+        &self,
+        target: &TargetSpec,
+        locator: &Locator,
+    ) -> anyhow::Result<(f64, f64)> {
+        let call = Call::ElementCenter {
+            target: target.clone(),
+            locator: locator.clone(),
+        };
+        thread::submit(call, OBSERVE_TIMEOUT).await
+    }
+
+    /// No COM is involved: ShellExecuteW resolves the application name through the shell.
+    async fn launch_app(&self, name: &str) -> anyhow::Result<AppInfo> {
+        let operation: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+        let file: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        // SAFETY: both wide strings are live NUL-terminated buffers for the call; no handle
+        // outlives it.
+        let result = unsafe {
+            ShellExecuteW(
+                None,
+                PCWSTR(operation.as_ptr()),
+                PCWSTR(file.as_ptr()),
+                PCWSTR::null(),
+                PCWSTR::null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        let code = result.0 as usize;
+        if code <= 32 {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "could not launch \"{name}\" — Windows ShellExecute returned {code}; check the \
+                     application name or launch it by hand"
+                ),
+            ));
+        }
+        // ShellExecuteW gives no process handle: wait briefly for the window the launch produced,
+        // so the app identity returned is the process stem or title window resolution uses
+        // rather than the caller's spelling.
+        for attempt in 0..core::LAUNCH_POLL_ATTEMPTS {
+            if attempt > 0 {
+                tokio::time::sleep(core::LAUNCH_POLL).await;
+            }
+            if let Some(app) = window::find_launched_app(name) {
+                return Ok(app);
+            }
+        }
+        Ok(AppInfo {
+            pid: None,
+            name: name.to_string(),
+        })
+    }
+
+    async fn activate_app(&self, app: &AppInfo) -> anyhow::Result<Impact> {
+        let target = TargetSpec::App {
+            app_pid: app.pid,
+            app_name: app.name.clone(),
+        };
+        // A minimized application can still be brought to the front; its window only needs
+        // resolving without the minimized refusal.
+        let hwnd = window::resolve_hwnd(&target)?;
+        window::activate(hwnd);
+        window::ensure_foreground(hwnd)?;
+        Ok(Impact::Done)
+    }
+
+    async fn window_manage(&self, target: &TargetSpec, op: WindowOp) -> anyhow::Result<Impact> {
+        let hwnd = window::resolve_hwnd(target)?;
+        window::ensure_actuation_allowed(Some(hwnd))?;
+        window::ensure_not_own_window(hwnd)?;
+        match op {
+            WindowOp::Minimize => {
+                // SAFETY: `hwnd` was resolved above and no pointer crosses the call.
+                let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
+            }
+            WindowOp::Maximize => {
+                // SAFETY: as above.
+                let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
+            }
+            WindowOp::Restore => {
+                // SAFETY: as above.
+                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+            }
+            WindowOp::Move {
+                x,
+                y,
+                width,
+                height,
+            } => {
+                // Without a size the window keeps its own, so a minimized window can be moved
+                // without reading its frame.
+                let flags = if width.is_some() && height.is_some() {
+                    SWP_NOZORDER | SWP_NOACTIVATE
+                } else {
+                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOSIZE
+                };
+                // SAFETY: `hwnd` was resolved above; the coordinates are plain integers.
+                unsafe {
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        x as i32,
+                        y as i32,
+                        width.map_or(0.0, |w| w) as i32,
+                        height.map_or(0.0, |h| h) as i32,
+                        flags,
+                    )
+                }
+                .map_err(|error| {
+                    core::taxonomy_error(
+                        core::ERR_DEGRADED,
+                        format!("failed to move {}: {error}", target.describe()),
+                    )
+                })?;
+            }
+            WindowOp::Close => {
+                // SAFETY: `hwnd` was resolved above; the message carries no pointers.
+                unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(
+                    |error| {
+                        core::taxonomy_error(
+                            core::ERR_DEGRADED,
+                            format!("failed to close {}: {error}", target.describe()),
+                        )
+                    },
+                )?;
+            }
+        }
+        Ok(Impact::Done)
+    }
+
+    async fn menu(&self, target: &TargetSpec, path: &[String]) -> anyhow::Result<Impact> {
+        let call = Call::Menu {
+            target: target.clone(),
+            path: path.to_vec(),
+        };
+        thread::submit_act(call, ACT_TIMEOUT)
+            .await
+            .map(|actuation| actuation.impact)
+    }
+
+    async fn clipboard_get(&self) -> anyhow::Result<String> {
+        thread::submit(Call::ClipboardGet, LIST_TIMEOUT).await
+    }
+
+    async fn clipboard_set(&self, text: &str) -> anyhow::Result<()> {
+        let call = Call::ClipboardSet {
+            text: text.to_string(),
+        };
+        thread::submit(call, LIST_TIMEOUT).await
     }
 
     async fn capture(

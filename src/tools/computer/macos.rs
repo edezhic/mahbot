@@ -54,7 +54,7 @@
 use super::core::{
     self, AppInfo, AppListing, Backend, Capture, CaptureBudget, ElementAct, FocusedElement, Impact,
     Locator, Modifier, MouseButton, Observation, RawInput, ScrollDirection, SurfaceGeometry,
-    TargetSpec, Truncation, UiNode, UnreadWindows, WindowInfo, WindowKey, WindowListing,
+    TargetSpec, Truncation, UiNode, UnreadWindows, WindowInfo, WindowKey, WindowListing, WindowOp,
 };
 use crate::util::{UnwrapPoison, with_block_in_place};
 use anyhow::anyhow;
@@ -62,7 +62,10 @@ use block2::RcBlock;
 use dispatch2::{DispatchRetained, DispatchSemaphore, DispatchTime};
 use objc2::AnyThread;
 use objc2::rc::Retained;
-use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{
+    NSApplicationActivationOptions, NSApplicationActivationPolicy, NSPasteboard,
+    NSPasteboardTypeString, NSRunningApplication, NSWorkspace, NSWorkspaceOpenConfiguration,
+};
 use objc2_application_services::{
     self, AXError, AXIsProcessTrusted, AXIsProcessTrustedWithOptions, AXUIElement, AXValue,
     AXValueType, kAXTrustedCheckOptionPrompt,
@@ -79,7 +82,7 @@ use objc2_core_graphics::{
     CGPreflightScreenCaptureAccess, CGRectMakeWithDictionaryRepresentation,
     CGRequestPostEventAccess, CGRequestScreenCaptureAccess, CGScrollEventUnit,
     CGWindowListCopyWindowInfo, CGWindowListOption, kCGNullWindowID, kCGWindowBounds,
-    kCGWindowNumber, kCGWindowOwnerPID,
+    kCGWindowLayer, kCGWindowNumber, kCGWindowOwnerPID,
 };
 use objc2_foundation::{NSArray, NSError, NSString, NSURL};
 use objc2_screen_capture_kit::{
@@ -87,6 +90,7 @@ use objc2_screen_capture_kit::{
     SCStreamErrorCode, SCWindow,
 };
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Once};
 use std::time::Duration;
@@ -179,6 +183,12 @@ const AX_OPEN: &str = "AXOpen";
 const AX_URL: &str = "AXURL";
 const AX_RAISE: &str = "AXRaise";
 const AX_MINIMIZED: &str = "AXMinimized";
+const AX_FULL_SCREEN: &str = "AXFullScreen";
+const AX_ZOOM_BUTTON: &str = "AXZoomButton";
+const AX_CLOSE_BUTTON: &str = "AXCloseButton";
+const AX_SHOW_MENU: &str = "AXShowMenu";
+const AX_MENU_BAR: &str = "AXMenuBar";
+const AX_MENU: &str = "AXMenu";
 
 #[inline]
 fn axc(s: &'static str) -> CFRetained<CFString> {
@@ -1192,31 +1202,170 @@ fn window_at_point(point: (f64, f64), budget: &core::Budget) -> Option<core::Win
     })
 }
 
+/// The running application with `pid`, read live: the class lookup reads the current process
+/// table, while `NSWorkspace.runningApplications` and `frontmostApplication` only turn over when a
+/// main run loop runs — and a headless daemon has none.
+fn running_application(pid: u32) -> Option<Retained<NSRunningApplication>> {
+    NSRunningApplication::runningApplicationWithProcessIdentifier(pid as libc::pid_t)
+}
+
+fn is_regular_app(pid: u32) -> bool {
+    running_application(pid)
+        .is_some_and(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+}
+
+/// Walk the window server's current window list, handing each entry's dictionary to `visit`
+/// until it returns false. The list is fresh, unlike NSWorkspace's cached application list.
+fn for_each_window(
+    option: CGWindowListOption,
+    mut visit: impl FnMut(&CFDictionary<CFString, CFType>) -> bool,
+) {
+    let Some(list) = CGWindowListCopyWindowInfo(
+        option | CGWindowListOption::ExcludeDesktopElements,
+        kCGNullWindowID,
+    ) else {
+        return;
+    };
+    // SAFETY: an array's members are CF objects, `CFType` their root; `downcast` checks the type.
+    let members: CFRetained<CFArray<CFType>> = unsafe { CFRetained::cast_unchecked(list) };
+    for entry in members.iter() {
+        let Ok(dict) = entry.downcast::<CFDictionary>() else {
+            continue;
+        };
+        if !visit(string_keyed(&dict)) {
+            break;
+        }
+    }
+}
+
+/// The pids owning any window the window server knows, on screen or not.
+fn compositor_owner_pids() -> Vec<u32> {
+    // SAFETY: `kCGWindowOwnerPID` is a plain CFString constant the framework owns.
+    let owner = unsafe { kCGWindowOwnerPID };
+    let mut out = Vec::new();
+    for_each_window(CGWindowListOption::OptionAll, |dict| {
+        if let Some(pid) = compositor_number(dict, owner).and_then(|pid| u32::try_from(pid).ok())
+            && !out.contains(&pid)
+        {
+            out.push(pid);
+        }
+        true
+    });
+    out
+}
+
+/// Every regular application running now, by pid and name: the window server's owners plus
+/// NSWorkspace's cached list, each resolved through its own pid so the name is current too.
+fn live_regular_apps() -> Vec<(u32, String)> {
+    let mut pids = compositor_owner_pids();
+    for app in NSWorkspace::sharedWorkspace().runningApplications() {
+        if let Ok(pid) = u32::try_from(app.processIdentifier())
+            && !pids.contains(&pid)
+        {
+            pids.push(pid);
+        }
+    }
+    pids.into_iter()
+        .filter_map(|pid| {
+            let app = running_application(pid)?;
+            if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
+                return None;
+            }
+            let name = app
+                .localizedName()
+                .map(|name| name.to_string())
+                .filter(|name| !name.is_empty())?;
+            Some((pid, name))
+        })
+        .collect()
+}
+
+// The Carbon Process Manager's front-process query: deprecated since macOS 10.9 and still
+// exported by ApplicationServices, and the one live answer a process without a main run loop can
+// get — NSWorkspace's caches only turn over when a run loop runs.
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct ProcessSerialNumber {
+    high: u32,
+    low: u32,
+}
+
+#[link(name = "ApplicationServices", kind = "framework")]
+unsafe extern "C" {
+    fn GetFrontProcess(psn: *mut ProcessSerialNumber) -> i32;
+    fn GetProcessPID(psn: *const ProcessSerialNumber, pid: *mut libc::pid_t) -> i32;
+}
+
+/// The window server's front process, by pid.
+fn front_process_pid() -> Option<u32> {
+    let mut psn = ProcessSerialNumber { high: 0, low: 0 };
+    // SAFETY: `psn` is a valid out-pointer for the eight bytes the call writes.
+    if unsafe { GetFrontProcess(&mut psn) } != 0 {
+        return None;
+    }
+    let mut pid: libc::pid_t = 0;
+    // SAFETY: `psn` was filled above and `pid` is a valid out-pointer.
+    if unsafe { GetProcessPID(&psn, &mut pid) } != 0 || pid <= 0 {
+        return None;
+    }
+    u32::try_from(pid).ok()
+}
+
+/// The owner of the front-most on-screen normal (layer 0) window belonging to a regular
+/// application: the fallback when the window server's front process is not one (an accessory
+/// panel, say).
+fn front_window_owner() -> Option<u32> {
+    // SAFETY: both statics are plain CFString constants the framework owns.
+    let (owner, layer) = unsafe { (kCGWindowOwnerPID, kCGWindowLayer) };
+    let mut found = None;
+    for_each_window(CGWindowListOption::OptionOnScreenOnly, |dict| {
+        if compositor_number(dict, layer) == Some(0)
+            && let Some(pid) =
+                compositor_number(dict, owner).and_then(|pid| u32::try_from(pid).ok())
+            && is_regular_app(pid)
+        {
+            found = Some(pid);
+            return false;
+        }
+        true
+    });
+    found
+}
+
+/// The application in front, by pid, read live: NSWorkspace's `frontmostApplication` cache only
+/// turns over when a main run loop runs, so the window server's front process is the source, then
+/// the front-most normal window's regular-app owner, and NSWorkspace is the last resort.
+fn frontmost_pid() -> Option<u32> {
+    front_process_pid()
+        .filter(|pid| is_regular_app(*pid))
+        .or_else(front_window_owner)
+        .or_else(|| {
+            NSWorkspace::sharedWorkspace()
+                .frontmostApplication()
+                .and_then(|app| u32::try_from(app.processIdentifier()).ok())
+        })
+}
+
 fn app_name_for_pid(pid: u32) -> String {
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .find(|app| app.processIdentifier() == pid as i32)
+    running_application(pid)
         .and_then(|app| app.localizedName().map(|name| name.to_string()))
         .filter(|name| !name.is_empty())
         // A pid with no running application is never guessed at.
         .unwrap_or_else(|| format!("pid {pid}"))
 }
 
-/// The frontmost application's AX element, through `NSWorkspace`; the system-wide element's own
-/// focus attributes answer `kAXErrorCannotComplete` to a terminal-held grant.
+/// The frontmost application's AX element; the system-wide element's own focus attributes answer
+/// `kAXErrorCannotComplete` to a terminal-held grant.
 fn frontmost_app() -> Result<CFRetained<AXUIElement>, anyhow::Error> {
-    let app = NSWorkspace::sharedWorkspace()
-        .frontmostApplication()
-        .ok_or_else(|| {
-            core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                "no frontmost application — enumerate apps/windows first",
-            )
-        })?;
+    let pid = frontmost_pid().ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            "no frontmost application — enumerate apps/windows first",
+        )
+    })?;
     // SAFETY: AXUIElementCreateApplication never returns null; a stale pid surfaces on the first
     // read.
-    Ok(unsafe { AXUIElement::new_application(app.processIdentifier()) })
+    Ok(unsafe { AXUIElement::new_application(pid as libc::pid_t) })
 }
 
 fn focused_window_of_app(app: &AXUIElement) -> Option<CFRetained<AXUIElement>> {
@@ -1242,35 +1391,25 @@ fn focused_element_of_app(app: &AXUIElement, budget: &core::Budget) -> Option<Fo
     Some(FocusedElement { kind, name })
 }
 
-/// The application in front, as process and workspace name: one read, so the two cannot disagree.
+/// The application in front, as process and current name: one pid, so the two cannot disagree.
 fn frontmost_identity() -> Option<(u32, String)> {
-    let app = NSWorkspace::sharedWorkspace().frontmostApplication()?;
-    let name = app
-        .localizedName()
-        .map(|name| name.to_string())
+    let pid = frontmost_pid()?;
+    let name = running_application(pid)
+        .and_then(|app| app.localizedName().map(|name| name.to_string()))
         .filter(|name| !name.is_empty())?;
-    Some((app.processIdentifier() as u32, name))
+    Some((pid, name))
 }
 
 fn running_app_pid(name: &str) -> Option<u32> {
     let needle = name.to_lowercase();
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .find(|app| {
-            app.activationPolicy() == NSApplicationActivationPolicy::Regular
-                && app
-                    .localizedName()
-                    .is_some_and(|n| n.to_string().to_lowercase() == needle)
-        })
-        .map(|app| app.processIdentifier() as u32)
+    live_regular_apps()
+        .into_iter()
+        .find(|(_, app_name)| app_name.to_lowercase() == needle)
+        .map(|(pid, _)| pid)
 }
 
 fn app_display_name(pid: u32, app: &AXUIElement) -> String {
-    NSWorkspace::sharedWorkspace()
-        .runningApplications()
-        .iter()
-        .find(|a| a.processIdentifier() == pid as i32)
+    running_application(pid)
         .and_then(|a| a.localizedName().map(|n| n.to_string()))
         .filter(|n| !n.is_empty())
         .unwrap_or_else(|| attribute_name(app, &axc(AX_TITLE)).unwrap_or_default())
@@ -1278,10 +1417,7 @@ fn app_display_name(pid: u32, app: &AXUIElement) -> String {
 
 fn app_running(pid: Option<u32>, name: &str) -> bool {
     match pid {
-        Some(pid) => NSWorkspace::sharedWorkspace()
-            .runningApplications()
-            .iter()
-            .any(|app| app.processIdentifier() == pid as i32),
+        Some(pid) => running_application(pid).is_some(),
         None => running_app_pid(name).is_some(),
     }
 }
@@ -1651,13 +1787,18 @@ fn key_code(key: &str) -> Option<i64> {
         "leftbracket" => 33,
         "rightbracket" => 30,
         "capslock" => 57,
+        "shift" => 56,
+        "ctrl" | "control" => 59,
+        "alt" | "option" => 58,
+        "cmd" | "command" => 55,
         _ => return None,
     })
 }
 
 const KNOWN_KEYS: &str = "return, enter, tab, space, delete, forwarddelete, escape, home, end, \
      pageup, pagedown, up, down, left, right, f1..f12, minus, equal, comma, period, slash, \
-     semicolon, quote, backslash, backtick, leftbracket, rightbracket, capslock, a-z, 0-9";
+     semicolon, quote, backslash, backtick, leftbracket, rightbracket, capslock, shift, ctrl, \
+     control, alt, option, cmd, command, a-z, 0-9";
 
 fn lookup_key(key: &str) -> Result<i64, anyhow::Error> {
     key_code(key).ok_or_else(|| anyhow!("unknown key '{key}' — supported keys: {KNOWN_KEYS}"))
@@ -1730,6 +1871,32 @@ fn key_chord(chord: &str) -> Result<Impact, anyhow::Error> {
     CGEvent::set_flags(Some(&up), CGEventFlags::empty());
     post_event(&down);
     post_event(&up);
+    Ok(Impact::Done)
+}
+
+/// Hold a key down for `seconds`, then release it. Both events are built before either is posted,
+/// so a failed build leaves the key untouched.
+fn hold_key(key: &str, seconds: f64) -> Result<Impact, anyhow::Error> {
+    let code = lookup_key(&key.to_lowercase())?;
+    let src = source();
+    let down = keyboard_event(src.as_deref(), code as u16, true)?;
+    let up = keyboard_event(src.as_deref(), code as u16, false)?;
+    post_event(&down);
+    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    post_event(&up);
+    Ok(Impact::Done)
+}
+
+/// Move the pointer without pressing a button; `MouseMoved` is a hover and raises no window.
+fn mouse_move(point: CGPoint) -> Result<Impact, anyhow::Error> {
+    let src = source();
+    let event = mouse_event(
+        src.as_deref(),
+        CGEventType::MouseMoved,
+        point,
+        CGMouseButton::Left,
+    )?;
+    post_event(&event);
     Ok(Impact::Done)
 }
 
@@ -1857,19 +2024,18 @@ fn surface_geometry_with(
     })
 }
 
-fn raise_window(window: &AXUIElement) -> Result<bool, anyhow::Error> {
+/// Best-effort raise: a window that advertises AXRaise may still refuse it (Calculator does), so a
+/// refusal is reported as "not raised" — callers verify the outcome instead of failing on the
+/// request.
+fn raise_window(window: &AXUIElement) -> bool {
     let Some(names) = raw_action_names(window).ok().flatten() else {
-        return Ok(false);
+        return false;
     };
     if !names.iter().any(|a| a == AX_RAISE) {
-        return Ok(false);
+        return false;
     }
     // SAFETY: AXRaise was verified to exist on the window.
-    let err = unsafe { window.perform_action(&axc(AX_RAISE)) };
-    if err != AXError::Success {
-        return Err(ax_error(err, "raise window"));
-    }
-    Ok(true)
+    (unsafe { window.perform_action(&axc(AX_RAISE)) }) == AXError::Success
 }
 
 /// Best-effort raise for unpinned input: a refusal is not a failure.
@@ -1883,7 +2049,7 @@ fn activate_window(target: &TargetSpec, budget: &core::Budget) -> Result<bool, a
         Err(e) if !is_ax_thread(&e) => return Ok(false),
         Err(e) => return Err(e),
     };
-    raise_window(&window)
+    Ok(raise_window(&window))
 }
 
 /// The application and live frame of the surface a click addresses; a failed read is uncheckable.
@@ -1941,7 +2107,7 @@ fn bring_window_forward(
     surface: &str,
     budget: &core::Budget,
 ) -> Result<(), anyhow::Error> {
-    raise_window(window)?;
+    raise_window(window);
     for attempt in 0..=core::RAISE_SETTLE_STEPS {
         if attempt > 0 {
             sleep_millis(core::RAISE_SETTLE_MS);
@@ -1964,21 +2130,27 @@ fn check_input_arguments(input: &RawInput) -> Result<(), anyhow::Error> {
     }
 }
 
+#[expect(clippy::too_many_lines)] // one arm per input gesture reads as one table
 fn raw_input_blocking(
     target: &TargetSpec,
     input: &RawInput,
     placed: &mut Option<core::Placement>,
 ) -> Result<core::Actuation, anyhow::Error> {
     let pinned = core::pinned_input(target, input);
-    // A chord goes to whatever already has focus, so nothing is raised for it.
-    let raises = !matches!(input, RawInput::KeyChord { .. });
+    // A chord or held key goes to whatever already has focus, and moving the pointer does not
+    // raise a window.
+    let raises = !matches!(
+        input,
+        RawInput::KeyChord { .. } | RawInput::KeyHold { .. } | RawInput::MouseMove { .. }
+    );
     let lookup = core::Budget::new(core::LIST_BUDGET, "surface lookup", target.describe());
     let geometry = lookup.clone();
     if pinned {
         let raise = lookup.clone();
         with_target(target, move |target| {
             let (window, _app) = resolve_window(target, &raise)?;
-            raise_window(&window).map(|_| ())
+            raise_window(&window);
+            Ok(())
         })?;
         let verify = lookup.clone();
         with_target(target, move |target| {
@@ -2033,6 +2205,19 @@ fn raw_input_blocking(
         }
         RawInput::TypeText { text } => type_text(text).map(core::Actuation::of),
         RawInput::KeyChord { chord } => key_chord(chord).map(core::Actuation::of),
+        RawInput::KeyHold { key, seconds } => hold_key(key, *seconds).map(core::Actuation::of),
+        RawInput::MouseMove { point } => {
+            let surface = surface_geometry_with(target, geometry)?;
+            let (x, y) = core::normalized_to_surface(point.0, point.1, &surface)?;
+            let placement = core::Placement {
+                geometry: surface,
+                from: core::surface_local((x, y), &surface),
+                to: None,
+            };
+            *placed = Some(placement);
+            let impact = mouse_move(CGPoint::new(x, y))?;
+            Ok(core::Actuation::at(impact, placement))
+        }
         RawInput::Scroll {
             point,
             direction,
@@ -2092,23 +2277,28 @@ fn sc_error(err: &NSError) -> anyhow::Error {
     }
 }
 
-fn sc_wait<T: Send>(
+/// Wait for a completion handler's answer: the handler writes `slot` and signals `semaphore`.
+/// `None` means the wait timed out before the handler answered; the caller words its own error.
+fn handler_wait<T: Send>(
     slot: &Arc<Mutex<Option<Result<T, anyhow::Error>>>>,
     semaphore: &Arc<DispatchRetained<DispatchSemaphore>>,
     what: &str,
-) -> Result<T, anyhow::Error> {
-    if semaphore.wait(DispatchTime::NOW.time(5_000_000_000)) != 0 {
-        return Err(anyhow!("timed out waiting for {what}"));
+    timeout: Duration,
+) -> Result<Option<T>, anyhow::Error> {
+    let nanos = i64::try_from(timeout.as_nanos()).unwrap_or(i64::MAX);
+    if semaphore.wait(DispatchTime::NOW.time(nanos)) != 0 {
+        return Ok(None);
     }
     slot.lock()
         .unwrap_poison()
         .take()
         .ok_or_else(|| anyhow!("{what} handler never invoked"))?
+        .map(Some)
 }
 
 /// Hand a completion handler its answer and release the waiter. [`contained`] holds both guards,
 /// and a failure becomes the value the waiter reads; a late failure is logged at debug.
-fn sc_complete<T>(
+fn handler_complete<T>(
     slot: &Mutex<Option<Result<T, anyhow::Error>>>,
     semaphore: &DispatchSemaphore,
     what: &str,
@@ -2128,7 +2318,7 @@ fn get_shareable_content() -> Result<Retained<SCShareableContent>, anyhow::Error
     let slot: Arc<Mutex<Option<Result<SendShareable, anyhow::Error>>>> = Arc::new(Mutex::new(None));
     let slot2 = Arc::clone(&slot);
     let block = RcBlock::new(move |content: *mut SCShareableContent, err: *mut NSError| {
-        sc_complete(&slot2, &sem2, "shareable content", || {
+        handler_complete(&slot2, &sem2, "shareable content", || {
             if !err.is_null() {
                 // SAFETY: `err` is valid for the handler's duration.
                 return Err(sc_error(unsafe { &*err }));
@@ -2147,7 +2337,14 @@ fn get_shareable_content() -> Result<Retained<SCShareableContent>, anyhow::Error
     unsafe {
         SCShareableContent::getShareableContentExcludingDesktopWindows_onScreenWindowsOnly_completionHandler(false, false, &block);
     }
-    sc_wait::<SendShareable>(&slot, &semaphore, "shareable content").map(|SendShareable(c)| c)
+    handler_wait::<SendShareable>(
+        &slot,
+        &semaphore,
+        "shareable content",
+        Duration::from_secs(5),
+    )?
+    .ok_or_else(|| anyhow!("timed out waiting for shareable content"))
+    .map(|SendShareable(c)| c)
 }
 
 /// One still of `filter`, sized through [`core::capture_size`] BEFORE the framework sees it.
@@ -2179,7 +2376,7 @@ fn capture_filter_to_rgba(
     let slot: Arc<Mutex<Option<Result<SendImage, anyhow::Error>>>> = Arc::new(Mutex::new(None));
     let slot2 = Arc::clone(&slot);
     let block = RcBlock::new(move |image: *mut CGImage, err: *mut NSError| {
-        sc_complete(&slot2, &sem2, "screenshot", || {
+        handler_complete(&slot2, &sem2, "screenshot", || {
             if !err.is_null() {
                 // SAFETY: `err` is valid for the handler's duration.
                 return Err(sc_error(unsafe { &*err }));
@@ -2202,7 +2399,9 @@ fn capture_filter_to_rgba(
             Some(&block),
         );
     }
-    let SendImage(image) = sc_wait::<SendImage>(&slot, &semaphore, "screenshot")?;
+    let SendImage(image) =
+        handler_wait::<SendImage>(&slot, &semaphore, "screenshot", Duration::from_secs(5))?
+            .ok_or_else(|| anyhow!("timed out waiting for screenshot"))?;
     capture_image_to_rgba(&image, budget)
 }
 
@@ -2619,6 +2818,21 @@ fn act_on_element_blocking(
     let impact = match act {
         ElementAct::Press => press_element(element, &window, point.as_ref(), &label, &budget),
         ElementAct::SetValue { text } => set_element_value(element, text),
+        ElementAct::ShowMenu => {
+            let has_show_menu = raw_action_names(element)
+                .ok()
+                .flatten()
+                .is_some_and(|names| names.iter().any(|name| name == AX_SHOW_MENU));
+            if !has_show_menu {
+                return Err(core::taxonomy_error(
+                    core::ERR_UNSUPPORTED,
+                    "element has no show-menu action — act on it by coordinates",
+                ));
+            }
+            // SAFETY: AXShowMenu was just read from the element's own action list.
+            let err = unsafe { element.perform_action(&axc(AX_SHOW_MENU)) };
+            map_action_err(err, "show the element's menu")
+        }
     }?;
     Ok(core::impact_note(impact, confirmed.note(locator)))
 }
@@ -2637,6 +2851,772 @@ fn map_action_err(err: AXError, ctx: &str) -> Result<Impact, anyhow::Error> {
              have been performed"
         ))),
         _ => Err(anyhow!("AX error {err:?} while {ctx}")),
+    }
+}
+
+/// A window-relative element frame's centre in normalized 0-1000 surface coordinates.
+fn normalized_center(
+    frame: (f64, f64, f64, f64),
+    surface: &SurfaceGeometry,
+) -> Result<(f64, f64), anyhow::Error> {
+    let (x, y, w, h) = frame;
+    if !x.is_finite()
+        || !y.is_finite()
+        || !w.is_finite()
+        || !h.is_finite()
+        || surface.width <= 0.0
+        || surface.height <= 0.0
+    {
+        anyhow::bail!("element frame or surface geometry is invalid");
+    }
+    Ok((
+        ((x + w / 2.0) / surface.width * core::NORMALIZED_MAX).clamp(0.0, core::NORMALIZED_MAX),
+        ((y + h / 2.0) / surface.height * core::NORMALIZED_MAX).clamp(0.0, core::NORMALIZED_MAX),
+    ))
+}
+
+fn element_center_blocking(
+    target: &TargetSpec,
+    locator: &Locator,
+) -> Result<(f64, f64), anyhow::Error> {
+    let mut budget = core::Budget::new(core::ACT_BUDGET, "element position", target.describe());
+    let (window, app) = resolve_window(target, &budget)?;
+    budget.check()?;
+    let app_name = resolved_app_name(target, &app)?;
+    let title = attribute_text(&window, &axc(AX_TITLE), core::MAX_NAME_CHARS);
+    let label = core::name_surface(&mut budget, &app_name, title.as_deref());
+    let origin =
+        window_origin(&window).map_err(|_| core::unanswered(&label, "for its position"))?;
+    let surface =
+        window_frame(&window, &budget).map_err(|_| core::unanswered(&label, "for its frame"))?;
+    let (root, _handles, _truncation) = build_tree(&window, origin, &budget)?;
+    let (matched, _confirmed) = core::resolve_locator_confirmed(&root, locator)?;
+    let frame = matched.frame.ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_UNSUPPORTED,
+            "the element reports no frame — act on it another way",
+        )
+    })?;
+    normalized_center(frame, &surface)
+}
+
+fn attribute_settable(el: &AXUIElement, attr: &CFString) -> bool {
+    let mut settable: u8 = 0;
+    // SAFETY: `settable` is valid storage for the Boolean the binding writes.
+    let err = unsafe {
+        el.is_attribute_settable(attr, std::ptr::NonNull::new(&raw mut settable).unwrap())
+    };
+    err == AXError::Success && settable != 0
+}
+
+fn set_ax_attribute(
+    element: &AXUIElement,
+    attr: &'static str,
+    value: &CFType,
+    ctx: &str,
+) -> Result<Impact, anyhow::Error> {
+    // SAFETY: `value` is a live CF object of the type `attr` expects.
+    let err = unsafe { element.set_attribute_value(&axc(attr), value) };
+    map_action_err(err, ctx)
+}
+
+fn ax_point_value(point: CGPoint) -> Result<CFRetained<CFType>, anyhow::Error> {
+    let mut point = point;
+    // SAFETY: `point` is a valid CGPoint and AXValue::new copies it.
+    let value = unsafe {
+        AXValue::new(
+            AXValueType::CGPoint,
+            std::ptr::NonNull::new(&raw mut point)
+                .unwrap()
+                .cast::<std::ffi::c_void>(),
+        )
+    }
+    .ok_or_else(|| anyhow!("failed to encode a window position"))?;
+    Ok(CFRetained::from(value))
+}
+
+fn ax_size_value(size: CGSize) -> Result<CFRetained<CFType>, anyhow::Error> {
+    let mut size = size;
+    // SAFETY: `size` is a valid CGSize and AXValue::new copies it.
+    let value = unsafe {
+        AXValue::new(
+            AXValueType::CGSize,
+            std::ptr::NonNull::new(&raw mut size)
+                .unwrap()
+                .cast::<std::ffi::c_void>(),
+        )
+    }
+    .ok_or_else(|| anyhow!("failed to encode a window size"))?;
+    Ok(CFRetained::from(value))
+}
+
+fn find_descendant_with_subrole(
+    element: &AXUIElement,
+    subrole: &str,
+    depth: usize,
+) -> Option<CFRetained<AXUIElement>> {
+    if depth == 0 {
+        return None;
+    }
+    for child in attribute_children(element) {
+        if attribute_name(&child, &axc(AX_SUBROLE)).as_deref() == Some(subrole) {
+            return Some(child);
+        }
+        if let Some(found) = find_descendant_with_subrole(&child, subrole, depth - 1) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn window_button(
+    window: &AXUIElement,
+    attr: &'static str,
+    subrole: &str,
+) -> Option<CFRetained<AXUIElement>> {
+    attribute_value(window, &axc(attr))
+        .ok()
+        .and_then(|value| value.downcast::<AXUIElement>().ok())
+        .or_else(|| find_descendant_with_subrole(window, subrole, 4))
+}
+
+fn press_window_button(
+    window: &AXUIElement,
+    attr: &'static str,
+    subrole: &str,
+    ctx: &str,
+) -> Result<Impact, anyhow::Error> {
+    let button = window_button(window, attr, subrole).ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_UNSUPPORTED,
+            format!("{ctx} — the window exposes no {subrole} button"),
+        )
+    })?;
+    // SAFETY: `button` is a live AXUIElement read from the window.
+    let err = unsafe { button.perform_action(&axc(AX_PRESS)) };
+    map_action_err(err, ctx)
+}
+
+/// Whether a window's frame fills a display's visible area: the signature of a zoomed window.
+/// macOS exposes no accessibility attribute for the zoom state, so the frame is compared against
+/// the display bounds with allowances for the menu bar and dock.
+fn window_looks_maximized(frame: &SurfaceGeometry) -> bool {
+    let near = |a: f64, b: f64, tolerance: f64| (a - b).abs() <= tolerance;
+    active_display_ids().into_iter().any(|id| {
+        let bounds = CGDisplayBounds(id);
+        let (sx, sy) = (bounds.origin.x, bounds.origin.y);
+        let (sw, sh) = (bounds.size.width, bounds.size.height);
+        near(frame.width, sw, 4.0)
+            && near(frame.x, sx, 4.0)
+            && frame.y >= sy
+            && frame.y <= sy + 60.0
+            && frame.y + frame.height >= sy + sh - 140.0
+    })
+}
+
+/// Whether a window's frame covers a whole display: the signature of native full screen, which
+/// unlike zoom reaches the display's bottom. macOS 26 reports a native full-screen frame inset by
+/// the menu bar at the top (0, 33, 1512, 949 on a 0, 0, 1512, 982 display), so the top may sit
+/// within the menu-bar strip while the width and bottom must match the display.
+fn window_fills_display(frame: &SurfaceGeometry) -> bool {
+    let near = |a: f64, b: f64| (a - b).abs() <= 4.0;
+    active_display_ids().into_iter().any(|id| {
+        let bounds = CGDisplayBounds(id);
+        let (sx, sy) = (bounds.origin.x, bounds.origin.y);
+        let (sw, sh) = (bounds.size.width, bounds.size.height);
+        near(frame.x, sx)
+            && near(frame.width, sw)
+            && frame.y >= sy
+            && frame.y <= sy + 60.0
+            && near(frame.y + frame.height, sy + sh)
+    })
+}
+
+/// Poll `probe` until `done` holds on two consecutive polls: the zoom and full-screen transitions
+/// animate, so one read mid-transition can satisfy the predicate before the window settles.
+/// Returns whether the state held and the last value read.
+fn poll_settled<T>(
+    budget: &core::Budget,
+    mut probe: impl FnMut() -> Option<T>,
+    mut done: impl FnMut(&T) -> bool,
+) -> (bool, Option<T>) {
+    let mut last = None;
+    let mut held = false;
+    for attempt in 0..core::WINDOW_SETTLE_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(core::WINDOW_SETTLE);
+        }
+        if budget.check().is_err() {
+            break;
+        }
+        match probe() {
+            Some(value) => {
+                let matches = done(&value);
+                if matches && held {
+                    return (true, Some(value));
+                }
+                held = matches;
+                last = Some(value);
+            }
+            None => held = false,
+        }
+    }
+    (false, last)
+}
+
+/// Poll a window's frame until `done` holds twice in a row; returns whether it held and the last
+/// frame read.
+fn wait_for_frame(
+    window: &AXUIElement,
+    budget: &core::Budget,
+    done: impl Fn(&SurfaceGeometry) -> bool,
+) -> (bool, Option<SurfaceGeometry>) {
+    poll_settled(budget, || window_frame(window, budget).ok(), done)
+}
+
+/// Poll until `settled` holds twice in a row or the settle budget runs out.
+fn wait_for_settle(budget: &core::Budget, mut settled: impl FnMut() -> bool) {
+    poll_settled(budget, || Some(settled()), |ok| *ok);
+}
+
+/// Press the zoom button and confirm the window's frame reaches `done`: the press only requests
+/// the transition, and an app can accept it without resizing.
+fn press_zoom_and_confirm(
+    window: &AXUIElement,
+    budget: &core::Budget,
+    ctx: &str,
+    done: impl Fn(&SurfaceGeometry) -> bool,
+) -> Result<Impact, anyhow::Error> {
+    let impact = press_window_button(window, AX_ZOOM_BUTTON, AX_ZOOM_BUTTON, ctx)?;
+    if let Impact::Unconfirmed(detail) = impact {
+        return Ok(Impact::Unconfirmed(detail));
+    }
+    let (confirmed, frame) = wait_for_frame(window, budget, done);
+    if confirmed {
+        return Ok(Impact::Done);
+    }
+    Ok(Impact::Unconfirmed(match frame {
+        Some(frame) => format!(
+            "{ctx}: the zoom button press was sent but the window did not reach the requested \
+             state — its frame is {}x{} at ({}, {})",
+            frame.width, frame.height, frame.x, frame.y
+        ),
+        None => format!(
+            "{ctx}: the zoom button press was sent but the window's frame could not be read back \
+             to confirm it"
+        ),
+    }))
+}
+
+fn restore_window_blocking(
+    window: &AXUIElement,
+    label: &str,
+    budget: &core::Budget,
+) -> Result<Impact, anyhow::Error> {
+    let mut impact = set_ax_attribute(
+        window,
+        AX_MINIMIZED,
+        CFBoolean::new(false),
+        &format!("restore {label}"),
+    )?;
+    let before = window_frame(window, budget).ok();
+    if attribute_bool(window, &axc(AX_FULL_SCREEN)) == Some(true)
+        && attribute_settable(window, &axc(AX_FULL_SCREEN))
+    {
+        // The AXFullScreen flag can also be set on a zoomed window: only a frame covering the
+        // whole display is native full screen, and an unreadable frame proves nothing.
+        let native_full_screen = before.as_ref().is_some_and(window_fills_display);
+        let full = set_ax_attribute(
+            window,
+            AX_FULL_SCREEN,
+            CFBoolean::new(false),
+            &format!("leave full screen for {label}"),
+        )?;
+        if let Impact::Unconfirmed(detail) = &full {
+            return Ok(Impact::Unconfirmed(detail.clone()));
+        }
+        // Leaving full screen animates: wait for the flag to clear and the frame to stop covering
+        // the display before judging whether the window is still zoomed.
+        wait_for_settle(budget, || {
+            attribute_bool(window, &axc(AX_FULL_SCREEN)) != Some(true)
+                && window_frame(window, budget).is_ok_and(|frame| !window_fills_display(&frame))
+        });
+        if native_full_screen {
+            impact = core::impact_note(impact, "left full screen".to_string());
+        }
+    }
+    // A window that still fills its display is zoomed — either it was zoomed before entering full
+    // screen, or leaving full screen returned it to a zoomed frame.
+    if window_frame(window, budget).is_ok_and(|frame| window_looks_maximized(&frame)) {
+        let unzoom = press_zoom_and_confirm(
+            window,
+            budget,
+            &format!("restore {label} from maximized"),
+            |frame| !window_looks_maximized(frame),
+        )?;
+        if let Impact::Unconfirmed(detail) = unzoom {
+            return Ok(Impact::Unconfirmed(detail));
+        }
+        impact = core::impact_note(impact, "left maximized".to_string());
+    }
+    Ok(impact)
+}
+
+fn window_manage_blocking(target: &TargetSpec, op: &WindowOp) -> Result<Impact, anyhow::Error> {
+    let mut budget = core::Budget::new(core::ACT_BUDGET, "window management", target.describe());
+    let (window, app) = resolve_window(target, &budget)?;
+    budget.check()?;
+    let app_name = resolved_app_name(target, &app)?;
+    let title = attribute_text(&window, &axc(AX_TITLE), core::MAX_NAME_CHARS);
+    let label = core::name_surface(&mut budget, &app_name, title.as_deref());
+    match op {
+        WindowOp::Minimize => set_ax_attribute(
+            &window,
+            AX_MINIMIZED,
+            CFBoolean::new(true),
+            &format!("minimize {label}"),
+        ),
+        WindowOp::Maximize => {
+            // The zoom button toggles: pressing it on a window already filling its display would
+            // un-maximize it instead.
+            if window_frame(&window, &budget).is_ok_and(|frame| window_looks_maximized(&frame)) {
+                return Ok(Impact::Done);
+            }
+            press_zoom_and_confirm(
+                &window,
+                &budget,
+                &format!("maximize {label}"),
+                window_looks_maximized,
+            )
+        }
+        WindowOp::Restore => restore_window_blocking(&window, &label, &budget),
+        WindowOp::Move {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let (x, y) = (*x, *y);
+            if !x.is_finite() || !y.is_finite() {
+                anyhow::bail!("window move position ({x}, {y}) is invalid");
+            }
+            if let (Some(width), Some(height)) = (width, height)
+                && (!width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0)
+            {
+                anyhow::bail!(
+                    "window move size ({width}, {height}) is invalid — width and height must be \
+                     positive"
+                );
+            }
+            let position = ax_point_value(CGPoint::new(x, y))?;
+            let moved =
+                set_ax_attribute(&window, AX_POSITION, &position, &format!("move {label}"))?;
+            let sized = match (width, height) {
+                (Some(width), Some(height)) => {
+                    let size = ax_size_value(CGSize::new(*width, *height))?;
+                    match set_ax_attribute(&window, AX_SIZE, &size, &format!("resize {label}")) {
+                        Ok(impact) => impact,
+                        Err(e) => {
+                            return Ok(Impact::Unconfirmed(format!(
+                                "the window position was set to ({x}, {y}) but resizing it to \
+                                 {width}x{height} failed: {e}"
+                            )));
+                        }
+                    }
+                }
+                _ => Impact::Done,
+            };
+            match (moved, sized) {
+                (Impact::Unconfirmed(detail), _) | (_, Impact::Unconfirmed(detail)) => {
+                    Ok(Impact::Unconfirmed(detail))
+                }
+                _ => Ok(Impact::Done),
+            }
+        }
+        WindowOp::Close => press_window_button(
+            &window,
+            AX_CLOSE_BUTTON,
+            AX_CLOSE_BUTTON,
+            &format!("close {label}"),
+        ),
+    }
+}
+
+fn menu_app(
+    target: &TargetSpec,
+    budget: &core::Budget,
+) -> Result<(CFRetained<AXUIElement>, String), anyhow::Error> {
+    budget.check()?;
+    let app = match target {
+        TargetSpec::Focused => frontmost_app()?,
+        TargetSpec::App { app_pid, app_name }
+        | TargetSpec::Window {
+            app_pid, app_name, ..
+        } => app_element(*app_pid, app_name)?,
+        TargetSpec::Screen => return Err(core::screen_act_error()),
+    };
+    let pid = app_pid(&app)?;
+    ensure_ax_thread(pid)?;
+    budget.check()?;
+    let name = resolved_app_name(target, &app)?;
+    Ok((app, name))
+}
+
+/// The AXMenu child of a menu item, if it exposes one.
+fn find_submenu(
+    item: &AXUIElement,
+    budget: &core::Budget,
+) -> Result<Option<CFRetained<AXUIElement>>, anyhow::Error> {
+    budget.check()?;
+    for child in attribute_children(item) {
+        budget.check()?;
+        let role = attribute_name(&child, &axc(AX_ROLE)).unwrap_or_default();
+        if role.eq_ignore_ascii_case(AX_MENU) {
+            return Ok(Some(child));
+        }
+    }
+    Ok(None)
+}
+
+/// Poll `check` until it holds or the attempts run out: the budget is checked before every poll
+/// and an error propagates instead of being retried.
+fn poll_until(
+    budget: &core::Budget,
+    attempts: usize,
+    pause: Duration,
+    mut check: impl FnMut() -> anyhow::Result<bool>,
+) -> anyhow::Result<bool> {
+    for attempt in 0..attempts {
+        if attempt > 0 {
+            std::thread::sleep(pause);
+        }
+        budget.check()?;
+        if check()? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Poll briefly for an opened item's AXMenu child: some apps realize a submenu only once the item
+/// opens.
+fn wait_for_submenu(
+    item: &AXUIElement,
+    budget: &core::Budget,
+) -> Result<Option<CFRetained<AXUIElement>>, anyhow::Error> {
+    let mut found = None;
+    poll_until(
+        budget,
+        core::SUBMENU_POLL_ATTEMPTS,
+        core::SUBMENU_POLL,
+        || {
+            found = find_submenu(item, budget)?;
+            Ok(found.is_some())
+        },
+    )?;
+    Ok(found)
+}
+
+/// Poll briefly for an opened AXMenu to realize its items: some apps populate a menu only once it
+/// opens.
+fn wait_for_menu_items(menu: &AXUIElement, budget: &core::Budget) -> Result<(), anyhow::Error> {
+    poll_until(
+        budget,
+        core::SUBMENU_POLL_ATTEMPTS,
+        core::SUBMENU_POLL,
+        || Ok(!attribute_children(menu).is_empty()),
+    )?;
+    Ok(())
+}
+
+fn menu_blocking(target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow::Error> {
+    if path.is_empty() {
+        anyhow::bail!("menu path is empty");
+    }
+    let budget = core::Budget::new(core::ACT_BUDGET, "menu navigation", target.describe());
+    let (app, app_name) = menu_app(target, &budget)?;
+    budget.check()?;
+    let menu_bar = attribute_value(&app, &axc(AX_MENU_BAR))
+        .map_err(|e| ax_error(e, format!("read the menu bar of {app_name}")))?;
+    let mut current = menu_bar.downcast::<AXUIElement>().map_err(|_| {
+        core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            format!("{app_name} exposes no accessibility menu bar"),
+        )
+    })?;
+    let last = path.len() - 1;
+    for (index, wanted) in path.iter().enumerate() {
+        budget.check()?;
+        let wanted = wanted.trim();
+        let mut matched = None;
+        let mut available = Vec::new();
+        for child in attribute_children(&current) {
+            let title = attribute_text(&child, &axc(AX_TITLE), core::MAX_NAME_CHARS)
+                .map(|title| title.trim().to_string())
+                .filter(|title| !title.is_empty());
+            if let Some(title) = &title {
+                if title.eq_ignore_ascii_case(wanted) && matched.is_none() {
+                    matched = Some(child);
+                    continue;
+                }
+                available.push(title.clone());
+            }
+        }
+        let Some(item) = matched else {
+            let where_ = if index == 0 {
+                app_name.clone()
+            } else {
+                format!("{} in {app_name}", path[..index].join(" > "))
+            };
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "no menu item '{wanted}' under {where_} — available: {}",
+                    if available.is_empty() {
+                        "(none)".to_string()
+                    } else {
+                        available.join(", ")
+                    }
+                ),
+            ));
+        };
+        budget.check()?;
+        let mut submenu = if index == last {
+            None
+        } else {
+            find_submenu(&item, &budget)?
+        };
+        // An intermediate item is pressed only when it is known to open a submenu: a malformed
+        // path must never activate a leaf. A top-level menu bar item only opens its menu, so it is
+        // pressed even before its submenu is realized; a nested item without an AXMenu child
+        // cannot be told from a leaf without activating it, so the path is refused instead.
+        if index != last && index > 0 && submenu.is_none() {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "menu item '{wanted}' does not expose a submenu without being activated — the \
+                     path could not be resolved past it; nothing was chosen, so open the menu and \
+                     pass the path it reveals"
+                ),
+            ));
+        }
+        // SAFETY: `item` is a live AXUIElement read from the menu bar.
+        let err = unsafe { item.perform_action(&axc(AX_PRESS)) };
+        let impact = map_action_err(err, &format!("open menu item '{wanted}'"))?;
+        if index == last {
+            return Ok(impact);
+        }
+        if let Impact::Unconfirmed(detail) = impact {
+            return Ok(Impact::Unconfirmed(detail));
+        }
+        if submenu.is_none() {
+            // macOS exposes no non-activating "has submenu" flag: some apps realize a submenu
+            // only once the item opens, so its AXMenu is awaited here.
+            submenu = wait_for_submenu(&item, &budget)?;
+        }
+        let Some(submenu) = submenu else {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "menu item '{wanted}' has no submenu — the path continues past a leaf item"
+                ),
+            ));
+        };
+        if attribute_children(&submenu).is_empty() {
+            wait_for_menu_items(&submenu, &budget)?;
+        }
+        current = submenu;
+    }
+    unreachable!("the path is non-empty and returns on its last item")
+}
+
+fn find_app_bundle(dir: &Path, needle: &str, depth: usize) -> Option<PathBuf> {
+    let mut subdirs = Vec::new();
+    for entry in std::fs::read_dir(dir).ok()?.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let file_name = entry.file_name();
+        let file_name = file_name.to_string_lossy();
+        if let Some(stem) = file_name.strip_suffix(".app") {
+            if stem.to_lowercase() == needle {
+                return Some(path);
+            }
+            continue;
+        }
+        if depth > 0 && !file_name.starts_with('.') {
+            subdirs.push(path);
+        }
+    }
+    subdirs
+        .into_iter()
+        .find_map(|subdir| find_app_bundle(&subdir, needle, depth - 1))
+}
+
+fn app_bundle_path_by_name(name: &str) -> Option<PathBuf> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let direct = Path::new(trimmed);
+    if direct.is_dir() {
+        return Some(direct.to_path_buf());
+    }
+    let stem = trimmed.strip_suffix(".app").unwrap_or(trimmed);
+    let needle = stem.to_lowercase();
+    let mut roots = vec![
+        PathBuf::from("/Applications"),
+        PathBuf::from("/System/Applications"),
+        PathBuf::from("/System/Library/CoreServices"),
+        PathBuf::from("/System/Library/CoreServices/Applications"),
+    ];
+    if let Some(home) = std::env::var_os("HOME") {
+        roots.push(PathBuf::from(home).join("Applications"));
+    }
+    roots
+        .into_iter()
+        .find_map(|root| find_app_bundle(&root, &needle, 2))
+}
+
+fn app_bundle_url(workspace: &NSWorkspace, name: &str) -> Option<Retained<NSURL>> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let id = NSString::from_str(trimmed.strip_suffix(".app").unwrap_or(trimmed));
+    if let Some(url) = workspace.URLForApplicationWithBundleIdentifier(&id) {
+        return Some(url);
+    }
+    let path = app_bundle_path_by_name(trimmed)?;
+    let ns_path = NSString::from_str(&path.to_string_lossy());
+    Some(NSURL::fileURLWithPath(&ns_path))
+}
+
+fn launch_app_blocking(name: &str) -> Result<AppInfo, anyhow::Error> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            "no application name was given",
+        ));
+    }
+    let workspace = NSWorkspace::sharedWorkspace();
+    let url = app_bundle_url(&workspace, trimmed).ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            format!(
+                "no application named '{trimmed}' was found — check the name or list apps/windows"
+            ),
+        )
+    })?;
+    let bundle_name = url
+        .lastPathComponent()
+        .map(|name| name.to_string())
+        .map(|name| name.strip_suffix(".app").unwrap_or(&name).to_string())
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| trimmed.to_string());
+    let config = NSWorkspaceOpenConfiguration::configuration();
+    config.setActivates(true);
+    // The answer comes back on AppKit's concurrent queue: a headless daemon has no main run loop,
+    // and NSWorkspace's cached running-application list never turns over without one, so the
+    // completion handler is the only live report of what the launch produced.
+    let semaphore = Arc::new(DispatchSemaphore::new(0));
+    let sem2 = Arc::clone(&semaphore);
+    let slot: Arc<Mutex<Option<Result<LaunchedApp, anyhow::Error>>>> = Arc::new(Mutex::new(None));
+    let slot2 = Arc::clone(&slot);
+    let requested = trimmed.to_string();
+    let fallback_name = bundle_name;
+    let block = RcBlock::new(move |app: *mut NSRunningApplication, err: *mut NSError| {
+        handler_complete(&slot2, &sem2, "launch", || {
+            if !err.is_null() {
+                // SAFETY: `err` is valid for the handler's duration.
+                let err = unsafe { &*err };
+                return Err(core::taxonomy_error(
+                    core::ERR_DEGRADED,
+                    format!(
+                        "the launch request for '{requested}' failed: {}",
+                        err.localizedDescription()
+                    ),
+                ));
+            }
+            if app.is_null() {
+                return Err(anyhow!("the launch reported no application"));
+            }
+            // SAFETY: `app` is a live object for the handler's duration.
+            let app = unsafe { &*app };
+            let pid = u32::try_from(app.processIdentifier())
+                .map_err(|_| anyhow!("the launched application reported no process id"))?;
+            let name = app
+                .localizedName()
+                .map(|name| name.to_string())
+                .filter(|name| !name.is_empty())
+                .unwrap_or_else(|| fallback_name.clone());
+            Ok(LaunchedApp(pid, name))
+        });
+    });
+    // SAFETY: `url`, `config` and `block` are valid; the framework copies the block and the wait
+    // below keeps it alive.
+    workspace.openApplicationAtURL_configuration_completionHandler(&url, &config, Some(&block));
+    let timeout = core::LAUNCH_POLL * core::LAUNCH_POLL_ATTEMPTS as u32;
+    let Some(LaunchedApp(pid, name)) =
+        handler_wait::<LaunchedApp>(&slot, &semaphore, "launch", timeout)?
+    else {
+        return Err(core::taxonomy_error(
+            core::ERR_DEGRADED,
+            format!(
+                "the launch request for '{trimmed}' did not report a launched application within \
+                 {:.0}s — it may still be starting; check apps or windows",
+                timeout.as_secs_f64()
+            ),
+        ));
+    };
+    Ok(AppInfo {
+        pid: Some(pid),
+        name,
+    })
+}
+
+/// The launched application's process id and current name, from the launch completion handler.
+struct LaunchedApp(u32, String);
+
+fn find_running_application(app: &AppInfo) -> Option<Retained<NSRunningApplication>> {
+    match app.pid {
+        Some(pid) => running_application(pid),
+        None => running_app_pid(&app.name).and_then(running_application),
+    }
+}
+
+fn activate_app_blocking(app: &AppInfo) -> Result<Impact, anyhow::Error> {
+    let running = find_running_application(app)
+        .ok_or_else(|| core::app_absent(&app.name, core::AppAbsence::Quit))?;
+    // A hidden application stays hidden for an activation request, so unhide first.
+    let _ = running.unhide();
+    if !running.activateWithOptions(NSApplicationActivationOptions::ActivateAllWindows) {
+        return Ok(Impact::Unconfirmed(format!(
+            "the system refused the activation request for '{}' — another application may hold \
+             the foreground, or the application may be leaving",
+            app.name
+        )));
+    }
+    // Activation is asynchronous: confirm the application actually came to the front instead of
+    // reporting a switch the user never sees.
+    let pid = u32::try_from(running.processIdentifier()).ok();
+    let budget = core::Budget::new(core::ACT_BUDGET, "activate an application", &app.name);
+    let arrived = poll_until(
+        &budget,
+        core::WINDOW_SETTLE_ATTEMPTS,
+        core::WINDOW_SETTLE,
+        || Ok(pid.is_some_and(|pid| frontmost_pid() == Some(pid))),
+    )?;
+    if arrived {
+        Ok(Impact::Done)
+    } else {
+        Ok(Impact::Unconfirmed(format!(
+            "the activation request for '{}' was accepted but the application did not come to \
+             the front",
+            app.name
+        )))
     }
 }
 
@@ -2714,22 +3694,15 @@ impl Backend for MacOsBackend {
 
     async fn list_apps(&self) -> Result<AppListing, anyhow::Error> {
         with_platform("list applications", || {
-            let mut out = Vec::new();
-            for app in NSWorkspace::sharedWorkspace().runningApplications() {
-                if app.activationPolicy() != NSApplicationActivationPolicy::Regular {
-                    continue;
-                }
-                let name = app.localizedName().map_or(String::new(), |s| s.to_string());
-                if !name.is_empty() {
-                    out.push(AppInfo {
-                        pid: Some(app.processIdentifier() as u32),
-                        name,
-                    });
-                }
-            }
+            let mut out: Vec<AppInfo> = live_regular_apps()
+                .into_iter()
+                .map(|(pid, name)| AppInfo {
+                    pid: Some(pid),
+                    name,
+                })
+                .collect();
             out.sort_by(|a, b| a.name.cmp(&b.name));
             out.dedup_by(|a, b| a.pid == b.pid);
-            // The workspace names the frontmost application without an accessibility read.
             let frontmost = frontmost_identity().map(|(_, name)| name);
             Ok(AppListing {
                 apps: out,
@@ -2748,20 +3721,13 @@ impl Backend for MacOsBackend {
             let app_infos: Vec<AppInfo> = if let Some(a) = app {
                 vec![a.clone()]
             } else {
-                let mut v = Vec::new();
-                for run in NSWorkspace::sharedWorkspace().runningApplications() {
-                    if run.activationPolicy() != NSApplicationActivationPolicy::Regular {
-                        continue;
-                    }
-                    let name = run.localizedName().map_or(String::new(), |s| s.to_string());
-                    if !name.is_empty() {
-                        v.push(AppInfo {
-                            pid: Some(run.processIdentifier() as u32),
-                            name,
-                        });
-                    }
-                }
-                v
+                live_regular_apps()
+                    .into_iter()
+                    .map(|(pid, name)| AppInfo {
+                        pid: Some(pid),
+                        name,
+                    })
+                    .collect()
             };
             let mut listing = WindowListing::default();
             let owner = core::agent_key();
@@ -2966,6 +3932,88 @@ impl Backend for MacOsBackend {
         .flatten()
     }
 
+    async fn element_center(
+        &self,
+        target: &TargetSpec,
+        locator: &Locator,
+    ) -> Result<(f64, f64), anyhow::Error> {
+        if matches!(target, TargetSpec::Screen) {
+            return Err(core::screen_act_error());
+        }
+        let locator = locator.clone();
+        with_platform("read an element's position", move || {
+            ensure(Grant::Accessibility)?;
+            with_target(target, move |target| {
+                element_center_blocking(target, &locator)
+            })
+        })
+        .map_err(degraded_read)
+    }
+
+    async fn launch_app(&self, name: &str) -> Result<AppInfo, anyhow::Error> {
+        let name = name.to_string();
+        with_platform("launch an application", move || launch_app_blocking(&name))
+    }
+
+    async fn activate_app(&self, app: &AppInfo) -> Result<Impact, anyhow::Error> {
+        let app = app.clone();
+        with_platform("switch applications", move || activate_app_blocking(&app))
+    }
+
+    async fn window_manage(
+        &self,
+        target: &TargetSpec,
+        op: WindowOp,
+    ) -> Result<Impact, anyhow::Error> {
+        if matches!(target, TargetSpec::Screen) {
+            return Err(core::screen_act_error());
+        }
+        with_platform("manage a window", || {
+            ensure(Grant::Accessibility)?;
+            with_target(target, move |target| window_manage_blocking(target, &op))
+        })
+    }
+
+    async fn menu(&self, target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow::Error> {
+        if matches!(target, TargetSpec::Screen) {
+            return Err(core::screen_act_error());
+        }
+        let path = path.to_vec();
+        with_platform("navigate the menu bar", || {
+            ensure(Grant::Accessibility)?;
+            with_target(target, move |target| menu_blocking(target, &path))
+        })
+    }
+
+    async fn clipboard_get(&self) -> Result<String, anyhow::Error> {
+        with_platform("read the clipboard", || {
+            // SAFETY: the pasteboard type constant exists before any pasteboard read.
+            let kind = unsafe { NSPasteboardTypeString };
+            let pasteboard = NSPasteboard::generalPasteboard();
+            Ok(pasteboard
+                .stringForType(kind)
+                .map_or_else(String::new, |text| text.to_string()))
+        })
+    }
+
+    async fn clipboard_set(&self, text: &str) -> Result<(), anyhow::Error> {
+        let text = text.to_string();
+        with_platform("write the clipboard", move || {
+            let pasteboard = NSPasteboard::generalPasteboard();
+            pasteboard.clearContents();
+            if text.is_empty() {
+                return Ok(());
+            }
+            // SAFETY: the pasteboard type constant exists before any pasteboard write.
+            let kind = unsafe { NSPasteboardTypeString };
+            let string = NSString::from_str(&text);
+            if !pasteboard.setString_forType(&string, kind) {
+                anyhow::bail!("the system refused to write text to the clipboard");
+            }
+            Ok(())
+        })
+    }
+
     async fn capture(
         &self,
         target: &TargetSpec,
@@ -3073,5 +4121,32 @@ mod tests {
         // Either half missing leaves the question open, never a refusal.
         assert_eq!(off_every_shown_space(&[], &[1]), None);
         assert_eq!(off_every_shown_space(&[2], &[]), None);
+    }
+
+    #[test]
+    fn an_element_centre_is_normalized_against_the_window_surface() {
+        let surface = SurfaceGeometry {
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        // Window-relative frame: centre (400, 300) on an 800x600 surface is the middle.
+        assert_eq!(
+            normalized_center((200.0, 150.0, 400.0, 300.0), &surface).unwrap(),
+            (500.0, 500.0)
+        );
+        assert!(
+            normalized_center(
+                (0.0, 0.0, 1.0, 1.0),
+                &SurfaceGeometry {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 10.0,
+                }
+            )
+            .is_err()
+        );
     }
 }

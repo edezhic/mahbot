@@ -11,7 +11,7 @@ use super::super::core::{
     Impact, Locator, Observation, RawInput, SurfaceGeometry, TargetSpec, WindowInfo, WindowListing,
 };
 use super::capture::CaptureContext;
-use super::{input, seh, uia, window};
+use super::{clipboard, input, seh, uia, window};
 use crate::util::UnwrapPoison;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
@@ -51,9 +51,21 @@ pub(super) enum Call {
         locator: Locator,
         act: ElementAct,
     },
+    ElementCenter {
+        target: TargetSpec,
+        locator: Locator,
+    },
+    Menu {
+        target: TargetSpec,
+        path: Vec<String>,
+    },
     RawInput {
         target: TargetSpec,
         input: RawInput,
+    },
+    ClipboardGet,
+    ClipboardSet {
+        text: String,
     },
     CursorPosition,
     DesktopVisibility {
@@ -83,9 +95,12 @@ impl Call {
             | Call::SurfaceGeometry { target }
             | Call::Observe { target }
             | Call::Act { target, .. }
+            | Call::ElementCenter { target, .. }
+            | Call::Menu { target, .. }
             | Call::RawInput { target, .. }
             | Call::Capture { target, .. }
             | Call::DesktopVisibility { target } => target.describe(),
+            Call::ClipboardGet | Call::ClipboardSet { .. } => "the clipboard".to_string(),
             Call::CursorPosition => "the pointer".to_string(),
         }
     }
@@ -103,6 +118,10 @@ pub(super) enum Reply {
     Input(Box<Actuation>),
     Point(f64, f64),
     Capture(Box<Capture>),
+    /// The clipboard's text.
+    Text(String),
+    /// A call that succeeded with nothing to return.
+    Unit,
     /// Whether the target's window is on a desktop the person is not looking at.
     Desktop(Option<bool>),
 }
@@ -135,6 +154,8 @@ from_reply! {
     Actuation: Reply::Input(value) => *value,
     (f64, f64): Reply::Point(x, y) => (x, y),
     Capture: Reply::Capture(value) => *value,
+    String: Reply::Text(value) => value,
+    (): Reply::Unit => (),
     Option<bool>: Reply::Desktop(value) => value,
 }
 
@@ -543,9 +564,21 @@ impl Ctx {
             } => Ok(Reply::Input(Box::new(Actuation::of(uia::act_on_element(
                 &self.uia, &target, &locator, &act,
             )?)))),
+            Call::ElementCenter { target, locator } => {
+                let (x, y) = uia::element_center(&self.uia, &target, &locator)?;
+                Ok(Reply::Point(x, y))
+            }
+            Call::Menu { target, path } => Ok(Reply::Input(Box::new(Actuation::of(uia::menu(
+                &self.uia, &target, &path,
+            )?)))),
             Call::RawInput { target, input } => Ok(Reply::Input(Box::new(input::raw_input(
                 &target, input, placed,
             )?))),
+            Call::ClipboardGet => Ok(Reply::Text(clipboard::get()?)),
+            Call::ClipboardSet { text } => {
+                clipboard::set(&text)?;
+                Ok(Reply::Unit)
+            }
             Call::CursorPosition => {
                 let (x, y) = input::cursor_position()?;
                 Ok(Reply::Point(x, y))

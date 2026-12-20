@@ -40,8 +40,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GA_ROOT, GUITHREADINFO, GWL_EXSTYLE, GetAncestor, GetForegroundWindow,
     GetGUIThreadInfo, GetSystemMetrics, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
     GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SetForegroundWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_RESTORE,
+    SetForegroundWindow, ShowWindow, WS_EX_TOOLWINDOW, WindowFromPoint,
 };
 use windows::core::BOOL;
 
@@ -71,28 +71,26 @@ pub(super) fn interactive_desktop_available() -> bool {
 }
 
 pub(super) fn resolve(target: &TargetSpec) -> anyhow::Result<TargetWindow> {
+    describe(resolve_hwnd(target)?)
+}
+
+/// Resolve a target to its window handle without refusing a minimized window: window management
+/// must be able to restore or minimize a window whose frame cannot be read.
+pub(super) fn resolve_hwnd(target: &TargetSpec) -> anyhow::Result<HWND> {
     match target {
         TargetSpec::Screen => Err(core::screen_act_error()),
-        TargetSpec::Focused => {
-            // SAFETY: no arguments and no out-pointer; a null handle means no foreground window.
-            let hwnd = unsafe { GetForegroundWindow() };
-            if hwnd.0.is_null() {
-                return Err(core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    "no foreground window — the session is locked, the UAC secure desktop is up, \
-                     or no window has focus; ask the owner to return to their desktop",
-                ));
-            }
-            describe(hwnd)
-        }
+        TargetSpec::Focused => foreground().ok_or_else(|| {
+            core::taxonomy_error(
+                core::ERR_DEGRADED,
+                "no foreground window — the session is locked, the UAC secure desktop is up, \
+                 or no window has focus; ask the owner to return to their desktop",
+            )
+        }),
         TargetSpec::App { app_pid, app_name } => {
             let windows = app_windows(*app_pid, app_name);
-            let Some(hwnd) = app_window(&windows) else {
-                return Err(absent_app(*app_pid, app_name));
-            };
-            describe(hwnd)
+            app_window(&windows).ok_or_else(|| absent_app(*app_pid, app_name))
         }
-        TargetSpec::Window { app_name, key, .. } => resolve_key(app_name, key),
+        TargetSpec::Window { app_name, key, .. } => resolve_key_hwnd(app_name, key),
     }
 }
 
@@ -148,9 +146,9 @@ pub(super) fn process_alive(pid: u32) -> Option<bool> {
     }
 }
 
-/// Resolve a stored window key to exactly the window it names, or refuse: the key carries the
+/// Resolve a stored window key to exactly the handle it names, or refuse: the key carries the
 /// handle and its pid, and there is no fallback.
-fn resolve_key(app_name: &str, key: &WindowKey) -> anyhow::Result<TargetWindow> {
+fn resolve_key_hwnd(app_name: &str, key: &WindowKey) -> anyhow::Result<HWND> {
     let Some((pid, hwnd)) = parse_key(key) else {
         return Err(core::surface_gone(app_name));
     };
@@ -160,7 +158,7 @@ fn resolve_key(app_name: &str, key: &WindowKey) -> anyhow::Result<TargetWindow> 
     if !alive {
         return Err(core::surface_gone(app_name));
     }
-    describe(hwnd)
+    Ok(hwnd)
 }
 
 /// The identity a [`WindowKey`] carries (`hwnd:<pid>:<handle>`), and the one place it is spelled.
@@ -267,9 +265,12 @@ pub(super) fn activate(hwnd: HWND) {
     if unsafe { GetForegroundWindow() } == hwnd {
         return;
     }
-    // SAFETY: `hwnd` is a handle the caller resolved and does not own; a refusal is a FALSE this
-    // ignores.
+    // A minimized window is restored first: SetForegroundWindow alone leaves it minimized.
+    // SAFETY: `hwnd` is a live window handle the caller resolved; the results are ignored.
     unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
         let _ = SetForegroundWindow(hwnd);
     }
     for _ in 0..FOREGROUND_RETRIES {
@@ -571,6 +572,32 @@ fn active_window_of_application(hwnd: HWND) -> Option<HWND> {
     // writes.
     unsafe { GetGUIThreadInfo(thread, &raw mut info) }.ok()?;
     (!info.hwndActive.0.is_null()).then_some(info.hwndActive)
+}
+
+/// The running application a launch named: a top-level window whose application name or title
+/// matches the requested name (a `.exe` suffix ignored), so the identity returned is the one
+/// window resolution uses rather than the caller's spelling.
+pub(super) fn find_launched_app(name: &str) -> Option<AppInfo> {
+    let wanted = name.trim();
+    let stem = wanted
+        .strip_suffix(".exe")
+        .or_else(|| wanted.strip_suffix(".EXE"))
+        .unwrap_or(wanted);
+    let windows = top_level_windows();
+    let matched = windows
+        .iter()
+        .find(|win| {
+            win.app_name.eq_ignore_ascii_case(wanted) || win.app_name.eq_ignore_ascii_case(stem)
+        })
+        .or_else(|| {
+            windows.iter().find(|win| {
+                win.title.eq_ignore_ascii_case(wanted) || win.title.eq_ignore_ascii_case(stem)
+            })
+        })?;
+    Some(AppInfo {
+        pid: Some(matched.pid),
+        name: matched.app_name.clone(),
+    })
 }
 
 fn app_windows(pid: Option<u32>, app_name: &str) -> Vec<Enumerated> {

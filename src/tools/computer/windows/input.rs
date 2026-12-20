@@ -33,7 +33,8 @@ const WHEEL_DELTA: i32 = 120;
 const KNOWN_KEYS: &str = "return/enter, tab, space, delete/backspace, forwarddelete, escape/esc, \
      home, end, pageup/pagedown, up/down/left/right, f1..f24, capslock, insert, minus, equal, \
      comma, period, slash, semicolon, quote, backslash, backtick, leftbracket, rightbracket, \
-     win/windows/super/meta (a plain Windows-key tap), a-z, 0-9";
+     shift, ctrl/control, alt, cmd/command/win/windows/super/meta (a plain Windows-key tap), a-z, \
+     0-9";
 
 pub(super) fn raw_input(
     target: &TargetSpec,
@@ -61,12 +62,53 @@ pub(super) fn raw_input(
             window::ensure_actuation_allowed(window::foreground())?;
             send(&chord_events(&modifiers, key)).map(core::Actuation::of)
         }
+        RawInput::KeyHold { key, seconds } => hold_key(&key, seconds),
+        RawInput::MouseMove { point } => move_pointer(target, point, placed),
         RawInput::Scroll {
             point,
             direction,
             amount,
         } => scroll(target, point, direction, amount, pinned, placed),
         RawInput::Drag { from, to } => drag(target, from, to, pinned, placed),
+    }
+}
+
+fn move_pointer(
+    target: &TargetSpec,
+    point: (f64, f64),
+    placed: Option<&super::thread::PlacementMemo>,
+) -> anyhow::Result<core::Actuation> {
+    let resolved = resolve_window(target)?;
+    let geometry = surface_of(resolved.as_ref())?;
+    let (fx, fy) = core::normalized_to_surface(point.0, point.1, &geometry)?;
+    let (x, y) = (round_i32(fx), round_i32(fy));
+    let placement = core::Placement {
+        geometry,
+        from: core::surface_local((fx, fy), &geometry),
+        to: None,
+    };
+    record_placement(placed, placement);
+    // Hover never raises or activates the target: only the desktop and elevation refusals apply.
+    window::ensure_actuation_allowed(match resolved.as_ref() {
+        Some(resolved) => Some(resolved.hwnd),
+        None => window::top_level_at(x, y),
+    })?;
+    set_cursor(x, y)?;
+    Ok(core::Actuation::at(Impact::Done, placement))
+}
+
+fn hold_key(key: &str, seconds: f64) -> anyhow::Result<core::Actuation> {
+    let key = vk_for(&key.trim().to_ascii_lowercase())?;
+    // A held key is global input, aimed at whatever holds the focus.
+    window::ensure_actuation_allowed(window::foreground())?;
+    send(&[key_event(key, KEYBD_EVENT_FLAGS(0))])?;
+    std::thread::sleep(std::time::Duration::from_secs_f64(seconds));
+    match send(&[key_event(key, KEYEVENTF_KEYUP)]) {
+        Ok(impact) => Ok(core::Actuation::of(impact)),
+        Err(error) => Ok(core::Actuation::of(Impact::Unconfirmed(format!(
+            "the key stayed down for {seconds}s but its release was refused ({error:#}) — the key \
+             may still be held down"
+        )))),
     }
 }
 
@@ -98,6 +140,11 @@ pub(super) fn type_text_into_focus(text: &str) -> anyhow::Result<Impact> {
 
 pub(super) fn select_all() -> anyhow::Result<Impact> {
     send(&chord_events(&[Modifier::Ctrl], VK_A))
+}
+
+/// Delete the current selection, clearing a field whose new value is empty.
+pub(super) fn delete_selection() -> anyhow::Result<Impact> {
+    send(&chord_events(&[], VK_DELETE))
 }
 
 /// What one input batch is aimed at.
@@ -487,7 +534,10 @@ fn vk_for(key: &str) -> anyhow::Result<VIRTUAL_KEY> {
         "backtick" => Some(VK_OEM_3),
         "leftbracket" => Some(VK_OEM_4),
         "rightbracket" => Some(VK_OEM_6),
-        "win" | "windows" | "super" | "meta" => Some(VK_LWIN),
+        "shift" => Some(VK_SHIFT),
+        "ctrl" | "control" => Some(VK_CONTROL),
+        "alt" => Some(VK_MENU),
+        "cmd" | "command" | "win" | "windows" | "super" | "meta" => Some(VK_LWIN),
         _ => None,
     };
     if let Some(key) = named {

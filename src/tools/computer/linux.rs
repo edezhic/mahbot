@@ -59,7 +59,7 @@
 use super::core::{
     self, AppInfo, AppListing, Backend, Capture, CaptureBudget, ElementAct, FocusedElement, Impact,
     Locator, Modifier, MouseButton, Observation, RawInput, ScrollDirection, SurfaceGeometry,
-    TargetSpec, Truncation, UiNode, UnreadWindows, WindowInfo, WindowKey, WindowListing,
+    TargetSpec, Truncation, UiNode, UnreadWindows, WindowInfo, WindowKey, WindowListing, WindowOp,
 };
 use crate::util::display_server::wayland;
 use crate::util::{UnwrapPoison, with_block_in_place};
@@ -72,7 +72,9 @@ use atspi::proxy::proxy_ext::{Proxies, ProxyExt};
 use atspi::{CoordType, ObjectRef, ObjectRefOwned, Role, State as AtspiState};
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
 use futures_util::StreamExt as _;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::os::unix::process::CommandExt as _;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -129,8 +131,9 @@ const TEXT_VALUE_ROLES: &[&str] = &[
 ];
 
 const KNOWN_KEYS: &str = "return, enter, tab, space, delete/backspace, forwarddelete, escape, \
-     home, end, pageup, pagedown, up, down, left, right, f1..f12, capslock, insert, minus, equal, \
-     comma, period, slash, semicolon, quote, backslash, backtick, leftbracket, rightbracket, a-z, 0-9";
+     home, end, pageup, pagedown, up, down, left, right, f1..f12, capslock, insert, shift, \
+     ctrl/control, alt, cmd/meta/super, minus, equal, comma, period, slash, semicolon, quote, \
+     backslash, backtick, leftbracket, rightbracket, a-z, 0-9";
 
 impl LinuxBackend {
     /// The a11y bus connection, established on first use and rebuilt whenever the held one is
@@ -1184,7 +1187,49 @@ async fn tree_actions(proxies: Option<&Proxies<'_>>) -> Vec<String> {
         .collect()
 }
 
-async fn press_element(proxies: &Proxies<'_>) -> Result<Impact, anyhow::Error> {
+/// The AT-SPI action names tried, in order, for a press-like invocation.
+const PRESS_ACTIONS: &[&str] = &["press", "click", "open", "toggle"];
+/// The AT-SPI action names tried, in order, for opening a submenu: a press-like action, or an
+/// explicit expand on toolkits whose submenu items expose only `expand`.
+const OPEN_ACTIONS: &[&str] = &["press", "click", "open", "toggle", "expand"];
+/// The AT-SPI action names tried, in order, for opening a context menu.
+const SHOW_MENU_ACTIONS: &[&str] = &["show-menu", "showmenu", "menu", "context-menu", "open menu"];
+
+/// The index of the first action named in `candidates`.
+fn matching_action_index(actions: &[atspi::Action], candidates: &[&str]) -> Option<usize> {
+    actions.iter().position(|a| {
+        let name = a.name.trim();
+        candidates
+            .iter()
+            .any(|wanted| name.eq_ignore_ascii_case(wanted))
+    })
+}
+
+async fn run_action(
+    action: &atspi::proxy::action::ActionProxy<'_>,
+    actions: &[atspi::Action],
+    idx: usize,
+    ctx: &str,
+) -> Result<Impact, anyhow::Error> {
+    let ok = match action.do_action(idx as i32).await {
+        Ok(ok) => ok,
+        Err(e) => return action_dbus_outcome(e, ctx),
+    };
+    if ok {
+        Ok(Impact::Done)
+    } else {
+        Err(anyhow!("action '{}' reported failure", actions[idx].name))
+    }
+}
+
+/// Invoke the first action whose name matches `candidates`, refusing an element that exposes none
+/// of them.
+async fn invoke_named_action(
+    proxies: &Proxies<'_>,
+    candidates: &[&str],
+    missing: &str,
+    ctx: &str,
+) -> Result<Impact, anyhow::Error> {
     let action = proxies
         .action()
         .await
@@ -1193,20 +1238,7 @@ async fn press_element(proxies: &Proxies<'_>) -> Result<Impact, anyhow::Error> {
         .get_actions()
         .await
         .map_err(|e| dbus_err(e, "list actions"))?;
-    let idx = actions
-        .iter()
-        .position(|a| a.name.eq_ignore_ascii_case("press"))
-        .or_else(|| {
-            actions
-                .iter()
-                .position(|a| a.name.eq_ignore_ascii_case("click"))
-        })
-        .or_else(|| {
-            actions
-                .iter()
-                .position(|a| a.name.eq_ignore_ascii_case("open"))
-        });
-    let Some(idx) = idx else {
+    let Some(idx) = matching_action_index(&actions, candidates) else {
         let available = actions
             .iter()
             .map(|a| a.name.as_str())
@@ -1214,21 +1246,49 @@ async fn press_element(proxies: &Proxies<'_>) -> Result<Impact, anyhow::Error> {
             .join(", ");
         return Err(core::taxonomy_error(
             core::ERR_UNSUPPORTED,
-            format!(
-                "element has no press/open action; available actions: {available} — click it by \
-                 coordinates instead"
-            ),
+            format!("{missing}; available actions: {available} — click it by coordinates instead"),
         ));
     };
-    let ok = match action.do_action(idx as i32).await {
-        Ok(ok) => ok,
-        Err(e) => return action_dbus_outcome(e, "perform action"),
+    run_action(&action, &actions, idx, ctx).await
+}
+
+/// Invoke the first action whose name matches `candidates`; `Ok(None)` when the element exposes
+/// no matching action (a submenu item that opens without one).
+async fn try_invoke_named_action(
+    proxies: &Proxies<'_>,
+    candidates: &[&str],
+    ctx: &str,
+) -> Result<Option<Impact>, anyhow::Error> {
+    let Ok(action) = proxies.action().await else {
+        return Ok(None);
     };
-    if ok {
-        Ok(Impact::Done)
-    } else {
-        Err(anyhow!("action '{}' reported failure", actions[idx].name))
-    }
+    let Ok(actions) = action.get_actions().await else {
+        return Ok(None);
+    };
+    let Some(idx) = matching_action_index(&actions, candidates) else {
+        return Ok(None);
+    };
+    run_action(&action, &actions, idx, ctx).await.map(Some)
+}
+
+async fn show_menu_element(proxies: &Proxies<'_>) -> Result<Impact, anyhow::Error> {
+    invoke_named_action(
+        proxies,
+        SHOW_MENU_ACTIONS,
+        "element has no show-menu action",
+        "perform action",
+    )
+    .await
+}
+
+async fn press_element(proxies: &Proxies<'_>) -> Result<Impact, anyhow::Error> {
+    invoke_named_action(
+        proxies,
+        PRESS_ACTIONS,
+        "element has no press/open action",
+        "perform action",
+    )
+    .await
 }
 
 async fn set_element_value(
@@ -1345,6 +1405,10 @@ fn enigo_key(name: &str) -> Result<Key, String> {
         "right" => Key::RightArrow,
         "capslock" => Key::CapsLock,
         "insert" => Key::Insert,
+        "shift" => Key::Shift,
+        "ctrl" | "control" => Key::Control,
+        "alt" | "option" => Key::Alt,
+        "cmd" | "command" | "meta" | "super" => Key::Meta,
         "f1" => Key::F1,
         "f2" => Key::F2,
         "f3" => Key::F3,
@@ -1563,6 +1627,26 @@ fn key_chord(session: &mut InputSession, chord: &str) -> Result<Impact, anyhow::
     Ok(done_after_release(session, &mods))
 }
 
+fn key_hold(session: &mut InputSession, key: Key, seconds: f64) -> Impact {
+    if let Err(e) = session.enigo.key(key, Direction::Press) {
+        // A press that errored may still have reached the server: release again and say so.
+        let state = if session.enigo.key(key, Direction::Release).is_ok() {
+            "the key may have gone down and was released again"
+        } else {
+            "the key may still be held down"
+        };
+        return Impact::Unconfirmed(format!("the key press errored ({e}) — {state}"));
+    }
+    std::thread::sleep(Duration::from_secs_f64(seconds));
+    if let Err(e) = session.enigo.key(key, Direction::Release) {
+        return Impact::Unconfirmed(format!(
+            "the key was held for {seconds}s but its release failed ({e}) — the key may still be \
+             held down"
+        ));
+    }
+    Impact::Done
+}
+
 /// What a drag that stopped after the button went down leaves behind.
 fn drag_incomplete(fx: i32, fy: i32, released: bool) -> Impact {
     let at = format!("the button went down at ({fx}, {fy})");
@@ -1700,6 +1784,7 @@ fn scroll(session: &mut InputSession, length: i32, axis: Axis) -> Impact {
 
 /// Deliver one input, and answer with what it left behind together with the placement the delivery
 /// made: the point posted and the geometry that mapped it come from one read.
+#[expect(clippy::too_many_lines)] // one arm per input gesture reads as one table
 fn raw_input_blocking(
     input: RawInput,
     geo: Option<&SurfaceGeometry>,
@@ -1726,6 +1811,26 @@ fn raw_input_blocking(
         }
         RawInput::TypeText { text } => Ok(core::Actuation::of(type_text(&mut session, &text))),
         RawInput::KeyChord { chord } => key_chord(&mut session, &chord).map(core::Actuation::of),
+        RawInput::KeyHold { key, seconds } => {
+            let key = enigo_key(&key).map_err(anyhow::Error::msg)?;
+            Ok(core::Actuation::of(key_hold(&mut session, key, seconds)))
+        }
+        RawInput::MouseMove { point } => {
+            let geometry = input_geometry(geo)?;
+            let (x, y) = pixel_point(point, &geometry)?;
+            session
+                .enigo
+                .move_mouse(x, y, Coordinate::Abs)
+                .map_err(input_err)?;
+            Ok(core::Actuation::placed(
+                Impact::Done,
+                Some(core::Placement {
+                    geometry,
+                    from: core::surface_local((f64::from(x), f64::from(y)), &geometry),
+                    to: None,
+                }),
+            ))
+        }
         RawInput::Scroll {
             point,
             direction,
@@ -2245,6 +2350,1014 @@ async fn portal_response(
     }
 }
 
+/// The freedesktop application directories searched for a `.desktop` entry, in precedence order:
+/// `$XDG_DATA_HOME` (default `~/.local/share`), then `$XDG_DATA_DIRS` (default
+/// `/usr/local/share:/usr/share`), each under `applications/`.
+fn desktop_dirs() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(data_home) = std::env::var_os("XDG_DATA_HOME").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(data_home));
+    } else if let Some(home) = std::env::var_os("HOME").filter(|value| !value.is_empty()) {
+        roots.push(PathBuf::from(home).join(".local").join("share"));
+    }
+    let data_dirs = std::env::var_os("XDG_DATA_DIRS")
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || "/usr/local/share:/usr/share".to_string(),
+            |value| value.to_string_lossy().into_owned(),
+        );
+    for root in data_dirs.split(':').filter(|dir| !dir.is_empty()) {
+        roots.push(PathBuf::from(root));
+    }
+    let mut dirs = Vec::new();
+    for root in roots {
+        let path = root.join("applications");
+        if !dirs.contains(&path) {
+            dirs.push(path);
+        }
+    }
+    dirs
+}
+
+fn collect_desktop_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            collect_desktop_files(&path, depth + 1, out);
+        } else if path
+            .extension()
+            .is_some_and(|ext| ext == std::ffi::OsStr::new("desktop"))
+        {
+            out.push(path);
+        }
+    }
+}
+
+/// The `.desktop` files of every application directory in precedence order: a file in an earlier
+/// directory shadows a later one with the same desktop-file id.
+fn desktop_entries() -> Vec<PathBuf> {
+    let mut seen = HashSet::new();
+    let mut entries = Vec::new();
+    for dir in desktop_dirs() {
+        let mut in_dir = Vec::new();
+        collect_desktop_files(&dir, 0, &mut in_dir);
+        in_dir.sort();
+        for path in in_dir {
+            let id = path.strip_prefix(&dir).map_or_else(
+                |_| path.to_string_lossy().into_owned(),
+                |relative| {
+                    relative
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy())
+                        .collect::<Vec<_>>()
+                        .join("-")
+                },
+            );
+            if seen.insert(id) {
+                entries.push(path);
+            }
+        }
+    }
+    entries
+}
+
+/// One `.desktop` entry's display name, raw `Exec=` line and visibility flags.
+struct DesktopEntry {
+    name: String,
+    exec: Option<String>,
+    hidden: bool,
+    no_display: bool,
+}
+
+fn read_desktop_entry(path: &Path) -> Option<DesktopEntry> {
+    let text = std::fs::read_to_string(path).ok()?;
+    let mut name = None;
+    let mut exec = None;
+    let mut hidden = false;
+    let mut no_display = false;
+    let mut in_desktop_entry = false;
+    for line in text.lines() {
+        let line = line.trim();
+        if line.starts_with('[') {
+            in_desktop_entry = line == "[Desktop Entry]";
+            continue;
+        }
+        if !in_desktop_entry {
+            continue;
+        }
+        if let Some(value) = line.strip_prefix("Name=")
+            && name.is_none()
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                name = Some(value.to_string());
+            }
+        } else if let Some(value) = line.strip_prefix("Exec=")
+            && exec.is_none()
+        {
+            let value = value.trim();
+            if !value.is_empty() {
+                exec = Some(value.to_string());
+            }
+        } else if line == "Hidden=true" {
+            hidden = true;
+        } else if line == "NoDisplay=true" {
+            no_display = true;
+        }
+    }
+    Some(DesktopEntry {
+        name: name?,
+        exec,
+        hidden,
+        no_display,
+    })
+}
+
+/// Strip freedesktop field codes (`%f`, `%u`, `%U`, `%i`, `%c`, `%k`, …) from one Exec argument.
+fn strip_desktop_field_codes(token: &str) -> String {
+    let mut out = String::with_capacity(token.len());
+    let mut chars = token.chars();
+    while let Some(c) = chars.next() {
+        if c != '%' {
+            out.push(c);
+            continue;
+        }
+        match chars.next() {
+            Some('%') | None => out.push('%'),
+            Some(_) => {}
+        }
+    }
+    out
+}
+
+/// Split a desktop `Exec=` line into program and arguments, respecting quotes and backslashes.
+fn parse_desktop_exec(exec: &str) -> Option<(String, Vec<String>)> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut started = false;
+    let mut chars = exec.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => {
+                if let Some(next) = chars.next() {
+                    current.push(next);
+                    started = true;
+                }
+            }
+            '"' | '\'' => {
+                if quote == Some(c) {
+                    quote = None;
+                } else if quote.is_none() {
+                    quote = Some(c);
+                } else {
+                    current.push(c);
+                }
+                started = true;
+            }
+            c if c.is_whitespace() && quote.is_none() => {
+                if started {
+                    tokens.push(std::mem::take(&mut current));
+                    started = false;
+                }
+            }
+            c => {
+                current.push(c);
+                started = true;
+            }
+        }
+    }
+    if started {
+        tokens.push(current);
+    }
+    let mut cleaned = Vec::new();
+    for token in tokens {
+        let token = strip_desktop_field_codes(&token);
+        if !token.is_empty() {
+            cleaned.push(token);
+        }
+    }
+    let mut iter = cleaned.into_iter();
+    let program = iter.next()?;
+    Some((program, iter.collect()))
+}
+
+fn x11_failure(context: &str, err: impl std::fmt::Display) -> anyhow::Error {
+    core::taxonomy_error(core::ERR_DEGRADED, format!("{context}: {err}"))
+}
+
+fn x11_atom(conn: &RustConnection, name: &[u8]) -> Result<xproto::Atom, anyhow::Error> {
+    let cookie =
+        xproto::intern_atom(conn, false, name).map_err(|e| x11_failure("intern an X11 atom", e))?;
+    let reply = cookie
+        .reply()
+        .map_err(|e| x11_failure("intern an X11 atom", e))?;
+    Ok(reply.atom)
+}
+
+fn x11_get_property(
+    conn: &RustConnection,
+    window: xproto::Window,
+    property: xproto::Atom,
+    type_: xproto::Atom,
+) -> Option<xproto::GetPropertyReply> {
+    xproto::get_property(conn, false, window, property, type_, 0, 4096)
+        .ok()
+        .and_then(|cookie| cookie.reply().ok())
+}
+
+struct EwmhAtoms {
+    net_client_list: xproto::Atom,
+    net_client_list_stacking: xproto::Atom,
+    net_wm_pid: xproto::Atom,
+    net_wm_name: xproto::Atom,
+    net_wm_state: xproto::Atom,
+    net_wm_state_maximized_vert: xproto::Atom,
+    net_wm_state_maximized_horz: xproto::Atom,
+    net_moveresize_window: xproto::Atom,
+    net_close_window: xproto::Atom,
+    net_active_window: xproto::Atom,
+    wm_change_state: xproto::Atom,
+}
+
+impl EwmhAtoms {
+    fn intern(conn: &RustConnection) -> Result<Self, anyhow::Error> {
+        Ok(Self {
+            net_client_list: x11_atom(conn, b"_NET_CLIENT_LIST")?,
+            net_client_list_stacking: x11_atom(conn, b"_NET_CLIENT_LIST_STACKING")?,
+            net_wm_pid: x11_atom(conn, b"_NET_WM_PID")?,
+            net_wm_name: x11_atom(conn, b"_NET_WM_NAME")?,
+            net_wm_state: x11_atom(conn, b"_NET_WM_STATE")?,
+            net_wm_state_maximized_vert: x11_atom(conn, b"_NET_WM_STATE_MAXIMIZED_VERT")?,
+            net_wm_state_maximized_horz: x11_atom(conn, b"_NET_WM_STATE_MAXIMIZED_HORZ")?,
+            net_moveresize_window: x11_atom(conn, b"_NET_MOVERESIZE_WINDOW")?,
+            net_close_window: x11_atom(conn, b"_NET_CLOSE_WINDOW")?,
+            net_active_window: x11_atom(conn, b"_NET_ACTIVE_WINDOW")?,
+            wm_change_state: x11_atom(conn, b"WM_CHANGE_STATE")?,
+        })
+    }
+}
+
+fn x11_top_level_windows(
+    conn: &RustConnection,
+    root: xproto::Window,
+    atoms: &EwmhAtoms,
+) -> Vec<xproto::Window> {
+    let mut windows = Vec::new();
+    for list_atom in [atoms.net_client_list, atoms.net_client_list_stacking] {
+        if let Some(reply) =
+            x11_get_property(conn, root, list_atom, u32::from(xproto::AtomEnum::WINDOW))
+            && let Some(values) = reply.value32()
+        {
+            windows.extend(values);
+        }
+        if !windows.is_empty() {
+            return windows;
+        }
+    }
+    if let Ok(cookie) = xproto::query_tree(conn, root)
+        && let Ok(reply) = cookie.reply()
+    {
+        windows.extend(reply.children);
+    }
+    windows
+}
+
+fn x11_window_title(
+    conn: &RustConnection,
+    window: xproto::Window,
+    net_wm_name: xproto::Atom,
+) -> String {
+    for property in [net_wm_name, u32::from(xproto::AtomEnum::WM_NAME)] {
+        if let Some(reply) =
+            x11_get_property(conn, window, property, u32::from(xproto::AtomEnum::ANY))
+        {
+            let text = String::from_utf8_lossy(&reply.value)
+                .trim_end_matches('\0')
+                .to_string();
+            if !text.is_empty() {
+                return text;
+            }
+        }
+    }
+    String::new()
+}
+
+fn x11_window_pid(
+    conn: &RustConnection,
+    window: xproto::Window,
+    net_wm_pid: xproto::Atom,
+) -> Option<u32> {
+    let reply = x11_get_property(
+        conn,
+        window,
+        net_wm_pid,
+        u32::from(xproto::AtomEnum::CARDINAL),
+    )?;
+    reply.value32()?.next()
+}
+
+fn x11_window_geometry(
+    conn: &RustConnection,
+    window: xproto::Window,
+    root: xproto::Window,
+) -> Option<SurfaceGeometry> {
+    let geometry = xproto::get_geometry(conn, window).ok()?.reply().ok()?;
+    let translated = xproto::translate_coordinates(conn, window, root, 0, 0)
+        .ok()?
+        .reply()
+        .ok()?;
+    if !translated.same_screen {
+        return None;
+    }
+    Some(SurfaceGeometry {
+        x: f64::from(translated.dst_x),
+        y: f64::from(translated.dst_y),
+        width: f64::from(geometry.width),
+        height: f64::from(geometry.height),
+    })
+}
+
+struct X11Window {
+    window: xproto::Window,
+    pid: Option<u32>,
+    title: String,
+    geometry: Option<SurfaceGeometry>,
+}
+
+fn x11_window_info(
+    conn: &RustConnection,
+    root: xproto::Window,
+    window: xproto::Window,
+    atoms: &EwmhAtoms,
+) -> Option<X11Window> {
+    let title = x11_window_title(conn, window, atoms.net_wm_name);
+    let pid = x11_window_pid(conn, window, atoms.net_wm_pid);
+    let geometry = x11_window_geometry(conn, window, root);
+    if title.is_empty() && pid.is_none() && geometry.is_none() {
+        return None;
+    }
+    Some(X11Window {
+        window,
+        pid,
+        title,
+        geometry,
+    })
+}
+
+fn geometry_close(a: &SurfaceGeometry, b: &SurfaceGeometry) -> bool {
+    const TOLERANCE: f64 = 48.0;
+    (a.x - b.x).abs() <= TOLERANCE
+        && (a.y - b.y).abs() <= TOLERANCE
+        && (a.width - b.width).abs() <= TOLERANCE
+        && (a.height - b.height).abs() <= TOLERANCE
+}
+
+fn choose_x11_window(
+    candidates: &[X11Window],
+    app_pid: Option<u32>,
+    title: Option<&str>,
+    surface: &SurfaceGeometry,
+) -> Option<xproto::Window> {
+    let wanted_title = title.map(str::trim).filter(|title| !title.is_empty());
+    let mut best: Option<(u8, xproto::Window)> = None;
+    for candidate in candidates {
+        let pid_match = app_pid.is_some() && candidate.pid == app_pid;
+        let title_match =
+            wanted_title.is_some_and(|wanted| candidate.title.trim().eq_ignore_ascii_case(wanted));
+        let geometry_match = candidate
+            .geometry
+            .as_ref()
+            .is_some_and(|geometry| geometry_close(geometry, surface));
+        if !pid_match && !title_match && !geometry_match {
+            continue;
+        }
+        let score = u8::from(pid_match) * 4 + u8::from(title_match) * 2 + u8::from(geometry_match);
+        if best.is_none_or(|(best_score, _)| score > best_score) {
+            best = Some((score, candidate.window));
+        }
+    }
+    best.map(|(_, window)| window)
+}
+
+fn send_x11_client_message(
+    conn: &RustConnection,
+    root: xproto::Window,
+    window: xproto::Window,
+    message_type: xproto::Atom,
+    data: [u32; 5],
+) -> Result<(), anyhow::Error> {
+    let event = xproto::ClientMessageEvent::new(32, window, message_type, data);
+    xproto::send_event(
+        conn,
+        false,
+        root,
+        xproto::EventMask::SUBSTRUCTURE_REDIRECT | xproto::EventMask::SUBSTRUCTURE_NOTIFY,
+        event,
+    )
+    .map_err(|e| x11_failure("send an X11 window message", e))?;
+    Ok(())
+}
+
+#[expect(clippy::too_many_lines)] // one EWMH message per operation reads as one table
+fn x11_window_manage(
+    app_pid: Option<u32>,
+    title: Option<&str>,
+    surface: &SurfaceGeometry,
+    op: &WindowOp,
+    target: &TargetSpec,
+) -> Result<Impact, anyhow::Error> {
+    let (conn, screen) = x11rb::connect(None)
+        .map_err(|e| core::taxonomy_error(core::ERR_DEGRADED, format!("no X11 display: {e}")))?;
+    let root = conn.setup().roots[screen].root;
+    let atoms = EwmhAtoms::intern(&conn)?;
+    let candidates: Vec<X11Window> = x11_top_level_windows(&conn, root, &atoms)
+        .into_iter()
+        .filter_map(|window| x11_window_info(&conn, root, window, &atoms))
+        .collect();
+    let Some(window) = choose_x11_window(&candidates, app_pid, title, surface) else {
+        let seen = candidates
+            .iter()
+            .map(|candidate| candidate.title.trim())
+            .filter(|title| !title.is_empty())
+            .take(8)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            format!(
+                "no X11 window matched {} — X11 top-level windows: {}",
+                target.describe(),
+                if seen.is_empty() {
+                    "none".to_string()
+                } else {
+                    seen
+                }
+            ),
+        ));
+    };
+    match op {
+        WindowOp::Minimize => {
+            // ICCCM WM_CHANGE_STATE: IconicState is 3.
+            send_x11_client_message(&conn, root, window, atoms.wm_change_state, [3, 0, 0, 0, 0])?;
+        }
+        WindowOp::Maximize => {
+            // EWMH _NET_WM_STATE: 1 = _NET_WM_STATE_ADD, source 1 = normal application.
+            send_x11_client_message(
+                &conn,
+                root,
+                window,
+                atoms.net_wm_state,
+                [
+                    1,
+                    atoms.net_wm_state_maximized_vert,
+                    atoms.net_wm_state_maximized_horz,
+                    1,
+                    0,
+                ],
+            )?;
+        }
+        WindowOp::Restore => {
+            // Remove both maximized states, then ask the WM to de-iconify and focus the window.
+            send_x11_client_message(
+                &conn,
+                root,
+                window,
+                atoms.net_wm_state,
+                [
+                    0,
+                    atoms.net_wm_state_maximized_vert,
+                    atoms.net_wm_state_maximized_horz,
+                    1,
+                    0,
+                ],
+            )?;
+            xproto::map_window(&conn, window)
+                .map_err(|e| x11_failure("un-minimize the window", e))?;
+            send_x11_client_message(
+                &conn,
+                root,
+                window,
+                atoms.net_active_window,
+                [1, 0, 0, 0, 0],
+            )?;
+        }
+        WindowOp::Move {
+            x,
+            y,
+            width,
+            height,
+        } => {
+            let (x, y) = (*x, *y);
+            if !x.is_finite() || !y.is_finite() {
+                return Err(core::taxonomy_error(
+                    core::ERR_DEGRADED,
+                    format!("window move position ({x}, {y}) is not a finite point"),
+                ));
+            }
+            // EWMH _NET_MOVERESIZE_WINDOW: gravity in the low byte (StaticGravity = 10), flags in
+            // bits 8-11 saying which of x, y, width and height are present.
+            let mut flags = 0x0300_u32;
+            let (mut w, mut h) = (0_u32, 0_u32);
+            if let (Some(width), Some(height)) = (width, height) {
+                if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
+                    return Err(core::taxonomy_error(
+                        core::ERR_DEGRADED,
+                        format!(
+                            "window move size ({width}, {height}) is not a finite positive size"
+                        ),
+                    ));
+                }
+                flags |= 0x0C00;
+                w = width.round() as u32;
+                h = height.round() as u32;
+            }
+            let gravity = u32::from(xproto::Gravity::STATIC);
+            let data = [
+                gravity | flags,
+                x.round() as i32 as u32,
+                y.round() as i32 as u32,
+                w,
+                h,
+            ];
+            send_x11_client_message(&conn, root, window, atoms.net_moveresize_window, data)?;
+        }
+        WindowOp::Close => {
+            // EWMH _NET_CLOSE_WINDOW: timestamp 0 (CurrentTime), source 1 = normal application.
+            send_x11_client_message(&conn, root, window, atoms.net_close_window, [0, 1, 0, 0, 0])?;
+        }
+    }
+    conn.flush()
+        .map_err(|e| x11_failure("flush X11 window messages", e))?;
+    Ok(Impact::Done)
+}
+
+struct MenuEntry {
+    object_ref: ObjectRefOwned,
+    role: Role,
+    name: String,
+}
+
+async fn menu_entries(
+    container: &ObjectRefOwned,
+    conn: &zbus::Connection,
+    budget: &core::Budget,
+) -> Result<Vec<MenuEntry>, anyhow::Error> {
+    budget.check()?;
+    let accessible = container
+        .as_accessible_proxy(conn)
+        .await
+        .map_err(|e| dbus_err(e, "open menu"))?;
+    let mut children = if claims_too_many_children(&accessible).await {
+        Vec::new()
+    } else {
+        accessible
+            .get_children()
+            .await
+            .map_err(|e| dbus_err(e, "read menu items"))?
+    };
+    children.truncate(core::MAX_CHILDREN);
+    let mut out = Vec::new();
+    for child in children {
+        budget.check()?;
+        let Ok(accessible) = child.as_accessible_proxy(conn).await else {
+            continue;
+        };
+        let role = accessible.get_role().await.unwrap_or(Role::Unknown);
+        budget.check()?;
+        let name = accessible.name().await.unwrap_or_default();
+        out.push(MenuEntry {
+            object_ref: child,
+            role,
+            name,
+        });
+    }
+    ensure_link(conn)?;
+    Ok(out)
+}
+
+fn menu_name_matches(available: &str, wanted: &str) -> bool {
+    available.trim().to_lowercase() == wanted.trim().to_lowercase()
+}
+
+async fn find_menu_entry(
+    container: &ObjectRefOwned,
+    wanted: &str,
+    conn: &zbus::Connection,
+    budget: &core::Budget,
+) -> Result<(Option<MenuEntry>, Vec<String>), anyhow::Error> {
+    let mut current = container.clone();
+    let mut available = Vec::new();
+    for depth in 0..3 {
+        let mut entries = menu_entries(&current, conn, budget).await?;
+        if depth == 0 {
+            available = entries
+                .iter()
+                .map(|entry| entry.name.trim().to_string())
+                .filter(|name| !name.is_empty())
+                .collect();
+        }
+        if let Some(pos) = entries
+            .iter()
+            .position(|entry| menu_name_matches(&entry.name, wanted))
+        {
+            return Ok((Some(entries.swap_remove(pos)), available));
+        }
+        // A menu item's submenu may be wrapped in a single Menu/PopupMenu child.
+        let wrappers: Vec<MenuEntry> = entries
+            .into_iter()
+            .filter(|entry| matches!(entry.role, Role::Menu | Role::PopupMenu))
+            .collect();
+        let [submenu] = wrappers.as_slice() else {
+            break;
+        };
+        current = submenu.object_ref.clone();
+    }
+    Ok((None, available))
+}
+
+fn menu_available(names: &[String]) -> String {
+    if names.is_empty() {
+        "none".to_string()
+    } else {
+        names
+            .iter()
+            .take(12)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    }
+}
+
+async fn find_menu_root(
+    root: &ObjectRefOwned,
+    conn: &zbus::Connection,
+    budget: &core::Budget,
+) -> Result<Option<ObjectRefOwned>, anyhow::Error> {
+    let mut fallback = None;
+    let mut stack = vec![(root.clone(), 0usize)];
+    let mut visited = 0usize;
+    while let Some((object_ref, depth)) = stack.pop() {
+        budget.check()?;
+        if visited >= core::MAX_TREE_NODES {
+            break;
+        }
+        visited += 1;
+        let Ok(accessible) = object_ref.as_accessible_proxy(conn).await else {
+            continue;
+        };
+        let role = accessible.get_role().await.unwrap_or(Role::Unknown);
+        if role == Role::MenuBar {
+            return Ok(Some(object_ref));
+        }
+        if role == Role::Menu && fallback.is_none() {
+            fallback = Some(object_ref.clone());
+        }
+        if depth >= core::MAX_TREE_DEPTH {
+            continue;
+        }
+        let mut truncation = Truncation::default();
+        if let Some(children) = walkable_children(&accessible, &mut truncation).await {
+            for child in children.into_iter().rev() {
+                stack.push((child, depth + 1));
+            }
+        }
+    }
+    ensure_link(conn)?;
+    Ok(fallback)
+}
+
+/// Whether a menu entry is something a submenu holds.
+fn is_submenu_child(child: &MenuEntry) -> bool {
+    matches!(
+        child.role,
+        Role::Menu | Role::PopupMenu | Role::MenuItem | Role::CheckMenuItem | Role::RadioMenuItem
+    )
+}
+
+/// Whether a menu item can open a submenu: realized menu children, the EXPANDABLE state, or an
+/// explicit expand action. Some toolkits realize a submenu's items only once it opens, so realized
+/// children are not the only signal.
+async fn menu_item_has_submenu(
+    entry: &MenuEntry,
+    conn: &zbus::Connection,
+    budget: &core::Budget,
+) -> Result<bool, anyhow::Error> {
+    let children = menu_entries(&entry.object_ref, conn, budget).await?;
+    if children.iter().any(is_submenu_child) {
+        return Ok(true);
+    }
+    let Ok(accessible) = entry.object_ref.as_accessible_proxy(conn).await else {
+        return Ok(false);
+    };
+    if accessible
+        .get_state()
+        .await
+        .is_ok_and(|state| state.contains(AtspiState::Expandable))
+    {
+        return Ok(true);
+    }
+    let Ok(proxies) = accessible.proxies().await else {
+        return Ok(false);
+    };
+    let Ok(action) = proxies.action().await else {
+        return Ok(false);
+    };
+    Ok(action.get_actions().await.is_ok_and(|actions| {
+        actions
+            .iter()
+            .any(|a| a.name.trim().eq_ignore_ascii_case("expand"))
+    }))
+}
+
+/// Poll briefly for an opened submenu's items: some toolkits realize them only after the item
+/// opens.
+async fn wait_for_submenu_items(
+    container: &ObjectRefOwned,
+    conn: &zbus::Connection,
+    budget: &core::Budget,
+) -> Result<bool, anyhow::Error> {
+    for attempt in 0..core::SUBMENU_POLL_ATTEMPTS {
+        if attempt > 0 {
+            tokio::time::sleep(core::SUBMENU_POLL).await;
+        }
+        if menu_entries(container, conn, budget)
+            .await?
+            .iter()
+            .any(is_submenu_child)
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn walk_menu_path(
+    menu_root: &ObjectRefOwned,
+    path: &[String],
+    conn: &zbus::Connection,
+    budget: &core::Budget,
+    surface: &str,
+) -> Result<Impact, anyhow::Error> {
+    let mut container = menu_root.clone();
+    for (step, wanted) in path.iter().enumerate() {
+        let (found, available) = find_menu_entry(&container, wanted, conn, budget).await?;
+        let Some(entry) = found else {
+            let under = if step == 0 {
+                "the menu bar".to_string()
+            } else {
+                format!("'{}'", path[..step].join(" > "))
+            };
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "menu item '{wanted}' was not found under {under} in {surface} — available: {}",
+                    menu_available(&available)
+                ),
+            ));
+        };
+        let is_final = step + 1 == path.len();
+        if !is_final && !menu_item_has_submenu(&entry, conn, budget).await? {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "menu item '{wanted}' has no submenu — the path continues past a leaf item; \
+                     nothing was chosen"
+                ),
+            ));
+        }
+        {
+            let accessible = entry
+                .object_ref
+                .as_accessible_proxy(conn)
+                .await
+                .map_err(|e| dbus_err(e, "open menu item"))?;
+            let proxies = accessible
+                .proxies()
+                .await
+                .map_err(|e| dbus_err(e, "enumerate menu item interfaces"))?;
+            if is_final {
+                return invoke_named_action(
+                    &proxies,
+                    PRESS_ACTIONS,
+                    "menu item has no press/click/open action",
+                    "perform menu action",
+                )
+                .await;
+            }
+            if let Some(impact) =
+                try_invoke_named_action(&proxies, OPEN_ACTIONS, "perform menu action").await?
+                && let Impact::Unconfirmed(detail) = impact
+            {
+                return Ok(Impact::Unconfirmed(format!(
+                    "opening menu '{wanted}' was not confirmed: {detail}; the rest of the menu \
+                     path was not sent"
+                )));
+            }
+        }
+        if !is_final && !wait_for_submenu_items(&entry.object_ref, conn, budget).await? {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "opening menu item '{wanted}' revealed no submenu — the path continues past \
+                     a leaf item"
+                ),
+            ));
+        }
+        container = entry.object_ref;
+    }
+    Ok(Impact::Done)
+}
+
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_secs(3);
+/// How long the pipe readers are awaited after the tool's own process ends: a tool that
+/// daemonizes (xclip, wl-copy) leaves a descendant holding the inherited pipes, and the call must
+/// not wait for that descendant.
+const CLIPBOARD_PIPE_GRACE: Duration = Duration::from_millis(200);
+const CLIPBOARD_GET_WAYLAND: &[(&str, &[&str])] = &[("wl-paste", &["--no-newline"])];
+const CLIPBOARD_SET_WAYLAND: &[(&str, &[&str])] = &[("wl-copy", &[])];
+const CLIPBOARD_GET_X11: &[(&str, &[&str])] = &[
+    ("xclip", &["-selection", "clipboard", "-o"]),
+    ("xsel", &["--clipboard", "--output"]),
+];
+const CLIPBOARD_SET_X11: &[(&str, &[&str])] = &[
+    ("xclip", &["-selection", "clipboard", "-i"]),
+    ("xsel", &["--clipboard", "--input"]),
+];
+
+struct ClipboardRun {
+    status: Option<std::process::ExitStatus>,
+    timed_out: bool,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
+/// Read a pipe to its end. The task is aborted at the grace deadline, which drops the pipe — no
+/// thread is left blocked on a descendant that inherited it.
+async fn read_pipe<R: tokio::io::AsyncRead + Unpin>(pipe: Option<R>) -> Vec<u8> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut buf = Vec::new();
+    if let Some(mut pipe) = pipe {
+        let _ = pipe.read_to_end(&mut buf).await;
+    }
+    buf
+}
+
+async fn finish_pipe(mut task: tokio::task::JoinHandle<Vec<u8>>, grace: Duration) -> Vec<u8> {
+    if let Ok(Ok(buf)) = tokio::time::timeout(grace, &mut task).await {
+        buf
+    } else {
+        task.abort();
+        Vec::new()
+    }
+}
+
+async fn run_clipboard_tool(
+    program: &str,
+    args: &[&str],
+    input: Option<&str>,
+) -> Result<ClipboardRun, std::io::Error> {
+    use tokio::io::AsyncWriteExt as _;
+
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(args)
+        .stdin(if input.is_some() {
+            std::process::Stdio::piped()
+        } else {
+            std::process::Stdio::null()
+        })
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    let mut child = command.spawn()?;
+    let writer = input.map(|text| {
+        let text = text.to_owned();
+        let mut stdin = child.stdin.take();
+        tokio::spawn(async move {
+            if let Some(stdin) = stdin.as_mut() {
+                let _ = stdin.write_all(text.as_bytes()).await;
+            }
+        })
+    });
+    let stdout_task = tokio::spawn(read_pipe(child.stdout.take()));
+    let stderr_task = tokio::spawn(read_pipe(child.stderr.take()));
+    let mut timed_out = false;
+    let status = match tokio::time::timeout(CLIPBOARD_TIMEOUT, child.wait()).await {
+        Ok(Ok(status)) => Some(status),
+        Ok(Err(_)) => None,
+        Err(_) => {
+            timed_out = true;
+            let _ = child.kill().await;
+            None
+        }
+    };
+    if let Some(mut writer) = writer
+        && tokio::time::timeout(CLIPBOARD_PIPE_GRACE, &mut writer)
+            .await
+            .is_err()
+    {
+        writer.abort();
+    }
+    let stdout = finish_pipe(stdout_task, CLIPBOARD_PIPE_GRACE).await;
+    let stderr = finish_pipe(stderr_task, CLIPBOARD_PIPE_GRACE).await;
+    Ok(ClipboardRun {
+        status,
+        timed_out,
+        stdout,
+        stderr,
+    })
+}
+
+fn clipboard_missing_error(tools: &[(&str, &[&str])]) -> anyhow::Error {
+    let names = tools
+        .iter()
+        .map(|(program, _)| *program)
+        .collect::<Vec<_>>()
+        .join(" or ");
+    core::taxonomy_error(
+        core::ERR_UNSUPPORTED,
+        format!(
+            "the clipboard is not available — none of {names} was found on PATH; install one to \
+             use the clipboard"
+        ),
+    )
+}
+
+/// Run the first available clipboard tool, returning its run: a tool that exits successfully, or
+/// an empty selection reported as exit 1 with empty stdout.
+async fn clipboard_fallback(
+    tools: &[(&str, &[&str])],
+    input: Option<&str>,
+    verb: &str,
+) -> anyhow::Result<ClipboardRun> {
+    let mut last_failure = None;
+    for (program, args) in tools {
+        match run_clipboard_tool(program, args, input).await {
+            Ok(run) => {
+                if run.timed_out {
+                    last_failure = Some(format!(
+                        "{program} did not answer within {}s",
+                        CLIPBOARD_TIMEOUT.as_secs()
+                    ));
+                    continue;
+                }
+                if run
+                    .status
+                    .as_ref()
+                    .is_some_and(std::process::ExitStatus::success)
+                {
+                    return Ok(run);
+                }
+                let detail = String::from_utf8_lossy(&run.stderr).trim().to_string();
+                let code = run.status.as_ref().and_then(std::process::ExitStatus::code);
+                if input.is_none() && run.stdout.is_empty() && code == Some(1) {
+                    // Both xclip and xsel report an empty/ownerless selection as exit 1.
+                    let lower = detail.to_lowercase();
+                    if detail.is_empty()
+                        || lower.contains("not available")
+                        || lower.contains("no selection")
+                        || lower.contains("nothing")
+                    {
+                        return Ok(run);
+                    }
+                }
+                last_failure = Some(if detail.is_empty() {
+                    format!("{program} exited with status {code:?}")
+                } else {
+                    format!("{program}: {detail}")
+                });
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => last_failure = Some(format!("{program}: {e}")),
+        }
+    }
+    let Some(failure) = last_failure else {
+        return Err(clipboard_missing_error(tools));
+    };
+    Err(core::taxonomy_error(
+        core::ERR_DEGRADED,
+        format!("could not {verb} the clipboard — {failure}"),
+    ))
+}
+
+async fn clipboard_read(tools: &[(&str, &[&str])]) -> anyhow::Result<String> {
+    let run = clipboard_fallback(tools, None, "read").await?;
+    Ok(String::from_utf8_lossy(&run.stdout).into_owned())
+}
+
+async fn clipboard_write(tools: &[(&str, &[&str])], text: &str) -> anyhow::Result<()> {
+    clipboard_fallback(tools, Some(text), "write").await?;
+    Ok(())
+}
+
 #[async_trait::async_trait]
 impl Backend for LinuxBackend {
     fn is_supported(&self) -> bool {
@@ -2464,8 +3577,276 @@ impl Backend for LinuxBackend {
         let impact = match act {
             ElementAct::Press => press_element(&proxies).await,
             ElementAct::SetValue { text } => set_element_value(&proxies, &role, &text).await,
+            ElementAct::ShowMenu => show_menu_element(&proxies).await,
         }?;
         Ok(core::impact_note(impact, confirmed.note(locator)))
+    }
+
+    async fn element_center(
+        &self,
+        target: &TargetSpec,
+        locator: &Locator,
+    ) -> Result<(f64, f64), anyhow::Error> {
+        let conn = self.conn().await?;
+        if matches!(target, TargetSpec::Screen) {
+            return Err(core::screen_act_error());
+        }
+        let mut budget = core::Budget::new(core::ACT_BUDGET, "element position", target.describe());
+        let window = resolve_surface(&conn, target, &mut budget).await?;
+        let (root, _handles, _truncation) = build_tree(&window.object_ref, &conn, &budget).await?;
+        let (matched, _confirmed) = core::resolve_locator_confirmed(&root, locator)?;
+        let Some(frame) = matched.frame else {
+            return Err(core::taxonomy_error(
+                core::ERR_DEGRADED,
+                format!(
+                    "the matched element on {} has no on-screen frame, so its centre could not be \
+                     read — run observe again",
+                    budget.target()
+                ),
+            ));
+        };
+        if window.surface.width <= 0.0 || window.surface.height <= 0.0 {
+            return Err(core::taxonomy_error(
+                core::ERR_DEGRADED,
+                format!(
+                    "{} has no measurable surface area, so its element positions could not be read",
+                    budget.target()
+                ),
+            ));
+        }
+        let (x, y, width, height) = frame;
+        let center_x = x + width / 2.0;
+        let center_y = y + height / 2.0;
+        Ok((
+            (center_x / window.surface.width * core::NORMALIZED_MAX)
+                .clamp(0.0, core::NORMALIZED_MAX),
+            (center_y / window.surface.height * core::NORMALIZED_MAX)
+                .clamp(0.0, core::NORMALIZED_MAX),
+        ))
+    }
+
+    async fn window_manage(
+        &self,
+        target: &TargetSpec,
+        op: WindowOp,
+    ) -> Result<Impact, anyhow::Error> {
+        if wayland() {
+            return Err(core::unsupported("window management on Wayland"));
+        }
+        if matches!(target, TargetSpec::Screen) {
+            return Err(core::screen_act_error());
+        }
+        let conn = self.conn().await?;
+        let mut budget =
+            core::Budget::new(core::ACT_BUDGET, "window management", target.describe());
+        let (window_ref, app) = resolve_window(&conn, target, &budget).await?;
+        let proxy = window_ref
+            .as_accessible_proxy(&conn)
+            .await
+            .map_err(|e| dbus_err(e, "open window"))?;
+        let (app_name, title) = surface_identity(target, &proxy, &app).await;
+        core::name_surface(&mut budget, &app_name, title.as_deref());
+        let surface = window_screen_extents(&proxy, &budget)
+            .await?
+            .ok_or_else(|| core::unanswered(budget.target(), "for its window geometry"))?;
+        let app_pid = app.pid.or_else(|| target.app().and_then(|(pid, _)| pid));
+        with_block_in_place(|| x11_window_manage(app_pid, title.as_deref(), &surface, &op, target))
+    }
+
+    async fn menu(&self, target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow::Error> {
+        let conn = self.conn().await?;
+        if matches!(target, TargetSpec::Screen) {
+            return Err(core::screen_act_error());
+        }
+        let mut budget = core::Budget::new(core::ACT_BUDGET, "menu navigation", target.describe());
+        let (window_ref, app) = resolve_window(&conn, target, &budget).await?;
+        let proxy = window_ref
+            .as_accessible_proxy(&conn)
+            .await
+            .map_err(|e| dbus_err(e, "open window"))?;
+        let (app_name, title) = surface_identity(target, &proxy, &app).await;
+        let label = core::name_surface(&mut budget, &app_name, title.as_deref());
+        let Some(menu_root) = find_menu_root(&window_ref, &conn, &budget).await? else {
+            let available = match menu_entries(&window_ref, &conn, &budget).await {
+                Ok(entries) => entries
+                    .iter()
+                    .map(|entry| entry.name.trim().to_string())
+                    .filter(|name| !name.is_empty())
+                    .collect::<Vec<_>>(),
+                Err(_) => Vec::new(),
+            };
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "no menu bar was found in {label} — top-level items available: {}",
+                    menu_available(&available)
+                ),
+            ));
+        };
+        walk_menu_path(&menu_root, path, &conn, &budget, &label).await
+    }
+
+    async fn launch_app(&self, name: &str) -> Result<AppInfo, anyhow::Error> {
+        let wanted = name.trim();
+        let wanted_lower = wanted.to_lowercase();
+        let mut available = Vec::new();
+        for path in desktop_entries() {
+            let Some(entry) = read_desktop_entry(&path) else {
+                continue;
+            };
+            // Hidden and NoDisplay entries are neither listed nor launched; a same-id entry in a
+            // higher-precedence directory already shadows them in `desktop_entries`.
+            if entry.hidden || entry.no_display {
+                continue;
+            }
+            if !available.contains(&entry.name) {
+                available.push(entry.name.clone());
+            }
+            if entry.name.to_lowercase() != wanted_lower {
+                continue;
+            }
+            let Some(exec) = entry.exec else {
+                continue;
+            };
+            let Some((program, args)) = parse_desktop_exec(&exec) else {
+                continue;
+            };
+            let mut command = std::process::Command::new(&program);
+            command
+                .args(&args)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null());
+            // Detach the launched application from this service's process group.
+            command.process_group(0);
+            let mut child = command.spawn().map_err(|e| {
+                core::taxonomy_error(
+                    core::ERR_DEGRADED,
+                    format!("could not launch '{}' ({program}): {e}", entry.name),
+                )
+            })?;
+            let child_pid = child.id();
+            // Reap the child when it exits so it does not linger as a zombie; the application
+            // itself keeps running.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            // A desktop entry's display name may differ from the application's accessibility
+            // name: resolve the launched application for a moment so the identity returned is
+            // the one later calls address.
+            for attempt in 0..core::LAUNCH_POLL_ATTEMPTS {
+                if attempt > 0 {
+                    tokio::time::sleep(core::LAUNCH_POLL).await;
+                }
+                let Ok(conn) = self.conn().await else { break };
+                let budget = core::Budget::new(
+                    core::LIST_BUDGET,
+                    "launched application lookup",
+                    entry.name.clone(),
+                );
+                if let Ok(apps) = enumerate_apps(&conn, &budget).await
+                    && let Some((_, info)) = apps.iter().find(|(_, info)| {
+                        info.pid == Some(child_pid) || info.name.eq_ignore_ascii_case(&entry.name)
+                    })
+                {
+                    return Ok(info.clone());
+                }
+            }
+            return Ok(AppInfo {
+                pid: None,
+                name: entry.name,
+            });
+        }
+        available.sort();
+        let sample = available
+            .iter()
+            .take(8)
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ");
+        Err(core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            format!(
+                "no desktop application named '{name}' was found — available desktop entries: {}",
+                if sample.is_empty() {
+                    "none".to_string()
+                } else {
+                    sample
+                }
+            ),
+        ))
+    }
+
+    async fn activate_app(&self, app: &AppInfo) -> Result<Impact, anyhow::Error> {
+        let conn = self.conn().await?;
+        let budget = core::Budget::new(
+            core::LIST_BUDGET,
+            "application activation",
+            app.name.clone(),
+        );
+        let apps = enumerate_apps(&conn, &budget).await?;
+        let needle = app.name.to_lowercase();
+        let found = apps
+            .iter()
+            .find(|(_, info)| info.name.to_lowercase() == needle)
+            .or_else(|| {
+                apps.iter()
+                    .find(|(_, info)| app.pid.is_some() && info.pid == app.pid)
+            });
+        let Some((app_ref, _)) = found else {
+            let available = apps
+                .iter()
+                .map(|(_, info)| info.name.as_str())
+                .take(8)
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "'{}' is not running or exposes no accessibility tree — running applications: \
+                     {}",
+                    app.name,
+                    if available.is_empty() {
+                        "none".to_string()
+                    } else {
+                        available
+                    }
+                ),
+            ));
+        };
+        let window_ref = app_current_window(&conn, app_ref, &app.name, &budget).await?;
+        let target = TargetSpec::App {
+            app_pid: app.pid,
+            app_name: app.name.clone(),
+        };
+        match raise_window(&conn, &window_ref, &target).await {
+            Ok(()) => Ok(Impact::Done),
+            Err(err) if err.to_string().starts_with(core::ERR_DEGRADED) => {
+                Ok(Impact::Unconfirmed(format!(
+                    "focus was requested for {} but the window did not report active/focused: {err:#}",
+                    app.name
+                )))
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    async fn clipboard_get(&self) -> Result<String, anyhow::Error> {
+        let tools = if wayland() {
+            CLIPBOARD_GET_WAYLAND
+        } else {
+            CLIPBOARD_GET_X11
+        };
+        clipboard_read(tools).await
+    }
+
+    async fn clipboard_set(&self, text: &str) -> Result<(), anyhow::Error> {
+        let tools = if wayland() {
+            CLIPBOARD_SET_WAYLAND
+        } else {
+            CLIPBOARD_SET_X11
+        };
+        clipboard_write(tools, text).await
     }
 
     async fn raw_input(
@@ -2490,9 +3871,19 @@ impl Backend for LinuxBackend {
             let conn = self.conn().await?;
             let (window_ref, _app) = resolve_window(&conn, target, &budget).await?;
             raise_window(&conn, &window_ref, target).await?;
+        } else if matches!(input, RawInput::Click { .. })
+            && matches!(target, TargetSpec::Window { .. } | TargetSpec::App { .. })
+        {
+            // A click at a point lies on the named window, so it must be in front for the click to
+            // land there: a window that cannot be raised refuses the click rather than sending it
+            // into whatever is on top.
+            let conn = self.conn().await?;
+            let (window_ref, _app) = resolve_window(&conn, target, &budget).await?;
+            raise_window(&conn, &window_ref, target).await?;
         }
         let geo = match &input {
             RawInput::Click { .. }
+            | RawInput::MouseMove { .. }
             | RawInput::Scroll { point: Some(_), .. }
             | RawInput::Drag { .. } => Some(self.surface_geometry_with(target, &mut budget).await?),
             _ => None,

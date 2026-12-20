@@ -116,8 +116,147 @@ pub(super) fn act_on_element(
     let impact = match act {
         ElementAct::Press => press(element, &resolved),
         ElementAct::SetValue { text } => set_value(element, resolved.hwnd, text),
+        ElementAct::ShowMenu => Err(core::taxonomy_error(
+            core::ERR_UNSUPPORTED,
+            "context menu via accessibility is not supported — use a right click",
+        )),
     }?;
     Ok(core::impact_note(impact, confirmed.note(locator)))
+}
+
+/// The element's centre in normalized 0-1000 surface coordinates, read fresh from the tree so an
+/// escalated coordinate action lands on the element the ref still names.
+pub(super) fn element_center(
+    uia: &IUIAutomation,
+    target: &TargetSpec,
+    locator: &Locator,
+) -> anyhow::Result<(f64, f64)> {
+    let resolved = window::resolve(target)?;
+    let element = window_element(uia, &resolved)?;
+    let budget = core::Budget::new(
+        WALK_DEADLINE,
+        "tree walk",
+        core::window_description(&resolved.app_name, &resolved.title),
+    );
+    let tree = build_tree(uia, &element, resolved.surface, &budget)?;
+    let (matched, _) = core::resolve_locator_confirmed(&tree.root, locator)?;
+    let index = core::pre_order_index(&tree.root, matched);
+    let element = tree.handles.get(index).ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_STALE_ELEMENT,
+            "element is no longer in the window's tree — re-observe and use a fresh ref",
+        )
+    })?;
+    let point = clickable_point(element).ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_UNSUPPORTED,
+            "element has no visible point — re-observe, or act on it by coordinates",
+        )
+    })?;
+    core::surface_to_normalized(f64::from(point.x), f64::from(point.y), &resolved.surface)
+}
+
+/// Traverse the target window's menu bar along `path` and invoke the last item.
+pub(super) fn menu(
+    uia: &IUIAutomation,
+    target: &TargetSpec,
+    path: &[String],
+) -> anyhow::Result<Impact> {
+    if path.is_empty() {
+        return Err(core::taxonomy_error(
+            core::ERR_NOT_MATCHED,
+            "menu path is empty — name at least one menu item",
+        ));
+    }
+    let resolved = window::resolve(target)?;
+    window::ensure_actuation_allowed(Some(resolved.hwnd))?;
+    window::ensure_not_own_window(resolved.hwnd)?;
+    let root = window_element(uia, &resolved)?;
+    let budget = core::Budget::new(
+        WALK_DEADLINE,
+        "menu walk",
+        core::window_description(&resolved.app_name, &resolved.title),
+    );
+    // SAFETY: `uia` is this thread's client; the walker comes back owned.
+    let walker = unsafe { uia.ControlViewWalker() }
+        .map_err(|e| map_uia_error("open the accessibility tree walker", &e))?;
+    let menubar = find_menu_bar(&walker, &root, &budget)?.ok_or_else(|| {
+        core::taxonomy_error(
+            core::ERR_UNSUPPORTED,
+            format!(
+                "{} exposes no accessibility menu bar — use keyboard shortcuts, or click the menu \
+                 by coordinates",
+                core::window_description(&resolved.app_name, &resolved.title)
+            ),
+        )
+    })?;
+    let mut parent = menubar;
+    let mut level = "the menu bar".to_string();
+    for (index, wanted) in path.iter().enumerate() {
+        let Some(found) = find_named(&walker, &parent, wanted, &budget)? else {
+            let names = available_names(&walker, &parent, &budget)?;
+            let available = if names.is_empty() {
+                "no menu items are exposed under it".to_string()
+            } else {
+                format!("available: {}", names.join(", "))
+            };
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "no menu item named \"{wanted}\" under {level} — {available}; nothing was chosen"
+                ),
+            ));
+        };
+        if index + 1 == path.len() {
+            return invoke_menu_item(&found);
+        }
+        let realized = !menu_items(&walker, &found, &budget)?.is_empty();
+        if !realized && !can_expand_menu_item(&found) {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "menu item \"{wanted}\" has no submenu — the path continues past a leaf item; \
+                     nothing was chosen"
+                ),
+            ));
+        }
+        if let Impact::Unconfirmed(detail) = expand_menu_item(&found)? {
+            return Ok(Impact::Unconfirmed(format!(
+                "menu item \"{wanted}\" did not confirm expanding, so the rest of the menu path \
+                 was not chosen — {detail}"
+            )));
+        }
+        // UIA commonly realizes a submenu's items only once the item expands: poll for them
+        // before descending, so the next lookup reads the opened menu.
+        if !realized && !wait_for_submenu_items(&walker, &found, &budget)? {
+            return Err(core::taxonomy_error(
+                core::ERR_NOT_MATCHED,
+                format!(
+                    "menu item \"{wanted}\" expanded but exposed no submenu items — the path \
+                     continues past a leaf item"
+                ),
+            ));
+        }
+        parent = found;
+        level = format!("menu item \"{wanted}\"");
+    }
+    Ok(Impact::Done)
+}
+
+fn wait_for_submenu_items(
+    walker: &IUIAutomationTreeWalker,
+    item: &IUIAutomationElement,
+    budget: &core::Budget,
+) -> anyhow::Result<bool> {
+    for attempt in 0..core::SUBMENU_POLL_ATTEMPTS {
+        if attempt > 0 {
+            std::thread::sleep(core::SUBMENU_POLL);
+        }
+        if !menu_items(walker, item, budget)?.is_empty() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Attributed to the surface the call addressed when it can be: the element must belong to the
@@ -467,12 +606,22 @@ fn attempt<T: windows::core::Interface>(
     id: UIA_PATTERN_ID,
     action: impl FnOnce(&T) -> windows::core::Result<()>,
 ) -> Option<anyhow::Result<Impact>> {
+    attempt_named(element, id, "press the element", action)
+}
+
+/// The same probe with its own description for the error text.
+fn attempt_named<T: windows::core::Interface>(
+    element: &IUIAutomationElement,
+    id: UIA_PATTERN_ID,
+    what: &str,
+    action: impl FnOnce(&T) -> windows::core::Result<()>,
+) -> Option<anyhow::Result<Impact>> {
     // SAFETY: `element` is live and the pattern id is a constant; the pattern comes back owned.
     let pattern = unsafe { element.GetCurrentPatternAs::<T>(id) }.ok()?;
     match action(&pattern) {
         Ok(()) => Some(Ok(Impact::Done)),
         Err(error) if is_unsupported(&error) => None,
-        Err(error) => Some(map_uia_action_error("press the element", &error)),
+        Err(error) => Some(map_uia_action_error(what, &error)),
     }
 }
 
@@ -512,6 +661,204 @@ fn clickable_point(element: &IUIAutomationElement) -> Option<POINT> {
         x: rect.left + (rect.right - rect.left) / 2,
         y: rect.top + (rect.bottom - rect.top) / 2,
     })
+}
+
+fn control_type(element: &IUIAutomationElement) -> i32 {
+    // SAFETY: `element` is live; the control type is returned by value.
+    unsafe { element.CurrentControlType() }.map_or(0, |id| id.0)
+}
+
+fn element_name(element: &IUIAutomationElement) -> Option<String> {
+    // SAFETY: `element` is live; the name comes back as an owned `BSTR`.
+    unsafe { element.CurrentName() }
+        .ok()
+        .map(|name| name.to_string())
+        .filter(|name| !name.is_empty())
+}
+
+fn name_matches(element: &IUIAutomationElement, wanted: &str) -> bool {
+    element_name(element).is_some_and(|name| name.trim().eq_ignore_ascii_case(wanted.trim()))
+}
+
+fn find_menu_bar(
+    walker: &IUIAutomationTreeWalker,
+    root: &IUIAutomationElement,
+    budget: &core::Budget,
+) -> anyhow::Result<Option<IUIAutomationElement>> {
+    let mut stack = vec![root.clone()];
+    let mut seen = 0usize;
+    while let Some(element) = stack.pop() {
+        budget.check()?;
+        seen += 1;
+        if seen > MAX_NODES {
+            break;
+        }
+        if control_type(&element) == UIA_MenuBarControlTypeId.0 {
+            return Ok(Some(element));
+        }
+        for child in child_elements(walker, &element, budget)?.into_iter().rev() {
+            stack.push(child);
+        }
+    }
+    Ok(None)
+}
+
+fn child_elements(
+    walker: &IUIAutomationTreeWalker,
+    element: &IUIAutomationElement,
+    budget: &core::Budget,
+) -> anyhow::Result<Vec<IUIAutomationElement>> {
+    let mut children = Vec::new();
+    budget.check()?;
+    // SAFETY: `element` belongs to this thread's client; the child comes back owned.
+    let mut child = unsafe { walker.GetFirstChildElement(element) }.ok();
+    while let Some(current) = child {
+        budget.check()?;
+        // SAFETY: `current` is owned and live; the sibling comes back owned.
+        let next = unsafe { walker.GetNextSiblingElement(&current) }.ok();
+        children.push(current);
+        child = next;
+    }
+    Ok(children)
+}
+
+/// Whether an element is a `Menu` container: a submenu's items may be children of one rather
+/// than of the menu item that opened it.
+fn is_menu_container(element: &IUIAutomationElement) -> bool {
+    control_type(element) == UIA_MenuControlTypeId.0
+}
+
+/// The menu items directly under `parent`, unwrapping `Menu` containers: a submenu's items may
+/// sit under a Menu element, while a nested menu item's own subtree is never searched.
+fn menu_items(
+    walker: &IUIAutomationTreeWalker,
+    parent: &IUIAutomationElement,
+    budget: &core::Budget,
+) -> anyhow::Result<Vec<IUIAutomationElement>> {
+    let mut items = Vec::new();
+    let mut stack: Vec<IUIAutomationElement> = child_elements(walker, parent, budget)?
+        .into_iter()
+        .rev()
+        .collect();
+    while let Some(child) = stack.pop() {
+        if is_menu_container(&child) {
+            for nested in child_elements(walker, &child, budget)?.into_iter().rev() {
+                stack.push(nested);
+            }
+        } else {
+            items.push(child);
+        }
+    }
+    Ok(items)
+}
+
+fn find_named(
+    walker: &IUIAutomationTreeWalker,
+    parent: &IUIAutomationElement,
+    wanted: &str,
+    budget: &core::Budget,
+) -> anyhow::Result<Option<IUIAutomationElement>> {
+    Ok(menu_items(walker, parent, budget)?
+        .into_iter()
+        .find(|item| name_matches(item, wanted)))
+}
+
+fn available_names(
+    walker: &IUIAutomationTreeWalker,
+    parent: &IUIAutomationElement,
+    budget: &core::Budget,
+) -> anyhow::Result<Vec<String>> {
+    Ok(menu_items(walker, parent, budget)?
+        .iter()
+        .filter_map(element_name)
+        .collect())
+}
+
+/// Whether a menu item can open a submenu whose children UIA realizes only after expansion: the
+/// element advertises the ExpandCollapse pattern. A leaf item exposes no such pattern, so it is
+/// never invoked to find out whether it has a submenu.
+fn can_expand_menu_item(element: &IUIAutomationElement) -> bool {
+    // SAFETY: `element` is live and the pattern id is a constant; the pattern comes back owned.
+    unsafe {
+        element
+            .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
+    }
+    .is_ok()
+}
+
+/// The Invoke pattern, or `None` when the element does not support it.
+fn invoke_pattern(element: &IUIAutomationElement, ctx: &str) -> Option<anyhow::Result<Impact>> {
+    attempt_named(
+        element,
+        UIA_InvokePatternId,
+        ctx,
+        |p: &IUIAutomationInvokePattern| unsafe { p.Invoke() },
+    )
+}
+
+/// The LegacyIAccessible pattern's default action, or `None` when unsupported.
+fn legacy_action_pattern(
+    element: &IUIAutomationElement,
+    ctx: &str,
+) -> Option<anyhow::Result<Impact>> {
+    attempt_named(
+        element,
+        UIA_LegacyIAccessiblePatternId,
+        ctx,
+        |p: &IUIAutomationLegacyIAccessiblePattern| unsafe { p.DoDefaultAction() },
+    )
+}
+
+/// The ExpandCollapse pattern: expands the item (or, with `toggle`, collapses it when expanded),
+/// or `None` when unsupported.
+fn expand_collapse_pattern(
+    element: &IUIAutomationElement,
+    ctx: &str,
+    toggle: bool,
+) -> Option<anyhow::Result<Impact>> {
+    attempt_named(
+        element,
+        UIA_ExpandCollapsePatternId,
+        ctx,
+        |p: &IUIAutomationExpandCollapsePattern| unsafe {
+            let expanded = p
+                .CurrentExpandCollapseState()
+                .is_ok_and(|state| state == ExpandCollapseState_Expanded);
+            if !expanded {
+                p.Expand()
+            } else if toggle {
+                p.Collapse()
+            } else {
+                Ok(())
+            }
+        },
+    )
+}
+
+fn expand_menu_item(element: &IUIAutomationElement) -> anyhow::Result<Impact> {
+    let ctx = "expand the menu item";
+    expand_collapse_pattern(element, ctx, false)
+        .or_else(|| invoke_pattern(element, ctx))
+        .or_else(|| legacy_action_pattern(element, ctx))
+        .unwrap_or_else(|| {
+            Err(core::taxonomy_error(
+                core::ERR_UNSUPPORTED,
+                "menu item supports no expand action — open its menu with the keyboard or a click",
+            ))
+        })
+}
+
+fn invoke_menu_item(element: &IUIAutomationElement) -> anyhow::Result<Impact> {
+    let ctx = "invoke the menu item";
+    invoke_pattern(element, ctx)
+        .or_else(|| legacy_action_pattern(element, ctx))
+        .or_else(|| expand_collapse_pattern(element, ctx, true))
+        .unwrap_or_else(|| {
+            Err(core::taxonomy_error(
+                core::ERR_UNSUPPORTED,
+                "menu item supports no invoke action — use the keyboard or click it by coordinates",
+            ))
+        })
 }
 
 /// The value pattern when writable, otherwise — for an EDITABLE control only — focus it and type
@@ -565,6 +912,9 @@ fn set_value(element: &IUIAutomationElement, hwnd: HWND, text: &str) -> anyhow::
                  unknown"
             ),
         ));
+    }
+    if text.is_empty() {
+        return input::delete_selection();
     }
     input::type_text_into_focus(text)
 }

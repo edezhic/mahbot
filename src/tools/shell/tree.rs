@@ -484,12 +484,21 @@ mod tests {
     }
 
     /// The lines the sweep must not read: comments (the docs name the flags), and every
-    /// `#[cfg(...)]`-gated item the given leaf rules out.
+    /// `#[cfg(...)]`-gated item — or the whole file under a file-level `#![cfg(...)]` — the given
+    /// leaf rules out.
     fn skipped_lines(lines: &[&str], leaf: fn(&str) -> Gate) -> Vec<bool> {
         let mut skipped: Vec<bool> = lines
             .iter()
             .map(|l| l.trim_start().starts_with("//"))
             .collect();
+        if let Some(predicate) = lines.iter().find_map(|line| {
+            line.trim()
+                .strip_prefix("#![cfg(")
+                .and_then(|rest| rest.strip_suffix(")]"))
+        }) && evaluate(predicate, leaf) == Gate::No
+        {
+            return vec![true; lines.len()];
+        }
         for (i, text) in lines.iter().enumerate() {
             if cfg_predicate(text).is_some_and(|p| evaluate(p, leaf) == Gate::No) {
                 skipped[i..gated_item_end(lines, i)].fill(true);
@@ -599,7 +608,7 @@ mod tests {
     /// build, the windowless half being the windows path's.
     ///
     /// A source scan, not a proof: it judges per enclosing function and cannot see a `#[cfg]` on a
-    /// `mod` declaration elsewhere.
+    /// `mod` declaration elsewhere; a file-level `#![cfg(...)]` inside the file itself is seen.
     #[test]
     fn every_production_spawn_is_windowless() {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));

@@ -46,10 +46,6 @@ pub(crate) const RENDER_VALUE_CHARS: usize = 120;
 
 /// Most characters one node value keeps: the read's cap, not the dump's — a document-shaped field
 /// reports a whole file. A cut value keeps its beginning and is counted in the header.
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    expect(dead_code)
-)]
 pub(crate) const MAX_VALUE_CHARS: usize = 2000;
 
 /// Most characters one accessible name keeps, as with a value: a title can be a document too. The
@@ -67,6 +63,9 @@ pub(crate) const MAX_ARG_CHARS: usize = 2000;
 /// The scroll range in wheel ticks: one tick is one notch — one wheel event on macOS and Windows, a
 /// press/release pair on Linux, under the same lock. Zero names no motion.
 pub(crate) const MAX_SCROLL_AMOUNT: u32 = 100;
+
+/// Longest a held key stays down: the action lock is held for the whole hold.
+pub(crate) const MAX_HOLD_SECS: f64 = 10.0;
 
 /// Ceiling on the pixels ONE capture call may hold at once, chosen by the product rather than taken
 /// from what the machine reports: this process aborts on a failed allocation. Every capture buffer
@@ -301,14 +300,9 @@ pub(crate) const ERR_NOT_MATCHED: &str = "not-matched";
 pub(crate) const ERR_SURFACE_GONE: &str = "surface-gone";
 /// The target is mahbot's own interface and this platform cannot act on itself from inside the
 /// process.
-#[cfg_attr(not(target_os = "windows"), expect(dead_code))]
 pub(crate) const ERR_SELF_TARGET: &str = "self-target";
 /// The point a click was aimed at lies over another application's window. Its own word because it
 /// is the only refusal a plain repeat clears.
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "windows", test)),
-    expect(dead_code)
-)]
 pub(crate) const ERR_BLOCKED: &str = "blocked";
 /// The window a call names sits on a desktop no display is showing — nothing this tool can do
 /// clears it.
@@ -317,6 +311,15 @@ pub(crate) const ERR_OTHER_DESKTOP: &str = "other-desktop";
 #[must_use]
 pub(crate) fn taxonomy_error(kind: &str, msg: impl fmt::Display) -> anyhow::Error {
     anyhow!("{kind}: {msg}")
+}
+
+/// A capability this platform's backend does not implement.
+#[must_use]
+pub(crate) fn unsupported(what: &str) -> anyhow::Error {
+    taxonomy_error(
+        ERR_UNSUPPORTED,
+        format!("{what} is not available on this platform"),
+    )
 }
 
 #[cfg_attr(
@@ -1364,7 +1367,29 @@ impl PartialEq for TargetSpec {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ElementAct {
     Press,
-    SetValue { text: String },
+    SetValue {
+        text: String,
+    },
+    /// Open the element's context menu through the accessibility layer.
+    ShowMenu,
+}
+
+/// One window-management operation. `Move` carries the window's new position and optional size
+/// in screen pixels.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum WindowOp {
+    Minimize,
+    Maximize,
+    Restore,
+    /// Move the window to `(x, y)` and, when both are given, resize it to `(width, height)`; a
+    /// missing size keeps the window's own, so a minimized window can be moved without its frame.
+    Move {
+        x: f64,
+        y: f64,
+        width: Option<f64>,
+        height: Option<f64>,
+    },
+    Close,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -1408,6 +1433,13 @@ pub(crate) enum RawInput {
     KeyChord {
         chord: String,
     },
+    KeyHold {
+        key: String,
+        seconds: f64,
+    },
+    MouseMove {
+        point: (f64, f64),
+    },
     Scroll {
         point: Option<(f64, f64)>,
         direction: ScrollDirection,
@@ -1446,6 +1478,28 @@ pub(crate) const RAISE_SETTLE_STEPS: usize = 4;
 
 #[cfg_attr(not(any(target_os = "linux", target_os = "macos")), expect(dead_code))]
 pub(crate) const RAISE_SETTLE_MS: u64 = 25;
+
+/// How long an opened submenu is polled for its items, and the pause between polls. A batch's
+/// time cap counts these polls too.
+pub(crate) const SUBMENU_POLL_ATTEMPTS: usize = 8;
+
+pub(crate) const SUBMENU_POLL: Duration = Duration::from_millis(75);
+
+/// How long a launch waits for the application (or its window) to appear, and the pause between
+/// polls. macOS cold-starts take seconds; Linux and Windows resolve the launched process from a
+/// listing that settles in about two.
+#[cfg(target_os = "macos")]
+pub(crate) const LAUNCH_POLL_ATTEMPTS: usize = 50;
+#[cfg(not(target_os = "macos"))]
+pub(crate) const LAUNCH_POLL_ATTEMPTS: usize = 10;
+
+pub(crate) const LAUNCH_POLL: Duration = Duration::from_millis(200);
+
+/// How long a window transition (zoom, full screen) or an application activation is polled to
+/// settle, and the pause between polls. The batch cap's launch ceiling uses the same budget.
+pub(crate) const WINDOW_SETTLE_ATTEMPTS: usize = 20;
+
+pub(crate) const WINDOW_SETTLE: Duration = Duration::from_millis(100);
 
 /// Parse a key chord string ("cmd+shift+t", "return") into modifiers and a single lowercased key
 /// name.
@@ -1564,6 +1618,14 @@ pub(crate) fn check_raw_input(input: &RawInput) -> anyhow::Result<()> {
         }
         RawInput::TypeText { text } => check_arg_len("text", text),
         RawInput::KeyChord { .. } => Ok(()),
+        RawInput::KeyHold { key, seconds } => {
+            check_arg_len("key", key)?;
+            if !seconds.is_finite() || *seconds <= 0.0 || *seconds > MAX_HOLD_SECS {
+                anyhow::bail!("hold seconds must be in (0, {MAX_HOLD_SECS}] — got {seconds}");
+            }
+            Ok(())
+        }
+        RawInput::MouseMove { point } => check_point("move point", point.0, point.1),
     }
 }
 
@@ -1995,16 +2057,24 @@ pub(crate) fn forget_look(target: &TargetSpec) {
 
 /// Forget the remembered look of an application a failed call named without an id.
 pub(crate) fn forget_look_of_app_argument(arg: &str) {
-    let name = arg.trim();
-    let pid = name.parse::<u32>().ok();
+    let (name, pid) = app_argument(arg);
     forget_where(|look| {
-        let named_by_pid = pid.is_some_and(|pid| {
-            look.target
-                .app()
-                .is_some_and(|(look_pid, _)| look_pid == Some(pid))
-        });
-        named_by_pid || look.obs.app_name.eq_ignore_ascii_case(name)
+        app_argument_matches(&look.target, name, pid)
+            || look.obs.app_name.eq_ignore_ascii_case(name)
     });
+}
+
+/// An application argument split into its trimmed text and the pid it parses as, if any.
+fn app_argument(arg: &str) -> (&str, Option<u32>) {
+    let name = arg.trim();
+    (name, name.parse::<u32>().ok())
+}
+
+/// Whether a target's application is the one an application argument names, by pid or by name.
+fn app_argument_matches(target: &TargetSpec, name: &str, pid: Option<u32>) -> bool {
+    target.app().is_some_and(|(target_pid, app_name)| {
+        pid.is_some_and(|pid| target_pid == Some(pid)) || app_name.eq_ignore_ascii_case(name)
+    })
 }
 
 fn forget_where(gone: impl Fn(&Look) -> bool) {
@@ -2048,6 +2118,38 @@ pub(crate) fn set_last_surface(target: TargetSpec) {
         return;
     };
     LAST_SURFACE.lock().unwrap_poison().insert(key, target);
+}
+
+/// Unpin the last surface when it names `target`: a window by its own record, an application by
+/// any of its windows — a surface confirmed gone must not stay the target of a target-less call.
+pub(crate) fn forget_last_surface(target: &TargetSpec) {
+    let Some(key) = crate::agent::current_agent_id() else {
+        return;
+    };
+    let mut guard = LAST_SURFACE.lock().unwrap_poison();
+    let matches = guard.get(&key).is_some_and(|last| match target {
+        TargetSpec::Window { .. } => last == target,
+        TargetSpec::App { .. } => same_application(last, target),
+        TargetSpec::Focused | TargetSpec::Screen => false,
+    });
+    if matches {
+        guard.remove(&key);
+    }
+}
+
+/// Unpin the last surface when it names the application argument (a pid or a name).
+pub(crate) fn forget_last_surface_of_app_argument(arg: &str) {
+    let Some(key) = crate::agent::current_agent_id() else {
+        return;
+    };
+    let (name, pid) = app_argument(arg);
+    let mut guard = LAST_SURFACE.lock().unwrap_poison();
+    let matches = guard
+        .get(&key)
+        .is_some_and(|last| app_argument_matches(last, name, pid));
+    if matches {
+        guard.remove(&key);
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3412,6 +3514,114 @@ pub(crate) fn geometry_change(before: &SurfaceGeometry, now: &SurfaceGeometry) -
     }
 }
 
+/// Whether an element matches a wait matcher: kind (normalized role, case-insensitive) and name
+/// (exact) — whichever the caller supplied. Both absent matches any node.
+#[must_use]
+pub(crate) fn find_element<'a>(
+    root: &'a UiNode,
+    kind: Option<&str>,
+    name: Option<&str>,
+) -> Option<&'a UiNode> {
+    fn rec<'a>(node: &'a UiNode, kind: Option<&str>, name: Option<&str>) -> Option<&'a UiNode> {
+        let kind_ok = kind
+            .is_none_or(|k| normalized_role(&node.role).eq_ignore_ascii_case(normalized_role(k)));
+        let name_ok = name.is_none_or(|n| node.name.as_deref() == Some(n));
+        if kind_ok && name_ok {
+            return Some(node);
+        }
+        node.children.iter().find_map(|c| rec(c, kind, name))
+    }
+    rec(root, kind, name)
+}
+
+fn nodes_differ(a: &UiNode, b: &UiNode) -> bool {
+    !normalized_role(&a.role).eq_ignore_ascii_case(normalized_role(&b.role))
+        || a.name != b.name
+        || a.value != b.value
+        || match (a.frame, b.frame) {
+            (Some((ax, ay, aw, ah)), Some((bx, by, bw, bh))) => {
+                !same_place((ax, ay), (bx, by)) || !same_place((aw, ah), (bw, bh))
+            }
+            (None, None) => false,
+            _ => true,
+        }
+        || a.actions != b.actions
+        || a.focused != b.focused
+        || a.children.len() != b.children.len()
+        || a.children
+            .iter()
+            .zip(&b.children)
+            .any(|(x, y)| nodes_differ(x, y))
+}
+
+/// Whether the surface's tree or geometry changed between two observations.
+#[must_use]
+pub(crate) fn surface_differs(before: &Observation, after: &Observation) -> bool {
+    geometry_change(&before.surface, &after.surface).is_some()
+        || nodes_differ(&before.root, &after.root)
+}
+
+/// Whether an element matching `kind`/`name` differs between two observations: a change to its
+/// subtree, or its appearance or disappearance.
+#[must_use]
+pub(crate) fn element_differs(
+    before: &Observation,
+    after: &Observation,
+    kind: Option<&str>,
+    name: Option<&str>,
+) -> bool {
+    match (
+        find_element(&before.root, kind, name),
+        find_element(&after.root, kind, name),
+    ) {
+        (Some(b), Some(a)) => nodes_differ(b, a),
+        (None, None) => false,
+        _ => true,
+    }
+}
+
+/// Whether the element a locator names is present in `root`: the recorded path, a unique match,
+/// or a duplicated one — an element that merely duplicated has not disappeared.
+#[must_use]
+pub(crate) fn locator_matches(root: &UiNode, locator: &Locator) -> bool {
+    !matches!(resolve_locator(root, locator), LocatorMatch::NotFound)
+}
+
+/// The nodes a locator resolves to, in tree order: the one node it names, or every match when it
+/// is ambiguous — a duplicated element can still change in its subtree.
+fn locator_nodes<'a>(root: &'a UiNode, locator: &Locator) -> Vec<&'a UiNode> {
+    match resolve_locator(root, locator) {
+        LocatorMatch::Path(node) | LocatorMatch::Unique(node) => vec![node],
+        LocatorMatch::Ambiguous => {
+            let mut out = Vec::new();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if node_matches(node, locator) {
+                    out.push(node);
+                }
+                for child in node.children.iter().rev() {
+                    stack.push(child);
+                }
+            }
+            out
+        }
+        LocatorMatch::NotFound => Vec::new(),
+    }
+}
+
+/// Whether the element a locator names differs between two observations: a change to its subtree,
+/// or its appearance or disappearance. An ambiguous locator compares every node that matches it.
+#[must_use]
+pub(crate) fn locator_differs(
+    before: &Observation,
+    after: &Observation,
+    locator: &Locator,
+) -> bool {
+    let before = locator_nodes(&before.root, locator);
+    let after = locator_nodes(&after.root, locator);
+    before.len() != after.len() || before.iter().zip(&after).any(|(b, a)| nodes_differ(b, a))
+}
+
 /// Report whether the element under any normalized point differs between two observations of the
 /// same surface, comparing the deepest containing node by normalized role and name.
 #[must_use]
@@ -3531,10 +3741,6 @@ pub(crate) fn pre_order_index(root: &UiNode, target: &UiNode) -> usize {
     found.unwrap_or(0)
 }
 
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
-    expect(dead_code)
-)]
 pub(crate) enum LocatorMatch<'a> {
     Path(&'a UiNode),
     Unique(&'a UiNode),
@@ -3545,10 +3751,6 @@ pub(crate) enum LocatorMatch<'a> {
 /// Resolve a locator against a tree. The recorded child-index path is followed first and wins when
 /// it reaches a node matching role+name. Otherwise the tree is searched: one match is unique, more
 /// is ambiguous, none is not-found.
-#[cfg_attr(
-    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
-    expect(dead_code)
-)]
 #[must_use]
 pub(crate) fn resolve_locator<'a>(root: &'a UiNode, locator: &Locator) -> LocatorMatch<'a> {
     let mut node = root;
@@ -3658,12 +3860,8 @@ pub(crate) fn screen_act_error() -> anyhow::Error {
 )]
 fn node_matches(node: &UiNode, locator: &Locator) -> bool {
     let role_ok = normalized_role(&node.role).eq_ignore_ascii_case(normalized_role(&locator.role));
-    let name_ok = match (&locator.name, &node.name) {
-        (None, _) => true,
-        (Some(l), Some(n)) => l == n,
-        (Some(_), None) => false,
-    };
-    role_ok && name_ok
+    // The name is part of the element's identity, so an unnamed ref names only an unnamed node.
+    role_ok && locator.name == node.name
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -3795,6 +3993,39 @@ pub(crate) trait Backend: Send + Sync {
     async fn focused_element(&self, _target: Option<&TargetSpec>) -> Option<FocusedElement> {
         None
     }
+    /// The centre of the element a locator names, in normalized 0-1000 surface coordinates, read
+    /// fresh so an escalated coordinate action lands on it.
+    async fn element_center(
+        &self,
+        _target: &TargetSpec,
+        _locator: &Locator,
+    ) -> anyhow::Result<(f64, f64)> {
+        Err(unsupported("reading an element's position"))
+    }
+    /// Launch an application that is not running and return its identity.
+    async fn launch_app(&self, _name: &str) -> anyhow::Result<AppInfo> {
+        Err(unsupported("launching an application"))
+    }
+    /// Bring a running application to the front.
+    async fn activate_app(&self, _app: &AppInfo) -> anyhow::Result<Impact> {
+        Err(unsupported("switching applications"))
+    }
+    /// Manage a target window: minimize, maximize, restore, move or close.
+    async fn window_manage(&self, _target: &TargetSpec, _op: WindowOp) -> anyhow::Result<Impact> {
+        Err(unsupported("window management"))
+    }
+    /// Traverse the application's menu bar along `path` and press the last item.
+    async fn menu(&self, _target: &TargetSpec, _path: &[String]) -> anyhow::Result<Impact> {
+        Err(unsupported("menu navigation"))
+    }
+    /// Read the system clipboard as text.
+    async fn clipboard_get(&self) -> anyhow::Result<String> {
+        Err(unsupported("reading the clipboard"))
+    }
+    /// Write `text` to the system clipboard.
+    async fn clipboard_set(&self, _text: &str) -> anyhow::Result<()> {
+        Err(unsupported("writing the clipboard"))
+    }
     async fn capture(&self, target: &TargetSpec, budget: &CaptureBudget)
     -> anyhow::Result<Capture>;
 }
@@ -3909,6 +4140,100 @@ mod tests {
             })
             .is_ok()
         );
+        assert!(
+            check_raw_input(&RawInput::MouseMove {
+                point: (NORMALIZED_MAX + 1.0, 0.0),
+            })
+            .is_err()
+        );
+        assert!(
+            check_raw_input(&RawInput::KeyHold {
+                key: "space".to_string(),
+                seconds: 0.0,
+            })
+            .is_err()
+        );
+        assert!(
+            check_raw_input(&RawInput::KeyHold {
+                key: "space".to_string(),
+                seconds: MAX_HOLD_SECS + 0.1,
+            })
+            .is_err()
+        );
+        assert!(
+            check_raw_input(&RawInput::KeyHold {
+                key: "space".to_string(),
+                seconds: MAX_HOLD_SECS,
+            })
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn wait_helpers_match_elements_and_detect_changes() {
+        let before = sample_observation();
+        assert!(find_element(&before.root, Some("button"), Some("OK")).is_some());
+        assert!(find_element(&before.root, Some("AXButton"), Some("OK")).is_some());
+        assert!(find_element(&before.root, Some("button"), Some("Missing")).is_none());
+        assert!(find_element(&before.root, None, Some("OK")).is_some());
+
+        let mut after = before.clone();
+        let ok = Locator {
+            path: vec![0],
+            role: "AXButton".to_string(),
+            name: Some("OK".to_string()),
+            frame: None,
+        };
+        assert!(locator_matches(&before.root, &ok));
+        assert!(!locator_differs(&before, &after, &ok));
+        assert!(!surface_differs(&before, &after));
+        assert!(!element_differs(
+            &before,
+            &after,
+            Some("button"),
+            Some("OK")
+        ));
+
+        after.root.children[0].value = Some("pressed".to_string());
+        assert!(surface_differs(&before, &after));
+        assert!(element_differs(&before, &after, Some("button"), Some("OK")));
+        assert!(locator_differs(&before, &after, &ok));
+        assert!(!element_differs(
+            &before,
+            &after,
+            Some("button"),
+            Some("Missing")
+        ));
+
+        let mut gone = before.clone();
+        gone.root.children.remove(0);
+        assert!(!locator_matches(&gone.root, &ok));
+        assert!(locator_differs(&before, &gone, &ok));
+        assert!(element_differs(&before, &gone, Some("button"), Some("OK")));
+
+        // A duplicated element is still present: a ref whose element merely duplicated did not
+        // disappear, so a `disappear` wait on it does not fire.
+        let mut duplicated = before.clone();
+        duplicated
+            .root
+            .children
+            .push(before.root.children[0].clone());
+        let by_fields = Locator {
+            path: vec![9],
+            role: "AXButton".to_string(),
+            name: Some("OK".to_string()),
+            frame: None,
+        };
+        assert!(locator_matches(&duplicated.root, &by_fields));
+        assert!(locator_differs(&before, &duplicated, &by_fields));
+        // Every duplicated match is compared: a change in one of them is a change.
+        let mut changed = duplicated.clone();
+        changed.root.children.last_mut().unwrap().value = Some("pressed".to_string());
+        assert!(locator_differs(&duplicated, &changed, &by_fields));
+        assert!(!locator_differs(&duplicated, &duplicated, &by_fields));
+        let mut moved = before.clone();
+        moved.surface.x += 10.0;
+        assert!(surface_differs(&before, &moved));
     }
 
     #[test]
@@ -4251,6 +4576,35 @@ mod tests {
             let fresh = store_app_targets(std::slice::from_ref(&app))[0].clone();
             assert_ne!(fresh, app_id);
             assert!(resolve_target(&app_id).is_err());
+        });
+    }
+
+    #[serial_test::serial(targets)]
+    #[test]
+    fn forgetting_a_window_leaves_its_siblings_pinned() {
+        let window = |key: &str| TargetSpec::Window {
+            app_pid: Some(7),
+            app_name: "Beta".to_string(),
+            key: WindowKey::new(key),
+            label: key.to_string(),
+        };
+        in_session("sibling-unpin-test", || {
+            let (first, second) = (window("k1"), window("k2"));
+            set_last_surface(first.clone());
+            forget_last_surface(&second);
+            assert_eq!(
+                last_surface(),
+                Some(first.clone()),
+                "another window of the application does not unpin it"
+            );
+            forget_last_surface(&first);
+            assert_eq!(last_surface(), None, "the window itself does");
+            set_last_surface(second);
+            forget_last_surface(&TargetSpec::App {
+                app_pid: Some(7),
+                app_name: "Beta".to_string(),
+            });
+            assert_eq!(last_surface(), None, "a gone application unpins its window");
         });
     }
 
