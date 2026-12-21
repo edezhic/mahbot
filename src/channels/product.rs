@@ -551,7 +551,7 @@ mod tests {
     }
 
     /// `/agents` answers with the Telegram listing scoped to the caller's account: the admin sees
-    /// every active agent and job, a guest only its own. Rows carry no internal ids.
+    /// every active agent, a guest only its own. Rows carry no internal ids.
     #[tokio::test]
     async fn agents_listing_is_scoped_to_the_callers_account() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
@@ -584,26 +584,6 @@ mod tests {
             &other_ws,
             crate::work_unit::WorkUnit::Turn,
         );
-        for (id, user, workspace) in [
-            ("agents_scope_guest_job", guest, "ws_agents_guest"),
-            ("agents_scope_other_job", other, "ws_agents_other"),
-        ] {
-            crate::jobs::spawn_job(
-                &crate::session::store().conn,
-                id,
-                "the task",
-                workspace,
-                user,
-                "telegram",
-                crate::Role::Assistant,
-                &[],
-                &crate::jobs::SpawnChild::Analyze,
-                crate::jobs::Dispatch::default(),
-            )
-            .await
-            .expect("the active job");
-        }
-
         let admin_list = ProductOperations.agents_listing(admin).await;
         for expected in [
             "ws_agents_guest".to_string(),
@@ -616,11 +596,7 @@ mod tests {
                 "the admin sees every account's work: {admin_list}"
             );
         }
-        for hidden in [
-            "agents_scope_guest_job",
-            "agents_scope_other_job",
-            "personal:assistant",
-        ] {
+        for hidden in ["personal:assistant"] {
             assert!(
                 !admin_list.contains(hidden),
                 "the Telegram reply carries no internal id: {admin_list}"

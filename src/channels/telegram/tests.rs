@@ -3902,12 +3902,16 @@ async fn start_welcome_lists_the_menu_commands_without_clear() {
     .await;
     let replies = outbound.replies();
     let (_, text) = replies.last().expect("the welcome reply");
-    for advertised in ["/board", "/agents"] {
+    for advertised in ["/board", "/agents — List active agents"] {
         assert!(
             text.contains(advertised),
             "the account's menu is listed: {text}"
         );
     }
+    assert!(
+        !text.contains("dispatched jobs"),
+        "/agents must not advertise dispatched jobs: {text}"
+    );
     for gone in ["/clear", "/errors", "/image_models", "/video_models"] {
         assert!(
             !text.contains(gone),

@@ -320,8 +320,8 @@ impl AgentsTool {
         }
     }
 
-    /// The Telegram `/agents` reply for a control-plane caller: the admin sees every active agent
-    /// and job, a guest only its own account's work. The rows carry no internal ids.
+    /// The Telegram `/agents` reply for a control-plane caller: the admin sees every active agent,
+    /// a guest only its own account's work. The rows carry no internal ids.
     pub async fn telegram_listing_for_account(user_name: &str, is_admin: bool) -> Result<String> {
         let listing = Self::for_account(user_name, is_admin)
             .active_listing()
@@ -1657,34 +1657,21 @@ fn tool_activity(row: &ListingRow, now: DateTime<Utc>) -> String {
     }
 }
 
-/// The Telegram `/agents` reply: one line per entry, no internal ids, relative times and a short
-/// header per non-empty group. The admin sees another account's name on rows that are not its own.
+/// The Telegram `/agents` reply: active agents and in-flight model calls, one line per entry, no
+/// internal ids and relative times. Dispatched jobs are not shown. The admin sees another
+/// account's name on rows that are not its own.
 fn render_telegram_listing(listing: &ActiveListing, viewer: &str, now: DateTime<Utc>) -> String {
-    if listing.active.is_empty() && listing.jobs.is_empty() {
-        return "No active agents or jobs.".to_string();
+    if listing.active.is_empty() {
+        return "No active agents.".to_string();
     }
-    let mut sections = Vec::new();
-    if !listing.active.is_empty() {
-        let mut lines = vec![format!("Active agents ({}):", listing.active.len())];
-        lines.extend(
-            listing
-                .active
-                .iter()
-                .map(|row| render_telegram_row(row, now, viewer)),
-        );
-        sections.push(lines.join("\n"));
-    }
-    if !listing.jobs.is_empty() {
-        let mut lines = vec![format!("Dispatched jobs ({}):", listing.jobs.len())];
-        lines.extend(
-            listing
-                .jobs
-                .iter()
-                .map(|row| render_telegram_row(row, now, viewer)),
-        );
-        sections.push(lines.join("\n"));
-    }
-    sections.join("\n\n")
+    let mut lines = vec![format!("Active agents ({}):", listing.active.len())];
+    lines.extend(
+        listing
+            .active
+            .iter()
+            .map(|row| render_telegram_row(row, now, viewer)),
+    );
+    lines.join("\n")
 }
 
 /// One Telegram row: leading emoji, the short ticket id when there is one, who/where/what and the
@@ -4534,7 +4521,6 @@ mod tests {
 
         let admin = render_telegram_listing(&listing, crate::users::ADMIN_USER_NAME, now);
         assert!(admin.contains("Active agents (3):"), "{admin}");
-        assert!(admin.contains("Dispatched jobs (1):"), "{admin}");
         assert!(
             admin.contains(
                 "🛠️ `mahbot_ws-272` worker (liliana) [draft] in mahbot_ws — shell · 12s ago"
@@ -4547,14 +4533,12 @@ mod tests {
              carries no run-start age: {admin}"
         );
         assert!(
-            admin.contains("💬 `ws-7` dispatched message (liliana) in ws — edit · 12s ago"),
-            "{admin}"
-        );
-        assert!(
             admin.contains("⚡ Research synthesis in personal:liliana · 5s ago"),
             "{admin}"
         );
         for hidden in [
+            "Dispatched jobs",
+            "dispatched message",
             "worker_draft",
             "job_1",
             "liliana_personal:assistant",
@@ -4572,10 +4556,10 @@ mod tests {
         );
     }
 
-    /// Rows are ordered most recent activity first with a stable tie-break; a group's header shows
-    /// only when it has entries, and an empty listing is one short message.
+    /// Rows are ordered most recent activity first with a stable tie-break; dispatched jobs are
+    /// never shown, and a listing without active agents is one short message.
     #[test]
-    fn the_telegram_reply_orders_recent_first_and_omits_empty_groups() {
+    fn the_telegram_reply_orders_recent_first_and_handles_no_active_agents() {
         let now = chrono::Utc::now();
         let older = listing_row(
             RowKind::Agent,
@@ -4608,10 +4592,9 @@ mod tests {
             active: Vec::new(),
             jobs: vec![listing_row(RowKind::Job, "job", Some(now))],
         };
-        let text = render_telegram_listing(&jobs_only, "admin", now);
-        assert!(
-            !text.contains("Active agents") && text.contains("Dispatched jobs (1):"),
-            "{text}"
+        assert_eq!(
+            render_telegram_listing(&jobs_only, "admin", now),
+            "No active agents."
         );
 
         assert_eq!(
@@ -4623,7 +4606,7 @@ mod tests {
                 "admin",
                 now
             ),
-            "No active agents or jobs."
+            "No active agents."
         );
     }
 }

@@ -18,7 +18,7 @@ pub(crate) enum BotCommand {
     Errors,
     /// `/update` — self-update and restart (admin, when one is available).
     Update,
-    /// `/agents` — active agents and dispatched jobs, scoped to the caller's account.
+    /// `/agents` — active agents, scoped to the caller's account.
     Agents,
 }
 

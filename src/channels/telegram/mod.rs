@@ -60,7 +60,7 @@ const MENU_RETRY_MAX: Duration = Duration::from_secs(60);
 const BOARD_COMMAND_DESC: &str = "List tickets from all workspaces";
 const ARCHIVE_COMMAND_DESC: &str = "Archive done & cancelled tickets (all workspaces)";
 const UPDATE_COMMAND_DESC: &str = "Update MahBot to the latest version";
-const AGENTS_COMMAND_DESC: &str = "List active agents and dispatched jobs";
+const AGENTS_COMMAND_DESC: &str = "List active agents";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct IncomingAttachment {
