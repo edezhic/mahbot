@@ -224,11 +224,12 @@ use crate::Tool;
 use crate::Workspace;
 use crate::config::CONFIG;
 use crate::tools::custom::{AccountTools, GATED_AGENTS, GATED_IMAGE_GEN, GATED_VIDEO_GEN};
+use crate::tools::path::PathAccess;
 use crate::tools::registry::ToolGrant;
 use crate::tools::{
-    AddCommentTool, AgentsKind, AgentsTool, ChromeTool, CreateTicketTool, CustomTool,
-    GetTicketTool, ListTicketsTool, McpTool, ReadTool, ReferenceTool, ShellMode, UpdateTicketTool,
-    WebSearchTool,
+    AddCommentTool, AgentsKind, AgentsTool, ChromeTool, CreateTicketTool, CustomTool, EditTool,
+    GetTicketTool, ListTicketsTool, McpTool, ReadTool, ReferenceTool, SearchTool, ShellMode,
+    UpdateTicketTool, WebSearchTool,
 };
 
 /// Tools the admin Assistant holds that a custom role is never offered: `computer`, `say` and
@@ -468,7 +469,7 @@ impl Role {
             }
             Role::Manager => {
                 let reporter = self.as_str();
-                vec![
+                let mut t: Vec<Box<dyn Tool>> = vec![
                     Box::new(CreateTicketTool::new(reporter, ws)),
                     Box::new(UpdateTicketTool::new(ws)),
                     Box::new(ListTicketsTool::new(ws)),
@@ -479,7 +480,18 @@ impl Role {
                     // The Manager often has nothing to say until a ticket advances or an async
                     // analysis lands.
                     Self::from_registry("sleep", ToolGrant::Default),
-                ]
+                ];
+                if let Some(plans_ws) = crate::plans::workspace(ws) {
+                    t.push(Box::new(
+                        ReadTool::new(PathAccess::Plans, std::sync::Arc::clone(&chrome_sessions))
+                            .bound(plans_ws.clone()),
+                    ));
+                    t.push(Box::new(
+                        EditTool::new(PathAccess::Plans).bound(plans_ws.clone()),
+                    ));
+                    t.push(Box::new(SearchTool::plans(plans_ws)));
+                }
+                t
             }
             Role::Analyst => {
                 let shell = Self::analyst_shell_allowed(ws).then_some(ShellMode::ReadOnly);
@@ -526,10 +538,11 @@ impl Role {
             // Only the admin Assistant's set holds `agents`, so only its reference carries `extract`
             // and `for` ([`Role::is_owner_assistant`]).
             let owner_arguments = account.is_admin() && self.is_owner_assistant();
-            tools.push(Box::new(ReferenceTool::new(
-                Self::holders(&tools),
-                owner_arguments,
-            )));
+            let mut reference = ReferenceTool::new(Self::holders(&tools), owner_arguments);
+            if self == Role::Manager {
+                reference = reference.plans_bound();
+            }
+            tools.push(Box::new(reference));
         }
 
         tools
@@ -1193,12 +1206,97 @@ mod tests {
                     holds,
                     matches!(
                         role,
-                        crate::Role::Assistant | crate::Role::Engineer | crate::Role::Worker
+                        crate::Role::Assistant
+                            | crate::Role::Engineer
+                            | crate::Role::Worker
+                            | crate::Role::Manager
                     ),
                     "{} `edit` availability",
                     role.as_str()
                 );
             }
         }
+    }
+
+    /// The Manager's read/edit/search are bound to its workspace's plans folder: outside paths and
+    /// http(s) addresses are refused, edits inside land in the plans folder, and search sees only
+    /// plan files.
+    #[tokio::test]
+    async fn manager_plans_tools_are_confined_to_the_plans_folder() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("plans_role_{}", crate::generate_id());
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), &name);
+        let plans = crate::plans::ensure(&name).await.unwrap();
+        std::fs::write(plans.join("draft.md"), "PLANS_TOKEN inside").unwrap();
+        let outside = dir.path().join("outside.md");
+        std::fs::write(&outside, "OUTSIDE_TOKEN secret").unwrap();
+
+        let tools = Role::Manager.tools(&ws, &AccountTools::default(), test_sessions());
+        let tool = |tool_name: &str| {
+            tools
+                .iter()
+                .find(|tool| tool.name() == tool_name)
+                .expect("the Manager holds the tool")
+        };
+        let read = tool("read");
+        let edit = tool("edit");
+        let search = tool("search");
+
+        let err = read
+            .execute(&ws, serde_json::json!({"path": outside.to_string_lossy()}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("forbidden") && err.contains("plans folder"),
+            "an absolute outside path is refused: {err}"
+        );
+        let err = read
+            .execute(&ws, serde_json::json!({"path": "../outside.md"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("plans folder"), "{err}");
+        let err = read
+            .execute(&ws, serde_json::json!({"path": "https://example.com"}))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("http(s)") && err.contains("plans folder"),
+            "an http(s) address is refused without reaching the network: {err}"
+        );
+
+        edit.execute(
+            &ws,
+            serde_json::json!({"action": "create", "path": "new_plan.md", "content": "NEW_PLAN"}),
+        )
+        .await
+        .expect("an edit inside the plans folder succeeds");
+        assert!(plans.join("new_plan.md").is_file());
+        let err = edit
+            .execute(
+                &ws,
+                serde_json::json!({
+                    "action": "create",
+                    "path": outside.to_string_lossy(),
+                    "content": "x"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("forbidden") && err.contains("plans folder"),
+            "an edit outside the plans folder is refused: {err}"
+        );
+
+        let out = search
+            .execute(&ws, serde_json::json!({"mode": "exact", "query": "TOKEN"}))
+            .await
+            .expect("exact search over the plans folder");
+        assert!(out.contains("draft.md"), "{out}");
+        assert!(!out.contains("outside.md"), "{out}");
+        crate::plans::remove(&name).await.unwrap();
     }
 }

@@ -1,0 +1,1 @@
+As this workspace's Manager, the one exception is its plans folder: it lies outside the workspace and is reached only through your plans-bound `read`, `edit` and `search` tools, which are confined to that folder and reach nothing outside it.

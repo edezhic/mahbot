@@ -1,7 +1,7 @@
 //! Path validation and resolution for tool file operations.
 //!
 //! The boundary is the tool's [`PathAccess`], fixed when a role's toolset is built: workspace-only,
-//! the pipeline roles' read allowlist, or unrestricted.
+//! a workspace's plans folder, the pipeline roles' read allowlist, or unrestricted.
 //!
 //! Three rules: the live stores are refused by location ([`StoreFile`]) for every read and write; a
 //! write never puts a directory where the workspace keeps its memory ([`refuse_memory_directory`]);
@@ -17,12 +17,24 @@ use std::sync::LazyLock;
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum PathAccess {
     Workspace,
+    /// The Manager's plans-bound tools: the workspace's plans folder alone, like [`Self::Workspace`]
+    /// but without the workspace memory-file rule and with plans-folder refusal wording.
+    Plans,
     /// The pipeline roles and every general read: the workspace plus the read allowlist; for
     /// writes, [`Self::Workspace`].
     Allowlisted,
     /// The admin Assistant: any path the shell could name, minus [`StoreFile`] and
     /// [`unrestricted_write_refusal`].
     Unrestricted,
+}
+
+/// The folder name a bounded path access frames its refusals with.
+fn access_frame(access: PathAccess) -> &'static str {
+    if access == PathAccess::Plans {
+        "plans folder"
+    } else {
+        "workspace"
+    }
 }
 
 /// True when `s` contains glob metacharacters (`*`, `?`, `[`, and optionally `]`). The read tool
@@ -86,7 +98,9 @@ pub(crate) async fn resolve_write_target(
 ) -> anyhow::Result<PathBuf> {
     let full_path = resolve_tool_path_with_base(path, workspace_root, access)?;
 
-    refuse_memory_directory(workspace_root, &full_path, path)?;
+    if access != PathAccess::Plans {
+        refuse_memory_directory(workspace_root, &full_path, path)?;
+    }
 
     if access == PathAccess::Unrestricted {
         return resolve_unrestricted_write(workspace_root, &full_path, path, ensure_parent).await;
@@ -99,9 +113,10 @@ pub(crate) async fn resolve_write_target(
 
     // Pre-canonicalization check — the workspace frame, no extra allowed paths
     if !is_path_safe_for_workspace(path, workspace_root) {
+        let frame = access_frame(access);
         anyhow::bail!(
-            "forbidden: cannot write to {path}: outside the workspace — hint: writes are only \
-             allowed inside the workspace root ({}); use a path under it",
+            "forbidden: cannot write to {path}: outside the {frame} — hint: writes are only \
+             allowed inside the {frame} ({}); use a path under it",
             workspace_root.display()
         );
     }
@@ -131,9 +146,10 @@ pub(crate) async fn resolve_write_target(
     };
 
     if !is_path_safe_for_workspace(&resolved_parent.to_string_lossy(), workspace_root) {
+        let frame = access_frame(access);
         anyhow::bail!(
-            "forbidden: cannot write to {}: resolves outside the workspace — hint: writes are \
-             only allowed inside the workspace root ({}); check for symlinks pointing outside it",
+            "forbidden: cannot write to {}: resolves outside the {frame} — hint: writes are \
+             only allowed inside the {frame} ({}); check for symlinks pointing outside it",
             resolved_parent.display(),
             workspace_root.display()
         );
@@ -143,9 +159,10 @@ pub(crate) async fn resolve_write_target(
     if let Ok(meta) = tokio::fs::symlink_metadata(&resolved_target).await
         && meta.file_type().is_symlink()
     {
+        let frame = access_frame(access);
         anyhow::bail!(
             "forbidden: cannot write to {}: it is a symlink — hint: write to the symlink's \
-             resolved target directly, provided it stays inside the workspace",
+             resolved target directly, provided it stays inside the {frame}",
             resolved_target.display()
         );
     }
@@ -242,6 +259,11 @@ fn unrestricted_write_refusal(
         None => {}
     }
     if is_within_ignoring_case(candidate, &crate::util::canonical_or_self(own_workspace)) {
+        return None;
+    }
+    // The shared plans folders stay writable for the admin Assistant even when a managed workspace
+    // encloses the storage root.
+    if is_within_ignoring_case(candidate, &crate::plans::canonical_root()) {
         return None;
     }
     managed
@@ -770,13 +792,14 @@ fn check_path_read_allowed(
         return Ok(());
     }
 
-    if access == PathAccess::Workspace {
+    if access == PathAccess::Workspace || access == PathAccess::Plans {
         if is_path_safe_for_workspace(path, workspace_root) {
             return Ok(());
         }
+        let frame = access_frame(access);
         anyhow::bail!(
-            "forbidden: cannot read {path}: outside the workspace — hint: in this mode only \
-             paths inside the workspace root ({}) are readable",
+            "forbidden: cannot read {path}: outside the {frame} — hint: in this mode only \
+             paths inside the {frame} ({}) are readable",
             workspace_root.display()
         );
     }
@@ -1886,6 +1909,21 @@ mod tests {
             )
             .is_some(),
             "a sibling of the admin's own folder is still the project's"
+        );
+
+        // The plans root stays writable even when a managed workspace encloses the storage root.
+        let plans_root = crate::plans::canonical_root();
+        let enclosing = plans_root.parent().expect("plans root has a parent");
+        let enclosing_managed = vec![("home".to_string(), enclosing.to_path_buf())];
+        assert!(
+            unrestricted_write_refusal(
+                own,
+                &plans_root.join("ws/plan.md"),
+                "plan.md",
+                &enclosing_managed
+            )
+            .is_none(),
+            "the plans folder is writable under an enclosing managed workspace"
         );
     }
 

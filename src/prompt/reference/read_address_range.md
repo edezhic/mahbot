@@ -1,0 +1,1 @@
+- An address: the lines of the page's text, after the page is fetched.

@@ -343,6 +343,8 @@ struct BatchMetadata<'a> {
     block_len: Option<usize>,
     /// Clear the recorded provider length in this same transaction.
     clear_token_length: bool,
+    /// The version of the leading context block this batch wrote, when it wrote one.
+    context_version: Option<i64>,
 }
 
 impl<'a> BatchMetadata<'a> {
@@ -358,6 +360,7 @@ impl<'a> BatchMetadata<'a> {
             launch_id: None,
             block_len: None,
             clear_token_length: false,
+            context_version: None,
         }
     }
 
@@ -370,6 +373,14 @@ impl<'a> BatchMetadata<'a> {
     const fn block_len(self, len: Option<usize>) -> Self {
         Self {
             block_len: len,
+            ..self
+        }
+    }
+
+    /// The version of the leading context block this same batch wrote.
+    const fn context_version(self, version: Option<i64>) -> Self {
+        Self {
+            context_version: version,
             ..self
         }
     }
@@ -458,6 +469,16 @@ async fn insert_messages_in_transaction(
             agent_id,
             MetadataColumn::ContextBlockLen,
             Value::Integer(len),
+        )
+        .await?;
+    }
+    // A batch that wrote the leading context block records its version in the SAME transaction.
+    if let Some(version) = meta.context_version {
+        set_metadata_value_in_tx(
+            tx,
+            agent_id,
+            MetadataColumn::ContextVersion,
+            Value::Integer(version),
         )
         .await?;
     }
@@ -621,6 +642,7 @@ enum MetadataColumn {
     LaunchStopped,
     WorkspaceName,
     ContextBlockLen,
+    ContextVersion,
     MessageCount,
 }
 
@@ -634,6 +656,7 @@ impl MetadataColumn {
             Self::LaunchStopped => "launch_stopped",
             Self::WorkspaceName => "workspace_name",
             Self::ContextBlockLen => "context_block_len",
+            Self::ContextVersion => "context_version",
             Self::MessageCount => "message_count",
         }
     }
@@ -899,6 +922,7 @@ impl SessionStore {
         messages: &[ChatMessage],
         block_len: Option<usize>,
         clear_token_length: bool,
+        context_version: Option<i64>,
     ) -> Result<()> {
         self.append_messages(
             agent_id,
@@ -909,6 +933,7 @@ impl SessionStore {
                 launch_id: None,
                 block_len,
                 clear_token_length,
+                context_version,
             },
         )
         .await
@@ -1795,6 +1820,19 @@ impl SessionStore {
         )
         .await
         .and_then(|len| usize::try_from(len).ok())
+    }
+
+    /// The version of the cached leading context block, with the three-way row contract: `None`
+    /// when no metadata row exists or the read failed, `Some(None)` for a legacy row without one,
+    /// `Some(Some(version))` for a recorded version.
+    pub(crate) async fn context_version(&self, agent_id: &str) -> Option<Option<i64>> {
+        self.read_optional_row(
+            "SELECT context_version FROM session_metadata WHERE agent_id = ?1",
+            agent_id,
+            "Failed to read the session's context version",
+            |row| row.get::<Option<i64>>(0),
+        )
+        .await
     }
 
     /// Every custom role's NAMED branch conversation — `role_{name}:{identifier}` — read through the

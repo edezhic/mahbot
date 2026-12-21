@@ -23,12 +23,14 @@ Bracketed fields are the ones the action reads.
   `running`.
 - `add` (`name`, `path`) — add a project directory and make it active; it starts pending, and its
   pipeline does not run until its profile is confirmed. Its first discovery pass begins by itself
-  once the model provider is configured. Managed workspaces are for software projects only —
-  documents, notes and research files go in the personal workspace. The name is up to 40 ASCII
-  letters and underscores, starting with a letter; `path` must be an existing directory (absolute,
-  relative or `~`, resolved where the call runs).
-- `delete` (`workspace`) — remove a workspace, its jobs and its research runs; the folder and the
-  tickets stay on disk.
+  once the model provider is configured. A fresh plans folder is created for the workspace under
+  the product's data directory (`plans/<workspace>/`). Managed workspaces are for software projects
+  only — documents, notes and research files go in the personal workspace. The name is up to 40
+  ASCII letters and underscores, starting with a letter, and must be unique regardless of case;
+  `path` must be an existing directory (absolute, relative or `~`, resolved where the call runs)
+  that does not overlap the product's plans folder.
+- `delete` (`workspace`) — remove a workspace, its jobs, its research runs, its plans folder and
+  the Manager's plans state and session; the project folder and the tickets stay on disk.
 - `pause` / `resume` (`workspace`) — freeze or unfreeze a pipeline: no stage advances, and every
   round on a ticket stops at its next round boundary — the analysis and verification stages
   included, whether or not it edits the tree; a resume lets work in flight continue from where it

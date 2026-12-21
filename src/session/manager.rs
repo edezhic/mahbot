@@ -28,6 +28,10 @@ use crate::{ChatMessage, ChatRole, Role, Workspace};
 
 use super::TranscriptSnapshot;
 
+/// Version of the Manager's cached leading context block: bump when Manager context blocks or its
+/// prompt change, so an existing session rebuilds its block on the next turn.
+const CONTEXT_VERSION: i64 = 1;
+
 #[derive(Default)]
 pub(crate) struct Session {
     history: Vec<ChatMessage>,
@@ -302,7 +306,8 @@ impl Session {
                 let meta =
                     super::BatchMetadata::context(channel, user_name, &ws.name, role.as_str())
                         .launch_id(self.branch_launch_id(agent_id))
-                        .block_len(block_len);
+                        .block_len(block_len)
+                        .context_version(Some(CONTEXT_VERSION));
                 crate::session::store()
                     .batch_append_with_context(agent_id, &msgs, meta)
                     .await?;
@@ -315,22 +320,38 @@ impl Session {
                 // A launch's folder is named on EVERY use, so the cached opening block must follow
                 // the folder the branch now works in. The recorded folder is read BEFORE the append
                 // rewrites it: it tells a change from a repeat use.
-                if self.launch.is_some()
-                    && let Some(previous) = crate::session::store()
+                let previous_workspace = if self.launch.is_some() {
+                    crate::session::store()
                         .session_workspace_name(agent_id)
                         .await
-                    && previous != ws.name
-                {
+                } else {
+                    None
+                };
+                let folder_changed = self.launch.is_some()
+                    && previous_workspace
+                        .as_deref()
+                        .is_some_and(|previous| previous != ws.name);
+                // A Manager session whose cached context block predates the current Manager
+                // context version rebuilds its leading system block without clearing history.
+                let stale_context = matches!(role, Role::Manager)
+                    && crate::session::store()
+                        .context_version(agent_id)
+                        .await
+                        .is_some_and(|version| version != Some(CONTEXT_VERSION));
+                if folder_changed || stale_context {
                     // Refreshed for EVERY folder change, including one whose previous folder no
                     // longer resolves: the block's recorded length is all that is needed.
                     self.refresh_context_block(agent_id, ws, role, work, user_name)
                         .await?;
-                    // The branch landed in a different folder, so the engine it held for the old
-                    // one is unreferenced — release it.
-                    crate::workspace_index::release_path_named_engine(&previous);
+                    if folder_changed && let Some(previous) = previous_workspace {
+                        // The branch landed in a different folder, so the engine it held for the
+                        // old one is unreferenced — release it.
+                        crate::workspace_index::release_path_named_engine(&previous);
+                    }
                 }
                 // Caching: the system prompt is NOT rebuilt every turn; the session DB caches the
-                // first-turn message set. Only the folder change above and `apply_summary` rebuild.
+                // first-turn message set. Only the folder change, a stale Manager context version
+                // above, and `apply_summary` rebuild.
                 let mut batch = unreadable_lines;
                 batch.push(user_msg);
                 crate::session::store()
@@ -373,9 +394,10 @@ impl Session {
         }
     }
 
-    /// Rebuild a launch session's opening context block for the folder the branch now works in: the
-    /// block is the session's leading system run, measured by its recorded length — never by
-    /// re-rendering the previous folder, whose length follows live state and could drift.
+    /// Rebuild the session's opening context block for a launch's folder change or a stale Manager
+    /// context version: the block is the session's leading system run before any compaction summary,
+    /// measured by its recorded length when one was written — never by re-rendering the previous
+    /// folder, whose length follows live state and could drift.
     async fn refresh_context_block(
         &mut self,
         agent_id: &str,
@@ -384,14 +406,17 @@ impl Session {
         work: &crate::work_unit::WorkUnit,
         user_name: &str,
     ) -> Result<()> {
-        let previous_block_len = match crate::session::store().context_block_len(agent_id).await {
-            Some(len) => len,
-            None => self
-                .history
-                .iter()
-                .take_while(|message| message.role == ChatRole::System)
-                .count(),
-        };
+        let previous_block_len =
+            if let Some(len) = crate::session::store().context_block_len(agent_id).await {
+                len
+            } else {
+                let summary_prefix = load_prompt("context/summary_prefix.md");
+                self.history
+                    .iter()
+                    .take_while(|message| message.role == ChatRole::System)
+                    .take_while(|message| !message.content.starts_with(&summary_prefix))
+                    .count()
+            };
         let previous_block_len = previous_block_len.min(self.history.len());
         let (fresh, _) = Self::build_context_messages(
             ws,
@@ -407,7 +432,13 @@ impl Session {
         let mut rebuilt = fresh;
         rebuilt.extend_from_slice(&self.history[previous_block_len..]);
         crate::session::store()
-            .replace_messages(agent_id, &rebuilt, Some(fresh_len), false)
+            .replace_messages(
+                agent_id,
+                &rebuilt,
+                Some(fresh_len),
+                false,
+                Some(CONTEXT_VERSION),
+            )
             .await?;
         self.history = rebuilt;
         self.persisted_len = self.history.len();
@@ -713,6 +744,7 @@ impl Session {
                 &compacted,
                 self.launch.as_ref().map(|_| context_block_len),
                 true,
+                Some(CONTEXT_VERSION),
             )
             .await
         {
@@ -900,6 +932,14 @@ impl Session {
         msgs.push(ChatMessage::system(&workspace_boilerplate));
         if !skills.is_empty() {
             msgs.push(ChatMessage::system(skills::skills_to_prompt(&skills, ws)));
+        }
+        if matches!(role, Role::Manager)
+            && let Some(plans) = fetch_plans_listing(ws).await
+        {
+            msgs.push(ChatMessage::system(substitute(
+                &load_prompt("context/workspace_plans.md"),
+                &[("{{plans}}", &plans)],
+            )));
         }
         // Assistant sessions carry the automation snapshot, the personal folder's shape, the
         // notes listing, the managed workspace list (admin only), the custom-tool catalogue and
@@ -1147,6 +1187,21 @@ async fn fetch_assistant_context(
             .into_iter()
             .filter(|w| !w.name.starts_with("personal:"))
             .collect();
+        // The plans folders exist before the Assistant can read, list or search them.
+        for w in &managed {
+            match crate::plans::ensure_for(w).await {
+                Ok(Some(_)) => {}
+                Ok(None) => tracing::warn!(
+                    workspace_name = %w.name,
+                    "Skipping plans folder for a workspace overlapping the plans root"
+                ),
+                Err(e) => tracing::warn!(
+                    workspace_name = %w.name,
+                    error = %e,
+                    "Failed to ensure plans folder for the Assistant context"
+                ),
+            }
+        }
         let summaries = join_all(
             managed
                 .iter()
@@ -1192,6 +1247,12 @@ fn rule_blocks(role: Role, is_admin: bool) -> Vec<ChatMessage> {
         vec![ChatMessage::system(load_prompt(
             "context/workspace_frame_admin.md",
         ))]
+    } else if matches!(role, Role::Manager) {
+        vec![
+            ChatMessage::system(load_prompt("context/workspace_scope.md")),
+            ChatMessage::system(load_prompt("context/workspace_scope_manager.md")),
+            ChatMessage::system(load_prompt("context/version_control.md")),
+        ]
     } else {
         vec![
             ChatMessage::system(load_prompt("context/workspace_scope.md")),
@@ -1280,7 +1341,10 @@ fn render_automation_lines(automations: &[Automation]) -> Option<String> {
 fn render_workspace_lines(workspaces: &[(Workspace, Option<String>)]) -> Option<String> {
     let mut out = String::new();
     for (ws, summary) in workspaces {
-        let _ = writeln!(out, "- {} ({}): {}", ws.name, ws.status, ws.path);
+        let plans = crate::plans::folder_for(ws)
+            .map(|path| format!(" — plans: {}", path.display()))
+            .unwrap_or_default();
+        let _ = writeln!(out, "- {} ({}): {}{plans}", ws.name, ws.status, ws.path);
         if let Some(summary) = summary.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let _ = writeln!(
                 out,
@@ -1354,6 +1418,17 @@ async fn fetch_personal_notes(user_name: &str) -> Option<String> {
     }
     let root = crate::users::personal_workspace_path(user_name);
     tokio::task::spawn_blocking(move || crate::personal_notes::listing(&root))
+        .await
+        .ok()
+        .flatten()
+}
+
+/// The session-start `<workspace-plans>` listing of a workspace's plans folder (paths relative to
+/// the folder with local `YYYY-MM-DD` dates, newest first). `None` when there are no plan files or
+/// the folder cannot be ensured/walked.
+async fn fetch_plans_listing(ws: &Workspace) -> Option<String> {
+    let root = crate::plans::ensure_for(ws).await.ok()??;
+    tokio::task::spawn_blocking(move || crate::personal_notes::listing_folder(&root))
         .await
         .ok()
         .flatten()
@@ -1909,5 +1984,136 @@ mod tests {
             .collect();
         assert!(!users[0].note, "the task message is not a note");
         assert!(users[1].note, "the note row carries its durable marker");
+    }
+    /// A Manager's context carries the `<workspace-plans>` listing and its plans-folder scope
+    /// exception.
+    #[tokio::test]
+    async fn manager_context_carries_the_plans_listing_and_scope() {
+        crate::util::test::init_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("manager_ctx_{}", crate::generate_id());
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), &name);
+        let plans = crate::plans::ensure(&name).await.unwrap();
+        std::fs::write(plans.join("feature_plan.md"), "the draft").unwrap();
+
+        let (msgs, _) = Session::build_context_messages(
+            &ws,
+            &crate::Role::Manager,
+            &crate::work_unit::WorkUnit::Turn,
+            &AccountTools::default(),
+            "tester",
+            None,
+            false,
+        )
+        .await;
+        let joined = msgs
+            .iter()
+            .map(|message| message.content.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("<workspace-plans>"), "{joined}");
+        assert!(joined.contains("feature_plan.md"), "{joined}");
+        crate::plans::remove(&name).await.unwrap();
+    }
+
+    /// An existing Manager session whose recorded context version is stale rebuilds its leading
+    /// system block on the next turn without clearing history; a new session records the current
+    /// version.
+    #[tokio::test]
+    async fn stale_manager_context_version_refreshes_the_leading_system_block() {
+        crate::util::test::init_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("manager_stale_{}", crate::generate_id());
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), &name);
+        let plans = crate::plans::ensure(&name).await.unwrap();
+        std::fs::write(plans.join("plan.md"), "the plan").unwrap();
+        let agent_id = crate::address::AgentAddress::manager(&name).id();
+
+        let summary = format!("{}kept summary", load_prompt("context/summary_prefix.md"));
+        let old = vec![
+            ChatMessage::system("OLD MANAGER CONTEXT"),
+            ChatMessage::system(summary.clone()),
+            ChatMessage::user("old user"),
+        ];
+        let meta = crate::session::BatchMetadata::context("gui", "tester", &name, "manager");
+        crate::session::store()
+            .batch_append_with_context(&agent_id, &old, meta)
+            .await
+            .unwrap();
+
+        let mut session = Session::default();
+        session.init(&agent_id).await.unwrap();
+        session.begin_turn();
+        session
+            .append_turn_message(
+                &agent_id,
+                "new request",
+                None,
+                None,
+                false,
+                &ws,
+                &crate::Role::Manager,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+
+        let rows = crate::session::store().load(&agent_id).await;
+        assert!(
+            !rows.iter().any(|row| row.content == "OLD MANAGER CONTEXT"),
+            "the stale leading block is replaced: {rows:?}"
+        );
+        let leading: Vec<&str> = rows
+            .iter()
+            .take_while(|row| row.role == ChatRole::System)
+            .map(|row| row.content.as_str())
+            .collect();
+        let joined = leading.join("\n");
+        assert!(joined.contains("<workspace-plans>"), "{joined}");
+        assert!(
+            rows.iter().any(|row| row.content == summary),
+            "a compaction summary after the stale context block is kept: {rows:?}"
+        );
+        assert!(
+            rows.iter().any(|row| row.content == "old user"),
+            "history after the context block is kept: {rows:?}"
+        );
+        assert_eq!(
+            crate::session::store().context_version(&agent_id).await,
+            Some(Some(CONTEXT_VERSION)),
+            "the refreshed block records the current version"
+        );
+
+        let new_agent = crate::address::AgentAddress::manager(&format!("{name}_new")).id();
+        let mut fresh = Session::default();
+        fresh.init(&new_agent).await.unwrap();
+        fresh.begin_turn();
+        fresh
+            .append_turn_message(
+                &new_agent,
+                "first request",
+                None,
+                None,
+                false,
+                &ws,
+                &crate::Role::Manager,
+                &crate::work_unit::WorkUnit::Turn,
+                "gui",
+                "tester",
+                None,
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::session::store().context_version(&new_agent).await,
+            Some(Some(CONTEXT_VERSION)),
+            "a new session writes the current context version"
+        );
+        crate::plans::remove(&name).await.unwrap();
     }
 }

@@ -15,10 +15,68 @@ const POINTER_ASSET: &str = "tool/reference_pointer.md";
 /// Tools whose own `reference` action returns their detail.
 const SELF_SERVING: &[&str] = &["config", "workspace", "hyperframes", "photocraft"];
 
+/// The reference text for `tool`, with the plans-bound wording for `read`, `edit` and `search`
+/// when `plans` is set. Defaults reproduce the non-plans text byte for byte.
 #[must_use]
-pub(crate) fn text(tool: &str) -> Option<String> {
-    crate::prompt::prompt_asset(&format!("{PREFIX}{tool}.md"))
-        .map(|text| text.trim_end().to_owned())
+pub(crate) fn text_for(tool: &str, plans: bool) -> Option<String> {
+    let raw = crate::prompt::prompt_asset(&format!("{PREFIX}{tool}.md"))?;
+    let rendered = match tool {
+        "read" => {
+            let (path_argument, address_range_line, address_section) = if plans {
+                (
+                    crate::prompt::load_prompt("reference/read_path_argument_plans.md")
+                        .trim()
+                        .to_owned(),
+                    String::new(),
+                    crate::prompt::load_prompt("reference/read_address_plans.md")
+                        .trim()
+                        .to_owned(),
+                )
+            } else {
+                (
+                    crate::prompt::load_prompt("reference/read_path_argument.md")
+                        .trim()
+                        .to_owned(),
+                    format!(
+                        "\n{}",
+                        crate::prompt::load_prompt("reference/read_address_range.md").trim()
+                    ),
+                    crate::prompt::load_prompt("reference/read_address.md")
+                        .trim()
+                        .to_owned(),
+                )
+            };
+            crate::prompt::substitute(
+                &raw,
+                &[
+                    ("{{read_path_argument}}", path_argument.as_str()),
+                    ("{{address_range_line}}", address_range_line.as_str()),
+                    ("{{address_section}}", address_section.as_str()),
+                ],
+            )
+        }
+        "edit" => {
+            let location = if plans {
+                crate::prompt::load_prompt("reference/edit_location_plans.md")
+            } else {
+                crate::prompt::load_prompt("reference/edit_location.md")
+            };
+            crate::prompt::substitute(&raw, &[("{{bare_name_location}}", location.trim())])
+        }
+        "search" => {
+            let scope = if plans {
+                format!(
+                    "{}\n\n",
+                    crate::prompt::load_prompt("reference/search_scope_plans.md").trim()
+                )
+            } else {
+                String::new()
+            };
+            crate::prompt::substitute(&raw, &[("{{search_scope}}", scope.as_str())])
+        }
+        _ => raw,
+    };
+    Some(rendered.trim_end().to_owned())
 }
 
 /// The tool name an argument names: quotes and a trailing sentence mark stripped.
@@ -62,6 +120,8 @@ pub(crate) struct ReferenceTool {
     holders: Vec<&'static str>,
     /// Whether this caller's `agents` takes the owner's own `extract` and `for`.
     owner_arguments: bool,
+    /// Whether this caller's read/edit/search are confined to its workspace's plans folder.
+    plans: bool,
 }
 
 /// The detail a holder of the owner's own `agents` arguments may read on top.
@@ -76,7 +136,15 @@ impl ReferenceTool {
         Self {
             holders,
             owner_arguments,
+            plans: false,
         }
+    }
+
+    /// This caller's read/edit/search are the plans-bound variants.
+    #[must_use]
+    pub(crate) fn plans_bound(mut self) -> Self {
+        self.plans = true;
+        self
     }
 
     /// The index an argument-less call answers with.
@@ -164,7 +232,7 @@ impl Tool for ReferenceTool {
         if SELF_SERVING.contains(&tool.as_str()) {
             anyhow::bail!("`{tool}` answers for itself: ask it with its own `reference` action");
         }
-        let mut text = text(&tool)
+        let mut text = text_for(&tool, self.plans)
             .ok_or_else(|| anyhow::anyhow!("`{tool}` has no reference — {}", self.index()))?;
         if tool == "agents" && self.owner_arguments {
             for asset in AGENTS_ARGUMENT_DETAIL {
@@ -216,7 +284,7 @@ mod tests {
         for tool in all_tools() {
             if keeps_detail(tool.name()) {
                 assert!(
-                    text(tool.name()).is_some_and(|text| !text.trim().is_empty()),
+                    text_for(tool.name(), false).is_some_and(|text| !text.trim().is_empty()),
                     "`{}` points at a reference asset that does not exist or is empty",
                     tool.name()
                 );
@@ -359,5 +427,37 @@ mod tests {
             full.contains("the folder the nearest earlier step named"),
             "and the folder a chain step that names none works in: {full}"
         );
+    }
+    /// Plans-bound references differ from the defaults, carry no placeholders, and replace the
+    /// address section for `read`.
+    #[tokio::test]
+    async fn plans_references_carry_the_plans_boundary_wording() {
+        let read_plans = text_for("read", true).expect("read reference");
+        let read_default = text_for("read", false).expect("read reference");
+        assert_ne!(read_plans, read_default);
+        assert!(
+            !read_plans.contains("An http(s) address is read as a page"),
+            "the address section is replaced for plans: {read_plans}"
+        );
+        let edit_plans = text_for("edit", true).expect("edit reference");
+        let edit_default = text_for("edit", false).expect("edit reference");
+        let search_plans = text_for("search", true).expect("search reference");
+        let search_default = text_for("search", false).expect("search reference");
+        for (plans, default) in [
+            (read_plans.as_str(), read_default.as_str()),
+            (edit_plans.as_str(), edit_default.as_str()),
+            (search_plans.as_str(), search_default.as_str()),
+        ] {
+            assert_ne!(plans, default);
+            assert!(!plans.contains("{{"), "no placeholder survives: {plans}");
+        }
+
+        let ws = crate::workspace::test_ws("reference");
+        let reference = ReferenceTool::new(vec!["read"], false).plans_bound();
+        let out = reference
+            .execute(&ws, serde_json::json!({"tool": "read"}))
+            .await
+            .expect("plans-bound reference arrives");
+        assert_eq!(out, read_plans);
     }
 }

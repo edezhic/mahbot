@@ -1,12 +1,13 @@
-//! Between-turns change report for a user's personal workspace, at the head of every Assistant
-//! turn's message ([`prepend_changes`]), so it never answers from stale knowledge.
+//! Between-turns change report for a user's personal workspace (at the head of every Assistant
+//! turn's message) and for a workspace's plans folder (at the head of its Manager's messages),
+//! [`prepend_changes`], so neither answers from stale knowledge.
 //!
-//! The observed state is `session_personal_changes`, a child of the Assistant's `session_metadata`
+//! The observed state is `session_personal_changes`, a child of the session's `session_metadata`
 //! row, written only when it changes and deleted with that row — never inside the watched folder,
 //! which stays the user's alone. [`refresh_after_turn`] rewrites it at the end of the Assistant's
-//! own turn, so it absorbs everything that moved during that turn — the product's writes and
-//! equally a user edit made meanwhile; the block never claims the user made a change, and between
-//! turns the report is exact.
+//! or Manager's own turn, so it absorbs everything that moved during that turn — the product's
+//! writes and equally a user edit made meanwhile; the block never claims the user made a change,
+//! and between turns the report is exact.
 //!
 //! Cost: one plain walk per observation, carrying size and mtime so an unchanged file is never
 //! read. Tens of thousands of entries measure ~0.12–0.15 s; a turn pays one walk on the reply path
@@ -14,9 +15,9 @@
 //! ([`establish`]).
 //!
 //! What the folder's git rules exclude is not the user's material: [`Rules`] answers that while the
-//! set is gathered. The session-start `<workspace-structure>` picture ([`personal_folder_picture`])
-//! walks the same predicate ([`is_skipped`]) and rules, so the two blocks can never describe
-//! different material.
+//! set is gathered (a plans folder hides nothing). The session-start `<workspace-structure>`
+//! picture ([`personal_folder_picture`]) walks the same predicate ([`is_skipped`]) and rules, so
+//! the two blocks can never describe different material.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -86,18 +87,28 @@ fn mtime_ns(meta: &std::fs::Metadata) -> i64 {
         .unwrap_or(STAMP_UNKNOWN)
 }
 
+/// Which watched folder this observation is for: the Assistant's personal workspace (whose
+/// product-owned areas and git rules are hidden) or a workspace's plans folder (whose files are
+/// all watched, with only the OS and git housekeeping pruned).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FolderKind {
+    Personal,
+    Plans,
+}
+
 /// Whether the walker should skip `entry` and, for a directory, its whole subtree: only what the
 /// product or the OS keeps is pruned (`.git`, `.DS_Store`); a user's dotfile is the user's
-/// material. The product's own root items (`MEMORY.md`, `generated/`, `uploads/`, `notes/`,
-/// `archive/`, `compactions/`) are never watched — `archive/` holds only what the assistant retired
-/// and `compactions/` only its compaction dumps. The `shared/` catalogue
-/// ([`is_owner_personal_folder`]) is product material only in the folder that holds it.
+/// material. In a personal folder the product's own root items (`MEMORY.md`, `generated/`,
+/// `uploads/`, `notes/`, `archive/`, `compactions/`) are never watched — `archive/` holds only what
+/// the assistant retired and `compactions/` only its compaction dumps — and the `shared/` catalogue
+/// ([`is_owner_personal_folder`]) is product material only in the folder that holds it. A plans
+/// folder has none of those product areas, so only `.DS_Store` and `.git` directories are skipped.
 ///
-/// This predicate and [`Rules`] define the user's material: [`scan`] and
+/// This predicate and [`Rules`] define the watched material: [`scan`] and
 /// [`personal_folder_picture`] both walk through them. The sibling enumerations
 /// ([`crate::tools::custom`], `research_cleanup`) are named here so a new product-owned path lands
 /// in both places.
-fn is_skipped(entry: &ignore::DirEntry, owner_folder: bool) -> bool {
+fn is_skipped(entry: &ignore::DirEntry, owner_folder: bool, kind: FolderKind) -> bool {
     if entry.depth() == 0 {
         return false; // the watched root itself
     }
@@ -110,7 +121,7 @@ fn is_skipped(entry: &ignore::DirEntry, owner_folder: bool) -> bool {
     if name == ".git" && entry.file_type().is_some_and(|t| t.is_dir()) {
         return true;
     }
-    if entry.depth() == 1 {
+    if kind == FolderKind::Personal && entry.depth() == 1 {
         if name == crate::prompt::MEMORY_FILE {
             return true;
         }
@@ -130,10 +141,11 @@ const MAX_PICTURED_FOLDERS: usize = 40;
 
 /// A folder's own git ignore rules for one observation: what git would ignore inside this folder by
 /// the rules that live in it, so a folder holding no repository hides nothing. The index outranks a
-/// rule; hiding fails open.
+/// rule; hiding fails open. A plans folder hides nothing — its files are all watched material.
 #[derive(Clone)]
 struct Rules {
     root: PathBuf,
+    kind: FolderKind,
     state: Arc<Mutex<RulesState>>,
 }
 
@@ -146,9 +158,10 @@ struct RulesState {
 }
 
 impl Rules {
-    fn new(root: &Path) -> Self {
+    fn new(root: &Path, kind: FolderKind) -> Self {
         Self {
             root: root.to_path_buf(),
+            kind,
             state: Arc::new(Mutex::new(RulesState::default())),
         }
     }
@@ -165,6 +178,9 @@ impl Rules {
     }
 
     fn hidden(&self, rel: &Path, is_dir: bool) -> bool {
+        if self.kind == FolderKind::Plans {
+            return false;
+        }
         self.state
             .lock()
             .unwrap_poison()
@@ -302,13 +318,15 @@ pub(crate) fn personal_folder_picture(root: &Path) -> Option<String> {
         return None;
     }
     let owner_folder = is_owner_personal_folder(root);
-    let rules = Rules::new(root);
+    let rules = Rules::new(root, FolderKind::Personal);
     let mut folders: BTreeMap<String, usize> = BTreeMap::new();
     let mut root_files = 0usize;
     for result in WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
-        .filter_entry(move |entry| !is_skipped(entry, owner_folder) && !rules.hides(entry))
+        .filter_entry(move |entry| {
+            !is_skipped(entry, owner_folder, FolderKind::Personal) && !rules.hides(entry)
+        })
         .build()
     {
         let entry = match result {
@@ -461,6 +479,7 @@ impl Scan {
 /// directory is not reported; the walk never descends into a symlink, so replacing a real directory
 /// with a link reports the files behind it as removed.
 fn scan(root: &Path, previous: Option<&Snapshot>, mode: Scan, rules: &Rules) -> Option<Snapshot> {
+    let kind = rules.kind;
     let stores = mode.stores();
     if std::fs::read_dir(root).is_err() {
         // Fail open — no report, no baseline, and never a blocked turn.
@@ -469,13 +488,15 @@ fn scan(root: &Path, previous: Option<&Snapshot>, mode: Scan, rules: &Rules) -> 
     }
     let mut out = Snapshot::new();
     let whole_walk = mode == Scan::Whole;
-    let owner_folder = is_owner_personal_folder(root);
+    let owner_folder = kind == FolderKind::Personal && is_owner_personal_folder(root);
     let walk_rules = rules.clone();
     let stop = crate::shutdown::shutdown_token();
     for result in WalkBuilder::new(root)
         .standard_filters(false)
         .follow_links(false)
-        .filter_entry(move |entry| !is_skipped(entry, owner_folder) && !walk_rules.hides(entry))
+        .filter_entry(move |entry| {
+            !is_skipped(entry, owner_folder, kind) && !walk_rules.hides(entry)
+        })
         .build()
     {
         // A forced stop gives up a whole-folder walk rather than hold the exit.
@@ -606,8 +627,8 @@ const MAX_LISTED_ENTRIES: usize = 40;
 
 const MAX_BLOCK_BYTES: usize = 2 * 1024;
 
-/// Render the change block, or `None` when nothing changed.
-fn render(changes: &Changes) -> Option<String> {
+/// Render the change block with `asset`, or `None` when nothing changed.
+fn render(changes: &Changes, asset: &str) -> Option<String> {
     let groups = [
         ("added: ", &changes.added),
         ("changed: ", &changes.changed),
@@ -649,37 +670,73 @@ fn render(changes: &Changes) -> Option<String> {
         let _ = write!(lines, "…and {} more", total - shown);
     }
 
-    let asset = crate::prompt::load_prompt("context/personal_changes.md");
+    let template = crate::prompt::load_prompt(asset);
     Some(crate::prompt::substitute(
-        &asset,
+        &template,
         &[("{{changes}}", lines.trim_end())],
     ))
 }
 
-/// Prepend the between-turns change report to the Assistant's user message `msg`; unchanged for
-/// every other role and when there is nothing to say. This is the only prepend site the
-/// message-append path uses, and it resolves the folder exactly like [`refresh_after_turn`], so the
-/// block can only describe a folder whose baseline is also the one being advanced.
+/// Prepend the between-turns change report to `msg`: the Assistant's personal-workspace report or
+/// the Manager's workspace plans-folder report; unchanged for other roles and when there is nothing
+/// to say. This is the only prepend site the message-append path uses, and it resolves the folder
+/// exactly like [`refresh_after_turn`], so the block can only describe a folder whose baseline is
+/// also the one being advanced.
 pub(crate) async fn prepend_changes(msg: &str, workspace: &Workspace, role: &Role) -> String {
-    if !matches!(role, Role::Assistant) {
-        return msg.to_string();
+    match role {
+        Role::Assistant => {
+            let Some(user_name) = personal_account_of(workspace) else {
+                return msg.to_string();
+            };
+            let root = crate::users::personal_workspace_path(&user_name);
+            let agent_id = crate::address::AgentAddress::assistant(&user_name).id();
+            prepend_for(
+                msg,
+                &agent_id,
+                root,
+                FolderKind::Personal,
+                "context/personal_changes.md",
+            )
+            .await
+        }
+        Role::Manager => {
+            // A plans folder the product never created is created here; a failure fails open.
+            let Ok(Some(root)) = crate::plans::ensure_for(workspace).await else {
+                return msg.to_string();
+            };
+            let agent_id = crate::address::AgentAddress::manager(&workspace.name).id();
+            prepend_for(
+                msg,
+                &agent_id,
+                root,
+                FolderKind::Plans,
+                "context/plans_changes.md",
+            )
+            .await
+        }
+        _ => msg.to_string(),
     }
-    let Some(user_name) = personal_account_of(workspace) else {
-        return msg.to_string();
-    };
+}
+
+/// Prepend the report for one folder whose baseline is stored under `agent_id`.
+async fn prepend_for(
+    msg: &str,
+    agent_id: &str,
+    root: PathBuf,
+    kind: FolderKind,
+    asset: &str,
+) -> String {
     // The first observation is still walking: report nothing rather than a delta from an unsettled
     // baseline.
-    if ESTABLISHING.lock().unwrap_poison().contains_key(&user_name) {
+    if ESTABLISHING.lock().unwrap_poison().contains_key(agent_id) {
         return msg.to_string();
     }
-    let agent_id = crate::address::AgentAddress::assistant(&user_name).id();
     let Some(Some(stored)) = crate::session::store()
-        .personal_changes_baseline(&agent_id)
+        .personal_changes_baseline(agent_id)
         .await
     else {
         return msg.to_string();
     };
-    let root = crate::users::personal_workspace_path(&user_name);
     let scanned = tokio::task::spawn_blocking(move || {
         let previous: Snapshot = match serde_json::from_str(&stored) {
             Ok(previous) => previous,
@@ -689,7 +746,7 @@ pub(crate) async fn prepend_changes(msg: &str, workspace: &Workspace, role: &Rol
             }
         };
         // One `Rules` for the whole observation: the walk and the removal filter judge alike.
-        let rules = Rules::new(&root);
+        let rules = Rules::new(&root, kind);
         let current = scan(&root, Some(&previous), Scan::Report, &rules)?;
         Some(diff(&previous, &current, &rules))
     })
@@ -697,23 +754,44 @@ pub(crate) async fn prepend_changes(msg: &str, workspace: &Workspace, role: &Rol
     let Some(Some(changes)) = scanned.ok() else {
         return msg.to_string();
     };
-    match render(&changes) {
+    match render(&changes, asset) {
         Some(block) => format!("{block}\n\n{msg}"),
         None => msg.to_string(),
     }
 }
 
-/// Absorb into the baseline whatever the product itself did inside a personal workspace, so a later
-/// report cannot blame the user for it. Gated: only the Assistant's own turn ([`Role::Assistant`]),
-/// only one whose user message was recorded, and only in that user's personal folder.
+/// Absorb into the baseline whatever the product itself did inside a watched folder, so a later
+/// report cannot blame the user for it. Gated: only a recorded turn of the Assistant (its personal
+/// folder) or a Manager (its workspace's plans folder).
 pub(crate) async fn refresh_after_turn(role: &Role, workspace: &Workspace, recorded: bool) {
-    if !recorded || !matches!(role, Role::Assistant) {
+    if !recorded {
         return;
     }
-    let Some(user_name) = personal_account_of(workspace) else {
-        return;
-    };
-    refresh(&user_name).await;
+    match role {
+        Role::Assistant => {
+            let Some(user_name) = personal_account_of(workspace) else {
+                return;
+            };
+            refresh(
+                &crate::address::AgentAddress::assistant(&user_name).id(),
+                crate::users::personal_workspace_path(&user_name),
+                FolderKind::Personal,
+            )
+            .await;
+        }
+        Role::Manager => {
+            let Some(root) = crate::plans::folder_for(workspace) else {
+                return;
+            };
+            refresh(
+                &crate::address::AgentAddress::manager(&workspace.name).id(),
+                root,
+                FolderKind::Plans,
+            )
+            .await;
+        }
+        _ => {}
+    }
 }
 
 fn personal_account_of(workspace: &Workspace) -> Option<String> {
@@ -721,61 +799,52 @@ fn personal_account_of(workspace: &Workspace) -> Option<String> {
     crate::users::is_valid_personal_user_name(&user_name).then_some(user_name)
 }
 
-/// Refresh the stored baseline for `user_name`'s personal workspace; the write lands on the
-/// baseline's own child row, so an account with no metadata row never gets a phantom one — and is
-/// not walked at all. A baseline that is missing or unreadable hands off to [`establish`].
-async fn refresh(user_name: &str) {
+/// Refresh the stored baseline for one watched folder; the write lands on the baseline's own child
+/// row, so an account with no metadata row never gets a phantom one — and is not walked at all. A
+/// baseline that is missing or unreadable hands off to [`establish`].
+async fn refresh(agent_id: &str, root: PathBuf, kind: FolderKind) {
     // A turn ending during the first observation is absorbed by its next walk.
-    if request_another_walk(user_name) {
+    if request_another_walk(agent_id) {
         return;
     }
-    let agent_id = crate::address::AgentAddress::assistant(user_name).id();
     // `None` is no session row at all: the baseline could never be recorded.
     let Some(stored) = crate::session::store()
-        .personal_changes_baseline(&agent_id)
+        .personal_changes_baseline(agent_id)
         .await
     else {
         return;
     };
     if stored.is_none() {
-        establish(user_name, agent_id);
+        establish(agent_id.to_string(), root, kind);
         return;
     }
-    match observe(
-        crate::users::personal_workspace_path(user_name),
-        stored,
-        Scan::Refresh,
-    )
-    .await
-    {
-        Observation::Fresh(json) => store_baseline(user_name, &agent_id, &json).await,
+    match observe(root.clone(), stored, Scan::Refresh, kind).await {
+        Observation::Fresh(json) => store_baseline(agent_id, &json).await,
         Observation::Settled => {}
-        Observation::Unusable => establish(user_name, agent_id),
+        Observation::Unusable => establish(agent_id.to_string(), root, kind),
     }
 }
 
-/// Fingerprint `user_name`'s folder for the first time, off the reply path; [`ESTABLISHING`] keeps
-/// a burst of turns from stacking whole-folder walks and records that a turn ended since the last
+/// Fingerprint a watched folder for the first time, off the reply path; [`ESTABLISHING`] keeps a
+/// burst of turns from stacking whole-folder walks and records that a turn ended since the last
 /// walk, so one more (incremental) walk runs before the window closes.
-fn establish(user_name: &str, agent_id: String) {
-    let user_name = user_name.to_string();
-    let root = crate::users::personal_workspace_path(&user_name);
+fn establish(agent_id: String, root: PathBuf, kind: FolderKind) {
     let establishing = {
         let mut establishing = ESTABLISHING.lock().unwrap_poison();
-        if let Some(in_flight) = establishing.get_mut(&user_name) {
+        if let Some(in_flight) = establishing.get_mut(&agent_id) {
             in_flight.again = true;
             return;
         }
         let owner = NEXT_OWNER.fetch_add(1, Ordering::Relaxed);
         establishing.insert(
-            user_name.clone(),
+            agent_id.clone(),
             InFlight {
                 again: false,
                 owner,
             },
         );
         Establishing {
-            user_name: user_name.clone(),
+            key: agent_id.clone(),
             owner,
         }
     };
@@ -791,19 +860,20 @@ fn establish(user_name: &str, agent_id: String) {
         loop {
             // A walk that stores nothing still owes the window a last check.
             if let Observation::Fresh(json) =
-                observe(root.clone(), previous.clone(), Scan::Whole).await
+                observe(root.clone(), previous.clone(), Scan::Whole, kind).await
             {
-                store_baseline(&user_name, &agent_id, &json).await;
+                store_baseline(&agent_id, &json).await;
                 previous = Some(json);
             }
-            if !take_again_or_finish(&user_name, owner) {
+            if !take_again_or_finish(&agent_id, owner) {
                 return;
             }
         }
     });
 }
 
-/// An account's first observation in flight, and whether a turn has ended since its last walk.
+/// One watched folder's first observation in flight, and whether a turn has ended since its last
+/// walk.
 struct InFlight {
     /// A turn ended since the last walk, so one more observation is owed.
     again: bool,
@@ -817,9 +887,9 @@ static ESTABLISHING: std::sync::Mutex<BTreeMap<String, InFlight>> =
 static NEXT_OWNER: AtomicU64 = AtomicU64::new(0);
 
 /// If an observation is in flight, record that a turn has ended since its last walk.
-fn request_another_walk(user_name: &str) -> bool {
+fn request_another_walk(key: &str) -> bool {
     let mut establishing = ESTABLISHING.lock().unwrap_poison();
-    match establishing.get_mut(user_name) {
+    match establishing.get_mut(key) {
         Some(in_flight) => {
             in_flight.again = true;
             true
@@ -830,16 +900,16 @@ fn request_another_walk(user_name: &str) -> bool {
 
 /// Under one lock: `true` while `owner`'s observation must keep observing, `false` when the window
 /// can close, which also clears the mark.
-fn take_again_or_finish(user_name: &str, owner: u64) -> bool {
+fn take_again_or_finish(key: &str, owner: u64) -> bool {
     let mut establishing = ESTABLISHING.lock().unwrap_poison();
-    match establishing.get_mut(user_name) {
+    match establishing.get_mut(key) {
         Some(in_flight) if in_flight.owner != owner => false,
         Some(in_flight) if in_flight.again => {
             in_flight.again = false;
             true
         }
         Some(_) => {
-            establishing.remove(user_name);
+            establishing.remove(key);
             false
         }
         None => false,
@@ -850,7 +920,7 @@ fn take_again_or_finish(user_name: &str, owner: u64) -> bool {
 /// return, a panic, or a runtime that drops the spawned future — or the account would stay silent
 /// and never get a baseline.
 struct Establishing {
-    user_name: String,
+    key: String,
     owner: u64,
 }
 
@@ -858,10 +928,10 @@ impl Drop for Establishing {
     fn drop(&mut self) {
         let mut establishing = ESTABLISHING.lock().unwrap_poison();
         if establishing
-            .get(&self.user_name)
+            .get(&self.key)
             .is_some_and(|in_flight| in_flight.owner == self.owner)
         {
-            establishing.remove(&self.user_name);
+            establishing.remove(&self.key);
         }
     }
 }
@@ -874,7 +944,12 @@ enum Observation {
 }
 
 /// `stored` is the baseline the walk compares against; `None` makes this the first observation.
-async fn observe(root: PathBuf, stored: Option<String>, mode: Scan) -> Observation {
+async fn observe(
+    root: PathBuf,
+    stored: Option<String>,
+    mode: Scan,
+    kind: FolderKind,
+) -> Observation {
     tokio::task::spawn_blocking(move || {
         let previous: Snapshot = match stored.as_deref() {
             None => Snapshot::new(),
@@ -890,7 +965,7 @@ async fn observe(root: PathBuf, stored: Option<String>, mode: Scan) -> Observati
             },
         };
         // `None` is an unwalkable folder (already warned about inside `scan`).
-        let Some(current) = scan(&root, Some(&previous), mode, &Rules::new(&root)) else {
+        let Some(current) = scan(&root, Some(&previous), mode, &Rules::new(&root, kind)) else {
             return Observation::Settled;
         };
         let json = match serde_json::to_string(&current) {
@@ -910,13 +985,13 @@ async fn observe(root: PathBuf, stored: Option<String>, mode: Scan) -> Observati
     .unwrap_or(Observation::Settled)
 }
 
-async fn store_baseline(user_name: &str, agent_id: &str, json: &str) {
+async fn store_baseline(agent_id: &str, json: &str) {
     if let Err(e) = crate::session::store()
         .update_personal_changes(agent_id, json)
         .await
     {
         tracing::warn!(
-            user = %user_name,
+            agent_id = %agent_id,
             error = %e,
             "Failed to persist personal-changes baseline"
         );
@@ -965,7 +1040,13 @@ mod tests {
         ] {
             std::fs::write(root.join(name), body).unwrap();
         }
-        let before = scan(root, None, Scan::Refresh, &Rules::new(root)).unwrap();
+        let before = scan(
+            root,
+            None,
+            Scan::Refresh,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
 
         // Let the mtime clock advance so a rewrite is observable on a coarse filesystem.
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -976,8 +1057,14 @@ mod tests {
         std::fs::rename(root.join("c.txt"), root.join("c2.txt")).unwrap(); // rename
         std::fs::remove_file(root.join("d.txt")).unwrap(); // delete
 
-        let after = scan(root, Some(&before), Scan::Refresh, &Rules::new(root)).unwrap();
-        let changes = diff(&before, &after, &Rules::new(root));
+        let after = scan(
+            root,
+            Some(&before),
+            Scan::Refresh,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
+        let changes = diff(&before, &after, &Rules::new(root, FolderKind::Personal));
         assert_eq!(
             changes.added,
             vec!["c2.txt".to_string(), "e.txt".to_string()]
@@ -988,8 +1075,14 @@ mod tests {
             vec!["c.txt".to_string(), "d.txt".to_string()]
         );
 
-        let report = scan(root, Some(&before), Scan::Report, &Rules::new(root)).unwrap();
-        let report_changes = diff(&before, &report, &Rules::new(root));
+        let report = scan(
+            root,
+            Some(&before),
+            Scan::Report,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
+        let report_changes = diff(&before, &report, &Rules::new(root, FolderKind::Personal));
         assert_eq!(report_changes.changed, vec!["a.txt".to_string()]);
         assert_eq!(
             report["a.txt"].digest, None,
@@ -1005,7 +1098,7 @@ mod tests {
                 &root.join("gone"),
                 None,
                 Scan::Refresh,
-                &Rules::new(&root.join("gone"))
+                &Rules::new(&root.join("gone"), FolderKind::Personal),
             )
             .is_none()
         );
@@ -1023,14 +1116,26 @@ mod tests {
         std::fs::create_dir(root.join("build")).unwrap();
         std::fs::write(root.join("build/a.o"), "noise").unwrap();
         std::fs::write(root.join("build/b.o"), "noise").unwrap();
-        let before = scan(root, None, Scan::Refresh, &Rules::new(root)).unwrap();
+        let before = scan(
+            root,
+            None,
+            Scan::Refresh,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
         assert!(before.contains_key("noise.log"), "{before:?}");
 
         std::fs::write(root.join(".gitignore"), "*.log\nbuild/\n").unwrap();
-        let after = scan(root, Some(&before), Scan::Report, &Rules::new(root)).unwrap();
+        let after = scan(
+            root,
+            Some(&before),
+            Scan::Report,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
         assert!(!after.contains_key("noise.log"), "{after:?}");
         assert!(!after.contains_key("build/a.o"), "{after:?}");
-        let changes = diff(&before, &after, &Rules::new(root));
+        let changes = diff(&before, &after, &Rules::new(root, FolderKind::Personal));
         assert!(
             changes.removed.is_empty(),
             "an ignored path may never read as removed: {changes:?}"
@@ -1038,11 +1143,28 @@ mod tests {
 
         // A baseline recorded under the rule does not carry those paths, so lifting it reports them
         // as new.
-        let under_rule = scan(root, Some(&before), Scan::Refresh, &Rules::new(root)).unwrap();
+        let under_rule = scan(
+            root,
+            Some(&before),
+            Scan::Refresh,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
         std::fs::write(root.join(".gitignore"), "# rule lifted\n").unwrap();
-        let lifted = scan(root, Some(&under_rule), Scan::Report, &Rules::new(root)).unwrap();
+        let lifted = scan(
+            root,
+            Some(&under_rule),
+            Scan::Report,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .unwrap();
         assert_eq!(
-            diff(&under_rule, &lifted, &Rules::new(root)).added,
+            diff(
+                &under_rule,
+                &lifted,
+                &Rules::new(root, FolderKind::Personal)
+            )
+            .added,
             vec![
                 "build/a.o".to_string(),
                 "build/b.o".to_string(),
@@ -1070,7 +1192,13 @@ mod tests {
             assert!(status.success(), "git add -f {path}");
         }
 
-        let snapshot = scan(&root, None, Scan::Refresh, &Rules::new(&root)).unwrap();
+        let snapshot = scan(
+            &root,
+            None,
+            Scan::Refresh,
+            &Rules::new(&root, FolderKind::Personal),
+        )
+        .unwrap();
         assert!(snapshot.contains_key("keep.log"), "{snapshot:?}");
         assert!(
             snapshot.contains_key("build/keep.txt"),
@@ -1080,9 +1208,15 @@ mod tests {
         assert!(!snapshot.contains_key("build/skip.txt"), "{snapshot:?}");
 
         std::fs::remove_file(root.join("keep.log")).unwrap();
-        let after = scan(&root, Some(&snapshot), Scan::Report, &Rules::new(&root)).unwrap();
+        let after = scan(
+            &root,
+            Some(&snapshot),
+            Scan::Report,
+            &Rules::new(&root, FolderKind::Personal),
+        )
+        .unwrap();
         assert_eq!(
-            diff(&snapshot, &after, &Rules::new(&root)).removed,
+            diff(&snapshot, &after, &Rules::new(&root, FolderKind::Personal)).removed,
             vec!["keep.log".to_string()]
         );
     }
@@ -1105,7 +1239,13 @@ mod tests {
         std::fs::write(&catalogue_probe.0, "one").unwrap();
         std::fs::write(&personal_probe.0, "one").unwrap();
 
-        let owner_snapshot = scan(&owner, None, Scan::Refresh, &Rules::new(&owner)).unwrap();
+        let owner_snapshot = scan(
+            &owner,
+            None,
+            Scan::Refresh,
+            &Rules::new(&owner, FolderKind::Personal),
+        )
+        .unwrap();
         assert!(
             owner_snapshot.contains_key("personal_changes_probe.txt"),
             "the owner's own material stays watched: {owner_snapshot:?}"
@@ -1120,7 +1260,13 @@ mod tests {
         let guest = crate::users::userspaces_root().join("pc_shared_guest");
         std::fs::create_dir_all(guest.join("shared")).unwrap();
         std::fs::write(guest.join("shared/own.txt"), "one").unwrap();
-        let guest_snapshot = scan(&guest, None, Scan::Refresh, &Rules::new(&guest)).unwrap();
+        let guest_snapshot = scan(
+            &guest,
+            None,
+            Scan::Refresh,
+            &Rules::new(&guest, FolderKind::Personal),
+        )
+        .unwrap();
         assert_eq!(
             guest_snapshot.keys().cloned().collect::<Vec<_>>(),
             vec!["shared/own.txt".to_string()],
@@ -1131,8 +1277,13 @@ mod tests {
         let lookalike = outside.path().join(crate::users::ADMIN_USER_NAME);
         std::fs::create_dir_all(lookalike.join("shared")).unwrap();
         std::fs::write(lookalike.join("shared/own.txt"), "one").unwrap();
-        let lookalike_snapshot =
-            scan(&lookalike, None, Scan::Refresh, &Rules::new(&lookalike)).unwrap();
+        let lookalike_snapshot = scan(
+            &lookalike,
+            None,
+            Scan::Refresh,
+            &Rules::new(&lookalike, FolderKind::Personal),
+        )
+        .unwrap();
         assert_eq!(
             lookalike_snapshot.keys().cloned().collect::<Vec<_>>(),
             vec!["shared/own.txt".to_string()],
@@ -1186,7 +1337,12 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let root = root.to_path_buf();
         std::thread::spawn(move || {
-            let _ = tx.send(scan(&root, None, Scan::Refresh, &Rules::new(&root)));
+            let _ = tx.send(scan(
+                &root,
+                None,
+                Scan::Refresh,
+                &Rules::new(&root, FolderKind::Personal),
+            ));
         });
         let snapshot = rx
             .recv_timeout(std::time::Duration::from_secs(10))
@@ -1255,8 +1411,13 @@ mod tests {
         std::os::unix::fs::symlink(root.join("album"), root.join("linked")).unwrap();
 
         let picture = personal_folder_picture(root).expect("picture");
-        let snapshot =
-            scan(root, None, Scan::Refresh, &Rules::new(root)).expect("the report's own walk");
+        let snapshot = scan(
+            root,
+            None,
+            Scan::Refresh,
+            &Rules::new(root, FolderKind::Personal),
+        )
+        .expect("the report's own walk");
         let mut watched: BTreeMap<String, usize> = BTreeMap::new();
         let mut watched_direct = 0usize;
         for key in snapshot.keys() {
@@ -1291,5 +1452,109 @@ mod tests {
         ] {
             assert!(!picture.contains(hidden), "{hidden} in {picture}");
         }
+    }
+    /// A plans folder watches every file — product-named folders, `MEMORY.md`, `shared/` and
+    /// gitignored files alike — and skips only `.DS_Store` and `.git`.
+    #[test]
+    fn plans_kind_skips_only_housekeeping_and_no_git_rules() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        init_git_repo(root);
+        std::fs::write(root.join(".gitignore"), "*.md\n").unwrap();
+        for path in [
+            "MEMORY.md",
+            "shared/tool.sh",
+            "notes/topic.md",
+            "generated/a.bin",
+            "archive/old.txt",
+            "compactions/dump.md",
+            "plan.md",
+            ".DS_Store",
+            ".git/config",
+        ] {
+            let full = root.join(path);
+            if let Some(parent) = full.parent() {
+                std::fs::create_dir_all(parent).unwrap();
+            }
+            std::fs::write(full, "one").unwrap();
+        }
+        let rules = Rules::new(root, FolderKind::Plans);
+        let snapshot = scan(root, None, Scan::Refresh, &rules).unwrap();
+        for kept in [
+            "MEMORY.md",
+            "shared/tool.sh",
+            "notes/topic.md",
+            "generated/a.bin",
+            "archive/old.txt",
+            "compactions/dump.md",
+            "plan.md",
+            ".gitignore",
+        ] {
+            assert!(snapshot.contains_key(kept), "{kept} missing: {snapshot:?}");
+        }
+        assert!(!snapshot.contains_key(".DS_Store"), "{snapshot:?}");
+        assert!(
+            !snapshot.keys().any(|path| path.starts_with(".git/")),
+            "{snapshot:?}"
+        );
+
+        // A plans folder hides no removal behind git rules either.
+        std::fs::remove_file(root.join("plan.md")).unwrap();
+        let after = scan(
+            root,
+            Some(&snapshot),
+            Scan::Report,
+            &Rules::new(root, FolderKind::Plans),
+        )
+        .unwrap();
+        let changes = diff(&snapshot, &after, &Rules::new(root, FolderKind::Plans));
+        assert_eq!(changes.removed, vec!["plan.md".to_string()]);
+    }
+
+    /// A Manager's turn message carries `<plans-changes>` for its workspace's plans folder once a
+    /// baseline exists, and nothing before that.
+    #[tokio::test]
+    async fn manager_plans_changes_block_renders_after_baseline() {
+        crate::util::test::init_test_stores().await;
+        let name = format!("plans_changes_{}", crate::generate_id());
+        let root = crate::plans::ensure(&name).await.unwrap();
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), &name);
+        let agent_id = crate::address::AgentAddress::manager(&name).id();
+        crate::session::store()
+            .conn
+            .execute(
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+                 VALUES (?1, ?2, 0)",
+                crate::db::params![agent_id.as_str(), crate::db::now()],
+            )
+            .await
+            .unwrap();
+
+        std::fs::write(root.join("draft.md"), "first").unwrap();
+        let snapshot = scan(
+            &root,
+            None,
+            Scan::Refresh,
+            &Rules::new(&root, FolderKind::Plans),
+        )
+        .unwrap();
+        let json = serde_json::to_string(&snapshot).unwrap();
+        crate::session::store()
+            .update_personal_changes(&agent_id, &json)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            prepend_changes("same", &ws, &Role::Manager).await,
+            "same",
+            "an unchanged folder prepends nothing"
+        );
+        std::fs::write(root.join("draft.md"), "second").unwrap();
+        let out = prepend_changes("hello", &ws, &Role::Manager).await;
+        assert!(out.starts_with("<plans-changes>"), "{out}");
+        assert!(out.contains("changed: draft.md"), "{out}");
+        assert!(out.ends_with("\n\nhello"), "{out}");
+        crate::plans::remove(&name).await.unwrap();
     }
 }

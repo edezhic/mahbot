@@ -51,12 +51,24 @@ const PROBE_MARKER: &str = "MAHBOTPROBE";
 /// Edit a file by replacing a string match with new content, or produce a document.
 pub struct EditTool {
     access: PathAccess,
+    /// A synthetic workspace bound at construction (the Manager's plans folder), overriding the
+    /// call's workspace.
+    bound: Option<Workspace>,
 }
 
 impl EditTool {
     #[must_use]
     pub(crate) const fn new(access: PathAccess) -> Self {
-        Self { access }
+        Self {
+            access,
+            bound: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn bound(mut self, ws: Workspace) -> Self {
+        self.bound = Some(ws);
+        self
     }
 
     #[must_use]
@@ -107,6 +119,7 @@ impl Tool for EditTool {
     fn description(&self) -> String {
         let path_policy = crate::prompt::load_prompt(match self.access {
             PathAccess::Unrestricted => "tool/edit_paths_admin.md",
+            PathAccess::Plans => "tool/edit_paths_plans.md",
             PathAccess::Workspace | PathAccess::Allowlisted => "tool/edit_paths_workspace.md",
         });
         let input_location = self.document().input_location();
@@ -238,6 +251,10 @@ impl Tool for EditTool {
     }
 
     async fn execute_answer(&self, ws: &Workspace, args: Value) -> Result<ToolAnswer> {
+        let ws = self.bound.as_ref().unwrap_or(ws);
+        if self.access == PathAccess::Plans {
+            crate::plans::ensure_bound(ws).await?;
+        }
         // The schema advertises `oneOf` entries keyed by action, so the nested spelling must reach
         // the dispatch as the flat call every action reads.
         let args = super::flatten_action(&args)?;

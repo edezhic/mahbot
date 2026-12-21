@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`116`.
+//! `102`–`117`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`116` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`117` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -55,7 +55,9 @@
 //!   (`round_job_id`); `114` adds the permanent daily usage aggregates table (`usage_daily`);
 //!   `115` adds `automations.daily_time` and seeds the admin's three default daily reminders;
 //!   `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
-//!   into its empty slot columns and leaving media rows untouched. Next id: `117`.
+//!   into its empty slot columns and leaving media rows untouched; `117` adds
+//!   `session_metadata.context_version`, the version of the cached Manager context block. Next
+//!   id: `118`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -793,7 +795,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`116`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`117`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -840,6 +842,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `115` adds `automations.daily_time` and seeds the admin's three default daily reminders.
 /// - `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
 ///   into its empty slot columns and leaving media rows untouched.
+/// - `117` adds `session_metadata.context_version`, the version of the cached Manager context block.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1025,6 +1028,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "116",
         target: TargetDb::Core,
         body: MigrationBody::Rust(retire_shared_chat_provider_order),
+    },
+    Migration {
+        id: "117",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_session_context_version),
     },
 ];
 
@@ -1468,6 +1476,14 @@ async fn media_model_setting(
         .filter(|value| !value.is_empty())
         .unwrap_or(default)
         .to_string())
+}
+
+/// Entry `117`: the cached Manager context block's version, so an existing session whose block
+/// predates a Manager context change rebuilds its leading system block on the next turn.
+fn add_session_context_version(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(async move {
+        add_column_if_missing(conn, "session_metadata", "context_version", "INTEGER").await
+    })
 }
 
 fn add_session_round_job_id(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -4176,6 +4192,7 @@ mod tests {
                 "user_activity",
                 "provider",
                 "provider_model",
+                "context_version",
             ],
         ),
         ("session_personal_changes", &["agent_id", "baseline"]),
@@ -4412,8 +4429,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113",
-                "115", "116", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91",
-                "92", "93", "94", "95", "96", "97", "98", "99"
+                "115", "116", "117", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
+                "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

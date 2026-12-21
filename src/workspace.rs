@@ -836,15 +836,20 @@ impl WorkspaceStore {
 
     /// Insert a new workspace with status `pending`; the discovery spawn is deferred to the poll's
     /// pickup step, so "workspace added before the key" no longer flips to Failed. The new row is
-    /// not paused: its `pending` status keeps the pipeline out, so a freeze stays in force.
+    /// not paused: its `pending` status keeps the pipeline out, so a freeze stays in force. Its
+    /// shared plans folder is reset to empty.
     pub async fn add(&self, name: &str, path: &str) -> Result<Workspace> {
         validate_name(name)?;
-
         let path = canonicalize_workspace_path(path).map_err(|e| anyhow::anyhow!("{e}"))?;
+        // The plans folder lives under the storage root and must stay outside the repository.
+        anyhow::ensure!(
+            !crate::plans::overlaps_workspace(Path::new(&path)),
+            "the folder {path} overlaps the product's plans folder — choose a folder outside it"
+        );
         // A folder or name already managed is refused with the workspace that holds it: the
         // engine's UNIQUE error names a column, not something a person can act on. The same text
         // reaches a tool caller, a terminal caller and a desktop toast, so it says what is wrong
-        // only.
+        // only. Names are compared case-insensitively because the plans folders key on them.
         let managed = self.list().await?;
         if let Some(existing) = managed.iter().find(|ws| ws.path == path) {
             anyhow::bail!(
@@ -852,8 +857,8 @@ impl WorkspaceStore {
                 existing.name
             );
         }
-        if managed.iter().any(|ws| ws.name == name) {
-            anyhow::bail!("a workspace named '{name}' already exists");
+        if let Some(existing) = managed.iter().find(|ws| ws.name.eq_ignore_ascii_case(name)) {
+            anyhow::bail!("a workspace named '{}' already exists", existing.name);
         }
         let now = db::now();
         let pending = WorkspaceStatus::Pending.to_string();
@@ -871,6 +876,15 @@ impl WorkspaceStore {
         // No discovery spawn here: the pickup step claims the pending workspace once the provider
         // is configured. Clear any stale cooldown from a previously-deleted same-name row.
         clear_pending_pickup_cooldown(name);
+        // A re-added workspace starts with an empty shared plans folder; a failed reset never
+        // fails the add.
+        if let Err(e) = crate::plans::reset(name).await {
+            tracing::warn!(
+                workspace_name = name,
+                error = %e,
+                "Failed to reset the plans folder on workspace add"
+            );
+        }
         // The folder becomes a repository so the pipeline can commit its work: an existing one is
         // left alone, a failed init never fails the add, and the init runs after the INSERT but
         // before the index, so the engine is built with the repository in place.
@@ -921,18 +935,38 @@ impl WorkspaceStore {
             .await
     }
 
-    /// Delete a workspace by name. Context rows are cascaded; the admin's `selected_workspace` is
-    /// resolved onto [`crate::users::fallback_workspace_name`]'s pick, and every other user's
-    /// selection naming it is cleared. The research runs are cancelled and swept first, and the job
-    /// rows and undelivered stop notices are deleted in the workspace-row transaction. Returns the
-    /// admin's active project.
+    /// Delete a workspace by name. The shared plans folder is removed first (fail-closed: a failed
+    /// removal aborts the deletion), then context rows are cascaded, the Manager's session and its
+    /// plans-changes baseline are deleted, the admin's `selected_workspace` is resolved onto
+    /// [`crate::users::fallback_workspace_name`]'s pick, and every other user's selection naming it
+    /// is cleared. The research runs are cancelled and swept first, and the job rows and undelivered
+    /// stop notices are deleted in the workspace-row transaction. Returns the admin's active
+    /// project.
     pub async fn delete(&self, name: &str) -> Result<Option<String>> {
         // Fail-closed: boot SKIPS jobs whose workspace is unresolvable, so a failed abandon
         // followed by a deleted row would orphan them permanently. The deletion aborts instead.
         let swept = crate::jobs::abandon_workspace_research_runs(name).await?;
+        // Fail-closed: a plans folder that cannot be removed aborts the deletion before the row is
+        // gone.
+        crate::plans::remove(name).await?;
+        let manager_id = crate::address::AgentAddress::manager(name).id();
+        // Evict a live Manager conversation so it cannot append stale rows after the deletion.
+        crate::agent::registry::AGENT_REGISTRY.cancel_by_agent_id(&manager_id);
+        crate::agent::message_router::unregister_agent(&manager_id);
+        crate::agent::registry::AGENT_REGISTRY.forget(&manager_id);
         let tx = self.conn.begin_tx().await?;
         tx.execute("DELETE FROM workspaces WHERE name = ?1", db::params![name])
             .await?;
+        tx.execute(
+            "DELETE FROM sessions WHERE agent_id = ?1",
+            db::params![manager_id.as_str()],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM session_metadata WHERE agent_id = ?1",
+            db::params![manager_id.as_str()],
+        )
+        .await?;
         tx.execute(
             "UPDATE users SET selected_workspace = NULL WHERE selected_workspace = ?1",
             db::params![name],
@@ -2162,5 +2196,129 @@ mod tests {
             pipeline_gate(&crate::workspace_profile::read(&ws)).is_none(),
             "an invalid profile never stops the workspace"
         );
+    }
+    #[tokio::test]
+    async fn add_creates_plans_folder_and_delete_removes_it_with_manager_state() {
+        crate::util::test::init_test_stores().await;
+        let (store, _tmp) = test_store().await;
+        crate::workspace_index::init_global();
+        let name = "plans_lifecycle_ws";
+        let first = TempDir::new().unwrap();
+        store
+            .add(name, first.path().to_str().unwrap())
+            .await
+            .expect("add workspace");
+        let plans = crate::plans::folder_path(name).expect("safe workspace name");
+        assert!(plans.is_dir(), "add creates the plans folder");
+        std::fs::write(plans.join("draft.md"), "draft").unwrap();
+        crate::workspace_index::get_or_init_engine(&crate::plans::engine_name(name), &plans)
+            .expect("plans engine");
+
+        let manager_id = crate::address::AgentAddress::manager(name).id();
+        let now = crate::db::now();
+        let conn = &store.conn;
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+             VALUES (?1, ?2, 0)",
+            crate::db::params![manager_id.as_str(), now.clone()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at) \
+             VALUES (?1, 'user', 'hi', ?2)",
+            crate::db::params![manager_id.as_str(), now],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO session_personal_changes (agent_id, baseline) VALUES (?1, '{}')",
+            crate::db::params![manager_id.as_str()],
+        )
+        .await
+        .unwrap();
+
+        store.delete(name).await.expect("delete workspace");
+        assert!(!plans.exists(), "delete removes the plans folder");
+        let session = conn
+            .query_optional(
+                "SELECT agent_id FROM sessions WHERE agent_id = ?1",
+                crate::db::params![manager_id.as_str()],
+                |row| row.get::<String>(0),
+            )
+            .await
+            .unwrap();
+        assert!(session.is_none(), "the Manager's session rows are gone");
+        let meta = conn
+            .query_optional(
+                "SELECT agent_id FROM session_metadata WHERE agent_id = ?1",
+                crate::db::params![manager_id.as_str()],
+                |row| row.get::<String>(0),
+            )
+            .await
+            .unwrap();
+        assert!(meta.is_none(), "the Manager's session metadata is gone");
+        let baseline = conn
+            .query_optional(
+                "SELECT agent_id FROM session_personal_changes WHERE agent_id = ?1",
+                crate::db::params![manager_id.as_str()],
+                |row| row.get::<String>(0),
+            )
+            .await
+            .unwrap();
+        assert!(baseline.is_none(), "the plans-changes baseline is gone");
+        assert!(
+            crate::workspace_index::get_engine_by_name(&crate::plans::engine_name(name)).is_none(),
+            "the plans engine is released"
+        );
+
+        let second = TempDir::new().unwrap();
+        store
+            .add(name, second.path().to_str().unwrap())
+            .await
+            .expect("re-add workspace");
+        assert!(
+            plans.is_dir(),
+            "a re-added workspace gets its plans folder back"
+        );
+        assert!(
+            std::fs::read_dir(&plans).unwrap().next().is_none(),
+            "a re-added workspace starts with an empty plans folder"
+        );
+    }
+
+    #[tokio::test]
+    async fn add_refuses_a_path_overlapping_plans_and_case_insensitive_duplicate_names() {
+        crate::util::test::init_test_stores().await;
+        let (store, _tmp) = test_store().await;
+        crate::workspace_index::init_global();
+
+        let enclosing = crate::plans::plans_root()
+            .parent()
+            .expect("plans root has a parent")
+            .to_path_buf();
+        let err = store
+            .add("overlap_ws", enclosing.to_str().unwrap())
+            .await
+            .expect_err("a folder enclosing the plans root is refused");
+        assert!(
+            err.to_string()
+                .contains("overlaps the product's plans folder"),
+            "got: {err}"
+        );
+
+        let first = TempDir::new().unwrap();
+        let second = TempDir::new().unwrap();
+        let name = "case_ws";
+        store
+            .add(name, first.path().to_str().unwrap())
+            .await
+            .expect("add workspace");
+        let err = store
+            .add(&name.to_ascii_uppercase(), second.path().to_str().unwrap())
+            .await
+            .expect_err("a case-only duplicate name is refused");
+        assert!(err.to_string().contains("already exists"), "got: {err}");
+        store.delete(name).await.expect("delete workspace");
     }
 }

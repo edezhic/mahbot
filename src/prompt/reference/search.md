@@ -1,6 +1,6 @@
 # search — reference
 
-## Arguments
+{{search_scope}}## Arguments
 
 - `mode` — `fuzzy` (default) or `exact`. These two only; any other value is a usage error.
 - `query` — what to look for. `fuzzy`: text, with misspellings and partial words tolerated; may carry inline `*.rs`/`src/` constraints. `exact`: a regular expression, a plain literal included. In `fuzzy` it may be omitted when `path`/`ext` alone say enough.

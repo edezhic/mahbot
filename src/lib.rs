@@ -45,6 +45,8 @@ pub mod users;
 // The recursive walk of a personal workspace's `notes/` files, shared by the context listing and
 // the nightly inventory trigger.
 pub(crate) mod personal_notes;
+// Per-workspace draft plans folders shared by the admin Assistant and each workspace's Manager.
+pub mod plans;
 // Workspace records, discovery and analysis, and the editor's open tabs.
 pub mod workspace;
 // The per-workspace profile: who staffs the staffable stages, what verification judges by.

@@ -723,9 +723,9 @@ async fn delete_workspace(name: &str) -> anyhow::Result<String> {
         None => "You are back on your personal workspace.".to_string(),
     };
     Ok(format!(
-        "Deleted managed workspace '{name}'. Its jobs and its research runs are gone with it. \
-         {folder_note} The tickets filed against it stay in the board but are no longer listed. \
-         {active}",
+        "Deleted managed workspace '{name}'. Its jobs and its research runs are gone with it, \
+         and its plans folder was removed with it. {folder_note} The tickets filed against it \
+         stay in the board but are no longer listed. {active}",
         name = ws.name,
         folder_note = folder_note(&ws.path)
     ))

@@ -2,7 +2,7 @@
 
 ## Plain text
 
-- `create` — `path` names the file, `content` its text. An existing file is refused: use `replace` instead. A bare name lands in the workspace.
+- `create` — `path` names the file, `content` its text. An existing file is refused: use `replace` instead. A bare name lands in {{bare_name_location}}.
 - `replace` — `path`, `old_string`, `new_string`, `multiple`. The file is edited in place. `old_string` must appear exactly once unless `multiple` is true; line endings need not match, and code files match semi-insensitively to whitespace. `new_string` must differ from `old_string`; an empty one deletes.
 
 ## Documents

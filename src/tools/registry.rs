@@ -76,7 +76,7 @@ pub fn init_global() {
         add("agents", build_agents);
         add("shell", build_shell);
         add("edit", build_edit);
-        add("search", |_| Box::new(SearchTool));
+        add("search", |_| Box::new(SearchTool::default()));
         add("stray_processes", |_| Box::new(StrayProcessesTool));
         add("sleep", |_| Box::new(SleepTool));
         add("image_gen", |_| Box::new(ImageGenTool));

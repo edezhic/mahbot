@@ -89,6 +89,14 @@ async fn resolve_workspace_engine(
         .map_err(|e| anyhow::anyhow!(e))
 }
 
+/// How an answer names the searched root: the workspace, or a plans folder's workspace.
+fn scope_name(ws: &crate::Workspace) -> String {
+    ws.name.strip_prefix("plans:").map_or_else(
+        || format!("workspace '{}'", ws.name),
+        |name| format!("the plans folder of '{name}'"),
+    )
+}
+
 /// One content match as the answer renders it: the matched lines and their surrounding context.
 struct Hit {
     before: Vec<(u64, String)>,
@@ -163,11 +171,18 @@ impl Sink for ExactSink {
 }
 
 /// Workspace search: `fuzzy` matches names and contents tolerantly, `exact` matches contents with a
-/// regular expression.
+/// regular expression. A plans-bound instance searches only the synthetic workspace rooted at the
+/// Manager's plans folder.
 #[derive(Default)]
-pub struct SearchTool;
+pub struct SearchTool {
+    bound: Option<crate::Workspace>,
+}
 
 impl SearchTool {
+    #[must_use]
+    pub(crate) fn plans(ws: crate::Workspace) -> Self {
+        Self { bound: Some(ws) }
+    }
     /// Fuzzy file-name search: relative paths and the counts a cut answer needs.
     fn fuzzy_file_search(
         entry: &workspace_index::SearchEngineEntry,
@@ -288,7 +303,7 @@ impl SearchTool {
         let content_total: usize = contents.iter().map(|file| file.hits.len()).sum();
 
         if names.total_matched == 0 && content_total == 0 {
-            let mut output = format!("No matches for '{query}' in workspace '{}'.\n", ws.name);
+            let mut output = format!("No matches for '{query}' in {}.\n", scope_name(ws));
             output.push_str("── diagnostics ──\n");
             let _ = writeln!(output, "  files_indexed: {}", names.total_files);
             output.push_str(
@@ -348,7 +363,7 @@ impl SearchTool {
 
         let total: usize = files.iter().map(|file| file.hits.len()).sum();
         if total == 0 {
-            let mut output = format!("No matches for '{pattern}' in workspace '{}'.\n", ws.name);
+            let mut output = format!("No matches for '{pattern}' in {}.\n", scope_name(ws));
             output.push_str("── diagnostics ──\n");
             let _ = writeln!(output, "  files_searched: {files_searched}");
             output.push_str(
@@ -588,6 +603,21 @@ impl Tool for SearchTool {
         "search"
     }
 
+    fn description(&self) -> String {
+        let scope = if self.bound.is_some() {
+            crate::prompt::load_prompt("tool/search_scope_plans.md")
+        } else {
+            crate::prompt::load_prompt("tool/search_scope_workspace.md")
+        };
+        crate::tools::tool_reference::standing(
+            self.name(),
+            &crate::prompt::substitute(
+                &crate::prompt::load_prompt("tool/search.md"),
+                &[("{{search_scope}}", scope.trim())],
+            ),
+        )
+    }
+
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
@@ -630,6 +660,10 @@ impl Tool for SearchTool {
         ws: &crate::Workspace,
         args: serde_json::Value,
     ) -> anyhow::Result<String> {
+        let ws = self.bound.as_ref().unwrap_or(ws);
+        if self.bound.is_some() {
+            crate::plans::ensure_bound(ws).await?;
+        }
         // Personal workspaces have no `workspaces` row and may lack a git repo, though a repo
         // ensures dot-prefixed content is indexed.
         if crate::users::is_personal_workspace(&ws.name)
@@ -1085,5 +1119,59 @@ mod tests {
             );
             crate::workspace_index::remove_engine(&name);
         }
+    }
+
+    #[tokio::test]
+    async fn plans_bound_search_finds_plan_files_and_never_names_the_internal_key() {
+        crate::util::test::init_test_stores().await;
+        let dir = tempfile::TempDir::new().unwrap();
+        let name = format!("plans_search_{}", crate::generate_id());
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), &name);
+        let root = crate::plans::ensure(&name).await.unwrap();
+        std::fs::write(root.join("draft_plan.md"), "unmistakable plan marker\n").unwrap();
+        let plans_ws = crate::plans::workspace(&ws).expect("plans workspace");
+        let entry = resolve_workspace_engine(&plans_ws)
+            .await
+            .expect("plans engine ready");
+        let picker = entry.picker.clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                picker.wait_for_indexing_complete(std::time::Duration::from_secs(30)),
+                "the plans index should finish building"
+            );
+        })
+        .await
+        .unwrap();
+
+        let fuzzy = SearchTool::fuzzy(&plans_ws, "unmistakable", 20, false, 0)
+            .await
+            .expect("fuzzy search");
+        assert!(fuzzy.contains("draft_plan.md"), "{fuzzy}");
+        let exact = SearchTool::exact(
+            &plans_ws,
+            "unmistakable plan marker",
+            20,
+            false,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("exact search");
+        assert!(exact.contains("draft_plan.md"), "{exact}");
+        let none = SearchTool::exact(
+            &plans_ws,
+            "absent_marker_never_present",
+            20,
+            false,
+            0,
+            None,
+            None,
+        )
+        .await
+        .expect("exact no-match");
+        assert!(none.contains("the plans folder of"), "{none}");
+        assert!(!none.contains("plans:"), "{none}");
+        crate::plans::remove(&name).await.unwrap();
     }
 }

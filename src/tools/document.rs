@@ -405,6 +405,7 @@ impl DocumentTool {
             PathAccess::Unrestricted => {
                 "readable from anywhere on this machine (the product's own live databases excepted)"
             }
+            PathAccess::Plans => "confined to the plans folder",
             PathAccess::Workspace | PathAccess::Allowlisted => "confined to your workspace",
         }
     }

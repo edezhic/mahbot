@@ -1,5 +1,6 @@
-//! The recursive walk of regular files under a personal workspace's `notes/` folder, shared by
-//! the session-start `<personal-notes>` listing and the nightly memory-inventory trigger.
+//! The recursive walk of regular files under a personal workspace's `notes/` folder (and a
+//! workspace's plans folder), shared by the session-start listings and the nightly memory-inventory
+//! trigger.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -46,16 +47,16 @@ fn local_date(time: SystemTime) -> Option<String> {
     })
 }
 
-/// Walk `root`'s `notes/` folder recursively for regular files, newest first (ties by path).
-/// A missing, non-directory or symlinked `notes/` yields nothing; hidden files count, directory
-/// symlinks are not followed, and file symlinks are counted through their target's metadata.
-fn walk(root: &Path) -> Vec<NoteFile> {
-    let notes = root.join(crate::users::NOTES_DIR);
-    if !std::fs::symlink_metadata(&notes).is_ok_and(|m| m.is_dir()) {
+/// Walk `folder` recursively for regular files, newest first (ties by path). Paths are rendered
+/// relative to `base`. A missing, non-directory or symlinked folder yields nothing; hidden files
+/// count, directory symlinks are not followed, and file symlinks are counted through their
+/// target's metadata.
+fn walk_under(base: &Path, folder: &Path) -> Vec<NoteFile> {
+    if !std::fs::symlink_metadata(folder).is_ok_and(|m| m.is_dir()) {
         return Vec::new();
     }
     let mut files = Vec::new();
-    for result in WalkBuilder::new(&notes)
+    for result in WalkBuilder::new(folder)
         .standard_filters(false)
         .follow_links(false)
         .build()
@@ -67,7 +68,7 @@ fn walk(root: &Path) -> Vec<NoteFile> {
             continue;
         }
         let path = entry.path();
-        let Ok(rel) = path.strip_prefix(root) else {
+        let Ok(rel) = path.strip_prefix(base) else {
             continue;
         };
         let Some(rel) = rel.to_str() else {
@@ -99,14 +100,18 @@ fn walk(root: &Path) -> Vec<NoteFile> {
     files
 }
 
-pub(crate) fn count(root: &Path) -> usize {
-    walk(root).len()
+/// Walk `folder` itself, rendering paths relative to it.
+fn walk(folder: &Path) -> Vec<NoteFile> {
+    walk_under(folder, folder)
 }
 
-/// Render the session-start `<personal-notes>` body: at most [`MAX_LISTED_NOTES`] lines
-/// `- {path} — {YYYY-MM-DD}` (local date), then one `…and N more` line when more exist.
-pub(crate) fn listing(root: &Path) -> Option<String> {
-    let files = walk(root);
+pub(crate) fn count(root: &Path) -> usize {
+    walk_under(root, &root.join(crate::users::NOTES_DIR)).len()
+}
+
+/// Render a listing: at most [`MAX_LISTED_NOTES`] lines `- {path} — {YYYY-MM-DD}` (local date),
+/// then one `…and N more` line when more exist.
+fn render_listing(files: &[NoteFile]) -> Option<String> {
     if files.is_empty() {
         return None;
     }
@@ -120,6 +125,17 @@ pub(crate) fn listing(root: &Path) -> Option<String> {
         lines.push(format!("…and {} more", total - MAX_LISTED_NOTES));
     }
     Some(lines.join("\n"))
+}
+
+/// Render `folder`'s files with paths relative to the folder itself.
+pub(crate) fn listing_folder(folder: &Path) -> Option<String> {
+    render_listing(&walk(folder))
+}
+
+/// Render the session-start `<personal-notes>` body: at most [`MAX_LISTED_NOTES`] lines
+/// `- {path} — {YYYY-MM-DD}` (local date), then one `…and N more` line when more exist.
+pub(crate) fn listing(root: &Path) -> Option<String> {
+    render_listing(&walk_under(root, &root.join(crate::users::NOTES_DIR)))
 }
 
 #[cfg(test)]
@@ -228,6 +244,18 @@ mod tests {
         assert!(!rendered.contains("secret.md"), "{rendered}");
         assert!(!rendered.contains("linked"), "{rendered}");
         assert_eq!(count(root.path()), 1);
+    }
+
+    #[test]
+    fn listing_folder_renders_paths_relative_to_the_folder() {
+        let root = tempfile::TempDir::new().unwrap();
+        write_at(root.path(), "plans/feature.md", local_noon(2026, 4, 1));
+        write_at(root.path(), "plans/sub/notes.md", local_noon(2026, 4, 2));
+        let rendered = listing_folder(&root.path().join("plans")).unwrap();
+        assert_eq!(
+            rendered,
+            "- sub/notes.md — 2026-04-02\n- feature.md — 2026-04-01"
+        );
     }
 
     #[test]

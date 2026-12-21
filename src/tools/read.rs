@@ -31,12 +31,25 @@ use serde_json::json;
 pub struct ReadTool {
     access: PathAccess,
     chrome: Arc<ChromeRunSessions>,
+    /// A synthetic workspace bound at construction (the Manager's plans folder), overriding the
+    /// call's workspace.
+    bound: Option<Workspace>,
 }
 
 impl ReadTool {
     #[must_use]
     pub(crate) fn new(access: PathAccess, chrome: Arc<ChromeRunSessions>) -> Self {
-        Self { access, chrome }
+        Self {
+            access,
+            chrome,
+            bound: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn bound(mut self, ws: Workspace) -> Self {
+        self.bound = Some(ws);
+        self
     }
 
     #[cfg(test)]
@@ -362,6 +375,14 @@ fn unreadable_address(spelled: &str) -> anyhow::Error {
             "`{spelled}` is a `{scheme}:` address, and only an http(s) address is read as a page"
         )
     }
+}
+
+/// The refusal a plans-bound read gives an address: never fetched, never a page.
+fn plans_http_refusal(path: &str) -> anyhow::Error {
+    anyhow::anyhow!(
+        "forbidden: cannot read {path}: addresses (http(s) included) are not readable through \
+         this tool — its paths are confined to the plans folder"
+    )
 }
 
 /// What a resolved path is, in the matrix's order: directory listed, media read as media, document
@@ -948,11 +969,14 @@ async fn ensure_out_dir(out_dir: &Path) -> anyhow::Result<()> {
 /// The directory this call's pictures go in: a workspace-only read cannot open a temp path, so its
 /// artifacts go somewhere it can reach. Nothing is created here.
 fn artifact_dir(ws: &Workspace, access: PathAccess) -> PathBuf {
-    let parent = if access == PathAccess::Workspace {
-        ws.as_path().join(crate::users::UPLOADS_DIR)
-    } else {
-        crate::tools::shell::agent_temp_dir()
-            .unwrap_or_else(|| ws.as_path().join(crate::users::UPLOADS_DIR))
+    let parent = match access {
+        PathAccess::Workspace => ws.as_path().join(crate::users::UPLOADS_DIR),
+        // A plans read never writes scratch into the plans folder (or the project).
+        PathAccess::Plans => {
+            crate::tools::shell::agent_temp_dir().unwrap_or_else(std::env::temp_dir)
+        }
+        PathAccess::Allowlisted | PathAccess::Unrestricted => crate::tools::shell::agent_temp_dir()
+            .unwrap_or_else(|| ws.as_path().join(crate::users::UPLOADS_DIR)),
     };
     parent.join(format!("read_{:016x}", rand::random::<u64>()))
 }
@@ -1089,9 +1113,10 @@ impl Tool for ReadTool {
 
     fn description(&self) -> String {
         // The path boundary, in the wording of this read's own access level — one skeleton, so the
-        // three statements cannot drift.
+        // statements cannot drift.
         let path_policy = crate::prompt::load_prompt(match self.access {
             PathAccess::Workspace => "tool/read_paths_workspace.md",
+            PathAccess::Plans => "tool/read_paths_plans.md",
             PathAccess::Allowlisted => "tool/read_paths_allowlisted.md",
             PathAccess::Unrestricted => "tool/read_paths_admin.md",
         });
@@ -1109,6 +1134,7 @@ impl Tool for ReadTool {
             PathAccess::Workspace => {
                 "Path to the file or directory, or an http(s) address, within the personal workspace."
             }
+            PathAccess::Plans => "Path to the file or directory within the plans folder.",
             PathAccess::Allowlisted | PathAccess::Unrestricted => {
                 "Path to the file or directory, or an http(s) address."
             }
@@ -1116,6 +1142,7 @@ impl Tool for ReadTool {
     }
 
     async fn execute(&self, ws: &Workspace, args: serde_json::Value) -> anyhow::Result<String> {
+        let ws = self.bound.as_ref().unwrap_or(ws);
         let ask = ask_of(&args)?;
         let (reading, _dir) = self.read(ws, &ask).await?;
         Ok(Self::answer(reading, &ask, None))
@@ -1168,6 +1195,7 @@ impl Tool for ReadTool {
         ws: &Workspace,
         args: serde_json::Value,
     ) -> anyhow::Result<crate::tools::ToolOutput> {
+        let ws = self.bound.as_ref().unwrap_or(ws);
         let ask = ask_of(&args)?;
         let (mut reading, dir) = self.read(ws, &ask).await?;
         let text_is_content = reading.text_is_content;
@@ -1193,6 +1221,12 @@ impl ReadTool {
     /// One call's reading and the scratch area it may have written into: reclaimed when empty,
     /// handed to the run when not, so a named picture stays readable until the run ends.
     async fn read(&self, ws: &Workspace, ask: &Ask<'_>) -> anyhow::Result<(Reading, PathBuf)> {
+        if self.access == PathAccess::Plans {
+            crate::plans::ensure_bound(ws).await?;
+            if crate::util::http::address_of(ask.path).is_some() {
+                return Err(plans_http_refusal(ask.path));
+            }
+        }
         let dir = artifact_dir(ws, self.access);
         // A page ask is a drawing: the renderer covers every family a page can be drawn from —
         // SVG, HTML, an address, a PDF and every Office package — and the page comes back the way

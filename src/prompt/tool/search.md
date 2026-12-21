@@ -1,4 +1,4 @@
-Search the workspace files. `mode` is `fuzzy` (default) or `exact`, and nothing else.
+Search {{search_scope}}. `mode` is `fuzzy` (default) or `exact`, and nothing else.
 
 `fuzzy` tolerates misspellings and partial words, and answers over file names and file contents alike in one pass. `exact` takes a regular expression — a plain literal is a valid pattern — matches it against file contents, and can span lines: `^`/`$` anchor lines and `(?s)` lets `.` cross them.
 

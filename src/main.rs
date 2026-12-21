@@ -99,6 +99,8 @@ async fn bootstrap_mahbot(
 
     // The one supported store order, shared with the store-lock check so the two cannot drift.
     let log_store = mahbot::boot::open_stores().await?;
+    // Backfill every managed workspace's shared plans folder; failures are logged, never fatal.
+    mahbot::plans::ensure_all().await;
 
     if let Some(report) = &termination {
         report.log();
