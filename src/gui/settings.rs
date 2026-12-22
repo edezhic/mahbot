@@ -127,7 +127,8 @@ pub enum PasswordTarget {
 }
 
 #[derive(Debug, Clone)]
-#[expect(private_interfaces)] // CustomToolsMsg wraps pub(crate) CustomToolsMessage
+#[expect(private_interfaces)] // ToggleWorkspaceState wraps pub(crate) ToggleKind; CustomToolsMsg
+// and CustomRolesMsg wrap pub(crate) message types
 pub enum SettingsMessage {
     ConfigField {
         key: &'static str,
@@ -308,7 +309,8 @@ pub struct SettingsState {
     /// Inline warning from the last custom-endpoint save (non-fatal: an unreachable endpoint saved
     /// anyway).
     endpoint_warning: Option<String>,
-    /// Last error shown in the page's error banner: endpoint saves, Autolaunch changes, voice/TTS.
+    /// Last error shown in the page's error banner: endpoint saves, Autolaunch changes, voice/TTS,
+    /// a failed Telegram cloud switch, and MCP failures.
     error: Option<String>,
     /// Per-field presentation/undo state, keyed by field id so `view(&self)` stays immutable.
     field_editors: HashMap<String, SingleLineEditorState>,
@@ -447,8 +449,20 @@ impl SettingsState {
         })
     }
 
-    /// Re-sync every field editor from the snapshot. An identical value is not rewritten (that
+    /// Upsert a field editor from a snapshot value. An identical value is not rewritten (that
     /// would reset the caret and undo stack).
+    fn upsert_field_editor(&mut self, field: String, value: &str) {
+        self.field_editors
+            .entry(field)
+            .and_modify(|e| {
+                if e.text() != value {
+                    e.set_text(value);
+                }
+            })
+            .or_insert_with(|| SingleLineEditorState::new(value));
+    }
+
+    /// Re-sync every field editor from the snapshot.
     fn resync_field_editors(&mut self) {
         for key in TEXT_INPUT_KEYS {
             let field = format!("config:{key}");
@@ -457,14 +471,7 @@ impl SettingsState {
                 .get_string_field(key)
                 .unwrap_or_default()
                 .to_string();
-            self.field_editors
-                .entry(field)
-                .and_modify(|e| {
-                    if e.text() != value {
-                        e.set_text(&value);
-                    }
-                })
-                .or_insert_with(|| SingleLineEditorState::new(&value));
+            self.upsert_field_editor(field, &value);
         }
         self.resync_routing_editors();
     }
@@ -482,14 +489,7 @@ impl SettingsState {
                 .slot_order(slot, &model)
                 .unwrap_or_default()
                 .to_string();
-            self.field_editors
-                .entry(field)
-                .and_modify(|e| {
-                    if e.text() != value {
-                        e.set_text(&value);
-                    }
-                })
-                .or_insert_with(|| SingleLineEditorState::new(&value));
+            self.upsert_field_editor(field, &value);
         }
     }
 
@@ -689,6 +689,15 @@ impl SettingsState {
         )
     }
 
+    /// Apply a config key's value to the snapshot. A model change re-keys the routing rows: sync
+    /// the routing editors before the next render, so a mid-keystroke name keeps its row.
+    fn apply_config_field(&mut self, key: &str, value: &str) {
+        let _ = self.config.set_string_field(key, value);
+        if matches!(key, CONFIG_KEY_MANAGER_MODEL | CONFIG_KEY_WORKER_MODEL) {
+            self.resync_routing_editors();
+        }
+    }
+
     fn sync_field(&mut self, field: &str, value: Option<&str>) {
         if let Some((slot, model)) = parse_routing_field(field) {
             let order = crate::config::settled_order(value.unwrap_or_default())
@@ -706,14 +715,7 @@ impl SettingsState {
                     .get_string_field(key)
                     .map(String::from)
             });
-            let _ = self
-                .config
-                .set_string_field(key, value.as_deref().unwrap_or_default());
-            // A model change re-keys the routing rows: sync the routing editors before the next
-            // render, so a mid-keystroke name keeps its row.
-            if matches!(key, CONFIG_KEY_MANAGER_MODEL | CONFIG_KEY_WORKER_MODEL) {
-                self.resync_routing_editors();
-            }
+            self.apply_config_field(key, value.as_deref().unwrap_or_default());
         }
     }
 
@@ -744,18 +746,18 @@ impl SettingsState {
         )
     }
 
+    fn send_voice_command(command: crate::audio::voice::VoiceCommand) -> Task<SettingsMessage> {
+        crate::audio::voice::send_command(command);
+        Task::none()
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, msg: SettingsMessage) -> Task<SettingsMessage> {
         match msg {
             // Handled by the dashboard before it reaches the page.
             SettingsMessage::ToggleWorkspaceState(..) => Task::none(),
             SettingsMessage::ConfigField { key, value } => {
-                let _ = self.config.set_string_field(key, &value);
-                // A model change re-keys the routing rows: sync the routing editors before the next
-                // render, so a mid-keystroke name keeps its row.
-                if matches!(key, CONFIG_KEY_MANAGER_MODEL | CONFIG_KEY_WORKER_MODEL) {
-                    self.resync_routing_editors();
-                }
+                self.apply_config_field(key, &value);
                 let field = format!("config:{key}");
                 self.field_errors.remove(&field);
                 if TEXT_INPUT_KEYS.contains(&key) {
@@ -1126,22 +1128,13 @@ impl SettingsState {
                 Task::none()
             }
             SettingsMessage::StartVoiceEnrollment => {
-                crate::audio::voice::send_command(
-                    crate::audio::voice::VoiceCommand::StartEnrollment,
-                );
-                Task::none()
+                Self::send_voice_command(crate::audio::voice::VoiceCommand::StartEnrollment)
             }
             SettingsMessage::CancelVoiceEnrollment => {
-                crate::audio::voice::send_command(
-                    crate::audio::voice::VoiceCommand::CancelEnrollment,
-                );
-                Task::none()
+                Self::send_voice_command(crate::audio::voice::VoiceCommand::CancelEnrollment)
             }
             SettingsMessage::RetryVoiceModels => {
-                crate::audio::voice::send_command(
-                    crate::audio::voice::VoiceCommand::RetryModelLoading,
-                );
-                Task::none()
+                Self::send_voice_command(crate::audio::voice::VoiceCommand::RetryModelLoading)
             }
 
             SettingsMessage::WorkspaceMsg(msg) => self
@@ -1448,11 +1441,7 @@ impl SettingsState {
         if ws.workspaces.is_empty() {
             // A failed map read is not an empty installation — the banner above stands in.
             if map_error.is_none() {
-                rows = rows.push(
-                    text("No workspaces configured. Add one below.")
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_MUTED),
-                );
+                rows = rows.push(empty_note("No workspaces configured. Add one below."));
             }
         } else {
             for ws_item in &ws.workspaces {
@@ -1582,11 +1571,7 @@ impl SettingsState {
         if us.users.is_empty() {
             // A failed read is not an installation with no users: the banner above is its surface.
             if us.load_state.error().is_none() {
-                rows = rows.push(
-                    text("No users configured. Add one below.")
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_MUTED),
-                );
+                rows = rows.push(empty_note("No users configured. Add one below."));
             }
         } else {
             for entry in &us.users {
@@ -1758,11 +1743,7 @@ impl SettingsState {
         rows = widgets::push_error_banner(rows, tools.list.error());
 
         if tools.list.entries().is_empty() && tools.list.loaded() && tools.list.error().is_none() {
-            rows = rows.push(
-                text("No custom tools.")
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_MUTED),
-            );
+            rows = rows.push(empty_note("No custom tools."));
         }
 
         for listing in tools.list.entries() {
@@ -1882,11 +1863,7 @@ impl SettingsState {
         rows = widgets::push_error_banner(rows, roles.error.as_deref());
 
         if roles.roles.is_empty() && roles.loaded && roles.error.is_none() {
-            rows = rows.push(
-                text("No custom roles.")
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_MUTED),
-            );
+            rows = rows.push(empty_note("No custom roles."));
         }
 
         for role in &roles.roles {
@@ -1952,6 +1929,13 @@ impl SettingsState {
         editor: &custom_roles::RoleEditor,
     ) -> Element<'_, SettingsMessage> {
         let is_new = editor.original.is_none();
+        let title = if is_new {
+            "New custom role"
+        } else {
+            "Edit custom role"
+        };
+        let submit_label = if is_new { "Add" } else { "Save" };
+        let busy_label = if is_new { BUSY_ADDING } else { BUSY_SAVING };
         let mut middle = Column::new().spacing(theme::SPACE_8);
 
         // Editing never renames: the name is a static row, and submit targets the record by it.
@@ -1986,18 +1970,11 @@ impl SettingsState {
         let fields: &[DialogField] = if is_new { &name_field } else { &[] };
 
         modal_dialog(
-            if is_new {
-                "New custom role"
-            } else {
-                "Edit custom role"
-            }
-            .to_string(),
+            title.to_string(),
             fields,
             Some(middle.into()),
-            if is_new { "Add" } else { "Save" },
-            editor
-                .in_flight
-                .then_some(if is_new { BUSY_ADDING } else { BUSY_SAVING }),
+            submit_label,
+            editor.in_flight.then_some(busy_label),
             !editor.name.text().is_empty() && !editor.prompt.text().is_empty() && !editor.in_flight,
             SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::CloseEditor),
             SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::SubmitEditor),
@@ -2093,8 +2070,8 @@ impl SettingsState {
             .filter(|tool| !editor.catalog.contains(tool))
             .map(str::to_string)
             .collect::<Vec<String>>();
-        let catalog = editor.catalog.clone();
-        let rows = catalog
+        let rows = editor
+            .catalog
             .iter()
             .map(|name| ((*name).to_string(), false))
             .chain(unavailable.into_iter().map(|name| (name, true)));
@@ -2302,30 +2279,10 @@ impl SettingsState {
                 Some("Freezes the pipeline until resumed"),
             ),
             Space::new().height(8),
-            row![
-                theme::workspace_diagnostics_icon()
-                    .size(theme::TEXT_14)
-                    .color(theme::TEXT_SECONDARY),
-                text("Diagnostics commands")
-                    .size(theme::TEXT_13)
-                    .color(theme::TEXT_PRIMARY)
-                    .font(theme::FONT_BOLD),
-            ]
-            .spacing(theme::SPACE_6)
-            .align_y(Alignment::Center),
+            settings_subheading(theme::workspace_diagnostics_icon(), "Diagnostics commands"),
             Self::settings_diagnostics_section(editor),
             Space::new().height(8),
-            row![
-                theme::workspace_profile_icon()
-                    .size(theme::TEXT_14)
-                    .color(theme::TEXT_SECONDARY),
-                text("Workspace profile")
-                    .size(theme::TEXT_13)
-                    .color(theme::TEXT_PRIMARY)
-                    .font(theme::FONT_BOLD),
-            ]
-            .spacing(theme::SPACE_6)
-            .align_y(Alignment::Center),
+            settings_subheading(theme::workspace_profile_icon(), "Workspace profile"),
             Self::settings_profile_section(editor),
         ]
         .spacing(theme::SPACE_10)
@@ -2623,16 +2580,15 @@ impl SettingsState {
     fn render_modal_overlay(&self) -> Element<'_, SettingsMessage> {
         if self.show_add_workspace_modal {
             let dialog = self.add_workspace_dialog();
-            widgets::modal_backdrop(dialog, SettingsMessage::ToggleAddWorkspaceModal, 0.5)
+            modal_overlay(dialog, SettingsMessage::ToggleAddWorkspaceModal)
         } else if self.show_add_user_modal {
             let dialog = self.add_user_dialog();
-            widgets::modal_backdrop(dialog, SettingsMessage::ToggleAddUserModal, 0.5)
+            modal_overlay(dialog, SettingsMessage::ToggleAddUserModal)
         } else if let Some(ref del_user) = self.users_state.delete_target {
             let dialog = Self::user_delete_dialog(del_user);
-            widgets::modal_backdrop(
+            modal_overlay(
                 dialog,
                 SettingsMessage::UserMsg(users::UsersMessage::CancelDelete),
-                0.5,
             )
         } else if let Some(editor) = self.workspaces_state.settings.as_ref() {
             let workspace = self
@@ -2640,29 +2596,27 @@ impl SettingsState {
                 .workspaces
                 .iter()
                 .find(|w| w.name == editor.workspace);
-            widgets::modal_backdrop(
+            modal_overlay(
                 Self::settings_dialog(editor, workspace),
                 SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::SettingsDismiss),
-                0.5,
             )
         } else if let Some(tool) = self.custom_tools_state.details() {
             let dialog = Self::custom_tool_dialog(tool);
-            widgets::modal_backdrop(
+            modal_overlay(
                 dialog,
                 SettingsMessage::CustomToolsMsg(custom_tools::CustomToolsMessage::CloseDetails),
-                0.5,
             )
         } else if let Some(roles_modal) = self.custom_roles_modal() {
             roles_modal
         } else if self.models_popup_open {
             let dialog = self.models_dialog();
-            widgets::modal_backdrop(dialog, SettingsMessage::CloseModelsPopup, 0.5)
+            modal_overlay(dialog, SettingsMessage::CloseModelsPopup)
         } else if self.telegram_credentials_open {
             let dialog = self.telegram_credentials_dialog();
-            widgets::modal_backdrop(dialog, SettingsMessage::CloseTelegramCredentials, 0.5)
+            modal_overlay(dialog, SettingsMessage::CloseTelegramCredentials)
         } else if self.confirm_switch_to_cloud {
             let dialog = Self::switch_to_cloud_dialog();
-            widgets::modal_backdrop(dialog, SettingsMessage::DismissSwitchToCloud, 0.5)
+            modal_overlay(dialog, SettingsMessage::DismissSwitchToCloud)
         } else {
             widgets::no_dialog()
         }
@@ -2758,8 +2712,8 @@ impl SettingsState {
         )
     }
 
-    // Field ids are always `config:<key>`, derived from the `CONFIG_FIELD_*`/`CONFIG_KEY_*`
-    // constants.
+    // Config field ids are `config:<key>`, derived from the `CONFIG_FIELD_*`/`CONFIG_KEY_*`
+    // constants; routing fields use `routing_order:<slot>:<model>`.
 
     fn config_text_field<'a>(
         &'a self,
@@ -3139,40 +3093,30 @@ impl SettingsState {
                 let mut lines: Vec<String> = Vec::new();
 
                 let duration_hint = if duration_ms > 0 {
-                    if duration_ms >= crate::audio::voice::ENROLLMENT_QUALITY_DURATION_MAX_MS {
-                        format!(
-                            " — captured {}.{}s ✅",
-                            duration_ms / 1000,
-                            (duration_ms % 1000) / 100
-                        )
+                    let mark = if duration_ms
+                        >= crate::audio::voice::ENROLLMENT_QUALITY_DURATION_MAX_MS
+                    {
+                        "✅"
                     } else if duration_ms >= crate::audio::voice::ENROLLMENT_QUALITY_DURATION_MIN_MS
                     {
-                        format!(
-                            " — captured {}.{}s 📝",
-                            duration_ms / 1000,
-                            (duration_ms % 1000) / 100
-                        )
+                        "📝"
                     } else {
-                        format!(
-                            " — captured {}.{}s ⚠ too short",
-                            duration_ms / 1000,
-                            (duration_ms % 1000) / 100
-                        )
-                    }
+                        "⚠ too short"
+                    };
+                    format!(
+                        " — captured {}.{}s {mark}",
+                        duration_ms / 1000,
+                        (duration_ms % 1000) / 100
+                    )
                 } else {
                     String::new()
                 };
 
                 if remaining > 0 {
-                    if remaining == 1 {
-                        lines.push(format!(
-                            "Sample {sample}/{total}{duration_hint} — 1 more time."
-                        ));
-                    } else {
-                        lines.push(format!(
-                            "Sample {sample}/{total}{duration_hint} — {remaining} more times."
-                        ));
-                    }
+                    let times = if remaining == 1 { "time" } else { "times" };
+                    lines.push(format!(
+                        "Sample {sample}/{total}{duration_hint} — {remaining} more {times}."
+                    ));
 
                     if sample < total {
                         let prompt = crate::audio::voice::enrollment_prompt_for_sample(sample);
@@ -3687,6 +3631,36 @@ fn status_label<'a>(msg: impl IntoFragment<'a>) -> Element<'a, SettingsMessage> 
     Text::new(msg).size(theme::TEXT_13).into()
 }
 
+fn empty_note(message: &'static str) -> Element<'static, SettingsMessage> {
+    text(message)
+        .size(theme::TEXT_12)
+        .color(theme::TEXT_MUTED)
+        .into()
+}
+
+fn settings_subheading(
+    icon: iced::widget::Text<'static, iced::Theme, iced::Renderer>,
+    label: &'static str,
+) -> Element<'static, SettingsMessage> {
+    row![
+        icon.size(theme::TEXT_14).color(theme::TEXT_SECONDARY),
+        text(label)
+            .size(theme::TEXT_13)
+            .color(theme::TEXT_PRIMARY)
+            .font(theme::FONT_BOLD),
+    ]
+    .spacing(theme::SPACE_6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
+fn modal_overlay(
+    dialog: Element<'_, SettingsMessage>,
+    on_dismiss: SettingsMessage,
+) -> Element<'_, SettingsMessage> {
+    widgets::modal_backdrop(dialog, on_dismiss, 0.5)
+}
+
 fn inline_error<'a>(err: impl IntoFragment<'a>, left_pad: f32) -> Element<'a, SettingsMessage> {
     inline_label(err, left_pad, theme::STATUS_ERROR)
 }
@@ -4004,7 +3978,7 @@ fn modal_dialog<'a>(
 mod tests {
     use super::*;
 
-    /// Parameterised by constructors and accessors so one scenario sequence serves both toggles.
+    /// The voice toggle's generation-counter and rollback scenario.
     fn assert_toggle_gen_counter_and_rollback(
         toggle_on: impl Fn(bool) -> SettingsMessage,
         toggle_result: impl Fn(u64, Result<(), String>) -> SettingsMessage,
@@ -4101,7 +4075,7 @@ mod tests {
             |c| &c.voice_enabled,
             |s| s.voice_toggle_gen,
             |s| {
-                let _ = s.config.set_string_field("voice_enabled", "");
+                let _ = s.config.set_string_field(CONFIG_KEY_VOICE_ENABLED, "");
                 s.config.normalize();
                 let _ = crate::audio::voice::init_global();
             },
