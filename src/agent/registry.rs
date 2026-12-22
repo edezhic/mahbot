@@ -18,7 +18,6 @@ use crate::util::UnwrapPoison;
 use crate::work_unit::WorkUnit;
 use arc_swap::ArcSwap;
 use chrono::{DateTime, Utc};
-use serde::Serialize;
 
 /// Monotonically increasing generation counter, so [`deregister`](AgentRegistry::deregister) can
 /// detect stale entries left by a replacement agent under the same `agent_id`.
@@ -43,8 +42,8 @@ impl RunningTool {
     }
 }
 
-/// Public handle returned by `list()` — serializable, no cancel_token exposed.
-#[derive(Clone, Debug, Serialize)]
+/// Public handle returned by `list()` — no cancel_token exposed.
+#[derive(Clone, Debug)]
 pub(crate) struct AgentHandle {
     pub agent_id: String,
     pub role: String,
@@ -167,26 +166,31 @@ impl AgentRegistry {
             paused: false,
         };
         let transcript = Arc::new(ArcSwap::from_pointee(TranscriptSnapshot::default()));
-        let mut map = self.inner.lock().unwrap_poison();
-        // Replacing an old agent cancels the old token — the new agent is a replacement.
-        if let Some(old) = map.remove(&agent_id)
-            && let Some(old_run) = old.live
-        {
-            old_run.stop.fire(crate::stop::StopReason::Cancelled);
-        }
-        map.insert(
-            agent_id,
-            AgentEntry {
-                generation,
-                live: Some(LiveRun {
-                    handle,
-                    stop,
-                    note_sink,
-                }),
-                transcript: Some(transcript.clone()),
-            },
-        );
+        let replaced_stop = {
+            let mut map = self.inner.lock().unwrap_poison();
+            // Replacing an old agent cancels the old token — the new agent is a replacement.
+            let replaced_stop = map
+                .remove(&agent_id)
+                .and_then(|old| old.live)
+                .map(|old_run| old_run.stop);
+            map.insert(
+                agent_id,
+                AgentEntry {
+                    generation,
+                    live: Some(LiveRun {
+                        handle,
+                        stop,
+                        note_sink,
+                    }),
+                    transcript: Some(transcript.clone()),
+                },
+            );
+            replaced_stop
+        };
         publish();
+        if let Some(stop) = replaced_stop {
+            stop.fire(crate::stop::StopReason::Cancelled);
+        }
         (generation, transcript)
     }
 
@@ -239,27 +243,22 @@ impl AgentRegistry {
     /// readable until the agent drops. The stop is fired after releasing the registry lock so a
     /// cancellation cannot re-enter `AgentRegistry` while it is held.
     pub fn cancel_by_agent_id(&self, agent_id: &str) -> bool {
-        let stop = {
-            let mut map = self.inner.lock().unwrap_poison();
-            map.get_mut(agent_id)
-                .and_then(|entry| entry.live.take())
-                .map(|run| run.stop)
-        };
-        let Some(stop) = stop else {
-            return false;
-        };
-        publish();
-        stop.fire(crate::stop::StopReason::Cancelled);
-        true
+        let stops = self.take_stops(|handle| handle.agent_id == agent_id);
+        let cancelled = !stops.is_empty();
+        for stop in stops {
+            stop.fire(crate::stop::StopReason::Cancelled);
+        }
+        cancelled
     }
 
-    /// Cancel every live run matching `predicate`. Takes the matching runs under one lock and
-    /// fires their stops after releasing it — a stop must never fire while the registry lock is
-    /// held, or a cancellation re-entering the registry deadlocks.
-    fn cancel_matching<F>(&self, predicate: F)
-    where
-        F: Fn(&AgentHandle) -> bool,
-    {
+    /// Take the stops of every live run matching `predicate` under one lock, publishing when any
+    /// was taken. `predicate` runs under the registry lock, so it must not re-enter
+    /// `AgentRegistry`; the caller fires the returned stops after this returns — a stop must never
+    /// fire while the registry lock is held, or a cancellation re-entering the registry deadlocks.
+    fn take_stops(
+        &self,
+        mut predicate: impl FnMut(&AgentHandle) -> bool,
+    ) -> Vec<Arc<crate::stop::Stop>> {
         let stops: Vec<Arc<crate::stop::Stop>> = {
             let mut map = self.inner.lock().unwrap_poison();
             map.values_mut()
@@ -272,11 +271,16 @@ impl AgentRegistry {
                 })
                 .collect()
         };
-        if stops.is_empty() {
-            return;
+        if !stops.is_empty() {
+            publish();
         }
-        publish();
-        for stop in stops {
+        stops
+    }
+
+    /// Cancel every live run matching `predicate`. Follows the take-under-lock, fire-outside rule
+    /// of [`Self::take_stops`].
+    fn cancel_matching(&self, predicate: impl FnMut(&AgentHandle) -> bool) {
+        for stop in self.take_stops(predicate) {
             stop.fire(crate::stop::StopReason::Cancelled);
         }
     }
@@ -286,8 +290,8 @@ impl AgentRegistry {
         self.cancel_matching(|handle| handle.work.ticket_id() == Some(ticket_id));
     }
 
-    /// Attach the note sink for the live entry under `agent_id`, if one is running. Used by the
-    /// router when a conversation is registered before its agent exists.
+    /// Attach the note sink to the live run under `agent_id`, if one is running — a consumer
+    /// registers while its agent is already live.
     pub(crate) fn attach_note_sink(
         &self,
         agent_id: &str,
@@ -303,7 +307,8 @@ impl AgentRegistry {
     /// guard and `build` run together on the same live entry. Returns the built job without sending,
     /// so the caller can persist it before delivering it through the conversation's current sink.
     /// `Ok(None)` when nothing is running, the conversation has no note sink, or `build` produces
-    /// nothing; a builder's refusal propagates.
+    /// nothing; a builder's refusal propagates. `build` runs under the registry lock, so it must
+    /// not re-enter `AgentRegistry`.
     pub(crate) fn take_note(
         &self,
         agent_id: &str,
@@ -354,9 +359,7 @@ impl AgentRegistry {
                     == workspace.name
             } else {
                 let handle_path = crate::stored_workspace_path(std::path::Path::new(&path));
-                name == workspace.name
-                    || handle_path == workspace_path
-                    || crate::util::is_within(&handle_path, &workspace_path)
+                name == workspace.name || crate::util::is_within(&handle_path, &workspace_path)
             };
             if covered {
                 targets.push((agent_id, generation));
@@ -386,7 +389,7 @@ impl AgentRegistry {
         }
     }
 
-    /// Cancel every agent a pause stops in `workspace_name` as a workspace-pause (strict freeze):
+    /// Cancel every agent a pause stops in `workspace` as a workspace-pause (strict freeze):
     /// sets the pause-stop flag WITHOUT firing its cancel token, so the current round finishes and
     /// the run stops cooperatively at the next round boundary. The flag lets the failure classifier
     /// treat a frozen run as a FREEZE (leave the ticket for unpause), not a failure.
@@ -397,7 +400,8 @@ impl AgentRegistry {
         // No token fired: each agent stops at the next round boundary. The publish lets a live view
         // show the freeze.
         self.on_pause_targets(workspace, |run| {
-            stops_on_pause(&run.handle) && run.stop.fire(crate::stop::StopReason::Paused)
+            crate::work_unit::stops_on_pause(&run.handle.work, &run.handle.role)
+                && run.stop.fire(crate::stop::StopReason::Paused)
         })
         .await;
     }
@@ -438,20 +442,20 @@ impl AgentRegistry {
 
     /// The SQL predicate matching `column` against every agent running here, with its parameters;
     /// `None` when nothing runs.
-    pub(crate) fn live_agent_in(column: &str) -> (Option<String>, Vec<crate::db::Value>) {
-        let live: Vec<String> = AGENT_REGISTRY
-            .list()
-            .into_iter()
-            .map(|handle| handle.agent_id)
+    pub(crate) fn live_agent_in(&self, column: &str) -> (Option<String>, Vec<crate::db::Value>) {
+        let live: Vec<crate::db::Value> = self
+            .inner
+            .lock()
+            .unwrap_poison()
+            .iter()
+            .filter(|(_, entry)| entry.live.is_some())
+            .map(|(agent_id, _)| crate::db::Value::Text(agent_id.clone()))
             .collect();
         if live.is_empty() {
             return (None, Vec::new());
         }
         let in_list = format!("{column} IN ({})", vec!["?"; live.len()].join(", "));
-        (
-            Some(in_list),
-            live.into_iter().map(crate::db::Value::Text).collect(),
-        )
+        (Some(in_list), live)
     }
 
     /// Whether a live run is registered under `agent_id`; a retained transcript-only entry is not
@@ -498,16 +502,7 @@ impl AgentRegistry {
     /// Cancel all running agents and clear the live roster; each entry keeps its transcript
     /// snapshot until the agent drops. Used during daemon shutdown.
     pub fn shutdown_all(&self) {
-        let stops: Vec<Arc<crate::stop::Stop>> = {
-            let mut map = self.inner.lock().unwrap_poison();
-            map.values_mut()
-                .filter_map(|entry| entry.live.take().map(|run| run.stop))
-                .collect()
-        };
-        if !stops.is_empty() {
-            publish();
-        }
-        for stop in stops {
+        for stop in self.take_stops(|_| true) {
             stop.force_cancel();
         }
     }
@@ -538,18 +533,12 @@ impl Drop for ActivityGuard {
     }
 }
 
-/// Whether a workspace freeze stops this run — [`crate::work_unit::stops_on_pause`] of a registry
-/// entry.
-fn stops_on_pause(agent: &AgentHandle) -> bool {
-    crate::work_unit::stops_on_pause(&agent.work, &agent.role)
-}
-
 pub static AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::default);
 
 /// Monotonically increasing entry id — each guard removes exactly its own entry on drop.
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug)]
 pub(crate) struct NonAgentCallHandle {
     /// Call kind — the purpose string the call's `ChatRequestMeta` uses.
     pub kind: &'static str,
@@ -724,7 +713,7 @@ mod tests {
 
         assert!(
             !AGENT_REGISTRY.contains(&a1) && !AGENT_REGISTRY.contains(&a2),
-            "runA agents cancelled (entry removed)"
+            "runA agents cancelled"
         );
         assert!(
             AGENT_REGISTRY.contains(&b1),
@@ -741,7 +730,8 @@ mod tests {
             "runB agent keeps its work descriptor"
         );
         AGENT_REGISTRY.deregister(&b1, gen_b);
-        let _ = (gen_a1, gen_a2);
+        AGENT_REGISTRY.deregister(&a1, gen_a1);
+        AGENT_REGISTRY.deregister(&a2, gen_a2);
     }
 
     fn register_in(
@@ -1072,6 +1062,7 @@ mod tests {
     /// triage is exempt, because the notice explaining the pause must be delivered.
     #[tokio::test]
     async fn a_pause_reaches_every_ticket_round_and_no_free_reader() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let suffix = crate::generate_suffix();
         let folder = format!("/tmp/freeze_{suffix}");

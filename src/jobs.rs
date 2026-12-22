@@ -3968,7 +3968,7 @@ pub async fn purge_stale_jobs(cutoff: &str) -> Result<u64> {
         .collect::<Vec<_>>()
         .join(", ");
     // A job with a live agent is not stale, however quiet its session.
-    let (live_in, live_params) = crate::agent::registry::AgentRegistry::live_agent_in("a.agent_id");
+    let (live_in, live_params) = crate::agent::registry::AGENT_REGISTRY.live_agent_in("a.agent_id");
     let live_predicate = live_in.map_or_else(String::new, |p| format!(" OR {p}"));
     let mut query_params: Vec<Value> = vec![Value::Text(cutoff.to_string())];
     query_params.extend(live_params);

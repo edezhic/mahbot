@@ -2279,7 +2279,7 @@ pub async fn cleanup_old_transient_sessions() -> Result<u64> {
             // A session with a live agent is never purged: a stage or maintainer waiting for its
             // rounds and workers keeps it.
             let (live_in, live_params) =
-                crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
+                crate::agent::registry::AGENT_REGISTRY.live_agent_in("agent_id");
             let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
             build_params.extend(live_params);
 
@@ -2359,7 +2359,7 @@ pub async fn cleanup_stale_branches() -> Result<u64> {
             // through the one addressing type, so `role_{name}` (no identifier) can never be swept
             // by a LIKE accident.
             let (live_in, live_params) =
-                crate::agent::registry::AgentRegistry::live_agent_in("agent_id");
+                crate::agent::registry::AGENT_REGISTRY.live_agent_in("agent_id");
             let live_predicate = live_in.map_or_else(String::new, |p| format!(" AND NOT ({p})"));
             let mut select_params = vec![Value::Text(cutoff.clone())];
             select_params.extend(live_params.iter().cloned());
