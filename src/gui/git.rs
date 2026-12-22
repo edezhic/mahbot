@@ -22,13 +22,14 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 /// Broadcast for file-change events: the watcher thread sends non-blocking, the subscription turns
-/// it into [`GitMessage::FileChanged`]. Capacity is generous so a burst never blocks.
+/// it into [`GitMessage::FileChanged`]. Capacity only bounds retention: a receiver slower than the
+/// buffer sees a `Lagged` error instead of the dropped events.
 pub(super) static FILE_CHANGE_TX: OnceLock<tokio::sync::broadcast::Sender<()>> = OnceLock::new();
 
 /// Initialise the broadcast before iced runs: a missing source yields an immediately-ending stream,
 /// which iced's subscription tracker never re-spawns.
 pub(super) fn init_file_change_tx() {
-    let _ = FILE_CHANGE_TX.set(tokio::sync::broadcast::channel(64).0);
+    let _ = file_change_tx();
 }
 
 fn file_change_tx() -> &'static tokio::sync::broadcast::Sender<()> {
@@ -113,6 +114,9 @@ pub struct GitState {
     /// Generation for local refreshes: a result applies only while its captured value is current.
     local_generation: u64,
     remote_generation: u64,
+    /// Generation for the file-change watch, bumped only when the selection changes: a registration
+    /// applies only while its captured value is current, so a refresh never discards one.
+    watch_generation: u64,
     /// When the last event-driven local refresh ran: the throttle gate for bursts of change events.
     last_local_refresh: Option<Instant>,
     /// An event arrived inside the throttle window and its refresh is still owed.
@@ -147,8 +151,9 @@ pub enum GitMessage {
     /// The deferred timer: fires the owed refresh, or reschedules when a newer event restarted the
     /// window; a stale firing is a no-op.
     DeferredLocalRefresh,
-    /// A deferred watch registration with its generation; a superseded one is discarded.
-    WatchRegistered(u64, Result<WatchId, String>),
+    /// A deferred watch registration with its watch generation and workspace name; a superseded one
+    /// is discarded and its watch released.
+    WatchRegistered(u64, String, Result<WatchId, String>),
 
     ListBranches(Result<Vec<String>, String>),
 
@@ -202,6 +207,7 @@ impl GitState {
             statuses_dirty: false,
             local_generation: 0,
             remote_generation: 0,
+            watch_generation: 0,
             last_local_refresh: None,
             local_refresh_pending: false,
             last_remote_refresh: None,
@@ -277,6 +283,7 @@ impl GitState {
         self.clear();
         self.workspace_name = name;
         self.workspace_path = path.map(PathBuf::from);
+        self.watch_generation += 1;
         self.last_local_refresh = None;
         self.local_refresh_pending = false;
         let watch_task = self.try_register_watch();
@@ -400,18 +407,7 @@ impl GitState {
                     .is_none_or(|t| now.duration_since(t) >= REMOTE_REFRESH_INTERVAL)
                 {
                     self.last_remote_refresh = Some(now);
-                    self.local_generation += 1;
-                    self.remote_generation += 1;
-                    self.last_local_refresh = Some(now);
-                    self.local_refresh_pending = false;
-                    if let Some(path) = self.workspace_path.clone() {
-                        Task::batch([
-                            Self::refresh_local(path.clone(), self.local_generation),
-                            Self::refresh_remote(path, self.remote_generation, true),
-                        ])
-                    } else {
-                        Task::none()
-                    }
+                    self.refresh_both(now, true)
                 } else {
                     Task::none()
                 }
@@ -434,27 +430,29 @@ impl GitState {
                     }
                 }
             }
-            GitMessage::WatchRegistered(generation, result) => {
-                // Only current-generation registrations apply: a switch may have superseded this
-                // one.
-                if generation != self.local_generation {
+            GitMessage::WatchRegistered(generation, workspace, result) => {
+                // Only current-generation registrations apply: a selection change may have
+                // superseded this one. Release a watch it still created, or it leaks and keeps
+                // firing file-change events.
+                if generation != self.watch_generation {
+                    if let Ok(id) = result
+                        && let Some(entry) = crate::workspace_index::get_engine_by_name(&workspace)
+                    {
+                        let _ = entry.picker.unwatch(id);
+                    }
                     return Task::none();
                 }
                 match result {
                     Ok(id) => {
                         self.watch_id = Some(id);
-                        tracing::debug!(
-                            ?id,
-                            workspace = %self.workspace_name.as_deref().unwrap_or("<none>"),
-                            "file-change watch registered",
-                        );
+                        tracing::debug!(?id, workspace = %workspace, "file-change watch registered");
                     }
                     Err(e) => {
                         // No retry: the workspace stays unwatched until the next switch
                         // re-attempts.
                         tracing::warn!(
                             error = %e,
-                            workspace = %self.workspace_name.as_deref().unwrap_or("<none>"),
+                            workspace = %workspace,
                             "file-change watch registration failed — workspace stays unwatched \
                              until the next workspace switch",
                         );
@@ -500,11 +498,7 @@ impl GitState {
             }
 
             GitMessage::BranchQueryChanged(action) => {
-                if let Some(task) = super::common::focus_navigation_task(&action) {
-                    return task;
-                }
-                self.branch_search_query.apply_action(action);
-                Task::none()
+                editor_action(&mut self.branch_search_query, action)
             }
 
             GitMessage::Sync => {
@@ -592,21 +586,7 @@ impl GitState {
                 if self.syncing {
                     return Task::none();
                 }
-                self.syncing = true;
-                let ws_path = self.workspace_path.clone();
-                let branch_clone = branch;
-                Task::perform(
-                    with_ws_path(ws_path, |path: PathBuf| async move {
-                        crate::git::commands::run_git_command(
-                            &path,
-                            &["switch", branch_clone.as_str()],
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        Ok(())
-                    }),
-                    GitMessage::SwitchResult,
-                )
+                self.branch_op_task(branch, false, GitMessage::SwitchResult)
             }
             GitMessage::SwitchResult(result) => self.finish_branch_op(result, "Switched branch"),
 
@@ -619,19 +599,9 @@ impl GitState {
                     self.branch_error = Some("Branch name cannot be empty".to_string());
                     return Task::none();
                 }
-                let ws_path = self.workspace_path.clone();
-                let branch_clone = branch.trim().to_string();
-                self.syncing = true;
-                Task::perform(
-                    with_ws_path(ws_path, |path: PathBuf| async move {
-                        crate::git::commands::run_git_command(
-                            &path,
-                            &["switch", "-c", branch_clone.as_str()],
-                        )
-                        .await
-                        .map_err(|e| e.to_string())?;
-                        Ok(())
-                    }),
+                self.branch_op_task(
+                    branch.trim().to_string(),
+                    true,
                     GitMessage::CreateBranchResult,
                 )
             }
@@ -639,11 +609,7 @@ impl GitState {
                 self.finish_branch_op(result, "Created and switched to new branch")
             }
             GitMessage::NewBranchNameChanged(action) => {
-                if let Some(task) = super::common::focus_navigation_task(&action) {
-                    return task;
-                }
-                self.new_branch_name.apply_action(action);
-                Task::none()
+                editor_action(&mut self.new_branch_name, action)
             }
 
             GitMessage::Toast(_) => Task::none(),
@@ -761,34 +727,31 @@ impl GitState {
             GitMessage::BranchQueryChanged,
         );
 
-        let filtered: Vec<&String> = if self.branch_search_query.text().is_empty() {
-            self.local_branches.iter().collect()
+        let query = self.branch_search_query.text();
+        let filtered: Vec<&str> = if query.is_empty() {
+            self.local_branches.iter().map(String::as_str).collect()
         } else {
-            let q = self.branch_search_query.text().to_lowercase();
+            let q = query.to_lowercase();
             self.local_branches
                 .iter()
+                .map(String::as_str)
                 .filter(|b| b.to_lowercase().contains(&q))
                 .collect()
         };
 
         let branch_items: Vec<Element<'_, GitMessage>> = filtered
             .iter()
-            .map(|branch| {
-                let b = (*branch).clone();
-                button(
-                    text(b.clone())
-                        .size(theme::TEXT_14)
-                        .color(theme::TEXT_PRIMARY),
-                )
-                .padding([theme::PAD_6, theme::PAD_4])
-                .width(Length::Fill)
-                .style(theme::button_text)
-                .on_press_maybe(if self.syncing {
-                    None
-                } else {
-                    Some(GitMessage::Switch(b))
-                })
-                .into()
+            .map(|&branch| {
+                button(text(branch).size(theme::TEXT_14).color(theme::TEXT_PRIMARY))
+                    .padding([theme::PAD_6, theme::PAD_4])
+                    .width(Length::Fill)
+                    .style(theme::button_text)
+                    .on_press_maybe(if self.syncing {
+                        None
+                    } else {
+                        Some(GitMessage::Switch(branch.to_string()))
+                    })
+                    .into()
             })
             .collect();
 
@@ -854,14 +817,16 @@ impl GitState {
     }
 }
 
-async fn with_ws_path<T>(
-    ws_path: Option<PathBuf>,
-    op: impl AsyncFnOnce(PathBuf) -> Result<T, String>,
-) -> Result<T, String> {
-    match ws_path {
-        Some(path) => op(path).await,
-        None => Err("No workspace path".to_string()),
+/// Apply an editor action, honouring focus navigation before the field consumes it.
+fn editor_action(
+    editor: &mut super::common::SingleLineEditorState,
+    action: super::editor_widget::EditorAction,
+) -> Task<GitMessage> {
+    if let Some(task) = super::common::focus_navigation_task(&action) {
+        return task;
     }
+    editor.apply_action(action);
+    Task::none()
 }
 
 /// One deferred attempt to register the file-change watch, blocking off the UI thread until the
@@ -1000,21 +965,57 @@ impl GitState {
         }
     }
 
-    /// Refresh local and remote state after a git operation (the watcher is silent to ref-only
-    /// changes), stamping the throttle so the echo coalesces.
-    fn refresh_after_git_op(&mut self) -> Task<GitMessage> {
+    /// Spawn a branch switch (or create-and-switch), leaving [`Self::syncing`] to the caller. A
+    /// missing workspace path records `branch_error` instead, preserving the visible result without
+    /// spawning anything.
+    fn branch_op_task(
+        &mut self,
+        branch: String,
+        create: bool,
+        done: fn(Result<(), String>) -> GitMessage,
+    ) -> Task<GitMessage> {
         let Some(path) = self.workspace_path.clone() else {
+            self.branch_error = Some("No workspace path".to_string());
             return Task::none();
         };
-        let now = Instant::now();
+        self.syncing = true;
+        Task::perform(
+            async move {
+                let mut args = vec!["switch"];
+                if create {
+                    args.push("-c");
+                }
+                args.push(branch.as_str());
+                crate::git::commands::run_git_command(&path, &args)
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(())
+            },
+            done,
+        )
+    }
+
+    /// Full local and remote refresh: bumps both generations (discarding in-flight results), stamps
+    /// the throttle and clears the owed refresh. Without a workspace path the generations are still
+    /// bumped and the throttle stamped, but nothing is spawned.
+    fn refresh_both(&mut self, now: Instant, fetch: bool) -> Task<GitMessage> {
         self.local_generation += 1;
         self.remote_generation += 1;
         self.last_local_refresh = Some(now);
         self.local_refresh_pending = false;
+        let Some(path) = self.workspace_path.clone() else {
+            return Task::none();
+        };
         Task::batch([
             Self::refresh_local(path.clone(), self.local_generation),
-            Self::refresh_remote(path, self.remote_generation, false),
+            Self::refresh_remote(path, self.remote_generation, fetch),
         ])
+    }
+
+    /// Refresh local and remote state after a git operation (the watcher is silent to ref-only
+    /// changes), stamping the throttle so the echo coalesces.
+    fn refresh_after_git_op(&mut self) -> Task<GitMessage> {
+        self.refresh_both(Instant::now(), false)
     }
 
     fn unwatch_current(&mut self) {
@@ -1041,9 +1042,9 @@ impl GitState {
         ) else {
             return Task::none();
         };
-        let generation = self.local_generation;
-        Task::perform(register_watch_task(name, path), move |res| {
-            GitMessage::WatchRegistered(generation, res)
+        let generation = self.watch_generation;
+        Task::perform(register_watch_task(name.clone(), path), move |res| {
+            GitMessage::WatchRegistered(generation, name.clone(), res)
         })
     }
 }
@@ -1226,5 +1227,26 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// The watch generation moves only on a selection change, so a refresh never supersedes a
+    /// pending registration; a superseded one is not adopted.
+    #[test]
+    fn test_watch_generation_bumps_only_on_selection_change() {
+        let mut s = GitState::new();
+        let _ = s.set_workspace_path(Some("ws".into()), Some("/nonexistent".into()));
+        assert_eq!(s.watch_generation, 1);
+        s.clear();
+        assert_eq!(s.watch_generation, 1, "clear keeps the watch");
+
+        let _ = s.update(GitMessage::FileChanged);
+        let _ = s.update(GitMessage::PeriodicSyncTick);
+        assert_ne!(s.local_generation, 0, "refreshes bump the local generation");
+        assert_eq!(s.watch_generation, 1, "refreshes keep the watch generation");
+
+        let _ = s.update(GitMessage::WatchRegistered(0, "ws".into(), Ok(WatchId(7))));
+        assert_eq!(s.watch_id, None, "a superseded registration is not adopted");
+        let _ = s.update(GitMessage::WatchRegistered(1, "ws".into(), Ok(WatchId(7))));
+        assert_eq!(s.watch_id, Some(WatchId(7)));
     }
 }

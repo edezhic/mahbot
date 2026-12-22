@@ -2767,11 +2767,10 @@ fn git_file_changes_subscription() -> impl futures_util::Stream<Item = Message> 
     common::broadcast_stream_producer(
         1,
         &git::FILE_CHANGE_TX,
-        |output: &mut mpsc::Sender<Message>, event: Option<()>| {
+        |output: &mut mpsc::Sender<Message>, _event: Option<()>| {
             Box::pin(async move {
-                if event.is_some() {
-                    let _ = output.try_send(Message::Git(git::GitMessage::FileChanged));
-                }
+                // A lagged slot (`None`) is still a change: refresh rather than drop it.
+                let _ = output.try_send(Message::Git(git::GitMessage::FileChanged));
             })
         },
     )
