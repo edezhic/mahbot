@@ -682,7 +682,7 @@ async fn execute_round(
         .chain(&tester_results)
         .cloned()
         .collect();
-    finalize_round(
+    process_round_verdicts(
         &ws,
         &ticket,
         &results,
@@ -761,24 +761,6 @@ impl CodeReview {
     }
 }
 
-async fn finalize_round(
-    ws: &Workspace,
-    ticket: &Ticket,
-    results: &[Labelled],
-    review: CodeReview,
-    job_id: &str,
-    commands: &ProjectCommands,
-    roles: &RoundRoles<'_>,
-) {
-    let transitioned =
-        process_round_verdicts(ws, ticket, results, &review, job_id, commands, roles).await;
-    if let CodeReview::Ran { base } = review {
-        // Tied to the code review having run: the recording makes the identical-content rule fire
-        // later; the tester's verdict must never stand in.
-        record_reviewed_base(ws, &ticket.id, base, transitioned).await;
-    }
-}
-
 /// The round's ONE comment: the project commands, then the verdict; two different custom roles are
 /// named on a line of their own.
 fn round_comment(staff_line: &str, commands: &ProjectCommands, verdict: &str) -> String {
@@ -789,16 +771,17 @@ fn round_comment(staff_line: &str, commands: &ProjectCommands, verdict: &str) ->
     }
 }
 
-/// Build the comment, decide pass/fail, update the phase; returns whether the outcome was applied.
+/// Build the comment, decide pass/fail, update the phase, and record the reviewed base if the
+/// transition applied.
 async fn process_round_verdicts(
     ws: &Workspace,
     ticket: &Ticket,
     results: &[Labelled],
-    review: &CodeReview,
+    review: CodeReview,
     job_id: &str,
     commands: &ProjectCommands,
     roles: &RoundRoles<'_>,
-) -> bool {
+) {
     // Two failure classes: a participant that did NOT complete (NoResponse/ParseFailed) is a hard
     // technical failure — reset, no bounce budget. One that completed with issues bounces to
     // development and consumes budget.
@@ -818,7 +801,7 @@ async fn process_round_verdicts(
             stage = STAGE,
             "Verification round cut short by drain — job stays launched for boot resume",
         );
-        return false;
+        return;
     }
 
     if technical_failure {
@@ -835,7 +818,7 @@ async fn process_round_verdicts(
             .collect();
         let death = (!failed.is_empty()).then_some(notice::Cause::Participants(failed));
         reset_phase_attempt(ticket, ACTIVE_PHASE, job_id, death).await;
-        return false;
+        return;
     }
 
     // The round's one artifact: the consolidated comment, with the skipped-code-review note when
@@ -858,29 +841,40 @@ async fn process_round_verdicts(
         &outcome,
         &crate::consensus::ItemTable::new(&round.issues),
     );
-    if matches!(review, CodeReview::Skipped) {
+    if matches!(&review, CodeReview::Skipped) {
         verdict.insert_str(0, SKIPPED_REVIEW_NOTE);
     }
     let comment = round_comment(roles.staff_line.unwrap_or(""), commands, &verdict);
 
-    if !rework_failure {
-        return apply_clean_round(ticket, &comment, job_id, roles.role_name).await;
+    // Stage BEFORE the transition: once the board move is visible, the next stage (sanitation, or a
+    // re-dispatched development round on a bounce) may start, and its git work must not overlap
+    // this staging on the repository index.
+    let staged = stage_reviewed_tree(ws, &ticket.id, &review).await;
+    let transitioned = if rework_failure {
+        matches!(
+            bounce_to_development(
+                ticket,
+                ACTIVE_PHASE,
+                STAGE,
+                super::Author {
+                    role: STAGE,
+                    name: roles.role_name,
+                },
+                ACTIVE_PHASE.as_ref(),
+                &comment,
+                job_id,
+            )
+            .await,
+            Outcome::Done
+        )
+    } else {
+        apply_clean_round(ticket, &comment, job_id, roles.role_name).await
+    };
+    if let CodeReview::Ran { base } = review {
+        // Tied to the code review having run: the recording makes the identical-content rule fire
+        // later; the tester's verdict must never stand in.
+        record_reviewed_base(&ticket.id, base.as_ref(), transitioned && staged).await;
     }
-
-    let outcome = bounce_to_development(
-        ticket,
-        ACTIVE_PHASE,
-        STAGE,
-        super::Author {
-            role: STAGE,
-            name: roles.role_name,
-        },
-        ACTIVE_PHASE.as_ref(),
-        &comment,
-        job_id,
-    )
-    .await;
-    matches!(outcome, Outcome::Done)
 }
 
 /// Apply the clean pass: write the comment, transition to sanitation, delete the phase job; `false`
@@ -1031,32 +1025,40 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
     review_agent_count(base, ticket.priority)
 }
 
-/// Write the ticket's reviewed base from the identity read before the round, in a round whose code
-/// review ran and whose outcome was applied (pass OR bounce).
+/// Stage the working tree for the next round's skip check, returning whether staging was attempted
+/// and succeeded.
 ///
 /// `git add -A` runs here and only here: the next round's skip check reads HEAD and the *index*, so
-/// the index must end a recorded round holding the working tree; it runs under the round's own
-/// gate.
+/// the index must end a recorded round holding the working tree. It runs BEFORE the board
+/// transition, so the next stage (sanitation, or a re-dispatched development round) never overlaps
+/// it on the repository index.
 ///
 /// A verification round reads, so an agent may be editing the tree while it runs, and what is
 /// staged is the tree as it then stands.
-async fn record_reviewed_base(
-    ws: &Workspace,
-    ticket_id: &str,
-    base: Option<ReviewBase>,
-    transitioned: bool,
-) {
-    if !transitioned || !git_available(ws).await {
-        return;
+async fn stage_reviewed_tree(ws: &Workspace, ticket_id: &str, review: &CodeReview) -> bool {
+    if !review.ran() || !git_available(ws).await {
+        return false;
     }
-    // Staged first, recorded second: a round that moves the ticket on leaves the index holding the
-    // tree.
     if let Err(e) = run_git_add_all(ws.as_path()).await {
         warn!(
             ticket = %ticket_id,
             error = %e,
             "Failed to stage changes after review — reviewed base not recorded",
         );
+        return false;
+    }
+    true
+}
+
+/// Write the ticket's reviewed base from the identity read before the round, once the round's tree
+/// was staged and its outcome was applied (pass OR bounce). A staging failure leaves the base
+/// unrecorded — fail-open, so the next round re-reviews.
+async fn record_reviewed_base(
+    ticket_id: &str,
+    base: Option<&ReviewBase>,
+    staged_and_applied: bool,
+) {
+    if !staged_and_applied {
         return;
     }
     let Some(base) = base else {
