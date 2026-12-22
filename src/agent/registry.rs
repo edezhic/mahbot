@@ -51,7 +51,7 @@ pub(crate) struct AgentHandle {
     /// The custom role's name when this run is one: the `custom` token alone tells the owner
     /// nothing.
     pub role_name: Option<String>,
-    /// Filesystem path of the workspace, read only by [`cancel_by_role_and_workspace_path`].
+    /// Filesystem path of the workspace the run works in.
     pub workspace_path: String,
     /// Workspace NAME — the identifier the board database and the dashboard use.
     pub workspace_name: String,
@@ -417,8 +417,7 @@ impl AgentRegistry {
     /// Cancel every agent of a direct parent invocation as a group. Follows the same
     /// take-under-lock, fire-outside rule as [`cancel_matching`].
     pub(crate) fn cancel_by_work(&self, work: &WorkUnit) {
-        let work = work.clone();
-        self.cancel_matching(move |handle| handle.work == work);
+        self.cancel_matching(|handle| handle.work == *work);
     }
 
     /// The live roster: cancelled or shut-down runs that only retain a transcript are not listed.
@@ -606,10 +605,9 @@ impl NonAgentCallRegistry {
     /// Remove every in-flight call of a parent invocation, so the group disappears immediately. The
     /// guards' drops become no-ops.
     pub fn remove_by_work(&self, work: &WorkUnit) {
-        let work = work.clone();
         let mut map = self.inner.lock().unwrap_poison();
         let before = map.len();
-        map.retain(|_, h| h.work.as_ref() != Some(&work));
+        map.retain(|_, h| h.work.as_ref() != Some(work));
         if map.len() != before {
             publish();
         }

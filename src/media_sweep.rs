@@ -46,8 +46,10 @@ async fn reset_media_cursors() {
     }
 }
 
-/// Strip `data:` URI blobs from session content.
-fn strip_data_uris(content: &str) -> String {
+/// Remove every raw `data:` URI blob from session content, leaving nothing behind. Unlike
+/// [`crate::util::strip_data_uris`], which replaces `[IMAGE:...]` markers with a byte-count note,
+/// this drops the payload entirely so it cannot spoof filename matching.
+fn strip_data_uri_payloads(content: &str) -> String {
     static RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
         regex::Regex::new(r"data:[A-Za-z0-9+/=:;,._-]+").expect("data URI regex compiles")
     });
@@ -242,7 +244,7 @@ async fn sweep_user_media(
             return 0;
         };
         *budget = budget.saturating_sub(content.len());
-        let stripped = strip_data_uris(&content);
+        let stripped = strip_data_uri_payloads(&content);
         // REPLACE this session's prior contribution (a grown session re-scans fully).
         let prior = cursor.session_content.get(id).map_or(0, String::len);
         let new_total = total - prior + stripped.len();
@@ -370,6 +372,13 @@ fn is_kept(
 mod tests {
     use super::*;
     use std::time::SystemTime;
+
+    #[test]
+    fn strip_data_uri_payloads_drops_raw_blobs() {
+        let content = "kept [IMAGE:data:image/png;base64,AAAA] and data:audio/wav;base64,BBBB tail";
+        assert_eq!(strip_data_uri_payloads(content), "kept [IMAGE:] and  tail");
+        assert_eq!(strip_data_uri_payloads("plain"), "plain");
+    }
 
     async fn init_stores() {
         crate::util::test::init_management_test_stores().await;
