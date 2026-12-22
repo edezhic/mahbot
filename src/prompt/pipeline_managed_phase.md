@@ -1,0 +1,1 @@
+it is a pipeline-managed phase: only the manual phases (`backlog`, `planning`, `queued`, `cancelled`, `failed`, `done`) can be set by hand, while the board poller moves tickets through `analysis`, `in_development`, `verification` and `in_sanitation` itself. Leave the ticket where it is and let the poller drive it.

@@ -248,6 +248,8 @@ impl Tool for UpdateTicketTool {
 
         let parsed_phase = new_phase.parse::<TicketPhase>()?;
 
+        guard_manual_phase(parsed_phase)?;
+
         let store = board_store();
 
         guard_not_pipeline_occupied(store, &ticket_id).await?;
@@ -435,6 +437,17 @@ impl Tool for AddCommentTool {
     }
 }
 
+/// Refuses a target phase the poll loop drives: only manual phases are set by hand.
+fn guard_manual_phase(phase: TicketPhase) -> Result<()> {
+    if crate::pipeline::board::WORKING_PHASES.contains(&phase) {
+        anyhow::bail!(
+            "Cannot move a ticket to '{phase}': {}",
+            crate::prompt::load_prompt("pipeline_managed_phase.md").trim(),
+        );
+    }
+    Ok(())
+}
+
 /// Refuses a ticket in a pipeline-occupied phase. `add_comment` bypasses it deliberately.
 async fn guard_not_pipeline_occupied(
     store: &crate::pipeline::board::BoardStore,
@@ -611,6 +624,57 @@ mod tests {
             format!("Ticket {id} phase updated to 'queued'"),
             "a ticket never parks its own claim"
         );
+    }
+
+    /// Only manual phases are set by hand; each poll-driven target is refused and leaves the
+    /// ticket where it was.
+    #[tokio::test]
+    async fn update_ticket_refuses_pipeline_managed_targets() {
+        crate::util::test::init_test_stores().await;
+        let store = board_store();
+        let ws =
+            crate::workspace::test_ws_named("/tmp/update_phase_targets", "update_phase_targets");
+
+        for phase in [
+            "backlog",
+            "planning",
+            "queued",
+            "cancelled",
+            "failed",
+            "done",
+        ] {
+            let id = make_ticket(store, &ws, "Manual", TicketPhase::Backlog).await;
+            assert_eq!(
+                move_ticket(&ws, &id, phase).await,
+                format!("Ticket {id} phase updated to '{phase}'"),
+                "manual phase '{phase}' is accepted"
+            );
+            assert_eq!(
+                expect_ticket(store, &id).await.phase.as_ref(),
+                phase,
+                "the ticket lands in '{phase}'"
+            );
+        }
+
+        for phase in [
+            "analysis",
+            "in_development",
+            "verification",
+            "in_sanitation",
+        ] {
+            let id = make_ticket(store, &ws, "Managed", TicketPhase::Backlog).await;
+            let err = UpdateTicketTool::new(&ws)
+                .execute(&ws, json!({"ticket_id": id, "phase": phase}))
+                .await
+                .expect_err("a pipeline-managed target is refused")
+                .to_string();
+            assert!(err.contains("board poller"), "{err}");
+            assert_eq!(
+                expect_ticket(store, &id).await.phase,
+                TicketPhase::Backlog,
+                "a refused move leaves the ticket where it was"
+            );
+        }
     }
 
     #[tokio::test]
