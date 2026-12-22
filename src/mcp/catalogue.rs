@@ -56,9 +56,10 @@ pub(crate) async fn context_block(scope: &McpScope) -> String {
 }
 
 fn server_line(row: &ServerRow) -> String {
+    let tools = row.enabled_tools();
     let mut out = format!("- {} ({}", one_line(&row.name), row.state.label());
     if row.state == ServerState::Connected {
-        let _ = write!(out, ", {} tools", row.enabled_tool_count());
+        let _ = write!(out, ", {} tools", tools.len());
     }
     out.push(')');
     if let Some(error) = row
@@ -68,51 +69,52 @@ fn server_line(row: &ServerRow) -> String {
     {
         let _ = write!(out, ": {}", clip(error));
     }
-    let tools: Vec<String> = row
-        .enabled_tools()
-        .iter()
-        .take(MAX_PER_SERVER)
-        .map(|tool| described(one_line(&tool.name), tool.description.as_deref().map(clip)))
-        .collect();
-    if !tools.is_empty() {
-        out.push_str("\n  tools: ");
-        out.push_str(&tools.join("; "));
-        let hidden = row.enabled_tool_count().saturating_sub(MAX_PER_SERVER);
+    let tools_entries = entries(
+        tools
+            .iter()
+            .map(|tool| (tool.name.as_str(), tool.description.as_deref())),
+    );
+    if !tools_entries.is_empty() {
+        push_section(&mut out, "tools", &tools_entries);
+        let hidden = tools.len().saturating_sub(MAX_PER_SERVER);
         if hidden > 0 {
             let _ = write!(out, "; … and {hidden} more");
         }
     }
-    if !row.resources.is_empty() {
-        let resources: Vec<String> = row
-            .resources
-            .iter()
-            .take(MAX_PER_SERVER)
-            .map(|resource| {
-                described(
-                    one_line(&resource.uri),
-                    resource.description.as_deref().map(clip),
-                )
-            })
-            .collect();
-        out.push_str("\n  resources: ");
-        out.push_str(&resources.join("; "));
-    }
-    if !row.prompts.is_empty() {
-        let prompts: Vec<String> = row
-            .prompts
-            .iter()
-            .take(MAX_PER_SERVER)
-            .map(|prompt| {
-                described(
-                    one_line(&prompt.name),
-                    prompt.description.as_deref().map(clip),
-                )
-            })
-            .collect();
-        out.push_str("\n  prompts: ");
-        out.push_str(&prompts.join("; "));
-    }
+    push_section(
+        &mut out,
+        "resources",
+        &entries(
+            row.resources
+                .iter()
+                .map(|resource| (resource.uri.as_str(), resource.description.as_deref())),
+        ),
+    );
+    push_section(
+        &mut out,
+        "prompts",
+        &entries(
+            row.prompts
+                .iter()
+                .map(|prompt| (prompt.name.as_str(), prompt.description.as_deref())),
+        ),
+    );
     out
+}
+
+/// One section's entries: at most [`MAX_PER_SERVER`], each one clipped line.
+fn entries<'a>(items: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<String> {
+    items
+        .into_iter()
+        .take(MAX_PER_SERVER)
+        .map(|(name, description)| described(one_line(name), description.map(clip)))
+        .collect()
+}
+
+fn push_section(out: &mut String, label: &str, entries: &[String]) {
+    if !entries.is_empty() {
+        let _ = write!(out, "\n  {label}: {}", entries.join("; "));
+    }
 }
 
 /// One connection in full, every description whole: `describe`'s answer when it names no tool. The
