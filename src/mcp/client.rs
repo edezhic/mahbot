@@ -1976,7 +1976,7 @@ mod tests {
         content_type: &str,
         body: &str,
     ) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
         let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0))
             .await
             .expect("a loopback listener");
@@ -1990,33 +1990,7 @@ mod tests {
             while let Ok((mut stream, _)) = listener.accept().await {
                 let response = response.clone();
                 tokio::spawn(async move {
-                    // The whole request, headers and declared body, before the answer: a reply that
-                    // overtakes the client's write fails the call as a broken pipe.
-                    let mut request = Vec::new();
-                    let mut chunk = [0u8; 4096];
-                    let mut complete_at = usize::MAX;
-                    while let Ok(read) = stream.read(&mut chunk).await {
-                        if read == 0 {
-                            break;
-                        }
-                        request.extend_from_slice(&chunk[..read]);
-                        if complete_at == usize::MAX
-                            && let Some(head) =
-                                request.windows(4).position(|window| window == b"\r\n\r\n")
-                        {
-                            let headers =
-                                String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
-                            let length = headers
-                                .lines()
-                                .find_map(|line| line.strip_prefix("content-length:"))
-                                .and_then(|value| value.trim().parse::<usize>().ok())
-                                .unwrap_or(0);
-                            complete_at = head + 4 + length;
-                        }
-                        if request.len() >= complete_at {
-                            break;
-                        }
-                    }
+                    crate::util::test::drain_http_request(&mut stream).await;
                     let _ = stream.write_all(response.as_bytes()).await;
                     let _ = stream.shutdown().await;
                 });

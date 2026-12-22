@@ -5,8 +5,8 @@
 //! Also here: [`TicketBuilder`] and [`TicketFixture`], [`JobRowBuilder`] (mirroring the production
 //! INSERT in [`crate::jobs::spawn_job`]), [`create_test_workspace`],
 //! [`init_management_test_stores`], [`seed_session_row`] (the session store's `batch_append` is
-//! module-private), [`ProbeFile`], and [`rs_files_under`] with [`rel_source_path`] for the
-//! source-scanning tripwires.
+//! module-private), [`ProbeFile`], [`drain_http_request`], and [`rs_files_under`] with
+//! [`rel_source_path`] for the source-scanning tripwires.
 
 #![cfg(test)]
 
@@ -1808,4 +1808,33 @@ pub(crate) fn zip_bytes<S: AsRef<str>, C: AsRef<[u8]>>(entries: &[(S, C)]) -> Ve
 /// on.
 pub fn canonical_without_verbatim_prefix(path: &Path) -> PathBuf {
     crate::util::strip_verbatim_prefix(&std::fs::canonicalize(path).expect("canonicalize"))
+}
+
+/// Drain one HTTP request (headers and declared body) from `stream`, so a reply never overtakes the
+/// client's write.
+pub(crate) async fn drain_http_request(stream: &mut tokio::net::TcpStream) {
+    use tokio::io::AsyncReadExt as _;
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut complete_at = usize::MAX;
+    while let Ok(read) = stream.read(&mut chunk).await {
+        if read == 0 {
+            break;
+        }
+        request.extend_from_slice(&chunk[..read]);
+        if complete_at == usize::MAX
+            && let Some(head) = request.windows(4).position(|window| window == b"\r\n\r\n")
+        {
+            let headers = String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
+            let length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|value| value.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            complete_at = head + 4 + length;
+        }
+        if request.len() >= complete_at {
+            break;
+        }
+    }
 }

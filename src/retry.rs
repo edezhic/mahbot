@@ -739,7 +739,7 @@ mod tests {
     #[serial_test::serial(provider)] // serializes the process-global provider and outage clock
     async fn an_upstream_provider_403_fails_over_through_the_http_client() {
         use crate::providers::selection::{self, ProviderSelection};
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        use tokio::io::AsyncWriteExt as _;
 
         /// A real [`crate::providers::compatible::OpenAiCompatibleProvider`] that records each
         /// request's provider pin.
@@ -782,33 +782,7 @@ mod tests {
                 let Ok((mut stream, _)) = listener.accept().await else {
                     break;
                 };
-                // The whole request, headers and declared body, before the answer: a reply that
-                // overtakes the client's write fails the call as a broken pipe.
-                let mut request = Vec::new();
-                let mut chunk = [0u8; 4096];
-                let mut complete_at = usize::MAX;
-                while let Ok(read) = stream.read(&mut chunk).await {
-                    if read == 0 {
-                        break;
-                    }
-                    request.extend_from_slice(&chunk[..read]);
-                    if complete_at == usize::MAX
-                        && let Some(head) =
-                            request.windows(4).position(|window| window == b"\r\n\r\n")
-                    {
-                        let headers =
-                            String::from_utf8_lossy(&request[..head]).to_ascii_lowercase();
-                        let length = headers
-                            .lines()
-                            .find_map(|line| line.strip_prefix("content-length:"))
-                            .and_then(|value| value.trim().parse::<usize>().ok())
-                            .unwrap_or(0);
-                        complete_at = head + 4 + length;
-                    }
-                    if request.len() >= complete_at {
-                        break;
-                    }
-                }
+                crate::util::test::drain_http_request(&mut stream).await;
                 let response = format!(
                     "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\
                      connection: close\r\n\r\n{body}",
