@@ -25,7 +25,7 @@ const INSERT_USAGE_SQL: &str = "INSERT INTO usage_daily \
     ON CONFLICT(day, model, role, user_name) DO NOTHING";
 
 /// One increment to one aggregate row.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct UsageDelta {
     pub day: String,
     pub model: String,
@@ -44,9 +44,9 @@ pub(crate) fn local_day() -> String {
 }
 
 /// The user account is recorded only for the Assistant role; every other role leaves it empty.
-fn user_for(role: &str, user: String) -> String {
+fn user_for(role: &str, user: &str) -> String {
     if role == crate::Role::Assistant.as_str() {
-        user
+        user.to_string()
     } else {
         String::new()
     }
@@ -76,13 +76,12 @@ pub(crate) async fn record_llm(model: &str, meta: &ChatRequestMeta, usage: Optio
     let delta = UsageDelta {
         day: local_day(),
         model: model.to_string(),
-        user: user_for(&role, meta.usage_user.clone()),
+        user: user_for(&role, &meta.usage_user),
         role,
         input_tokens: usage.input_tokens.unwrap_or(0),
         output_tokens: usage.output_tokens.unwrap_or(0),
         cached_input_tokens: usage.cached_input_tokens.unwrap_or(0),
-        image_count: 0,
-        video_seconds: 0.0,
+        ..UsageDelta::default()
     };
     write(delta).await;
 }
@@ -100,13 +99,10 @@ pub(crate) async fn record_images(
     write(UsageDelta {
         day,
         model: model.to_string(),
-        user: user_for(&role, user),
+        user: user_for(&role, &user),
         role,
-        input_tokens: 0,
-        output_tokens: 0,
-        cached_input_tokens: 0,
         image_count,
-        video_seconds: 0.0,
+        ..UsageDelta::default()
     })
     .await;
 }
@@ -119,21 +115,13 @@ pub(crate) async fn record_video(
     (role, user): (String, String),
     video_seconds: f64,
 ) {
-    let video_seconds = if video_seconds.is_finite() && video_seconds > 0.0 {
-        video_seconds
-    } else {
-        0.0
-    };
     write(UsageDelta {
         day,
         model: model.to_string(),
-        user: user_for(&role, user),
+        user: user_for(&role, &user),
         role,
-        input_tokens: 0,
-        output_tokens: 0,
-        cached_input_tokens: 0,
-        image_count: 0,
         video_seconds,
+        ..UsageDelta::default()
     })
     .await;
 }
@@ -148,16 +136,13 @@ async fn write(delta: UsageDelta) {
     let Some(store) = crate::telemetry::log_store() else {
         return;
     };
-    let day = delta.day.clone();
-    let model = delta.model.clone();
-    let role = delta.role.clone();
     let task = tokio::spawn(async move {
         if let Err(error) = store.add_usage(&delta).await {
             tracing::warn!(
                 error = %error,
-                %day,
-                %model,
-                %role,
+                day = %delta.day,
+                model = %delta.model,
+                role = %delta.role,
                 "Failed to persist daily usage accounting"
             );
         }
@@ -187,22 +172,7 @@ impl crate::logs::LogStore {
             .begin_tx()
             .await
             .context("Failed to begin usage accounting transaction")?;
-        tx.upsert_row(
-            UPDATE_USAGE_SQL,
-            || {
-                db::params![
-                    delta.day.clone(),
-                    delta.model.clone(),
-                    delta.role.clone(),
-                    delta.user.clone(),
-                    input,
-                    output,
-                    cached,
-                    images,
-                    seconds,
-                ]
-            },
-            INSERT_USAGE_SQL,
+        let params = || {
             db::params![
                 delta.day.clone(),
                 delta.model.clone(),
@@ -213,10 +183,11 @@ impl crate::logs::LogStore {
                 cached,
                 images,
                 seconds,
-            ],
-        )
-        .await
-        .context("Failed to upsert daily usage aggregate")?;
+            ]
+        };
+        tx.upsert_row(UPDATE_USAGE_SQL, params, INSERT_USAGE_SQL, params())
+            .await
+            .context("Failed to upsert daily usage aggregate")?;
         tx.commit()
             .await
             .context("Failed to commit daily usage aggregate")?;

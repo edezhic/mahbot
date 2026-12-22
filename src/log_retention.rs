@@ -2,10 +2,10 @@
 //! expired ones.
 //!
 //! The engine rejects `DELETE … LIMIT`, so each statement bounds itself with a `LIMIT`ed id
-//! subquery and the sweep pauses between statements: the log store serves the log writer, the
-//! telemetry drain, the GUI and the debug IPC from ONE connection, which a backlog must not hold.
-//! Expiry is a predicate over the data, not a cursor, so a shutdown between batches loses nothing.
-//! This bounds live data, not the file: the engine cannot compact in place.
+//! subquery and the sweep pauses after each round of every rule: the log store serves the log
+//! writer, the telemetry drain, the GUI and the debug IPC from ONE connection, which a backlog
+//! must not hold. Expiry is a predicate over the data, not a cursor, so a shutdown between batches
+//! loses nothing. This bounds live data, not the file: the engine cannot compact in place.
 
 use crate::db::params;
 use crate::logs::LogStore;
@@ -38,8 +38,8 @@ struct RetentionRule {
 
 /// The whole policy, one entry per accumulating class.
 ///
-/// Deliberately absent: `llm_failures`, `usage_daily` and the WARN/ERROR rows of `logs` — small,
-/// permanent accounting or diagnostic classes that must not be pruned.
+/// Deliberately absent: `llm_failures`, `usage_daily` and the DEBUG/TRACE/WARN/ERROR rows of
+/// `logs` — small, permanent accounting or diagnostic classes that must not be pruned.
 const RETENTION_RULES: &[RetentionRule] = &[
     // Successful tool calls — a fact of a run that is over.
     RetentionRule {
@@ -64,8 +64,8 @@ const RETENTION_RULES: &[RetentionRule] = &[
         expired: "recorded_at < ?1",
         window_hours: TELEMETRY_HOURS,
     },
-    // INFO rows only: WARN and ERROR are the Issues history, and the debug levels need a `RUST_LOG`
-    // override.
+    // INFO rows only: WARN/ERROR are the Issues history and DEBUG/TRACE need a `RUST_LOG`
+    // override, so no other level is ever pruned.
     RetentionRule {
         table: "logs",
         expired: "level = 'INFO' AND timestamp < ?1",
@@ -75,7 +75,6 @@ const RETENTION_RULES: &[RetentionRule] = &[
 
 impl RetentionRule {
     async fn delete_batch(&self, store: &LogStore) -> anyhow::Result<u64> {
-        let batch_rows = i64::try_from(BATCH_ROWS).expect("batch size fits in i64");
         let cutoff = (Utc::now() - ChronoDuration::hours(self.window_hours)).to_rfc3339();
         let sql = format!(
             "DELETE FROM {table} WHERE id IN (SELECT id FROM {table} WHERE {expired} LIMIT ?2)",
@@ -84,7 +83,7 @@ impl RetentionRule {
         );
         store
             .conn
-            .execute(&sql, params![cutoff, batch_rows])
+            .execute(&sql, params![cutoff, BATCH_ROWS])
             .await
             .with_context(|| format!("Failed to delete expired rows from {}", self.table))
     }
@@ -96,8 +95,8 @@ async fn sweep_expired(store: &LogStore) -> u64 {
     let mut removed = 0;
     let mut failed = vec![false; RETENTION_RULES.len()];
     loop {
-        // A round takes a batch from every rule, so a large backlog cannot starve the others; a
-        // short batch ends the sweep.
+        // A round takes a batch from every rule, so a large backlog cannot starve the others; the
+        // sweep ends when no rule returned a full batch.
         let mut saturated = false;
         for (index, rule) in RETENTION_RULES.iter().enumerate() {
             if failed[index] {

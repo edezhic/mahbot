@@ -204,8 +204,8 @@ pub(crate) struct LlmFailureRow {
     pub recorded_at: String,
 }
 
-/// The minimal carrier for calls made outside the `ChatRequest` retry pipeline (e.g. raw-HTTP
-/// transcription), where a full envelope would be a misleading data shape.
+/// The request identity a [`crate::ChatRequest`] carries: its metadata, the requested model and
+/// the pinned provider. Context-free calls have none.
 pub(crate) struct LlmCallMeta {
     pub meta: crate::ChatRequestMeta,
     pub model: String,
@@ -308,31 +308,9 @@ fn record_llm_operation(
     let Some(call) = LlmCallMeta::from_request(request) else {
         return;
     };
-    record_llm_operation_meta(
-        &call,
-        duration_ms,
-        attempts,
-        response,
-        finish_reason,
-        failure_class,
-    );
-}
-
-/// Emit one per-operation LLM request stat row from explicit metadata; direct callers sit outside
-/// the `ChatRequest` retry pipeline and carry no response envelope. `attempts` is the caller's: the
-/// transcription paths always pass 1, a single-shot fail-open call never retries. A write failure
-/// never propagates.
-pub(crate) fn record_llm_operation_meta(
-    call: &LlmCallMeta,
-    duration_ms: u64,
-    attempts: u32,
-    response: Option<&crate::ChatResponse>,
-    finish_reason: Option<&str>,
-    failure_class: Option<&'static str>,
-) {
     crate::telemetry::enqueue(crate::telemetry::TelemetryRecord::LlmRequest(
         llm_request_record_meta(
-            call,
+            &call,
             duration_ms,
             attempts,
             response,
@@ -340,40 +318,6 @@ pub(crate) fn record_llm_operation_meta(
             failure_class,
         ),
     ));
-}
-
-/// The per-attempt fields beyond the operation identity.
-struct LlmAttemptOutcome {
-    attempt: u32,
-    attempt_duration_ms: Option<u64>,
-    failure_class: String,
-    finish_reason: Option<String>,
-    retry_after_ms: Option<u64>,
-    error_chain: String,
-}
-
-fn llm_failure_row(
-    operation_id: &str,
-    call: &LlmCallMeta,
-    outcome: LlmAttemptOutcome,
-) -> LlmFailureRow {
-    LlmFailureRow {
-        operation_id: operation_id.to_string(),
-        purpose: call.meta.purpose,
-        agent_id: call.meta.agent_id.clone(),
-        role: call.meta.role.clone(),
-        workspace: call.meta.workspace.clone(),
-        ticket_id: call.meta.ticket_id.clone(),
-        model: call.model.clone(),
-        routing: call.routing(),
-        attempt: outcome.attempt,
-        attempt_duration_ms: outcome.attempt_duration_ms,
-        failure_class: outcome.failure_class,
-        finish_reason: outcome.finish_reason,
-        retry_after_ms: outcome.retry_after_ms,
-        error_chain: outcome.error_chain,
-        recorded_at: crate::db::now(),
-    }
 }
 
 /// `attempt_started` is the failed attempt's launch instant (`None` → NULL `attempt_duration_ms`).
@@ -384,25 +328,33 @@ pub(crate) fn record_llm_attempt_failure(
     rec: &crate::retry::RetryFailureRecord,
     attempt_started: Option<std::time::Instant>,
 ) {
-    let outcome = LlmAttemptOutcome {
-        attempt,
-        attempt_duration_ms: elapsed_ms(attempt_started),
-        failure_class: rec.class.label().to_string(),
-        finish_reason: rec.finish_reason.clone(),
-        retry_after_ms: rec.retry_after_ms,
-        error_chain: rec.error_chain.clone(),
-    };
+    let call = &ctx.call;
     crate::telemetry::enqueue(crate::telemetry::TelemetryRecord::LlmFailure(
-        llm_failure_row(&ctx.operation_id, &ctx.call, outcome),
+        LlmFailureRow {
+            operation_id: ctx.operation_id.clone(),
+            purpose: call.meta.purpose,
+            agent_id: call.meta.agent_id.clone(),
+            role: call.meta.role.clone(),
+            workspace: call.meta.workspace.clone(),
+            ticket_id: call.meta.ticket_id.clone(),
+            model: call.model.clone(),
+            routing: call.routing(),
+            attempt,
+            attempt_duration_ms: attempt_started.map(elapsed_ms),
+            failure_class: rec.class.label().to_string(),
+            finish_reason: rec.finish_reason.clone(),
+            retry_after_ms: rec.retry_after_ms,
+            error_chain: rec.error_chain.clone(),
+            recorded_at: crate::db::now(),
+        },
     ));
 }
 
-/// Elapsed milliseconds since `started`, if tracked.
-fn elapsed_ms(started: Option<std::time::Instant>) -> Option<u64> {
-    started.and_then(|t| u64::try_from(t.elapsed().as_millis()).ok())
+/// Elapsed milliseconds since `started`.
+fn elapsed_ms(started: std::time::Instant) -> u64 {
+    u64::try_from(started.elapsed().as_millis()).unwrap_or(0)
 }
 
-#[expect(clippy::cast_possible_truncation)]
 pub(crate) fn record_llm_success(
     request: &crate::ChatRequest,
     started: std::time::Instant,
@@ -411,7 +363,7 @@ pub(crate) fn record_llm_success(
 ) {
     record_llm_operation(
         request,
-        started.elapsed().as_millis() as u64,
+        elapsed_ms(started),
         attempt,
         Some(response),
         response.finish_reason.as_deref(),
@@ -419,7 +371,6 @@ pub(crate) fn record_llm_success(
     );
 }
 
-#[expect(clippy::cast_possible_truncation)]
 pub(crate) fn record_llm_failure(
     request: &crate::ChatRequest,
     started: std::time::Instant,
@@ -427,8 +378,8 @@ pub(crate) fn record_llm_failure(
 ) {
     record_llm_operation(
         request,
-        started.elapsed().as_millis() as u64,
-        exhausted.failures.len() as u32,
+        elapsed_ms(started),
+        u32::try_from(exhausted.failures.len()).unwrap_or(u32::MAX),
         None,
         exhausted
             .failures
