@@ -64,6 +64,14 @@ struct LedgerState {
 }
 
 impl LedgerState {
+    fn entry_mut(&mut self, namespace: &str, name: &str) -> Option<&mut TabEntry> {
+        self.namespaces
+            .get_mut(namespace)?
+            .tabs
+            .iter_mut()
+            .find(|entry| entry.name == name)
+    }
+
     fn ensure_loaded(&mut self) {
         let path = store_path();
         if self.loaded_path == path {
@@ -142,23 +150,23 @@ pub(crate) struct Eviction {
 pub(crate) fn note_addressed(namespace: &str, tab: &str, reached: bool) -> Option<Eviction> {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
-    let (victim, changed) = record_addressed(&mut state.namespaces, namespace, tab, reached);
-    if changed {
+    let victim = record_addressed(&mut state.namespaces, namespace, tab, reached);
+    if reached {
         state.persist();
     }
     victim
 }
 
-/// The victim the cap picked, and whether the record must be persisted.
+/// The victim the cap picked, or `None`.
 fn record_addressed(
     namespaces: &mut Namespaces,
     namespace: &str,
     tab: &str,
     reached: bool,
-) -> (Option<Eviction>, bool) {
+) -> Option<Eviction> {
     // An unreached call left no page: no tab, no recency, no revival.
     if !reached {
-        return (None, false);
+        return None;
     }
     let record = namespaces.entry(namespace.to_string()).or_default();
     if let Some(index) = record.tabs.iter().position(|entry| entry.name == tab) {
@@ -168,9 +176,9 @@ fn record_addressed(
         record.tabs[index].seq = record.next_seq();
         // An address to an open tab leaves the count, so only a revival can cross the cap.
         return if revived {
-            (choose_eviction(record, tab), true)
+            choose_eviction(record, tab)
         } else {
-            (None, true)
+            None
         };
     }
     // Absent: the browser answered for this name, so it is a tab of the run's.
@@ -180,7 +188,7 @@ fn record_addressed(
         seq,
         ..TabEntry::default()
     });
-    (choose_eviction(record, tab), true)
+    choose_eviction(record, tab)
 }
 
 /// Pick the least-recently-addressed open tab, mark it in flight, and return it.
@@ -207,9 +215,7 @@ pub(crate) fn is_closed(namespace: &str, tab: &str) -> bool {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
     state
-        .namespaces
-        .get(namespace)
-        .and_then(|record| record.tabs.iter().find(|entry| entry.name == tab))
+        .entry_mut(namespace, tab)
         .is_some_and(|entry| entry.closed)
 }
 
@@ -217,12 +223,7 @@ pub(crate) fn is_closed(namespace: &str, tab: &str) -> bool {
 pub(crate) fn take_eviction(namespace: &str, eviction: &Eviction) -> bool {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
-    let Some(entry) = state.namespaces.get_mut(namespace).and_then(|record| {
-        record
-            .tabs
-            .iter_mut()
-            .find(|entry| entry.name == eviction.name)
-    }) else {
+    let Some(entry) = state.entry_mut(namespace, &eviction.name) else {
         return false;
     };
     if entry.seq == eviction.seq && !entry.closed {
@@ -232,20 +233,16 @@ pub(crate) fn take_eviction(namespace: &str, eviction: &Eviction) -> bool {
     false
 }
 
-/// `gone` marks it closed, unless the run addressed it since the pick; `!gone` clears the mark.
-pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, gone: bool) {
+/// `confirmed_closed` marks it closed unless the run addressed it since the pick; otherwise it
+/// clears the mark.
+pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, confirmed_closed: bool) {
     let mut state = ledger_state().lock().unwrap_poison();
     state.ensure_loaded();
     let closed_now = {
-        let Some(entry) = state.namespaces.get_mut(namespace).and_then(|record| {
-            record
-                .tabs
-                .iter_mut()
-                .find(|entry| entry.name == eviction.name)
-        }) else {
+        let Some(entry) = state.entry_mut(namespace, &eviction.name) else {
             return;
         };
-        let closed_now = gone && entry.seq == eviction.seq && !entry.closed;
+        let closed_now = confirmed_closed && entry.seq == eviction.seq && !entry.closed;
         // Not serialized, so clearing the mark needs no write.
         entry.evicting = false;
         if closed_now {

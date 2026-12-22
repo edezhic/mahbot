@@ -499,8 +499,9 @@ impl ChromeTool {
             if !super::chrome_tab_ledger::take_eviction(&namespace, &eviction) {
                 return;
             }
-            let gone = super::chrome_release::evict_agent_tab(&namespace, &session).await;
-            super::chrome_tab_ledger::settle_eviction(&namespace, &eviction, gone);
+            let confirmed_closed =
+                super::chrome_release::evict_agent_tab(&namespace, &session).await;
+            super::chrome_tab_ledger::settle_eviction(&namespace, &eviction, confirmed_closed);
         });
     }
 

@@ -193,9 +193,9 @@ async fn raise_tab(
         return Raise::Unsettled;
     };
     let brought = run_cli_json_at(cli, &["bringToFront"], Some(session), bound).await;
-    let refusal = raise_outcome(&brought);
-    if refusal != Raise::Refused {
-        return refusal;
+    let outcome = raise_outcome(&brought);
+    if outcome != Raise::Refused {
+        return outcome;
     }
     let Some(browser) = browser else {
         return Raise::Refused;
@@ -423,7 +423,7 @@ struct FrontTab {
     window_id: Option<i64>,
 }
 
-/// `None` when the answer carries no result array at all.
+/// `None` when `data.result` is not an array, or any row lacks an integer `id`.
 #[must_use]
 fn front_tabs(envelope: &Value) -> Option<Vec<FrontTab>> {
     envelope
@@ -487,9 +487,8 @@ fn verify(
         return Verification::NotRaised;
     };
     match front.window_id {
-        // Our tab is in front of some other window: the owner's window did not come forward.
-        Some(window) if window != focused.id => Verification::NotRaised,
-        Some(_) if !focused.focused => Verification::NotRaised,
+        // Another window, or an unfocused browser: the owner's window did not come forward.
+        Some(window) if window != focused.id || !focused.focused => Verification::NotRaised,
         Some(_) => Verification::Confirmed,
         // Our tab is in front, but the answer gives no window to hold against the focused one.
         None => Verification::Unconfirmed,

@@ -342,13 +342,10 @@ fn placement_group(tabs: &[OwnTab]) -> Option<i64> {
         }
     }
     // The most common group; a tie goes to the lower id.
-    let mut best: Option<(usize, i64)> = None;
-    for (group, count) in counts {
-        if best.is_none_or(|(top, _)| count > top) {
-            best = Some((count, group));
-        }
-    }
-    best.map(|(_, group)| group)
+    counts
+        .into_iter()
+        .max_by_key(|(group, count)| (*count, std::cmp::Reverse(*group)))
+        .map(|(group, _)| group)
 }
 
 fn groups_of(tabs: &[OwnTab]) -> Vec<i64> {
