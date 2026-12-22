@@ -20,7 +20,7 @@ const MAX_BODY_LINE: usize = 256 * 1024;
 /// An event declaring more lines is unreadable.
 const MAX_DECLARED_LINES: usize = 1_000_000;
 
-/// Body kept per row.
+/// Body kept per row, in bytes, newline separators included.
 const MAX_BODY_KEPT: usize = 64 * 1024;
 
 #[derive(Debug, Clone)]
@@ -123,7 +123,6 @@ impl Reader {
             }));
         };
         let mut body = String::new();
-        let mut kept = 0;
         for _ in 0..header.lines {
             let line_start = self.offset;
             let Some(line) = self.read_line(MAX_BODY_LINE)? else {
@@ -147,15 +146,18 @@ impl Reader {
                     next: line_start,
                 }));
             }
-            if kept < MAX_BODY_KEPT {
-                let room = MAX_BODY_KEPT - kept;
+            if body.len() < MAX_BODY_KEPT {
+                let separator = usize::from(!body.is_empty());
+                let room = MAX_BODY_KEPT.saturating_sub(body.len() + separator);
+                if room == 0 {
+                    continue;
+                }
                 let text = String::from_utf8_lossy(&text);
-                let taken: String = text.chars().take(room).collect();
-                kept += taken.len();
-                if !body.is_empty() {
+                let taken = &text[..text.floor_char_boundary(room)];
+                if separator == 1 {
                     body.push('\n');
                 }
-                body.push_str(&taken);
+                body.push_str(taken);
             }
         }
         Ok(Some(Piece::Event {
@@ -367,6 +369,43 @@ mod tests {
         assert_eq!(kinds, ["note", "panic"]);
         let bytes = std::fs::read(&path).unwrap();
         assert_eq!(ends.last().copied(), Some(bytes.len() as u64));
+    }
+
+    fn body_of(root: &Path, event: Event) -> String {
+        assert!(record(root, event));
+        let mut reader = Reader::open(&crate::trace::path(root), 0).unwrap();
+        match reader.next_piece().unwrap() {
+            Some(Piece::Event { body, .. }) => body,
+            other => panic!("expected an event: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_kept_body_is_capped_in_bytes_not_chars() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        // 64K two-byte chars: 128 KiB of text, but only 64K chars.
+        let body = body_of(
+            tmp.path(),
+            Event::new("note").body("é".repeat(MAX_BODY_KEPT)),
+        );
+        assert_eq!(body.len(), MAX_BODY_KEPT);
+    }
+
+    #[test]
+    fn separators_count_toward_the_body_cap() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let body = body_of(
+            tmp.path(),
+            Event::new("note").body(vec!["0123456789"; 10_000].join("\n")),
+        );
+        assert!(body.len() <= MAX_BODY_KEPT);
+        assert!(body.len() > MAX_BODY_KEPT - 16);
+
+        let tmp = tempfile::TempDir::new().unwrap();
+        // Blank lines after one content line must not accumulate past the cap.
+        let blank = format!("x{}", "\n".repeat(100_000));
+        let body = body_of(tmp.path(), Event::new("note").body(blank));
+        assert_eq!(body.len(), MAX_BODY_KEPT - 1);
     }
 
     #[test]
