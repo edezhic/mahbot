@@ -200,22 +200,17 @@ pub(crate) async fn transform(
         Some(conversation) => crate::session::store().get_provider(conversation).await,
         None => None,
     };
-    match recorded {
-        Some(stored) => {
-            request.model.clone_from(&stored.model);
-            // Re-validated against the slot's current list: a removed provider falls back like any
-            // other selection.
-            crate::providers::selection::ProviderSelection::resolve(
-                request.slot,
-                &request.model,
-                Some(&stored),
-            )
-            .pin(&mut request);
-        }
-        None => {
-            request.provider = crate::providers::selection::pick(request.slot, &request.model);
-        }
+    if let Some(stored) = &recorded {
+        request.model.clone_from(&stored.model);
     }
+    // Re-validated against the slot's current list: a removed provider falls back like any other
+    // selection.
+    crate::providers::selection::ProviderSelection::resolve(
+        request.slot,
+        &request.model,
+        recorded.as_ref(),
+    )
+    .pin(&mut request);
     request.meta = Some(crate::ChatRequestMeta {
         purpose: PURPOSE,
         agent_id: format!("extract_{}", crate::generate_suffix()),
@@ -394,22 +389,18 @@ fn constrains_something(object: &Map<String, Value>, types: &[&str]) -> bool {
         Some(_) => true,
         None => false,
     };
+    let declares_something = ["properties", "required", "enum"]
+        .iter()
+        .any(|key| declares(key));
     let names_something = !types.is_empty()
         || object.contains_key("items")
         || object.contains_key("const")
-        || ["properties", "required", "enum"]
-            .iter()
-            .any(|key| declares(key));
-    if !names_something {
-        return false;
-    }
+        || declares_something;
     let any_object = types.contains(&"object")
         && object.get("additionalProperties") == Some(&Value::Bool(true))
-        && !["properties", "required", "enum"]
-            .iter()
-            .any(|key| declares(key))
+        && !declares_something
         && !object.contains_key("const");
-    !any_object
+    names_something && !any_object
 }
 
 /// Check one value against one node, naming what is wrong in the re-ask's own words.
@@ -474,16 +465,11 @@ fn check_node(node: &Value, value: &Value, path: &str) -> std::result::Result<()
 }
 
 /// Whether a JSON value is of one declared `type`.
-fn matches_type(kind: &str, value: &Value) -> bool {
-    match kind {
-        "object" => value.is_object(),
-        "array" => value.is_array(),
-        "string" => value.is_string(),
-        "number" => value.is_number(),
-        "integer" => value.is_i64() || value.is_u64(),
-        "boolean" => value.is_boolean(),
-        "null" => value.is_null(),
-        _ => false,
+fn matches_type(type_name: &str, value: &Value) -> bool {
+    if type_name == "integer" {
+        value.is_i64() || value.is_u64()
+    } else {
+        kind(value) == type_name
     }
 }
 

@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use crate::retry::{FailureClass, RetryFailureRecord, RetryLoop, RetryPolicy};
-use crate::{ChatRequest, ChatRequestMeta, Workspace};
+use crate::{ChatRequest, ChatRequestMeta, ChatResponse, Workspace};
 
 /// One member of a group: a flat global item id (the `{id}: {text}` input numbering), resolved to
 /// (agent, text) by the operation's [`ItemTable`], never by the model. The id raised first is `id`;
@@ -57,8 +57,9 @@ pub(crate) struct GroupingOutput {
     pub ungrouped: Vec<GroupingMember>,
 }
 
-/// A repair-round proposal: new groups for REMAINING items only, an explicit ungrouped list,
+/// One round's proposal: new groups for the remaining items only, an explicit ungrouped list,
 /// optional contradiction references and an optional summary (accepted only when none was yet).
+/// Round 1's [`GroupingOutput`] is normalized into this shape.
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupingDelta {
@@ -251,13 +252,6 @@ impl<'a> RepairState<'a> {
     }
 }
 
-struct RoundInput {
-    pub summary: Option<String>,
-    pub groups: Vec<GroupingGroup>,
-    pub ungrouped: Vec<GroupingMember>,
-    pub references: Vec<GroupingReference>,
-}
-
 #[derive(Default)]
 struct RoundOutcome {
     pub round_rejection: Option<String>,
@@ -281,8 +275,8 @@ fn reject(outcome: &mut RoundOutcome, cause: FailureClass, msg: String) {
 /// (first accepted wins), then per-group acceptance, then ungrouped entries and references.
 /// Structural only — see [`ItemTable`].
 #[expect(clippy::too_many_lines)]
-fn process_round(input: RoundInput, state: &mut RepairState<'_>) -> RoundOutcome {
-    let RoundInput {
+fn process_round(input: GroupingDelta, state: &mut RepairState<'_>) -> RoundOutcome {
+    let GroupingDelta {
         summary,
         groups,
         ungrouped,
@@ -542,14 +536,12 @@ fn append_repair_instructions(
             },
             &state.table,
         );
-        if state.pinned.contains(&id) {
-            let _ = writeln!(
-                remainder_lines,
-                "- {id}: {line} [pinned — accepted contradiction reference; do NOT place in a group]"
-            );
+        let suffix = if state.pinned.contains(&id) {
+            " [pinned — accepted contradiction reference; do NOT place in a group]"
         } else {
-            let _ = writeln!(remainder_lines, "- {id}: {line}");
-        }
+            ""
+        };
+        let _ = writeln!(remainder_lines, "- {id}: {line}{suffix}");
     }
     let section = crate::prompt::substitute(
         &crate::prompt::load_prompt("synthesis/repair_round.md"),
@@ -564,6 +556,16 @@ fn append_repair_instructions(
     if let Some(last) = request.messages.last_mut() {
         last.content.push_str(&section);
     }
+}
+
+fn record_parse_failure(loop_state: &mut RetryLoop, resp: &ChatResponse, err: &anyhow::Error) {
+    let rec = RetryFailureRecord::with_metadata(
+        FailureClass::Parse,
+        err,
+        resp.finish_reason.clone(),
+        None,
+    );
+    loop_state.record(rec);
 }
 
 /// Run the repair-mode grouping pass: one full synthesis call plus up to N-1 repair rounds (N = 3).
@@ -625,30 +627,20 @@ pub(crate) async fn run_grouping_repair(
         // A tool-call response parses as empty text — classify it explicitly so the retry trail
         // shows it.
         if !resp.tool_calls.is_empty() {
-            let rec = RetryFailureRecord::with_metadata(
-                FailureClass::Parse,
-                &anyhow::anyhow!("grouping response returned a tool call instead of JSON"),
-                resp.finish_reason.clone(),
-                None,
-            );
-            loop_state.record(rec);
+            let err = anyhow::anyhow!("grouping response returned a tool call instead of JSON");
+            record_parse_failure(&mut loop_state, &resp, &err);
             prev_round = PrevRound::Parse;
             continue;
         }
-        let parsed: Result<RoundInput, _> = if round == 1 {
-            crate::util::json::parse_fenced_json::<GroupingOutput>(raw).map(|o| RoundInput {
+        let parsed: Result<GroupingDelta, _> = if round == 1 {
+            crate::util::json::parse_fenced_json::<GroupingOutput>(raw).map(|o| GroupingDelta {
                 summary: Some(o.summary),
                 groups: o.groups,
                 ungrouped: o.ungrouped,
                 references: Vec::new(),
             })
         } else {
-            crate::util::json::parse_fenced_json::<GroupingDelta>(raw).map(|d| RoundInput {
-                summary: d.summary,
-                groups: d.groups,
-                ungrouped: d.ungrouped,
-                references: d.references,
-            })
+            crate::util::json::parse_fenced_json::<GroupingDelta>(raw)
         };
         let outcome = match parsed {
             Ok(input) => {
@@ -663,13 +655,7 @@ pub(crate) async fn run_grouping_repair(
                 outcome
             }
             Err(e) => {
-                let rec = RetryFailureRecord::with_metadata(
-                    FailureClass::Parse,
-                    &e,
-                    resp.finish_reason.clone(),
-                    None,
-                );
-                loop_state.record(rec);
+                record_parse_failure(&mut loop_state, &resp, &e);
                 prev_round = PrevRound::Parse;
                 continue;
             }
@@ -718,7 +704,7 @@ pub(crate) async fn run_grouping_repair(
         if state.complete() {
             break; // every item is frozen or pinned — nothing left to place
         }
-        if round > 1 && outcome.froze == 0 {
+        if round > 1 && outcome.froze == 0 && outcome.accepted_refs == 0 {
             break; // zero-progress repair round — stop immediately
         }
     }
@@ -833,7 +819,7 @@ mod tests {
 
         // Ids 1 and 2 are covered ONLY via collapsed_ids on representative 0.
         let outcome = process_round(
-            RoundInput {
+            GroupingDelta {
                 summary: Some("s".to_string()),
                 groups: vec![GroupingGroup {
                     heading: "G".to_string(),
@@ -860,7 +846,7 @@ mod tests {
         let items2 = vec![vec!["a".to_string()], vec!["b".to_string()]];
         let mut state2 = RepairState::new(&items2);
         let outcome = process_round(
-            RoundInput {
+            GroupingDelta {
                 summary: Some("s".to_string()),
                 groups: vec![GroupingGroup {
                     heading: "G".to_string(),
@@ -917,5 +903,53 @@ mod tests {
                 "framings must be pairwise distinct for {prev:?}"
             );
         }
+    }
+
+    /// A repair round that accepts only a contradiction reference is progress: the next round
+    /// still runs and groups the remaining unpinned item instead of leaving it ungrouped.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_reference_only_repair_round_keeps_going() {
+        crate::util::test::init_management_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(r#"{"summary":"s","groups":[{"heading":"G","members":[{"id":0}]}],"ungrouped":[{"id":1},{"id":2}]}"#)
+                .ok(r#"{"groups":[],"ungrouped":[{"id":1},{"id":2}],"references":[{"group":0,"member":{"id":1}}]}"#)
+                .ok(r#"{"groups":[{"heading":"H","members":[{"id":2}]}]}"#),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let ws = crate::workspace::test_ws("/tmp/mahbot-test-consensus-reference-progress");
+        let request = grouping_request(
+            &ws,
+            "test_grouping",
+            "system",
+            "user",
+            "model".to_string(),
+            crate::config::ModelSlot::Worker,
+            None,
+            None,
+            None,
+        );
+        let items = vec![
+            vec!["a".to_string()],
+            vec!["b".to_string(), "c".to_string()],
+        ];
+        let outcome = run_grouping_repair(&ws, "test_grouping", request, &items, None).await;
+        let RepairOutcome::Repaired { output, references } = outcome else {
+            panic!("a repaired grouping is expected");
+        };
+        assert_eq!(
+            fake.request_messages.lock().unwrap().len(),
+            3,
+            "round 3 must run after a reference-only round 2"
+        );
+        let headings: Vec<&str> = output.groups.iter().map(|g| g.heading.as_str()).collect();
+        assert_eq!(headings, ["G", "H"]);
+        let ungrouped: Vec<usize> = output.ungrouped.iter().map(|m| m.id).collect();
+        assert_eq!(ungrouped, [1]);
+        assert_eq!(references.len(), 1);
+        assert_eq!(references[0].member.id, 1);
     }
 }
