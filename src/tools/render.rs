@@ -38,6 +38,9 @@ pub(super) const MAX_LONG_SIDE_PX: u32 = 2048;
 
 const GZIP_MAGIC: [u8; 2] = [0x1f, 0x8b];
 
+/// The refusal for a page whose render produced no pixels.
+const PAGE_NO_PIXELS: &str = "the page produced no pixels — hint: try a different page or file";
+
 /// In-process SVG render permits: one render holds a whole picture's pixels. A PDF or Office page
 /// takes [`crate::document::DOCUMENT_CONVERSIONS`] instead.
 static RENDERS: Semaphore = Semaphore::const_new(2);
@@ -249,16 +252,7 @@ fn classify(data: &[u8], path: &Path) -> RenderKind {
 
 pub(crate) fn is_html_document(data: &[u8], path: &Path) -> bool {
     let markup = data.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(data);
-    if opens_as_html(markup) {
-        return true;
-    }
-    matches!(
-        path.extension()
-            .and_then(|extension| extension.to_str())
-            .map(str::to_ascii_lowercase)
-            .as_deref(),
-        Some("html" | "htm")
-    )
+    opens_as_html(markup) || crate::util::has_extension(path, &["html", "htm"])
 }
 
 /// Whether the markup opens as an HTML document, past comments, processing instructions and
@@ -324,6 +318,17 @@ async fn in_process_render(
     }
 }
 
+/// Encode an RGBA picture as a PNG, quoting the caller's `name` in a refusal.
+fn encode_png(image: &image::RgbaImage, name: &str) -> anyhow::Result<Vec<u8>> {
+    let mut png = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
+        .map_err(|error| {
+            anyhow::anyhow!("cannot render {name}: the picture could not be encoded ({error})")
+        })?;
+    Ok(png)
+}
+
 /// Render one page of a PDF into a PNG. Synchronous, on a blocking thread (see [`picture`]); `name`
 /// is the caller's spelling, quoted back in every refusal.
 fn render_pdf_page_png(path: &Path, name: &str, page_arg: Option<u64>) -> anyhow::Result<Vec<u8>> {
@@ -360,18 +365,9 @@ fn render_pdf_page_png(path: &Path, name: &str, page_arg: Option<u64>) -> anyhow
         Err(RenderError::NoSuchPage { pages }) => {
             anyhow::bail!("cannot render {name}: no page {page}: this document has {pages} page(s)")
         }
-        Err(_) => anyhow::bail!(
-            "cannot render {name}: the page produced no pixels — hint: try a different page or \
-             file"
-        ),
+        Err(_) => anyhow::bail!("cannot render {name}: {PAGE_NO_PIXELS}"),
     };
-    let mut png = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .map_err(|error| {
-            anyhow::anyhow!("cannot render {name}: the picture could not be encoded ({error})")
-        })?;
-    Ok(png)
+    encode_png(&image, name)
 }
 
 /// Render one page of a Word document, workbook or deck into a PNG: the engine draws the pages and
@@ -411,10 +407,7 @@ fn render_office_page_png(
         );
     };
     let Some(picture) = pages[index].picture.take() else {
-        anyhow::bail!(
-            "cannot render {name}: the page produced no pixels — hint: try a different page or \
-             file"
-        );
+        anyhow::bail!("cannot render {name}: {PAGE_NO_PIXELS}");
     };
     let Some(image) = image::RgbaImage::from_raw(picture.width, picture.height, picture.rgba)
     else {
@@ -423,13 +416,7 @@ fn render_office_page_png(
              try a different page or file"
         );
     };
-    let mut png = Vec::new();
-    image
-        .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
-        .map_err(|error| {
-            anyhow::anyhow!("cannot render {name}: the picture could not be encoded ({error})")
-        })?;
-    Ok(png)
+    encode_png(&image, name)
 }
 
 /// The page a caller's `page` names: a deck's pages are its slides, so a hidden slide keeps its

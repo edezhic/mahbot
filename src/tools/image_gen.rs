@@ -983,18 +983,13 @@ fn build_request_body(
             };
             body["aspect_ratio"] = json!(ratio);
         }
-
-        if !references.is_empty() {
-            body[super::INPUT_REFERENCES_KEY] = super::reference_json(references);
-        }
-    } else {
+    } else if let Some(ratio) = aspect_ratio {
         // Fail-open: only what the user provided; guessing the size parameter is not an option.
-        if let Some(ratio) = aspect_ratio {
-            body["aspect_ratio"] = json!(ratio);
-        }
-        if !references.is_empty() {
-            body[super::INPUT_REFERENCES_KEY] = super::reference_json(references);
-        }
+        body["aspect_ratio"] = json!(ratio);
+    }
+
+    if !references.is_empty() {
+        body[super::INPUT_REFERENCES_KEY] = super::reference_json(references);
     }
 
     // The size is pre-validated by `resolve_size`, so apply it unconditionally.

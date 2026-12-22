@@ -616,7 +616,6 @@ fn handle_request(request: &Request, context: &ServerContext) -> Vec<u8> {
     };
     success_response(
         content_type,
-        bytes.len(),
         document.then_some(context.token.as_str()),
         &bytes,
     )
@@ -655,48 +654,41 @@ fn authorized(request: &Request, token: &str) -> bool {
     })
 }
 
-fn success_response(
-    content_type: &str,
-    length: usize,
-    token: Option<&str>,
-    body: &[u8],
-) -> Vec<u8> {
-    let cookie = token.map_or_else(String::new, |token| {
-        format!(
-            "Set-Cookie: mb-render-{token}=1; Path=/; HttpOnly; SameSite=Lax; \
-             Max-Age={COOKIE_MAX_AGE_SECS}\r\n"
-        )
-    });
+fn http_response(status: &str, content_type: &str, cookie: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let cookie = cookie.map_or_else(String::new, |cookie| format!("{cookie}\r\n"));
     let mut response = format!(
-        "HTTP/1.1 200 OK\r\n\
+        "HTTP/1.1 {status}\r\n\
          Content-Type: {content_type}\r\n\
-         Content-Length: {length}\r\n\
-         Cache-Control: no-store\r\n\
-         Connection: close\r\n\
-         X-Content-Type-Options: nosniff\r\n\
-         {cookie}\
-         \r\n"
-    )
-    .into_bytes();
-    response.extend_from_slice(body);
-    response
-}
-
-fn error_response(code: u16, reason: &str) -> Vec<u8> {
-    let body = reason.as_bytes();
-    let mut response = format!(
-        "HTTP/1.1 {code} {reason}\r\n\
-         Content-Type: text/plain; charset=utf-8\r\n\
          Content-Length: {}\r\n\
          Cache-Control: no-store\r\n\
          Connection: close\r\n\
          X-Content-Type-Options: nosniff\r\n\
+         {cookie}\
          \r\n",
         body.len()
     )
     .into_bytes();
     response.extend_from_slice(body);
     response
+}
+
+fn success_response(content_type: &str, token: Option<&str>, body: &[u8]) -> Vec<u8> {
+    let cookie = token.map(|token| {
+        format!(
+            "Set-Cookie: mb-render-{token}=1; Path=/; HttpOnly; SameSite=Lax; \
+             Max-Age={COOKIE_MAX_AGE_SECS}"
+        )
+    });
+    http_response("200 OK", content_type, cookie.as_deref(), body)
+}
+
+fn error_response(code: u16, reason: &str) -> Vec<u8> {
+    http_response(
+        &format!("{code} {reason}"),
+        "text/plain; charset=utf-8",
+        None,
+        reason.as_bytes(),
+    )
 }
 
 /// The page address: the token, then the document's path, every segment percent-encoded.
@@ -720,12 +712,7 @@ fn build_page_url(document: &Path, root: &Path, addr: SocketAddr, token: &str) -
 
 /// By extension: styles, scripts, images, fonts and text; anything else is opaque bytes.
 fn content_type_for(path: &Path) -> &'static str {
-    match path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(str::to_ascii_lowercase)
-        .as_deref()
-    {
+    match crate::util::extension_of(path).as_deref() {
         Some("html" | "htm") => "text/html; charset=utf-8",
         Some("css") => "text/css; charset=utf-8",
         Some("js" | "mjs") => "text/javascript; charset=utf-8",

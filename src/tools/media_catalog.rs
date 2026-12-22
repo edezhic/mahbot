@@ -3,6 +3,19 @@
 //! always targets OpenRouter, never a custom chat endpoint, so both read the default endpoint;
 //! separate submodules because each declares the same helper names.
 
+use serde_json::Value;
+
+/// Tolerant string-array extraction: a non-array yields `None`, non-string entries are dropped.
+fn parse_str_array(value: Option<&Value>) -> Option<Vec<String>> {
+    value.and_then(Value::as_array).map(|array| {
+        array
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect()
+    })
+}
+
 /// The image and video model ids OpenRouter's media catalogues listed when this snapshot was taken.
 /// Compiled in so media-vs-chat provider-order classification never depends on a warm network
 /// cache; a model outside it is still media when it is the configured image or video model.
@@ -115,6 +128,7 @@ pub(crate) const KNOWN_MEDIA_MODELS: &[&str] = &[
 /// Client for the OpenRouter image-models catalog (`GET {base}/images/models`); every capability
 /// and parameter decision is driven by the declared data, never by model-name branches.
 pub mod image {
+    use super::parse_str_array;
     use crate::util::catalog_cache::{Catalog, parse_envelope};
     use serde_json::Value;
     use std::collections::HashMap;
@@ -216,17 +230,9 @@ pub mod image {
 
     fn parse_constraint(v: &Value) -> ParameterConstraint {
         match v.get("type").and_then(Value::as_str) {
-            Some("enum") => ParameterConstraint::Enum(
-                v.get("values")
-                    .and_then(Value::as_array)
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(Value::as_str)
-                            .map(String::from)
-                            .collect()
-                    })
-                    .unwrap_or_default(),
-            ),
+            Some("enum") => {
+                ParameterConstraint::Enum(parse_str_array(v.get("values")).unwrap_or_default())
+            }
             Some("range") => ParameterConstraint::Range {
                 max: v.get("max").and_then(Value::as_i64).unwrap_or(0),
             },
@@ -457,6 +463,7 @@ pub mod image {
 /// Client for the OpenRouter video-models catalog (`GET {base}/videos/models`); flat per-model
 /// fields with high null variability, hence its own tolerant parser.
 pub(crate) mod video {
+    use super::parse_str_array;
     use crate::util::catalog_cache::{Catalog, parse_envelope};
     use serde_json::Value;
     use std::collections::HashMap;
@@ -505,15 +512,6 @@ pub(crate) mod video {
             seed: entry.get("seed").and_then(Value::as_bool),
         };
         Some((id, info))
-    }
-
-    fn parse_str_array(v: Option<&Value>) -> Option<Vec<String>> {
-        v.and_then(Value::as_array).map(|arr| {
-            arr.iter()
-                .filter_map(Value::as_str)
-                .map(String::from)
-                .collect()
-        })
     }
 
     fn parse_i64_array(v: Option<&Value>) -> Option<Vec<i64>> {
