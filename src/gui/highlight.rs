@@ -147,24 +147,13 @@ fn build_markdown_highlights_from_tree(
     let mut byte_spans: Vec<(usize, usize, HighlightClass)> = Vec::new();
     if let Some(query) = cached_query(HighlightLanguage::Markdown) {
         let block_tree = markdown_tree.block_tree();
-        let mut cursor = QueryCursor::new();
-        let mut matches = cursor.matches(query, block_tree.root_node(), source.as_bytes());
-        matches.advance();
-        while let Some(m) = matches.get() {
-            for capture in m.captures() {
-                let name = capture_index_to_name(query, capture.index);
-                // Skip `@none` captures (code fence content — injection is out of scope).
-                if name == "none" {
-                    continue;
-                }
-                byte_spans.push((
-                    capture.node.start_byte(),
-                    capture.node.end_byte(),
-                    capture_class(name),
-                ));
-            }
-            matches.advance();
-        }
+        collect_captures(
+            query,
+            block_tree.root_node(),
+            source.as_bytes(),
+            true,
+            &mut byte_spans,
+        );
     }
 
     let inline_query = MARKDOWN_INLINE_QUERY.get_or_init(|| {
@@ -175,20 +164,8 @@ fn build_markdown_highlights_from_tree(
         for inline_tree in markdown_tree.inline_trees() {
             let root = inline_tree.root_node();
             let offset = root.start_byte();
-            let mut cursor = QueryCursor::new();
             let inline_source = &source.as_bytes()[offset..root.end_byte()];
-            let mut matches = cursor.matches(query, root, inline_source);
-            matches.advance();
-            while let Some(m) = matches.get() {
-                for capture in m.captures() {
-                    byte_spans.push((
-                        capture.node.start_byte(),
-                        capture.node.end_byte(),
-                        capture_class(capture_index_to_name(query, capture.index)),
-                    ));
-                }
-                matches.advance();
-            }
+            collect_captures(query, root, inline_source, false, &mut byte_spans);
         }
     }
 
@@ -309,24 +286,47 @@ fn build_highlights_from_tree(
     source: &str,
     query_obj: &Query,
 ) -> FileHighlights {
-    let mut cursor = QueryCursor::new();
-    let mut matches = cursor.matches(query_obj, tree.root_node(), source.as_bytes());
-
     let mut byte_spans: Vec<(usize, usize, HighlightClass)> = Vec::new();
+    collect_captures(
+        query_obj,
+        tree.root_node(),
+        source.as_bytes(),
+        false,
+        &mut byte_spans,
+    );
+    byte_spans.sort_by_key(|(s, e, _)| (*s, *e));
+
+    distribute_byte_spans(source, &byte_spans)
+}
+
+/// Collect every capture of `query` over `root` into `spans`.
+///
+/// `skip_none` drops `@none` captures, which the markdown block query uses for code fence
+/// content (injection is out of scope).
+fn collect_captures(
+    query: &Query,
+    root: tree_sitter::Node<'_>,
+    text: &[u8],
+    skip_none: bool,
+    spans: &mut Vec<(usize, usize, HighlightClass)>,
+) {
+    let mut cursor = QueryCursor::new();
+    let mut matches = cursor.matches(query, root, text);
     matches.advance();
     while let Some(m) = matches.get() {
         for capture in m.captures() {
-            byte_spans.push((
+            let name = capture_index_to_name(query, capture.index);
+            if skip_none && name == "none" {
+                continue;
+            }
+            spans.push((
                 capture.node.start_byte(),
                 capture.node.end_byte(),
-                capture_class(capture_index_to_name(query_obj, capture.index)),
+                capture_class(name),
             ));
         }
         matches.advance();
     }
-    byte_spans.sort_by_key(|(s, e, _)| (*s, *e));
-
-    distribute_byte_spans(source, &byte_spans)
 }
 
 fn capture_index_to_name(query: &Query, index: u32) -> &str {
@@ -675,5 +675,25 @@ mod tests {
                 "case {name}: from_path({path:?})"
             );
         }
+    }
+
+    /// Markdown block and inline queries both contribute spans.
+    #[test]
+    fn test_markdown_block_and_inline_spans() {
+        let source = "# Heading\n\nsome *emphasis* here\n";
+        let highlights =
+            parse_file_highlights(&mut Parser::new(), source, HighlightLanguage::Markdown);
+        assert!(
+            highlights.spans[0]
+                .iter()
+                .any(|s| s.highlight_class == HighlightClass::Operator),
+            "block query heading marker span missing"
+        );
+        assert!(
+            highlights.spans[2]
+                .iter()
+                .any(|s| s.highlight_class == HighlightClass::Operator),
+            "inline query emphasis delimiter span missing"
+        );
     }
 }
