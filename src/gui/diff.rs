@@ -1393,81 +1393,55 @@ fn discard_menu_button(
 }
 
 fn build_tree(files: &[DiffFile]) -> Vec<widgets::TreeNode> {
-    let mut roots: HashMap<String, widgets::TreeNode> = HashMap::new();
-
+    let mut roots = Vec::new();
     for file in files {
-        let path = &file.path;
-        let components: Vec<&str> = path.split('/').collect();
-        if components.is_empty() {
-            continue;
-        }
-
-        let root_name = components[0].to_string();
-        let root_full = root_name.clone();
-        let root_node = roots
-            .entry(root_full.clone())
-            .or_insert_with(|| widgets::TreeNode {
-                name: root_name,
-                full_path: root_full,
-                is_dir: components.len() > 1,
-                children: Vec::new(),
-                error: None,
-                ignored: false,
-            });
-
-        if components.len() == 1 {
-            if root_node.is_dir {
-                root_node.children.push(widgets::TreeNode {
-                    name: components[0].to_string(),
-                    full_path: path.clone(),
-                    is_dir: false,
-                    children: Vec::new(),
-                    error: None,
-                    ignored: false,
-                });
-            } else {
-                root_node.full_path.clone_from(path);
-                root_node.is_dir = false;
-            }
-        } else {
-            root_node.is_dir = true;
-            let mut current = root_node;
-            for (i, comp) in components.iter().enumerate().skip(1) {
-                let full = components[..=i].join("/");
-                let is_last = i == components.len() - 1;
-                let child = current.children.iter_mut().find(|c| c.name == *comp);
-                match child {
-                    Some(existing) => {
-                        if is_last {
-                            existing.is_dir = false;
-                            existing.full_path.clone_from(path);
-                        }
-                    }
-                    None => {
-                        current.children.push(widgets::TreeNode {
-                            name: (*comp).to_string(),
-                            full_path: if is_last { path.clone() } else { full },
-                            is_dir: !is_last,
-                            children: Vec::new(),
-                            error: None,
-                            ignored: false,
-                        });
-                    }
-                }
-                if let Some(idx) = current.children.iter().position(|c| c.name == *comp) {
-                    // Safe: the child was just checked. Split the borrow by indexing after the
-                    // loop.
-                    current = &mut current.children[idx];
-                } else {
-                    break;
-                }
-            }
-        }
+        let components: Vec<&str> = file.path.split('/').collect();
+        insert_tree_path(&mut roots, &components, "");
     }
+    FileTree::sort_nodes(&mut roots);
+    roots
+}
 
-    let mut sorted: Vec<widgets::TreeNode> = roots.into_values().collect();
-    FileTree::sort_nodes(&mut sorted);
-    sorted
+fn tree_node(name: &str, path: String, is_dir: bool) -> widgets::TreeNode {
+    widgets::TreeNode {
+        name: name.to_string(),
+        full_path: path,
+        is_dir,
+        children: Vec::new(),
+        error: None,
+        ignored: false,
+    }
+}
+
+/// Insert `components` under `nodes`, creating intermediate directories along the accumulated
+/// `parent_path`. A file sharing a name with a directory becomes a self-named child inside it,
+/// regardless of which one was inserted first.
+fn insert_tree_path(nodes: &mut Vec<widgets::TreeNode>, components: &[&str], parent_path: &str) {
+    let Some((name, rest)) = components.split_first() else {
+        return;
+    };
+    let is_dir = !rest.is_empty();
+    let path = if parent_path.is_empty() {
+        (*name).to_string()
+    } else {
+        format!("{parent_path}/{name}")
+    };
+    let idx = if let Some(idx) = nodes.iter().position(|node| node.name == *name) {
+        let node = &mut nodes[idx];
+        if is_dir != node.is_dir {
+            if is_dir {
+                node.is_dir = true;
+            }
+            node.children.push(tree_node(name, path.clone(), false));
+        }
+        idx
+    } else {
+        nodes.push(tree_node(name, path.clone(), is_dir));
+        nodes.len() - 1
+    };
+    if is_dir {
+        insert_tree_path(&mut nodes[idx].children, rest, &path);
+    }
 }
 
 fn collect_dir_paths(nodes: &[widgets::TreeNode], paths: &mut HashSet<String>) {
@@ -1482,6 +1456,70 @@ fn collect_dir_paths(nodes: &[widgets::TreeNode], paths: &mut HashSet<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn build_tree_shapes_nested_paths_sorting_and_collisions() {
+        let file = |path: &str| {
+            DiffFile::from_parsed(
+                crate::git::diff_parse::DiffFile::new(
+                    path.to_string(),
+                    Vec::new(),
+                    DiffFileStatus::Modified,
+                ),
+                None,
+                None,
+            )
+        };
+        let shape = |nodes: &[widgets::TreeNode]| {
+            fn walk(nodes: &[widgets::TreeNode], depth: usize, out: &mut Vec<String>) {
+                for node in nodes {
+                    out.push(format!(
+                        "{}{} dir={} path={}",
+                        "  ".repeat(depth),
+                        node.name,
+                        node.is_dir,
+                        node.full_path
+                    ));
+                    walk(&node.children, depth + 1, out);
+                }
+            }
+            let mut out = Vec::new();
+            walk(nodes, 0, &mut out);
+            out
+        };
+        let expected = [
+            "baz dir=true path=baz",
+            "  baz dir=false path=baz",
+            "  qux.txt dir=false path=baz/qux.txt",
+            "foo dir=true path=foo",
+            "  bar.txt dir=false path=foo/bar.txt",
+            "  foo dir=false path=foo",
+            "src dir=true path=src",
+            "  gui dir=true path=src/gui",
+            "    diff.rs dir=false path=src/gui/diff.rs",
+            "  main.rs dir=false path=src/main.rs",
+            "README.md dir=false path=README.md",
+        ];
+        let paths = [
+            "src/gui/diff.rs",
+            "README.md",
+            "src/main.rs",
+            "foo",
+            "foo/bar.txt",
+            "baz/qux.txt",
+            "baz",
+        ];
+
+        let files: Vec<DiffFile> = paths.iter().map(|path| file(path)).collect();
+        assert_eq!(shape(&build_tree(&files)), expected);
+
+        let reversed: Vec<DiffFile> = paths.iter().rev().map(|path| file(path)).collect();
+        assert_eq!(
+            shape(&build_tree(&reversed)),
+            expected,
+            "file/directory collisions must not depend on insertion order"
+        );
+    }
 
     #[tokio::test]
     async fn load_diff_working_tree_matches_snapshot_manifest() {
