@@ -1996,8 +1996,7 @@ mod tests {
     /// workspace that is not a readable repository simply has no entry.
     #[tokio::test]
     async fn wip_workspace_stats_reads_the_working_tree() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
         let ws = crate::util::test::create_test_workspace(
             repo_path.to_str().unwrap(),

@@ -1078,8 +1078,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(config_persist)]
     async fn a_value_too_long_to_read_back_is_refused() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         set("manager_model", "").await.expect("settle the slot");
 
         let long = "😀".repeat(MAX_READ_BACK_BYTES / 4);

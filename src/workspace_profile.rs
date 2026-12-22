@@ -886,8 +886,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_deleted_role_says_which_workspace_stages_it_staffed() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = format!("gone_{}", crate::generate_suffix());
         let folder = crate::util::test::test_root().join("deleted_role_ws");
         let ws = crate::util::test::create_test_workspace(

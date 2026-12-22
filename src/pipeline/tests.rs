@@ -6,10 +6,7 @@
 //! [`STORE_LOCK`](crate::util::test::STORE_LOCK).
 
 use crate::pipeline::board::{BoardStore, Ticket, TicketPhase};
-use crate::util::test::{
-    STORE_LOCK, create_test_workspace, expect_ticket, expect_ticket_phase,
-    init_management_test_stores, make_ticket,
-};
+use crate::util::test::{create_test_workspace, expect_ticket, expect_ticket_phase, make_ticket};
 use crate::workspace_profile::{Profile, Slot, Staffed};
 use crate::{Workspace, WorkspaceStatus};
 
@@ -184,8 +181,7 @@ async fn done_ticket_phase_is_immutable() {
 /// removes it. Runs on the consolidated test DB because `jobs.ticket_id` references `tickets`.
 #[tokio::test]
 async fn phase_job_is_unique_and_terminalizes() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/jobs_ws", "jobs_ws").await;
     let ticket_id = make_ticket(store, &ws, "Jobs", TicketPhase::InDevelopment).await;
@@ -248,8 +244,7 @@ async fn phase_job_is_unique_and_terminalizes() {
 
 #[tokio::test]
 async fn bounce_breaker_trips_to_failed() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/trip_ws", "trip_ws").await;
     crate::workspace::store()
@@ -325,8 +320,7 @@ async fn bounce_breaker_trips_to_failed() {
 #[serial_test::serial(drain)]
 #[tokio::test]
 async fn reset_phase_attempt_destroys_attempt_and_pauses() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/reset_ws", "reset_ws").await;
     crate::workspace::store()
@@ -391,8 +385,7 @@ async fn reset_phase_attempt_destroys_attempt_and_pauses() {
 /// Analysis is not an implementation phase: a hard-failure reset must not pause the workspace.
 #[tokio::test]
 async fn reset_phase_attempt_analysis_does_not_pause() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/analysis_ws", "analysis_ws").await;
     crate::workspace::store()
@@ -449,8 +442,7 @@ async fn reset_phase_attempt_analysis_does_not_pause() {
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn first_request_failure_discards_only_empty_round_sessions() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/first_request_ws", "first_request_ws").await;
     crate::workspace::store()
@@ -686,8 +678,7 @@ async fn probe_then_claim_queued(store: &BoardStore, ws: &Workspace) -> (bool, O
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/resume_analysis_ws", "resume_analysis_ws").await;
     crate::workspace::store()
@@ -792,8 +783,7 @@ async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn cancel_requested_engineer_goes_to_cancelled() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/cancel_ws", "cancel_ws").await;
     crate::workspace::store()
@@ -859,10 +849,9 @@ async fn cancel_requested_engineer_goes_to_cancelled() {
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
-    let _guard = STORE_LOCK.lock().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     // A short stagger keeps the round's shape while the pause lands.
     let _stagger = crate::util::test::stagger_wait(std::time::Duration::from_millis(50));
-    init_management_test_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/pause_resume_ws", "pause_resume_ws").await;
     crate::workspace::store()
@@ -956,8 +945,7 @@ async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn a_sanitation_agent_with_no_output_records_a_stage_death() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
     let ws = create_test_workspace(repo_path.to_str().unwrap(), "sanitation_no_output_ws").await;
@@ -1038,8 +1026,7 @@ async fn a_sanitation_agent_with_no_output_records_a_stage_death() {
 async fn sanitation_commit_failure_stops_round_and_freezes_workspace() {
     use std::os::unix::fs::PermissionsExt;
 
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
     let ws = create_test_workspace(repo_path.to_str().unwrap(), "sanitation_stop_ws").await;
@@ -1158,8 +1145,7 @@ async fn sanitation_commit_failure_stops_round_and_freezes_workspace() {
 #[serial_test::serial(provider, config_persist)]
 #[tokio::test]
 async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let _config = crate::util::test::ConfigFixture::snapshot();
     crate::config::CONFIG.swap(crate::config::ConfigData {
         provider_key: Some("sk-test".to_string()),
@@ -1203,8 +1189,7 @@ async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery()
 /// the insert.
 #[tokio::test]
 async fn board_text_masks_model_control_tokens_on_write() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/token_ws", "token_ws").await;
 
@@ -1315,8 +1300,7 @@ async fn board_comments_mask_model_control_tokens_on_read() {
 /// A ticket-transition notification is durable: it rides the one outbox.
 #[tokio::test]
 async fn a_manager_notification_rides_the_durable_outbox() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/notify_outbox_ws", "notify_outbox_ws").await;
     crate::workspace::store()
@@ -1376,8 +1360,7 @@ async fn staffed_role(prompt: &str, tools: &[&str]) -> String {
 #[serial_test::serial(provider, drain)]
 #[tokio::test]
 async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/staffed_stage_ws", "staffed_stage_ws").await;
     let id = make_ticket(store, &ws, "Staffed", TicketPhase::Verification).await;
@@ -1445,8 +1428,7 @@ async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
 /// A stage whose staffed role cannot be read waits rather than run the shipped one.
 #[tokio::test]
 async fn a_waiting_role_dispatches_no_stage() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let editor = staffed_role("fix what you find", &["edit"]).await;
     let profile = Profile::resolve(Some(&format!(
         r#"{{"roles":{{"tester":"{editor}"}},"criteria":{{}}}}"#
@@ -1496,8 +1478,7 @@ fn a_roster_written_by_another_staffing_is_not_resumed() {
 #[tokio::test]
 #[serial_test::serial(provider, drain)]
 async fn a_redriven_engineer_stage_sees_a_comment_added_before_restart() {
-    let _guard = STORE_LOCK.lock().await;
-    init_management_test_stores().await;
+    let _guard = crate::util::test::lock_and_init_management_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/redrive_engineer_ws", "redrive_engineer_ws").await;
     let id = make_ticket(store, &ws, "Redrive comment", TicketPhase::InDevelopment).await;

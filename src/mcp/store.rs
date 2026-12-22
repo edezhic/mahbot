@@ -570,7 +570,6 @@ fn row_from(row: &db::Row) -> Result<ServerRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::test::STORE_LOCK;
 
     fn owner(name: &str) -> WriteClaim {
         WriteClaim::action(name)
@@ -580,8 +579,7 @@ mod tests {
     /// parameter of every writer, not a step each one remembers.
     #[tokio::test]
     async fn a_stale_background_write_is_refused() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-store-stale-write";
         let _ = store().remove(name).await;
         store()
@@ -648,8 +646,7 @@ mod tests {
     /// One test, not two, and under the store lock: `reset_after_restart` rewrites every row.
     #[tokio::test]
     async fn a_connection_round_trips_keeps_its_switches_and_resets_on_restart() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-store-round-trip";
         let _ = store().remove(name).await;
         store()

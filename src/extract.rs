@@ -576,8 +576,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn the_transformation_asks_in_one_user_turn() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
@@ -621,8 +620,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_failed_transformation_forwards_the_whole_answer() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let mut fake = crate::util::test::FakeProvider::new();
@@ -654,8 +652,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(config_persist, provider, drain)]
     async fn the_transformation_runs_on_the_steps_recorded_model_and_provider() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = std::sync::Arc::new(

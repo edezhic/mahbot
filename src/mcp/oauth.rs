@@ -771,8 +771,7 @@ mod tests {
     /// restore it, and a running flow is cancelled.
     #[tokio::test]
     async fn a_sign_out_drops_the_credentials_and_invalidates_what_was_in_flight() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-oauth-logout";
         let store = store::store();
         let _ = store.remove(name).await;
@@ -834,8 +833,7 @@ mod tests {
     /// Both refusals: a local server has no sign-in, and a disabled connection is unreachable.
     #[tokio::test]
     async fn a_credential_command_refuses_a_local_or_disabled_connection() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = store::store();
         let local = "mcp-oauth-logout-local";
         let disabled = "mcp-oauth-logout-disabled";

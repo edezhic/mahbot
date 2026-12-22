@@ -1028,8 +1028,7 @@ mod tests {
 
     #[tokio::test]
     async fn pause_and_resume_a_ready_workspace() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_ready");
         let tool = WorkspaceTool;
         crate::util::test::create_test_workspace("/tmp/ws_ready", "ws_ready").await;
@@ -1096,8 +1095,7 @@ mod tests {
     /// else: any other declared field — `add`'s `name`/`path` or a ticket id — is a usage error.
     #[tokio::test]
     async fn a_misspelled_address_never_escalates_to_the_fleet() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = WorkspaceTool;
         crate::util::test::create_test_workspace("/tmp/ws_address", "ws_address").await;
         crate::workspace::store()
@@ -1271,8 +1269,7 @@ mod tests {
 
     #[tokio::test]
     async fn show_reports_a_workspaces_settings() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = WorkspaceTool;
         let ws = crate::workspace::test_ws("/tmp/ws_show");
         crate::util::test::create_test_workspace("/tmp/ws_show", "ws_show").await;
@@ -1322,8 +1319,7 @@ mod tests {
 
     #[tokio::test]
     async fn set_diagnostics_keeps_an_omitted_field_and_clears_an_empty_one() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = WorkspaceTool;
         let ws = crate::workspace::test_ws("/tmp/ws_cmds");
         crate::util::test::create_test_workspace("/tmp/ws_cmds", "ws_cmds").await;
@@ -1367,8 +1363,7 @@ mod tests {
 
     #[tokio::test]
     async fn maintenance_needs_its_switch_before_a_workspace() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_maint");
         crate::util::test::create_test_workspace("/tmp/ws_maint", "ws_maint").await;
 
@@ -1409,8 +1404,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn delete_names_what_remains_on_disk() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         crate::users::test_util::with_admin_workspace_restored(async {
             let tool = WorkspaceTool;
             let ws = crate::workspace::test_ws("/tmp/ws_del_gone");
@@ -1484,8 +1478,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn use_makes_a_workspace_the_active_project() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         crate::users::test_util::with_test_workspaces(
             &[("/tmp/ws_use", "ws_use")],
             crate::users::test_util::with_admin_workspace_restored(async {
@@ -1525,8 +1518,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_stored_profile_that_staffs_retired_stages_is_not_read() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_retired_stages");
         crate::util::test::create_test_workspace("/tmp/ws_retired_stages", "ws_retired_stages")
             .await;
@@ -1574,8 +1566,7 @@ mod tests {
     /// An edit on an unconfirmed workspace promises no next round: the pipeline is not running.
     #[tokio::test]
     async fn an_edit_on_an_unconfirmed_workspace_says_its_pipeline_still_waits() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_unconfirmed_edit");
         crate::util::test::create_test_workspace("/tmp/ws_unconfirmed_edit", "ws_unconfirmed_edit")
             .await;
@@ -1612,8 +1603,7 @@ mod tests {
 
     #[tokio::test]
     async fn criteria_at_the_bound_are_stored_and_an_oversized_read_back_points_at_the_editor() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/ws_profile_bound");
         let tool = WorkspaceTool;
         crate::util::test::create_test_workspace("/tmp/ws_profile_bound", "ws_profile_bound").await;

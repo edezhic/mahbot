@@ -6819,8 +6819,7 @@ mod tests {
     /// not spell the ticket, so only the roster names it.
     #[tokio::test]
     async fn a_finished_phase_job_ends_its_attempt_scoped_members() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::create_test_workspace("/tmp/test_ws_phase_end", "phase_end_ws")
             .await;
         let store = crate::pipeline::board::store();

@@ -1244,8 +1244,7 @@ mod tests {
     /// with no live agent reaches the page as the Chain group.
     #[tokio::test]
     async fn a_waiting_chain_row_reaches_the_page_from_the_store() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let chain = crate::launch::Chain {
             id: "waiting_chain".to_string(),
             task: "draft it".to_string(),

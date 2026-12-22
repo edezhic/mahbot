@@ -2112,8 +2112,7 @@ mod tests {
     /// says whose work it is — the same record the production launch writes.
     #[tokio::test]
     async fn a_confined_holder_sees_the_branch_its_own_dispatch_started() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let store = crate::session::store();
         let asker = crate::agent::message_router::Asker {
             launch_id: None,
@@ -2167,8 +2166,7 @@ mod tests {
     /// itself may not exist yet.
     #[tokio::test]
     async fn a_branch_is_its_askers_before_its_first_turn() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let asker = crate::Launch {
             id: Some("lr_asker_launched_not_run".to_string()),
@@ -2284,8 +2282,7 @@ mod tests {
     /// recorded as its own so it can still be seen and ended.
     #[tokio::test]
     async fn a_manager_sees_the_round_it_dispatched() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let manager = crate::address::AgentAddress::manager("agents_ws").id();
         let tool = AgentsTool::manager();
         crate::agent::CURRENT_TOOL_AGENT_ID
@@ -2306,8 +2303,7 @@ mod tests {
     /// one with no record has none, so the note is refused rather than invented.
     #[tokio::test]
     async fn a_note_to_a_conversation_with_no_record_is_refused() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let manager = crate::address::AgentAddress::manager("agents_note_idle").id();
         crate::util::test::seed_session_metadata(
             &crate::session::store().conn,
@@ -2548,8 +2544,7 @@ mod tests {
     /// result instead of refusing the id, and nothing is delivered afterwards.
     #[tokio::test]
     async fn stop_drops_a_result_that_was_produced_but_not_delivered() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let me = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
         queue_result(
             "agents_stop_queued",
@@ -2611,8 +2606,7 @@ mod tests {
     /// the signal, its durable rows go with it.
     #[tokio::test]
     async fn stop_of_a_deep_round_leaves_no_rows_behind() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_deep";
         let conn = &crate::session::store().conn;
         crate::jobs::spawn_job(
@@ -2656,8 +2650,7 @@ mod tests {
     /// `resolve_agent` picked, never the role of the same spelling.
     #[tokio::test]
     async fn a_note_never_crosses_to_a_custom_role_of_the_same_name() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let name = "agents_shared_spelling";
         crate::custom_role::create(
             name,
@@ -2706,8 +2699,7 @@ mod tests {
     /// works in: the sender's folder never becomes the branch's.
     #[tokio::test]
     async fn a_note_keeps_the_folder_the_conversation_already_works_in() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let branch = crate::address::AgentAddress::worker_branch("agents_noted_home").id();
         crate::util::test::seed_session_metadata(
             &crate::session::store().conn,
@@ -2740,8 +2732,7 @@ mod tests {
     /// is refused, while a pipeline stage may note a branch in its own managed workspace.
     #[tokio::test]
     async fn a_note_to_a_live_branch_in_a_managed_workspace_needs_its_pipeline() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let managed = crate::util::test::create_test_workspace(
             dir.path().to_str().unwrap(),
@@ -2807,8 +2798,7 @@ mod tests {
     /// refused by the branch rule, whichever workspace the caller works in.
     #[tokio::test]
     async fn a_note_to_a_live_manager_in_a_managed_workspace_is_allowed() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let managed = crate::util::test::create_test_workspace(
             dir.path().to_str().unwrap(),
@@ -2850,8 +2840,7 @@ mod tests {
     /// queued, and the refusal names what was refused.
     #[tokio::test]
     async fn a_note_to_a_one_off_custom_role_in_a_managed_workspace_is_refused() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let managed = crate::util::test::create_test_workspace(
             dir.path().to_str().unwrap(),
@@ -2913,8 +2902,7 @@ mod tests {
     /// after the typo.
     #[tokio::test]
     async fn a_note_to_a_name_nothing_resolves_to_is_refused() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::workspace::test_ws("agents-note-typo");
         let err = AgentsTool::admin()
             .message(
@@ -2936,8 +2924,7 @@ mod tests {
     /// dropped.
     #[tokio::test]
     async fn a_manager_that_has_never_run_takes_a_note() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let (_dir, ws) = crate::util::test::temp_workspace(&[]);
         let workspace = format!("never_run_{}", letters());
         crate::workspace::store()
@@ -2971,8 +2958,7 @@ mod tests {
     /// roles spelling the same one.
     #[tokio::test]
     async fn a_custom_roles_branch_resolves_by_its_bare_identifier() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let seed = |role: &'static str| async move {
             let id = crate::address::AgentAddress::custom_role(role, Some("step-1")).id();
             let mut launch = crate::util::test::launch(Role::Custom, &id);
@@ -3009,8 +2995,7 @@ mod tests {
     /// running right now, so a stage between rounds is never reported as stopped.
     #[tokio::test]
     async fn stop_refuses_a_ticket_stage_agent_even_between_rounds() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let agent_id = crate::address::AgentAddress::ticket("t1", Role::Engineer.as_str()).id();
         crate::util::test::seed_session_metadata(
             &crate::session::store().conn,
@@ -3031,8 +3016,7 @@ mod tests {
     /// branch, a round or a job: `stop` refuses it by its address, running or not.
     #[tokio::test]
     async fn stop_refuses_a_workspace_manager() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let (_dir, ws) = crate::util::test::temp_workspace(&[]);
         let workspace = format!("stop_manager_{}", letters());
         crate::workspace::store()
@@ -3052,8 +3036,7 @@ mod tests {
     /// says which conversation it is.
     #[tokio::test]
     async fn stop_refuses_an_accounts_assistant() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
         let err = AgentsTool::admin()
             .stop(&json!({ "agent": assistant }))
@@ -3068,8 +3051,7 @@ mod tests {
     /// and settles the record — never settles the record while the work runs on.
     #[tokio::test]
     async fn stop_of_a_handover_record_stops_the_branch_it_started() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_turn";
         let conn = &crate::session::store().conn;
         let branch = crate::address::AgentAddress::worker_branch("stopped-by-record").id();
@@ -3140,8 +3122,7 @@ mod tests {
     /// leaves the record as it was. Only a report still on its way is `stop`'s to drop.
     #[tokio::test]
     async fn stop_of_a_finished_chain_refuses_until_a_report_is_waiting() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let id = "agents_stop_chain_done";
         seed_chain_record(id).await;
@@ -3194,8 +3175,7 @@ mod tests {
     /// is over.
     #[tokio::test]
     async fn stop_of_a_running_chain_ends_it() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_chain_running";
         seed_chain_record(id).await;
 
@@ -3219,8 +3199,7 @@ mod tests {
     /// work is never settled while it runs on.
     #[tokio::test]
     async fn stop_refuses_a_record_that_is_not_a_dispatch() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_maintenance";
         let conn = &crate::session::store().conn;
         seed_non_dispatch_record(id).await;
@@ -3275,8 +3254,7 @@ mod tests {
     /// answer arrives, so stopping the record would report a stop over work that carries on.
     #[tokio::test]
     async fn stop_refuses_a_dispatch_that_runs_in_a_shared_conversation() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let id = "agents_stop_shared";
         // A handover records its conversation in `conversation_agent_id`, never `target_agent_id`.
@@ -3331,8 +3309,7 @@ mod tests {
     /// handover is dropped, and the reply says it never ran there instead of claiming a run.
     #[tokio::test]
     async fn stop_of_a_never_started_shared_dispatch_says_it_never_ran() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let id = "agents_stop_shared_never_ran";
         let manager = crate::address::AgentAddress::manager("agents_ws").id();
@@ -3371,8 +3348,7 @@ mod tests {
     /// reply says the conversation ran and was not touched, and the report is withdrawn.
     #[tokio::test]
     async fn stop_of_a_finished_shared_dispatch_drops_its_report() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let id = "agents_stop_shared_finished";
         let manager = crate::address::AgentAddress::manager("agents_ws").id();
@@ -3412,8 +3388,7 @@ mod tests {
     /// does not call it a handover that would have started the work.
     #[tokio::test]
     async fn stop_of_a_running_branch_dispatch_does_not_call_its_taken_handover_dropped() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let id = "agents_stop_running_branch";
         let branch = crate::address::AgentAddress::worker_branch("running-stop").id();
@@ -3464,8 +3439,7 @@ mod tests {
     /// report it produced waits under an id that no longer reads as a round: `stop` still drops it.
     #[tokio::test]
     async fn stop_drops_a_result_that_waits_under_a_cleanup_row() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_cleanup";
         let conn = &crate::session::store().conn;
         let asker = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
@@ -3554,8 +3528,7 @@ mod tests {
     /// than claimed.
     #[tokio::test]
     async fn stop_withdraws_a_settled_dispatchs_report() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_settled";
         let conn = &crate::session::store().conn;
         let branch = crate::address::AgentAddress::worker_branch("settled").id();
@@ -3626,8 +3599,7 @@ mod tests {
     /// record drops only what it left undelivered, and never ends the run that took the branch.
     #[tokio::test]
     async fn a_settled_records_stop_leaves_a_later_dispatch_on_its_branch_running() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_reused_branch";
         let branch = crate::address::AgentAddress::worker_branch("reused").id();
         crate::util::test::seed_handover_record(
@@ -3673,8 +3645,7 @@ mod tests {
     /// is assert the turn took the report: the row is deleted either way.
     #[tokio::test]
     async fn stop_says_when_the_askers_turn_may_already_hold_the_report() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let me = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
         let (_dir, ws) = crate::util::test::temp_workspace(&[]);
         let id = "agents_stop_report_before_turn";
@@ -3738,8 +3709,7 @@ mod tests {
     /// id is the handle for withdrawing, the name for ending.
     #[tokio::test]
     async fn stop_of_a_branch_ends_it_and_leaves_its_report() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_named_branch";
         let conn = &crate::session::store().conn;
         let branch = crate::address::AgentAddress::worker_branch("named-stop").id();
@@ -3786,8 +3756,7 @@ mod tests {
     /// is touched: the record still reads done and `result` still reads it as finished.
     #[tokio::test]
     async fn a_refused_stop_of_a_finished_role_run_touches_nothing() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_finished_role";
         let role = crate::address::AgentAddress::custom_role_run("auditor").id();
         crate::util::test::seed_handover_record(
@@ -3822,8 +3791,7 @@ mod tests {
     /// shows and `stop` ends.
     #[tokio::test]
     async fn result_refuses_a_record_that_is_not_a_dispatch() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_result_maintenance";
         seed_non_dispatch_record(id).await;
         let err = AgentsTool::admin()
@@ -3841,8 +3809,7 @@ mod tests {
     /// it. Only a `turn` dispatch is the conversation it runs in, which the listing already shows.
     #[tokio::test]
     async fn a_round_keeps_its_row_while_its_analysts_run() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let round = "agents_listed_round";
         let analyst = crate::address::AgentAddress::analyze_slot(
@@ -3916,8 +3883,7 @@ mod tests {
     /// and nothing running — is stopped all the same: it never runs after its holder ended it.
     #[tokio::test]
     async fn stop_ends_a_record_that_never_ran_rather_than_refusing_it() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_not_yet_run";
         let conn = &crate::session::store().conn;
         let branch = crate::address::AgentAddress::worker_branch("not-yet-run").id();
@@ -3951,8 +3917,7 @@ mod tests {
     /// stop.
     #[tokio::test]
     async fn the_command_line_stops_the_quick_round_it_dispatched() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let id = "agents_stop_cli_round";
         let workspace = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME).name;
         // The identity the command line hands the cancel is the one the round's own row derives —
@@ -4043,8 +4008,7 @@ mod tests {
     /// branch and what it is doing now.
     #[tokio::test]
     async fn the_listing_carries_every_rows_latest_action() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         open_test_log_store().await;
         let id = "agents_list_job";
         let branch = crate::address::AgentAddress::worker_branch("listed").id();
@@ -4097,8 +4061,7 @@ mod tests {
     /// with the step's own fresh age — never a stale call recorded in the tool-call history.
     #[tokio::test]
     async fn a_live_agent_shows_its_live_step_not_its_recorded_call() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         open_test_log_store().await;
         let branch = crate::address::AgentAddress::worker_branch("live-step").id();
         let running = crate::util::test::RunningAgent::register(
@@ -4134,8 +4097,7 @@ mod tests {
     /// turn's step.
     #[tokio::test]
     async fn a_live_agent_with_no_step_yet_shows_its_live_state() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         open_test_log_store().await;
         let branch = crate::address::AgentAddress::worker_branch("no-step").id();
         let running = crate::util::test::RunningAgent::register(
@@ -4172,8 +4134,7 @@ mod tests {
     /// the fallback of a job with no live agent.
     #[tokio::test]
     async fn a_job_with_a_live_agent_shows_the_agents_live_state() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         open_test_log_store().await;
         let conn = &crate::session::store().conn;
         let round = "agents_live_round";
@@ -4241,8 +4202,7 @@ mod tests {
     /// the same conversation.
     #[tokio::test]
     async fn a_live_activity_label_ignores_a_stale_tool_call_time() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         open_test_log_store().await;
         let branch = crate::address::AgentAddress::worker_branch("activity-label").id();
         let generation = crate::util::test::register_running_agent(
@@ -4282,8 +4242,7 @@ mod tests {
     /// reads as words, never as its stored snake_case kind.
     #[tokio::test]
     async fn the_listing_never_shows_the_callers_own_call() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let caller = crate::agent::registry::NON_AGENT_CALLS.register(
             crate::agent::registry::COMMAND_LINE_CALL,
             "agents_ws",

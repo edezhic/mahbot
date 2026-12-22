@@ -183,12 +183,10 @@ fn clip(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::mcp::store::{ServerKind, ToolInfo};
-    use crate::util::test::STORE_LOCK;
 
     #[tokio::test]
     async fn a_server_cannot_forge_a_line_or_end_the_block() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-catalogue-forge";
         let store = super::super::store::store();
         let _ = store.remove(name).await;

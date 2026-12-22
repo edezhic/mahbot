@@ -1057,8 +1057,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_schema_that_can_be_filled_replaces_the_answer() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("chain_filled", "chain_filled_ws").await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -1105,8 +1104,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn an_answer_goes_to_the_next_step_not_the_caller() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
         std::fs::create_dir_all(&ws.path).unwrap();
         let chain = chain(
@@ -1173,8 +1171,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn the_last_answer_comes_back_to_the_conversation_that_started_it() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("chain_last", "chain_last_ws").await;
         let chain = chain(
             "laststep",
@@ -1204,8 +1201,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_step_that_cannot_be_dispatched_fails_the_chain() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws =
             crate::util::test::workspace_at("chain_dispatch_fail", "chain_dispatch_fail_ws").await;
         let chain = chain(
@@ -1241,8 +1237,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn stopping_a_chain_drops_only_its_own_rows() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("chain_stop", "chain_stop_ws").await;
         let mine = chain(
             "mine",
@@ -1367,8 +1362,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_step_woken_by_the_stop_does_not_start_the_next_one() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("chain_woken_stop", "chain_woken_stop_ws").await;
         let chain = chain(
             "woken_stop",
@@ -1428,8 +1422,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_queued_envelope_or_a_conversation_keeps_a_chain_in_flight() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("chain_records", "chain_records_ws").await;
         let chain = chain(
             "records",
@@ -1557,8 +1550,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_step_that_names_no_folder_works_in_the_one_the_nearest_earlier_step_named() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let managed = crate::util::test::managed_workspace("chain_folder", "chain_folder_ws").await;
         let scratch = tempfile::tempdir().unwrap();
         let scratch_path = crate::stored_workspace_path(scratch.path())
@@ -1600,8 +1592,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn an_inherited_folder_a_step_cannot_work_in_refuses_the_chain_whole() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let managed =
             crate::util::test::managed_workspace("chain_refused", "chain_refused_ws").await;
         crate::custom_role::create(
@@ -1675,8 +1666,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain, handover_records)]
     async fn a_command_line_chain_opens_its_own_record() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
         std::fs::create_dir_all(&ws.path).unwrap();
         let chain = chain(
@@ -1755,8 +1745,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain, handover_records)]
     async fn the_chains_final_answer_completes_its_record() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
         std::fs::create_dir_all(&ws.path).unwrap();
         let chain = chain(
@@ -1819,8 +1808,7 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn a_step_on_a_frozen_workspace_ends_the_chain_stopped() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("chain_frozen", "chain_frozen_ws").await;
         let chain = chain(
             "frozen_step",
@@ -1865,8 +1853,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain, handover_records)]
     async fn a_reissued_chain_takes_a_fresh_role_snapshot() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
         std::fs::create_dir_all(&ws.path).unwrap();
         let name = format!("reissue_{}", crate::generate_suffix());
@@ -1972,8 +1959,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(handover_records)]
     async fn a_reissued_chain_clears_the_previous_runs_step_bindings() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
         let chain = chain(
             "reissue_bindings",

@@ -1575,7 +1575,6 @@ async fn ensure_usable(server: &str) -> Result<ServerRow> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::test::STORE_LOCK;
 
     fn output(dir: &std::path::Path) -> render::Output<'_> {
         render::Output {
@@ -1623,8 +1622,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_start_claim_goes_stale_once_the_record_or_the_credential_moves() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-client-stale";
         let store = store::store();
         let _ = store.remove(name).await;
@@ -1664,8 +1662,7 @@ mod tests {
     /// opened.
     #[tokio::test]
     async fn a_switched_off_tool_is_refused_before_any_connection() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-client-switched-off";
         let store = store::store();
         let _ = store.remove(name).await;
@@ -1703,8 +1700,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_expired_stored_token_is_exchanged_for_a_fresh_one() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-client-refresh";
         let (address, _endpoint) = answering_server(
             "200 OK",
@@ -1744,8 +1740,7 @@ mod tests {
     /// refusal left is retried.
     #[tokio::test]
     async fn only_a_credential_nothing_can_renew_is_a_sign_in() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-client-stranded";
         let owner =
             remote_with_tokens(name, "stale", None, Some(0), "https://example.test/token").await;
@@ -1782,8 +1777,7 @@ mod tests {
     /// attempt used.
     #[tokio::test]
     async fn a_renewal_exchanges_only_the_token_the_attempt_used() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-client-renewal";
         let (address, _endpoint) = answering_server(
             "200 OK",
@@ -1889,8 +1883,7 @@ mod tests {
     /// fixed 404.
     #[tokio::test]
     async fn a_real_transport_failure_carries_the_status_and_the_servers_words() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = store::store();
         for (name, content_type, body) in [
             (
@@ -1939,8 +1932,7 @@ mod tests {
     /// challenge still awaits one.
     #[tokio::test]
     async fn a_real_401_without_a_challenge_is_still_a_sign_in() {
-        crate::util::test::init_test_stores().await;
-        let _guard = STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = store::store();
         let name = "mcp-client-fixture-401";
         let _ = store.remove(name).await;

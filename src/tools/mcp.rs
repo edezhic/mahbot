@@ -1038,8 +1038,7 @@ mod tests {
     /// the next call tries with the new credential instead of refusing until enable+disable.
     #[tokio::test]
     async fn a_credential_only_update_revives_a_connection_that_could_not_use_it() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-update-revive";
         let store = store::store();
         let _ = store.remove(name).await;
@@ -1081,8 +1080,7 @@ mod tests {
     /// update names, and nothing the old server's credential said follows it there.
     #[tokio::test]
     async fn a_changed_target_keeps_nothing_of_the_previous_one() {
-        crate::util::test::init_test_stores().await;
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let name = "mcp-update-target";
         let store = store::store();
         let _ = store.remove(name).await;

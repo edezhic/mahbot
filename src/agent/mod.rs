@@ -5331,8 +5331,7 @@ mod tests {
     #[serial_test::serial(provider, drain)]
     async fn a_ticket_that_left_its_phase_ends_the_wait_and_cancels_its_rounds() {
         // The board is shared: a concurrent claim must not pick this test's ticket up mid-wait.
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let store = crate::pipeline::board::store();
         let ws = crate::util::test::create_test_workspace(
             "/tmp/test_ws_dispatch_wait_ended",
@@ -5377,8 +5376,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_ticket_left_phase_with_only_a_queued_result_still_ends_the_stage() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let store = crate::pipeline::board::store();
         let ws = crate::util::test::create_test_workspace(
             "/tmp/test_ws_dispatch_wait_queued_only",

@@ -1203,8 +1203,20 @@ pub async fn init_test_stores() {
 /// [`std::sync::OnceLock`], and no consumer loop is spawned until the first route to an agent ID.
 pub async fn init_management_test_stores() {
     init_test_stores().await;
-
     let _ = crate::agent::message_router::init_global();
+}
+/// Acquire [`STORE_LOCK`] and initialise the test stores, holding the lock for the guard's lifetime.
+pub async fn lock_and_init_test_stores() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = STORE_LOCK.lock().await;
+    init_test_stores().await;
+    guard
+}
+/// Acquire [`STORE_LOCK`] and initialise the management test stores, holding the lock for the
+/// guard's lifetime.
+pub async fn lock_and_init_management_stores() -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = STORE_LOCK.lock().await;
+    init_management_test_stores().await;
+    guard
 }
 
 /// Insert a test workspace into the test DB and return it; `(path, name)` matches

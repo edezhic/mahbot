@@ -3719,8 +3719,7 @@ mod tests {
     #[serial_test::serial(pause_notice)]
     #[tokio::test]
     async fn a_completed_turn_consumes_every_notice_of_its_batch() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let cause = crate::pipeline::notice::Cause::Panic("provider down".to_string());
         let still_there = |id: &'static str| async move {
             crate::session::store()
@@ -3768,8 +3767,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_turn_settles_every_handover_it_answered() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::workspace::test_ws("/tmp/settle_ws");
         let mut job = make_job(Role::Assistant, "settle_ws", "alice", "cli");
         job.pending_job_id = Some("settle_turn_job".to_string());
@@ -3876,8 +3874,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_recovered_turn_settles_its_handover_with_the_answer_it_delivered() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let mut job = make_job(Role::Assistant, "recovery_ws", "alice", "cli");
         job.kind = MessageKind::RecoveryRetry;
         job.pending_job_id = Some("recovered_turn_job".to_string());
@@ -3928,8 +3925,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn an_assistant_notice_is_persisted_before_it_is_routed() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let admin = admin_assistant_id();
         let mut rx = register_agent(&admin);
         deliver_assistant_notice(
@@ -3963,8 +3959,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_delivered_steps_schema_does_not_outlive_it() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let extract = crate::extract::Extract::from_text(
             r#"{"type":"object","properties":{"a":{"type":"string"}}}"#,
@@ -4010,8 +4005,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_stopped_turn_spends_no_transformation_and_delivers_nothing() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
@@ -4075,8 +4069,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain, handover_records)]
     async fn a_frozen_chain_step_ends_its_chain_quietly() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -4183,8 +4176,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain, handover_records)]
     async fn a_turn_dispatched_after_a_freeze_delivers_the_paused_notice() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -4268,8 +4260,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain, handover_records)]
     async fn a_paused_workspace_refuses_a_worker_turn_and_admits_the_manager() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -4884,8 +4875,7 @@ mod tests {
     /// schema.
     #[tokio::test]
     async fn a_note_that_outlives_its_turn_runs_as_the_branch_that_asked() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let inbox = NoteInbox::default();
         let extract = crate::extract::Extract::from_arg(&serde_json::json!({"type": "object"}))
             .expect("a schema");
@@ -4975,8 +4965,7 @@ mod tests {
     /// the full launch.
     #[tokio::test]
     async fn a_reply_runs_under_the_askers_launch_snapshot_not_its_chain() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let asker_agent = crate::address::AgentAddress::custom_role("writer", Some("draft")).id();
         let mut asker_launch = crate::util::test::launch(Role::Custom, &asker_agent);
         asker_launch.name = "writer".to_string();
@@ -5066,8 +5055,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_failed_launch_handover_commits_neither_launch_nor_envelope() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let chain = crate::launch::Chain {
@@ -5501,8 +5489,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_batched_worker_turn_reports_under_every_launch() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let suffix = crate::generate_suffix();
         let stage_a = crate::address::AgentAddress::ticket(
             format!("batch_stage_a_{suffix}"),
@@ -5591,8 +5578,7 @@ mod tests {
     #[serial_test::serial(handover_records, recover_from_restart)]
     #[tokio::test]
     async fn a_turn_reports_a_pending_launch_sharing_its_turn() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
             &format!("share_turn_{suffix}"),
@@ -5737,8 +5723,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn an_unpersisted_awaited_report_keeps_its_launch_pending() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let target =
             crate::address::AgentAddress::ticket("unpersisted_report", Role::Engineer.as_str())
                 .id();
@@ -5840,8 +5825,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_recovered_branch_reports_each_launch_to_its_own_asker() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let suffix = crate::generate_suffix();
         let stage_a = crate::address::AgentAddress::ticket(
             format!("rec_stage_a_{suffix}"),
@@ -6146,8 +6130,7 @@ mod tests {
     #[serial_test::serial(provider, drain)]
     async fn a_user_turn_absorbs_real_result_and_notify_envelopes_mid_turn() {
         const SPY: &str = "__test_real_envelopes_spy";
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let registry = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let (spy, sent) = crate::util::test::SpyChannel::new(SPY);
@@ -6431,8 +6414,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_user_message_joins_a_running_custom_role_branch_mid_turn() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _ = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
@@ -6529,8 +6511,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_manager_turn_absorbs_a_real_ticket_notify_mid_turn() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _ = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
@@ -6641,8 +6622,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_contract_launch_stays_its_own_turn_and_absorbs_nothing() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let _ = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let suffix = crate::generate_suffix();
@@ -6780,8 +6760,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_manager_message_content_prepends_its_workspace_chronicle() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = format!("manager_chronicle_{}", crate::generate_suffix());
         assert!(
             crate::pipeline::chronicle::drain(&ws).await.is_empty(),

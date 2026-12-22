@@ -478,8 +478,7 @@ mod tests {
     /// A re-run with the value already held keeps its earned address and is a true no-op.
     #[tokio::test]
     async fn a_rebind_of_the_same_value_keeps_the_earned_address() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = store().expect("the test store is up");
         store.ensure_admin_user().await.unwrap();
         clear_admin_bindings().await;
@@ -500,8 +499,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_number_outranks_a_nickname_bound_to_another_account() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = store().expect("the test store is up");
         for name in ["num_rank", "nick_rank"] {
             store.add_user(name).await.unwrap();
@@ -529,8 +527,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_service_identity_sender_authorizes_nobody() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = store().expect("the test store is up");
         store.add_user("service_owner").await.unwrap();
         bind("service_owner", "!servicebound").await.unwrap();

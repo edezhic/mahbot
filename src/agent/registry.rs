@@ -1013,8 +1013,7 @@ mod tests {
     /// again, both by the same containment the launch pause reads.
     #[tokio::test]
     async fn a_pause_and_its_clear_reach_a_subdirectory_run() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let canonical = crate::stored_workspace_path(dir.path())
             .to_string_lossy()
@@ -1062,8 +1061,7 @@ mod tests {
     /// triage is exempt, because the notice explaining the pause must be delivered.
     #[tokio::test]
     async fn a_pause_reaches_every_ticket_round_and_no_free_reader() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let suffix = crate::generate_suffix();
         let folder = format!("/tmp/freeze_{suffix}");
         let ws_name = format!("freeze_ws_{suffix}");

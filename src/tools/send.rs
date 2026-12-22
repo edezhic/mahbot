@@ -1402,8 +1402,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_chain_belongs_to_the_owner_assistant_alone() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("send_chain_gate", "send_chain_gate_ws").await;
         let next = json!({"addressee": "worker"});
 
@@ -1584,8 +1583,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_malformed_schema_is_refused_before_anything_runs() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws =
             crate::util::test::workspace_at("send_schema_refused", "send_schema_refused_ws").await;
         let conn = &crate::session::store().conn;
@@ -1628,8 +1626,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)]
     async fn a_step_that_would_inherit_a_folder_it_cannot_work_in_refuses_the_call() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws =
             crate::util::test::workspace_at("send_chain_refused", "send_chain_refused_ws").await;
         let managed = crate::util::test::managed_workspace(

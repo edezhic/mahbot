@@ -603,10 +603,7 @@ pub(crate) async fn record_for_test(id: &str, workspace: &str, job_id: &str, cau
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::test::{
-        STORE_LOCK, TicketFixture, create_test_workspace, init_management_test_stores,
-        init_test_stores,
-    };
+    use crate::util::test::{TicketFixture, create_test_workspace};
 
     fn ticket(workspace: &str) -> Ticket {
         TicketFixture::new("mahbot-1", TicketPhase::Verification)
@@ -687,8 +684,7 @@ mod tests {
     /// the product has no classification for it rather than inventing one.
     #[tokio::test]
     async fn a_crashed_stage_body_is_reported_as_a_crash() {
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         create_test_workspace("/tmp/notice_crash_ws", "notice_crash_ws").await;
         let ticket = ticket("notice_crash_ws");
 
@@ -717,8 +713,7 @@ mod tests {
     /// the notice it already recorded.
     #[tokio::test]
     async fn one_attempt_records_one_notice() {
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         create_test_workspace("/tmp/notice_one_ws", "notice_one_ws").await;
         let ticket = ticket("notice_one_ws");
 
@@ -748,8 +743,7 @@ mod tests {
     /// says so.
     #[tokio::test]
     async fn a_death_in_an_already_paused_workspace_says_it_did_not_stop_it() {
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let ws = create_test_workspace("/tmp/notice_paused_ws", "notice_paused_ws").await;
         workspace::store()
             .set_paused(&ws.name, true)
@@ -777,8 +771,7 @@ mod tests {
     /// retry against a name that no longer exists.
     #[tokio::test]
     async fn deleting_a_workspace_drops_its_undelivered_notices() {
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         create_test_workspace("/tmp/notice_delete_ws", "notice_delete_ws").await;
         let ticket = ticket("notice_delete_ws");
         stop_workspace(
@@ -805,8 +798,7 @@ mod tests {
     /// Manager turn completes with it.
     #[tokio::test]
     async fn a_delivered_notice_is_consumed_and_an_undelivered_one_stays() {
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         create_test_workspace("/tmp/notice_consume_ws", "notice_consume_ws").await;
         let ticket = ticket("notice_consume_ws");
         stop_workspace(
@@ -842,8 +834,7 @@ mod tests {
         assert_eq!(secs(3), FIRST_RETRY_SECS * 4);
         assert_eq!(secs(20), MAX_RETRY_SECS);
 
-        let _guard = STORE_LOCK.lock().await;
-        init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         create_test_workspace("/tmp/notice_backoff_ws", "notice_backoff_ws").await;
         let ticket = ticket("notice_backoff_ws");
         stop_workspace(
@@ -881,8 +872,7 @@ mod tests {
     /// consumer confirms exactly this notice, and states the pause state read at delivery.
     #[tokio::test]
     async fn delivery_routes_the_notice_with_the_pause_state_read_now() {
-        let _guard = STORE_LOCK.lock().await;
-        init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = create_test_workspace("/tmp/notice_delivery_ws", "notice_delivery_ws").await;
         assert!(!ws.paused, "a fresh test workspace is not paused");
         let ticket = ticket("notice_delivery_ws");

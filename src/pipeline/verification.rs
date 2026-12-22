@@ -1170,8 +1170,7 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn a_frozen_workspace_runs_no_project_command() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let ws = crate::util::test::create_test_workspace(
             dir.path().to_str().unwrap(),
@@ -1224,8 +1223,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn approval_criteria_follow_the_owner_and_the_staffing() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
 
         let owned = Profile::resolve(Some(
             r#"{"roles":{},"criteria":{"reviewer":"no dead code"}}"#,
@@ -1286,8 +1284,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial]
     async fn a_resumed_round_reads_the_profile_it_recorded() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let ws = crate::util::test::workspace_at("round_profile", "round_profile_ws").await;
         let board = crate::pipeline::board::store();
         let id =

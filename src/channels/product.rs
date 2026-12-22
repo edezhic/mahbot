@@ -468,8 +468,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, log_surface)] // the log store seam is process-global
     async fn errors_listing_shows_the_three_newest_issues_in_full() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let admin = crate::users::ADMIN_USER_NAME;
 
         let (log_store, _log_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
@@ -512,8 +511,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, log_surface)]
     async fn errors_listing_without_a_log_store_reports_failure() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let answer = ProductOperations
             .errors_listing(crate::users::ADMIN_USER_NAME)
             .await;
@@ -525,8 +523,7 @@ mod tests {
     /// `/clear`.
     #[tokio::test]
     async fn the_menu_offers_only_admin_commands() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         crate::users::store()
             .add_user("menu_guest")
             .await
@@ -555,8 +552,7 @@ mod tests {
     /// every active agent, a guest only its own. Rows carry no internal ids.
     #[tokio::test]
     async fn agents_listing_is_scoped_to_the_callers_account() {
-        let _store = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let admin = crate::users::ADMIN_USER_NAME;
         let guest = "agents_scope_guest";
         let other = "agents_scope_other";

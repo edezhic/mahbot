@@ -747,8 +747,7 @@ mod tests {
     /// A gated built-in granted here reaches the guest's own turn, and a revoke takes it out.
     #[tokio::test]
     async fn a_granted_builtin_reaches_the_guest_turn_and_revoking_takes_it_back() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         let guest = "granted_builtin_guest";
@@ -801,8 +800,7 @@ mod tests {
     /// A revoke of a name the list does not hold answers honestly.
     #[tokio::test]
     async fn an_unstorable_grant_entry_is_never_reported_as_a_permission() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         let guest = "unstorable_grant_guest";
@@ -844,8 +842,7 @@ mod tests {
     /// The account lifecycle as an owner meets it: created, bound, listed, unbound, deleted.
     #[tokio::test]
     async fn an_account_lives_through_creation_binding_and_deletion() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = ConfigTool;
         let ws = test_ws("/tmp/test_ws");
         let name = "probe_guest";

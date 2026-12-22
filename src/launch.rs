@@ -744,8 +744,7 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn managed_name_of_covers_a_workspace_by_name_and_by_path_inside_it() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_management_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_management_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let canonical = crate::stored_workspace_path(dir.path());
         let managed = crate::util::test::create_test_workspace(
@@ -791,8 +790,7 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn a_paused_workspace_refuses_every_launch() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let ws = crate::util::test::create_test_workspace(
             dir.path().to_str().unwrap(),
@@ -832,8 +830,7 @@ mod tests {
     #[serial_test::serial]
     #[tokio::test]
     async fn a_paused_workspace_refuses_a_launch_into_its_subdirectory() {
-        let _guard = crate::util::test::STORE_LOCK.lock().await;
-        crate::util::test::init_test_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let dir = tempfile::TempDir::new().unwrap();
         let ws = crate::util::test::create_test_workspace(
             dir.path().to_str().unwrap(),
