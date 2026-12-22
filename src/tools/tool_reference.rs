@@ -2,6 +2,7 @@
 //! `src/prompt/reference/{tool}.md`, fetched whole so the budget cannot truncate it mid-sentence.
 //! One shared entry point rather than a `reference` action on thirty tools: the model is told about
 //! exactly one way to ask, and adding the detail costs one optional argument.
+use super::string_property;
 use serde_json::json;
 
 use crate::Tool;
@@ -177,10 +178,10 @@ impl Tool for ReferenceTool {
     fn parameters_schema(&self) -> serde_json::Value {
         crate::tools::tool_params_schema(
             &json!({
-                "tool": {
-                    "type": "string",
-                    "description": "The tool whose detail you want, as its own description spells it. Omit for the list of names."
-                }
+                "tool": string_property(
+                    "The tool whose detail you want, as its own description spells it. Omit for \
+                     the list of names."
+                )
             }),
             &[],
         )

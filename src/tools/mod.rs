@@ -301,6 +301,12 @@ pub(crate) fn tool_params_schema(
     }
     schema
 }
+/// A JSON-schema string property: `type` then `description`, in that order — schemas are
+/// model-visible and part of the prompt-cache prefix.
+#[must_use]
+pub(crate) fn string_property(description: impl Into<String>) -> serde_json::Value {
+    serde_json::json!({ "type": "string", "description": description.into() })
+}
 
 pub(crate) const REFERENCE_ACTION_HINT: &str =
     "the `reference` action of this tool lists every action and field it accepts";

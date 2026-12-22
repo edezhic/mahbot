@@ -12,6 +12,7 @@
 //! Windows runner ([`plan`]) and the grep engine ([`grep_engine`]) share the capture ([`Readers`]),
 //! the containment ([`tree`]) and the bounds ([`Watchdog`]).
 
+use super::string_property;
 use crate::{Tool, Workspace};
 use async_trait::async_trait;
 use directories::UserDirs;
@@ -3062,10 +3063,7 @@ impl Tool for ShellTool {
         match self.mode {
             ShellMode::ReadOnly => super::tool_params_schema(
                 &json!({
-                    "command": {
-                        "type": "string",
-                        "description": "The shell command to execute"
-                    },
+                    "command": string_property("The shell command to execute"),
                     "timeout_secs": timeout_secs,
                 }),
                 &["command"],
@@ -3076,25 +3074,21 @@ impl Tool for ShellTool {
             // stop calls.
             ShellMode::Full => super::tool_params_schema(
                 &json!({
-                    "command": {
-                        "type": "string",
-                        "description": "The shell command to execute; ignored when `stop` is set."
-                    },
+                    "command": string_property(
+                        "The shell command to execute; ignored when `stop` is set."
+                    ),
                     "timeout_secs": timeout_secs,
                     "background": {
                         "type": "boolean",
                         "description": "Run in the background; returns the path of its raw output file. Default: false.",
                         "default": false
                     },
-                    "stop": {
-                        "type": "string",
-                        // The platform's own stop text — the same text the description's stop
-                        // bullet carries.
-                        "description": format!(
-                            "Output-file path of a background session to stop; pass it alone. {}",
-                            stop_semantics()
-                        )
-                    },
+                    // The platform's own stop text — the same text the description's stop
+                    // bullet carries.
+                    "stop": string_property(format!(
+                        "Output-file path of a background session to stop; pass it alone. {}",
+                        stop_semantics()
+                    )),
                 }),
                 &[],
             ),

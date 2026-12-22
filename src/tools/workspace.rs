@@ -4,6 +4,7 @@
 //!
 //! Action and field detail lives in the `reference` action
 //! ([`crate::settings::workspace_reference`], the text `mahbot workspace reference` prints).
+use super::string_property;
 use anyhow::anyhow;
 use async_trait::async_trait;
 use serde_json::json;
@@ -81,78 +82,30 @@ fn build_schema() -> serde_json::Value {
             "enum": ACTIONS,
             "description": "The operation; its `reference` action lists every one."
         },
-        "workspace": {
-            "type": "string",
-            "description": "The managed workspace, spelled as `list` spells it."
-        },
-        "name": {
-            "type": "string",
-            "description": "(add) Short unique name."
-        },
-        "path": {
-            "type": "string",
-            "description": "(add) The project directory."
-        },
-        "phase": {
-            "type": "string",
-            "description": "(board) One ticket phase."
-        },
-        "ticket_id": {
-            "type": "string",
-            "description": "(ticket/comment) Full id `<workspace>-<number>`."
-        },
+        "workspace": string_property("The managed workspace, spelled as `list` spells it."),
+        "name": string_property("(add) Short unique name."),
+        "path": string_property("(add) The project directory."),
+        "phase": string_property("(board) One ticket phase."),
+        "ticket_id": string_property("(ticket/comment) Full id `<workspace>-<number>`."),
         "full": {
             "type": "boolean",
             "description": "(ticket) Whole and unclipped. Default false."
         },
-        "content": {
-            "type": "string",
-            "description": "(comment) The note to leave."
-        },
+        "content": string_property("(comment) The note to leave."),
         "maintenance": {
             "type": "boolean",
             "description": "(maintenance) Background maintainer on or off."
         },
-        "format": {
-            "type": "string",
-            "description": "(set_diagnostics) Format command."
-        },
-        "format_check": {
-            "type": "string",
-            "description": "(set_diagnostics) Format-check command."
-        },
-        "lint": {
-            "type": "string",
-            "description": "(set_diagnostics) Lint command."
-        },
-        "lint_fix": {
-            "type": "string",
-            "description": "(set_diagnostics) Lint-fix command."
-        },
-        "type_check": {
-            "type": "string",
-            "description": "(set_diagnostics) Type-check command."
-        },
-        "build": {
-            "type": "string",
-            "description": "(set_diagnostics) Build command."
-        },
-        "unit_test": {
-            "type": "string",
-            "description": "(set_diagnostics) Unit-test command."
-        },
-        "stage": {
-            "type": "string",
-            "description": stage_field()
-        },
-        "role": {
-            "type": "string",
-            "description": ROLE_FIELD
-        },
-        "criteria": {
-            "type": "string",
-            "description": CRITERIA_FIELD
-        }
+        "format": string_property("(set_diagnostics) Format command."),
+        "format_check": string_property("(set_diagnostics) Format-check command."),
+        "lint": string_property("(set_diagnostics) Lint command."),
+        "lint_fix": string_property("(set_diagnostics) Lint-fix command."),
+        "type_check": string_property("(set_diagnostics) Type-check command."),
+        "build": string_property("(set_diagnostics) Build command."),
+        "unit_test": string_property("(set_diagnostics) Unit-test command."),
+        "stage": string_property(stage_field()),
+        "role": string_property(ROLE_FIELD),
+        "criteria": string_property(CRITERIA_FIELD)
     });
     super::tool_params_schema(&fields, &["action"])
 }

@@ -11,6 +11,7 @@ use strum::IntoEnumIterator as _;
 
 use crate::chrome::CHROME_USE_DECLARED_BUDGET;
 use crate::chrome::contract::OutKind;
+use crate::tools::string_property;
 
 pub(crate) struct ToolParams {
     pub(crate) required: &'static [&'static str],
@@ -303,6 +304,10 @@ static STEP_KINDS_WITH_EMPTY: LazyLock<Vec<OutKind>> = LazyLock::new(|| {
     kinds
 });
 
+/// The selector description shared by every action that takes one.
+const SELECTOR_DESC: &str = "ref or CSS selector";
+/// The selector description for actions that take a bare CSS selector.
+const CSS_SELECTOR_DESC: &str = "CSS selector";
 pub(crate) static ACTIONS: LazyLock<Vec<ActionDesc>> = LazyLock::new(build_actions);
 
 #[expect(clippy::too_many_lines)]
@@ -328,10 +333,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["url"],
                 shape: r#"{"url":"https://..."}"#,
                 properties: json!({
-                    "url": {
-                        "type": "string",
-                        "description": "http(s) URL"
-                    }
+                    "url": string_property("http(s) URL")
                 }),
             }),
             cli: Some(CliHelp {
@@ -397,10 +399,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &[],
                 shape: r#"{"selector":"..."}"#,
                 properties: json!({
-                    "selector": {
-                        "type": "string",
-                        "description": "CSS selector"
-                    },
+                    "selector": string_property(CSS_SELECTOR_DESC),
                     "url": {
                         "type": "string"
                     },
@@ -432,32 +431,19 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["condition"],
                 shape: r#"{"condition":"visible|hidden|present|count|text|value|attr|url","selector":"...","count":int,"op":"==","predicate":"equals|contains|matches","name":"...","expected":"..."}"#,
                 properties: json!({
-                    "condition": {
-                        "type": "string",
-                        "description": "visible, hidden, present, count, text, value, attr, url"
-                    },
-                    "selector": {
-                        "type": "string",
-                        "description": "CSS selector"
-                    },
+                    "condition": string_property(
+                        "visible, hidden, present, count, text, value, attr, url"
+                    ),
+                    "selector": string_property(CSS_SELECTOR_DESC),
                     "count": {
                         "type": "integer"
                     },
-                    "op": {
-                        "type": "string",
-                        "description": "==, !=, >, <, >=, <="
-                    },
-                    "predicate": {
-                        "type": "string",
-                        "description": "equals, contains, matches"
-                    },
+                    "op": string_property("==, !=, >, <, >=, <="),
+                    "predicate": string_property("equals, contains, matches"),
                     "name": {
                         "type": "string"
                     },
-                    "expected": {
-                        "type": "string",
-                        "description": "expected value"
-                    }
+                    "expected": string_property("expected value")
                 }),
             }),
             cli: Some(CliHelp {
@@ -480,10 +466,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["js"],
                 shape: r#"{"js":"..."}"#,
                 properties: json!({
-                    "js": {
-                        "type": "string",
-                        "description": "JavaScript, no top-level return"
-                    }
+                    "js": string_property("JavaScript, no top-level return")
                 }),
             }),
             cli: Some(CliHelp {
@@ -538,10 +521,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["selector"],
                 shape: r#"{"selector":"..."}"#,
                 properties: json!({
-                    "selector": {
-                        "type": "string",
-                        "description": "ref or CSS selector"
-                    }
+                    "selector": string_property(SELECTOR_DESC)
                 }),
             }),
             cli: Some(CliHelp {
@@ -569,14 +549,8 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["selector", "text"],
                 shape: r#"{"selector":"...","text":"..."}"#,
                 properties: json!({
-                    "selector": {
-                        "type": "string",
-                        "description": "ref or CSS selector"
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "text, replacing content"
-                    }
+                    "selector": string_property(SELECTOR_DESC),
+                    "text": string_property("text, replacing content")
                 }),
             }),
             cli: Some(CliHelp {
@@ -605,14 +579,8 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["selector", "text"],
                 shape: r#"{"selector":"...","text":"...","key_events":bool}"#,
                 properties: json!({
-                    "selector": {
-                        "type": "string",
-                        "description": "ref or CSS selector"
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "text to append"
-                    },
+                    "selector": string_property(SELECTOR_DESC),
+                    "text": string_property("text to append"),
                     "key_events": {
                         "type": "boolean",
                         "description": "real key events"
@@ -644,10 +612,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["key"],
                 shape: r#"{"key":"...","selector":"..."}"#,
                 properties: json!({
-                    "key": {
-                        "type": "string",
-                        "description": "key, e.g. Enter"
-                    },
+                    "key": string_property("key, e.g. Enter"),
                     "selector": {
                         "type": "string"
                     }
@@ -754,10 +719,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["selector"],
                 shape: r#"{"selector":"..."}"#,
                 properties: json!({
-                    "selector": {
-                        "type": "string",
-                        "description": "ref or CSS selector"
-                    }
+                    "selector": string_property(SELECTOR_DESC)
                 }),
             }),
             cli: None,
@@ -769,10 +731,7 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["selector"],
                 shape: r#"{"selector":"..."}"#,
                 properties: json!({
-                    "selector": {
-                        "type": "string",
-                        "description": "ref or CSS selector"
-                    }
+                    "selector": string_property(SELECTOR_DESC)
                 }),
             }),
             cli: None,
@@ -794,22 +753,10 @@ fn build_actions() -> Vec<ActionDesc> {
                 required: &["by", "value", "action"],
                 shape: r#"{"by":"text|role|label|placeholder|alt|title|testid|first|last|nth","value":"...","action":"click|fill|hover|check|text"}"#,
                 properties: json!({
-                    "by": {
-                        "type": "string",
-                        "description": "text, role, label, or a CSS form (first, last, nth)"
-                    },
-                    "value": {
-                        "type": "string",
-                        "description": "what to locate"
-                    },
-                    "action": {
-                        "type": "string",
-                        "description": "click, fill, hover, check, text"
-                    },
-                    "text": {
-                        "type": "string",
-                        "description": "text for fill"
-                    },
+                    "by": string_property("text, role, label, or a CSS form (first, last, nth)"),
+                    "value": string_property("what to locate"),
+                    "action": string_property("click, fill, hover, check, text"),
+                    "text": string_property("text for fill"),
                     "name": {
                         "type": "string"
                     },

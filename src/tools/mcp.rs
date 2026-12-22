@@ -13,6 +13,7 @@
 
 use std::fmt::Write as _;
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -736,26 +737,20 @@ impl crate::Tool for McpTool {
                     "enum": MODEL_ACTIONS,
                     "description": "describe a tool's arguments (or a whole connection's catalogue), call a tool, read a resource, or get a prompt template"
                 },
-                "server": {
-                    "type": "string",
-                    "description": "The connection's name, from the <mcp-servers> catalogue"
-                },
-                "tool": {
-                    "type": "string",
-                    "description": "(describe, call) The server tool's name. Omit it for describe to start the connection and list everything it offers — the way in when the <mcp-servers> block showed nothing."
-                },
+                "server": string_property(
+                    "The connection's name, from the <mcp-servers> catalogue"
+                ),
+                "tool": string_property(
+                    "(describe, call) The server tool's name. Omit it for describe to start the \
+                     connection and list everything it offers — the way in when the <mcp-servers> \
+                     block showed nothing."
+                ),
                 "arguments": {
                     "type": "object",
                     "description": "(call, get_prompt) The tool's arguments or the prompt's arguments, as the server declares them"
                 },
-                "uri": {
-                    "type": "string",
-                    "description": "(read_resource) The resource URI"
-                },
-                "prompt": {
-                    "type": "string",
-                    "description": "(get_prompt) The prompt template's name"
-                }
+                "uri": string_property("(read_resource) The resource URI"),
+                "prompt": string_property("(get_prompt) The prompt template's name")
             },
             "required": ["action", "server"]
         })

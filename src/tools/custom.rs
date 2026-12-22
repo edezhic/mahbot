@@ -14,6 +14,7 @@
 //! scripts its own record names (`custom:<script>`). [`GRANTED_BUILTINS`] is the gated built-in
 //! vocabulary this module owns.
 
+use super::string_property;
 use crate::Workspace;
 use crate::prompt::{load_prompt, substitute};
 use crate::tools::Tool;
@@ -1041,10 +1042,10 @@ impl Tool for CustomTool {
     fn parameters_schema(&self) -> Value {
         super::tool_params_schema(
             &json!({
-                "tool": {
-                    "type": "string",
-                    "description": "Name of the custom tool to call — one of the names listed in the <custom-tools> block."
-                },
+                "tool": string_property(
+                    "Name of the custom tool to call — one of the names listed in the \
+                     <custom-tools> block."
+                ),
                 "args": {
                     "type": "object",
                     "description": "The tool's arguments, keyed by parameter name as declared in the <custom-tools> block. Values are validated against the declared types; unknown keys are ignored and reported back."

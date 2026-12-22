@@ -10,6 +10,7 @@
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
@@ -131,17 +132,15 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "text".to_string(),
-        json!({
-            "type": "string",
-            "description": "The automation text to store"
-        }),
+        string_property("The automation text to store"),
     );
     properties.insert(
         "fire_at".to_string(),
-        json!({
-            "type": "string",
-            "description": "RFC3339/ISO-8601 absolute fire time in UTC (e.g. 2026-08-28T10:30:00Z). Convert user-provided local times to UTC. Exactly one of fire_at, interval_seconds or daily_time must be provided."
-        }),
+        string_property(
+            "RFC3339/ISO-8601 absolute fire time in UTC (e.g. 2026-08-28T10:30:00Z). Convert \
+             user-provided local times to UTC. Exactly one of fire_at, interval_seconds or \
+             daily_time must be provided.",
+        ),
     );
     properties.insert(
         "interval_seconds".to_string(),
@@ -152,10 +151,11 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
     );
     properties.insert(
         "daily_time".to_string(),
-        json!({
-            "type": "string",
-            "description": "Daily local time of day in 24-hour HH:MM (e.g. 09:00), fired every day at that time in the host's local timezone. Pass the user's local time as written — do NOT convert it to UTC. Exactly one of fire_at, interval_seconds or daily_time must be provided."
-        }),
+        string_property(
+            "Daily local time of day in 24-hour HH:MM (e.g. 09:00), fired every day at that time \
+             in the host's local timezone. Pass the user's local time as written — do NOT convert \
+             it to UTC. Exactly one of fire_at, interval_seconds or daily_time must be provided.",
+        ),
     );
     properties.insert(
         "trigger".to_string(),
@@ -163,7 +163,10 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
             "type": "object",
             "description": crate::prompt::load_prompt("tool/add_automation_trigger.md").trim(),
             "properties": {
-                "tool": { "type": "string", "description": "Name of the tool: a usable custom tool from the <custom-tools> block, or one of the built-in tools your own tool list holds" },
+                "tool": string_property(
+                    "Name of the tool: a usable custom tool from the <custom-tools> block, or one \
+                     of the built-in tools your own tool list holds"
+                ),
                 "args": { "type": "object", "description": "The tool's arguments, keyed by parameter name; only the parameters it declares are accepted" }
             },
             "required": ["tool"]
@@ -171,24 +174,20 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
     );
     properties.insert(
         "role".to_string(),
-        json!({
-            "type": "string",
-            "description": "Wake this custom role instead of the assistant; the role's name"
-        }),
+        string_property("Wake this custom role instead of the assistant; the role's name"),
     );
     properties.insert(
         "identifier".to_string(),
-        json!({
-            "type": "string",
-            "description": "Optional branch identifier for the role; omit for the role's default behaviour"
-        }),
+        string_property(
+            "Optional branch identifier for the role; omit for the role's default behaviour",
+        ),
     );
     properties.insert(
         "workspace".to_string(),
-        json!({
-            "type": "string",
-            "description": "Optional folder the role works in — a folder path or 'personal:<user>' (a managed workspace is entered only through its Manager); omit for your own personal folder"
-        }),
+        string_property(
+            "Optional folder the role works in — a folder path or 'personal:<user>' (a managed \
+             workspace is entered only through its Manager); omit for your own personal folder",
+        ),
     );
     properties
 }
@@ -435,10 +434,7 @@ fn remove_properties() -> serde_json::Map<String, serde_json::Value> {
     let mut properties = serde_json::Map::new();
     properties.insert(
         "id".to_string(),
-        json!({
-            "type": "string",
-            "description": "The automation id to remove/stop"
-        }),
+        string_property("The automation id to remove/stop"),
     );
     properties
 }

@@ -1,5 +1,6 @@
 //! Ticket management tools for the Manager role: create, update, list, inspect.
 
+use super::string_property;
 use crate::Role;
 use crate::Workspace;
 use crate::pipeline::board::store as board_store;
@@ -10,6 +11,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use std::fmt::Write;
 
+/// The ticket id argument every ticket tool takes.
+const TICKET_ID_DESC: &str = "The ticket id";
 /// A bare number resolves to `{ws}-{number}`; a foreign prefix is rejected.
 fn resolve_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
     let (prefix, id) = parse_ticket_id(raw)?;
@@ -109,19 +112,10 @@ impl Tool for CreateTicketTool {
 
     fn parameters_schema(&self) -> serde_json::Value {
         let mut props = serde_json::Map::new();
-        props.insert(
-            "title".into(),
-            json!({
-                "type": "string",
-                "description": "Short ticket title"
-            }),
-        );
+        props.insert("title".into(), string_property("Short ticket title"));
         props.insert(
             "description".into(),
-            json!({
-                "type": "string",
-                "description": "Full ticket description"
-            }),
+            string_property("Full ticket description"),
         );
         props.insert(
             "prerequisites".into(),
@@ -135,10 +129,9 @@ impl Tool for CreateTicketTool {
         );
         props.insert(
             "supersede".into(),
-            json!({
-                "type": "string",
-                "description": "Optional ticket ID this one replaces; a `done` ticket cannot be superseded"
-            }),
+            string_property(
+                "Optional ticket ID this one replaces; a `done` ticket cannot be superseded",
+            ),
         );
 
         // Only the Manager states `priority` and `label`; the Maintainer files `maint`.
@@ -258,15 +251,11 @@ impl Tool for UpdateTicketTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "ticket_id": {
-                    "type": "string",
-                    "description": "The ticket id"
-                },
-                "phase": {
-                    "type": "string",
-                    "description": "New phase: `backlog`, `planning`, `queued`, `cancelled`, \
-                                    `failed` (parks the workspace) or `done` (irreversible)."
-                }
+                "ticket_id": string_property(TICKET_ID_DESC),
+                "phase": string_property(
+                    "New phase: `backlog`, `planning`, `queued`, `cancelled`, `failed` (parks the \
+                     workspace) or `done` (irreversible)."
+                )
             }),
             &["ticket_id", "phase"],
         )
@@ -317,11 +306,10 @@ impl Tool for ListTicketsTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "phase": {
-                    "type": "string",
-                    "description": "Optional phase filter; omitted, finished tickets are \
-                                    excluded. `failed` tickets come back."
-                }
+                "phase": string_property(
+                    "Optional phase filter; omitted, finished tickets are excluded. `failed` \
+                     tickets come back."
+                )
             }),
             &[],
         )
@@ -397,10 +385,7 @@ impl Tool for GetTicketTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "ticket_id": {
-                    "type": "string",
-                    "description": "The ticket id"
-                },
+                "ticket_id": string_property(TICKET_ID_DESC),
                 "full": {
                     "type": "boolean",
                     "description": "Return the complete un-truncated ticket. Default false."
@@ -454,14 +439,8 @@ impl Tool for AddCommentTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "ticket_id": {
-                    "type": "string",
-                    "description": "The ID of the ticket to comment on"
-                },
-                "content": {
-                    "type": "string",
-                    "description": "The comment content"
-                }
+                "ticket_id": string_property("The ID of the ticket to comment on"),
+                "content": string_property("The comment content")
             }),
             &["ticket_id", "content"],
         )

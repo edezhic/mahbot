@@ -3,6 +3,7 @@
 //! text-to-video, image-to-video anchored on the first and/or last frame, and editing a clip.
 
 use super::media_catalog::video::VideoModelInfo;
+use super::string_property;
 use crate::Tool;
 use anyhow::Context;
 use async_trait::async_trait;
@@ -784,16 +785,12 @@ impl Tool for VideoGenTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "prompt": {
-                    "type": "string",
-                    "description": format!(
-                        "The clip or edit to produce (max {MAX_PROMPT_CHARS} chars)"
-                    )
-                },
-                "video_url": {
-                    "type": "string",
-                    "description": "The clip to edit: a public HTTPS URL or a local workspace path."
-                },
+                "prompt": string_property(format!(
+                    "The clip or edit to produce (max {MAX_PROMPT_CHARS} chars)"
+                )),
+                "video_url": string_property(
+                    "The clip to edit: a public HTTPS URL or a local workspace path."
+                ),
                 "images": {
                     "type": "array",
                     "items": { "type": "string" },
@@ -807,14 +804,8 @@ impl Tool for VideoGenTool {
                     "type": "integer",
                     "description": "Output seconds for a new clip."
                 },
-                "resolution": {
-                    "type": "string",
-                    "description": "Resolution for a new clip."
-                },
-                "aspect_ratio": {
-                    "type": "string",
-                    "description": "Aspect ratio for a new clip."
-                },
+                "resolution": string_property("Resolution for a new clip."),
+                "aspect_ratio": string_property("Aspect ratio for a new clip."),
                 "size": {
                     "type": "string",
                     "pattern": "\\d+x\\d+",
@@ -828,14 +819,12 @@ impl Tool for VideoGenTool {
                     "type": "integer",
                     "description": "Seed for a repeatable new clip."
                 },
-                "first_frame": {
-                    "type": "string",
-                    "description": "An exact first frame: a local path or public HTTPS URL."
-                },
-                "last_frame": {
-                    "type": "string",
-                    "description": "An exact last frame: a local path or public HTTPS URL."
-                }
+                "first_frame": string_property(
+                    "An exact first frame: a local path or public HTTPS URL."
+                ),
+                "last_frame": string_property(
+                    "An exact last frame: a local path or public HTTPS URL."
+                )
             }),
             &["prompt"],
         )

@@ -1,6 +1,7 @@
 //! Read-only SQL tool for the admin's Assistant over the daemon's own live stores (`core.db`,
 //! `logs.db`), with no subprocess.
 
+use super::string_property;
 use crate::db::debug;
 use crate::db::ipc;
 use crate::util::TOOL_OUTPUT_BUDGET_BYTES;
@@ -18,17 +19,11 @@ impl Tool for DebugTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &serde_json::json!({
-                "query": {
-                    "type": "string",
-                    "description": "A single read-only SQL statement."
-                },
-                "db": {
-                    "type": "string",
-                    "description": format!(
-                        "One of: {}. Defaults to core.",
-                        crate::db::debug_db_names().join(", ")
-                    )
-                }
+                "query": string_property("A single read-only SQL statement."),
+                "db": string_property(format!(
+                    "One of: {}. Defaults to core.",
+                    crate::db::debug_db_names().join(", ")
+                ))
             }),
             &["query"],
         )

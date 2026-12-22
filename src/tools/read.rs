@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use super::listing::{ListingEntry, format_listing, human_readable_size};
 use super::path::PathAccess;
+use super::string_property;
 use crate::document::{UnitRange, Wanted};
 use crate::tools::chrome::ChromeRunSessions;
 use crate::tools::search::SearchTool;
@@ -1061,10 +1062,7 @@ pub(super) async fn resolve_content_read(
 fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
     super::tool_params_schema(
         &json!({
-            "path": {
-                "type": "string",
-                "description": path_desc
-            },
+            "path": string_property(path_desc),
             "as": {
                 "type": "string",
                 "enum": AS_CHOICES,
@@ -1094,12 +1092,11 @@ fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
                 "enum": ["png", "jpeg", "webp"],
                 "description": "The format a produced picture is written in (default: png)."
             },
-            "size": {
-                "type": "string",
-                "description": "Resize a produced picture to `<width>x<height>`: at most 8192 in \
-                                either dimension and 16 megapixels in total, written into the \
-                                call's scratch area, never beside the picture read."
-            }
+            "size": string_property(
+                "Resize a produced picture to `<width>x<height>`: at most 8192 in either dimension \
+                 and 16 megapixels in total, written into the call's scratch area, never beside \
+                 the picture read."
+            )
         }),
         &["path"],
     )

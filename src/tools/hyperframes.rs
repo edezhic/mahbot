@@ -12,6 +12,7 @@
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
+use super::string_property;
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -87,10 +88,9 @@ impl HyperframesTool {
 /// One action's schema entry: the fields it takes and those it cannot do without.
 #[expect(clippy::too_many_lines)] // the one place every action's arguments are stated
 fn action_schema(action: &str) -> serde_json::Value {
-    let composition = json!({
-        "type": "string",
-        "description": "The composition — an `.html` file, or a project folder holding `index.html`."
-    });
+    let composition = string_property(
+        "The composition — an `.html` file, or a project folder holding `index.html`.",
+    );
     match action {
         "instructions" => super::action_entry_schema(
             "instructions",
@@ -122,10 +122,10 @@ fn action_schema(action: &str) -> serde_json::Value {
             &["composition"],
             &json!({
                 "composition": composition,
-                "output": {
-                    "type": "string",
-                    "description": "The file to write; an existing file is never overwritten — the next free name is used. Default: a new file in `generated/`."
-                },
+                "output": string_property(
+                    "The file to write; an existing file is never overwritten — the next free name \
+                     is used. Default: a new file in `generated/`."
+                ),
                 "format": {
                     "type": "string",
                     "enum": Format::ALL.iter().map(|format| format.spelling()).collect::<Vec<_>>(),
@@ -136,19 +136,17 @@ fn action_schema(action: &str) -> serde_json::Value {
                     "enum": Quality::ALL.iter().map(|quality| quality.spelling()).collect::<Vec<_>>(),
                     "description": "Default `looks` (standard quality at CRF 16). `draft` encodes fast, `delivery` is the cleanest (`high` is the same); `standard` is the standard quality at its default CRF."
                 },
-                "fps": {
-                    "type": "string",
-                    "description": format!("Frames per second: {FPS_RULE}. Default: the composition's `data-fps`, else 30.")
-                },
+                "fps": string_property(format!(
+                    "Frames per second: {FPS_RULE}. Default: the composition's `data-fps`, else 30."
+                )),
                 "resolution": {
                     "type": "string",
                     "enum": RESOLUTIONS,
                     "description": "A resolution preset; must match the composition's aspect ratio (any scale works, upscaling or downscaling). Cannot be combined with `hdr`."
                 },
-                "video_bitrate": {
-                    "type": "string",
-                    "description": "Target video bitrate such as `10M`; mutually exclusive with `crf`."
-                },
+                "video_bitrate": string_property(
+                    "Target video bitrate such as `10M`; mutually exclusive with `crf`."
+                ),
                 "crf": {
                     "type": "integer",
                     "minimum": 0,
@@ -159,14 +157,8 @@ fn action_schema(action: &str) -> serde_json::Value {
                     "type": "number",
                     "description": "Positive number of seconds between keyframes."
                 },
-                "max_bitrate": {
-                    "type": "string",
-                    "description": "Peak video bitrate cap such as `8M`."
-                },
-                "buffer_size": {
-                    "type": "string",
-                    "description": "Buffer for `max_bitrate`, such as `16M`."
-                },
+                "max_bitrate": string_property("Peak video bitrate cap such as `8M`."),
+                "buffer_size": string_property("Buffer for `max_bitrate`, such as `16M`."),
                 "prores_profile": {
                     "type": "string",
                     "enum": PRORES_PROFILES,
@@ -181,10 +173,9 @@ fn action_schema(action: &str) -> serde_json::Value {
                     "type": "boolean",
                     "description": "Set `false` to turn authored page motion blur off; omit to keep the composition's setting."
                 },
-                "workers": {
-                    "type": "string",
-                    "description": format!("Parallel render workers: {WORKERS_RULE}. Default `auto`, capped at 24.")
-                },
+                "workers": string_property(format!(
+                    "Parallel render workers: {WORKERS_RULE}. Default `auto`, capped at 24."
+                )),
                 "hdr": {
                     "type": "boolean",
                     "description": "Request HDR output (H.265/HEVC MP4): a composition with no HDR media still renders SDR H.264, and the product's FFmpeg encodes 8-bit HEVC. Needs `format: \"mp4\"`; excludes `resolution`, `sdr` and `chroma_subsampling: \"444\"`."
@@ -210,14 +201,10 @@ fn action_schema(action: &str) -> serde_json::Value {
             "Transcribe speech from an audio or video file.",
             &["input"],
             &json!({
-                "input": {
-                    "type": "string",
-                    "description": "An audio or video file, or an existing transcript (.json/.srt/.vtt)."
-                },
-                "language": {
-                    "type": "string",
-                    "description": "Language code such as `en` or `es`."
-                }
+                "input": string_property(
+                    "An audio or video file, or an existing transcript (.json/.srt/.vtt)."
+                ),
+                "language": string_property("Language code such as `en` or `es`.")
             }),
         ),
         "tts" => super::action_entry_schema(
@@ -225,18 +212,12 @@ fn action_schema(action: &str) -> serde_json::Value {
             "Generate speech audio from text (needs a system Python 3 with `kokoro-onnx` and `soundfile`).",
             &["text"],
             &json!({
-                "text": {
-                    "type": "string",
-                    "description": "The text to speak."
-                },
-                "output": {
-                    "type": "string",
-                    "description": "The `.wav` file to write; an existing file is never overwritten. Default: a new file in `generated/`."
-                },
-                "voice": {
-                    "type": "string",
-                    "description": "Voice id; default `af_heart`."
-                },
+                "text": string_property("The text to speak."),
+                "output": string_property(
+                    "The `.wav` file to write; an existing file is never overwritten. Default: a \
+                     new file in `generated/`."
+                ),
+                "voice": string_property("Voice id; default `af_heart`."),
                 "speed": {
                     "type": "number",
                     "description": "Speech speed 0.1-3.0; default 1.0."
@@ -253,14 +234,11 @@ fn action_schema(action: &str) -> serde_json::Value {
             "Measure kind, moments, onsets, loudness, silence and envelope in a file.",
             &["input"],
             &json!({
-                "input": {
-                    "type": "string",
-                    "description": "An audio or video file to analyze."
-                },
-                "only": {
-                    "type": "string",
-                    "description": "Comma list of measurements; default kind,moments,onsets,loudness,silence,envelope."
-                }
+                "input": string_property("An audio or video file to analyze."),
+                "only": string_property(
+                    "Comma list of measurements; default \
+                     kind,moments,onsets,loudness,silence,envelope."
+                )
             }),
         ),
         "normalize_audio" => super::action_entry_schema(
@@ -268,18 +246,15 @@ fn action_schema(action: &str) -> serde_json::Value {
             "Set one clip's loudness in a project.",
             &["composition", "target"],
             &json!({
-                "composition": {
-                    "type": "string",
-                    "description": "A project folder holding `index.html`, or a composition file inside one."
-                },
-                "target": {
-                    "type": "string",
-                    "description": "The id of the audio or video element whose `data-volume` is set."
-                },
-                "reference": {
-                    "type": "string",
-                    "description": "Id of an element whose loudness is preserved; omit to use `lufs`."
-                },
+                "composition": string_property(
+                    "A project folder holding `index.html`, or a composition file inside one."
+                ),
+                "target": string_property(
+                    "The id of the audio or video element whose `data-volume` is set."
+                ),
+                "reference": string_property(
+                    "Id of an element whose loudness is preserved; omit to use `lufs`."
+                ),
                 "lufs": {
                     "type": "number",
                     "description": "Integrated loudness target in LUFS; default -16."
@@ -295,14 +270,13 @@ fn action_schema(action: &str) -> serde_json::Value {
             "Cut a subject out to a transparent video or image.",
             &["input"],
             &json!({
-                "input": {
-                    "type": "string",
-                    "description": "A video (.mp4/.mov/.webm/.mkv) or image (.jpg/.png/.webp)."
-                },
-                "output": {
-                    "type": "string",
-                    "description": "The file to write: `.webm`, `.mov` or `.png`; an existing file is never overwritten. Default: a new file in `generated/`."
-                },
+                "input": string_property(
+                    "A video (.mp4/.mov/.webm/.mkv) or image (.jpg/.png/.webp)."
+                ),
+                "output": string_property(
+                    "The file to write: `.webm`, `.mov` or `.png`; an existing file is never \
+                     overwritten. Default: a new file in `generated/`."
+                ),
                 "quality": {
                     "type": "string",
                     "enum": BACKGROUND_QUALITIES,

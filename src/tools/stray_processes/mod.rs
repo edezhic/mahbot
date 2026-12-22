@@ -16,6 +16,7 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
@@ -158,10 +159,10 @@ impl Tool for StrayProcessesTool {
                     "enum": ["list", "stop"],
                     "description": "`list` (the default) reports the processes belonging to the path; `stop` ends one process and what it spawned.",
                 },
-                "path": {
-                    "type": "string",
-                    "description": "The garbage artifact the processes belong to — the path the task authorizes cleaning. Relative paths resolve from the workspace.",
-                },
+                "path": string_property(
+                    "The garbage artifact the processes belong to — the path the task authorizes \
+                     cleaning. Relative paths resolve from the workspace."
+                ),
                 "pid": {
                     "type": "integer",
                     "description": "The process to stop, exactly as `list` reported it. Required for `stop`.",

@@ -18,6 +18,7 @@
 //! An edit never modifies its input: the result is a new file carrying every part the edit does not
 //! name, and the engine's `notes` report what it could not keep.
 
+use super::string_property;
 use crate::Workspace;
 use crate::tools::path::PathAccess;
 use crate::util::UnwrapPoison;
@@ -34,6 +35,9 @@ use document_engine::reading::{Kind, detect};
 use document_engine::vocabulary::{Family, pdf_metadata_fields, rules};
 
 use super::GENERATED_DIR;
+
+/// The `replace` text of an edit, shared by the document families.
+const REPLACE_TEXT_DESC: &str = "Text to write.";
 
 /// The prefix of the `[FILE:<path>]` marker a produced file reaches a caller through;
 /// [`produced_file_marker`] wraps deliverable pictures in `[IMAGE:<path>]` instead.
@@ -489,10 +493,6 @@ fn require_declared_arguments(action: &str, args: &Value) -> Result<()> {
     Ok(())
 }
 
-fn text_arg(description: &str) -> Value {
-    json!({ "type": "string", "description": description })
-}
-
 fn number_arg(description: &str) -> Value {
     json!({ "type": "number", "description": description })
 }
@@ -523,7 +523,7 @@ fn scalar_arg() -> Value {
 }
 
 fn file_name_arg() -> Value {
-    text_arg(&format!(
+    string_property(format!(
         "Base name for the produced file (max {MAX_BASE_CHARS} chars)."
     ))
 }
@@ -550,7 +550,7 @@ fn metadata_entry() -> Value {
 
 /// `path`: the one input document; its own bytes decide the format.
 fn path_arg() -> Value {
-    text_arg("The document to work on.")
+    string_property("The document to work on.")
 }
 
 /// `pdf_image`: the picture to place; a PDF holds pictures in its own two encodings.
@@ -572,14 +572,14 @@ fn content_image_arg() -> Value {
 }
 
 fn picture_arg(names: &str) -> Value {
-    text_arg(&format!("The picture to place ({names})."))
+    string_property(format!("The picture to place ({names})."))
 }
 
 /// `paths`: a merge's inputs; the total size only the description can state.
 fn paths_arg() -> Value {
     json!({
         "type": "array",
-        "items": text_arg("Path of one PDF."),
+        "items": string_property("Path of one PDF."),
         "minItems": 2,
         "maxItems": MAX_MERGE_INPUTS,
         "description": format!(
@@ -603,7 +603,7 @@ fn values_arg(kind: &str) -> Value {
 /// `pages`: page selections — absent, null or empty means every page, and an element is `"all"` or
 /// a comma-separated list of `N` and `N-M`; `split` requires at least one entry.
 fn pages_arg(split: bool) -> Value {
-    let element = text_arg("A page, a range, or a comma list like \"1-3,5\".");
+    let element = string_property("A page, a range, or a comma list like \"1-3,5\".");
     if split {
         json!({
             "type": "array",
@@ -651,7 +651,7 @@ fn border_arg() -> Value {
 
 /// A colour in the shared rules' hex digits, with the optional leading `#`.
 fn color_arg(what: &str) -> Value {
-    text_arg(&format!("{what}: {} hex digits.", RULES.color_digits))
+    string_property(format!("{what}: {} hex digits.", RULES.color_digits))
 }
 
 /// A `format_paragraph` `list`: a word from `RULES.paragraph_lists`, or `false`.
@@ -706,7 +706,7 @@ fn block_kind_note(kind: &str) -> Option<String> {
 
 fn block_field(name: &str) -> Value {
     match name {
-        "text" => text_arg("The block's text."),
+        "text" => string_property("The block's text."),
         "level" => integer_arg(&format!("Level {}.", listed(&RULES.heading_levels))),
         "items" => array_arg(&scalar_arg(), "The bullets."),
         "ordered" => bool_arg("Number them."),
@@ -727,8 +727,8 @@ fn block_field(name: &str) -> Value {
         "image" => content_image_arg(),
         "width" => placed_size_arg("Placed width"),
         "height" => placed_size_arg("Placed height"),
-        "footnote" => text_arg("A footnote printed at the foot of the paragraph's page."),
-        "url" => text_arg("The address the link opens (http, https, mailto or tel)."),
+        "footnote" => string_property("A footnote printed at the foot of the paragraph's page."),
+        "url" => string_property("The address the link opens (http, https, mailto or tel)."),
         other => unreachable!("every block field has a declaration: {other}"),
     }
 }
@@ -806,13 +806,13 @@ fn sheets_arg() -> Value {
 
 fn sheet_field(name: &str) -> Value {
     match name {
-        "name" => text_arg(&format!(
+        "name" => string_property(format!(
             "Sheet name: at most {} characters, none of {:?}.",
             RULES.sheet_name_max, RULES.sheet_name_forbidden,
         )),
         "rows" => array_arg(&sheet_row_arg(), "The rows, top to bottom."),
         "merges" => array_arg(
-            &text_arg("A range like A1:C1, corners in either order."),
+            &string_property("A range like A1:C1, corners in either order."),
             "Ranges to merge, each covering at least two cells.",
         ),
         other => unreachable!("every sheet field has a declaration: {other}"),
@@ -827,7 +827,7 @@ fn cell_arg() -> Value {
             {
                 "type": "object",
                 "additionalProperties": false,
-                "properties": { "formula": text_arg("The formula, without a leading =.") },
+                "properties": { "formula": string_property("The formula, without a leading =.") },
                 "required": ["formula"],
             },
         ],
@@ -879,8 +879,8 @@ pub(crate) fn action_schema(action: &str) -> Value {
                     &pptx_size_words(),
                     &format!("A pptx slide size; unnamed is {}.", RULES.pptx_default_size.inches()),
                 ),
-                "header": text_arg("A running header, one paragraph per line."),
-                "footer": text_arg("A running footer, one paragraph per line."),
+                "header": string_property("A running header, one paragraph per line."),
+                "footer": string_property("A running footer, one paragraph per line."),
             }),
         ),
         "fill_template" => super::action_entry_schema(
@@ -898,12 +898,12 @@ pub(crate) fn action_schema(action: &str) -> Value {
                 "edits": edits_arg(
                     Family::Docx,
                     &json!({
-                        "find": text_arg("Text to find."),
-                        "replace": text_arg("Text to write."),
-                        "insert": text_arg("Text to insert."),
+                        "find": string_property("Text to find."),
+                        "replace": string_property(REPLACE_TEXT_DESC),
+                        "insert": string_property("Text to insert."),
                         "position": choice_arg(&["before", "after"], "Where it lands."),
-                        "text": text_arg("The paragraph's text."),
-                        "after": text_arg("The paragraph to land after."),
+                        "text": string_property("The paragraph's text."),
+                        "after": string_property("The paragraph to land after."),
                         "bold": toggle_arg(),
                         "italic": toggle_arg(),
                         "underline": toggle_arg(),
@@ -917,7 +917,7 @@ pub(crate) fn action_schema(action: &str) -> Value {
                             &pair_words(&RULES.paragraph_alignments),
                             "Paragraph alignment."
                         ),
-                        "style": text_arg(&format!(
+                        "style": string_property(format!(
                             "A paragraph style, at most {} characters.",
                             RULES.paragraph_style_max
                         )),
@@ -974,23 +974,23 @@ pub(crate) fn action_schema(action: &str) -> Value {
                 "edits": edits_arg(
                     Family::Xlsx,
                     &json!({
-                        "sheet": text_arg("Sheet name."),
-                        "name": text_arg(&format!(
+                        "sheet": string_property("Sheet name."),
+                        "name": string_property(format!(
                             "A sheet name: at most {} characters, none of {:?}.",
                             RULES.sheet_name_max, RULES.sheet_name_forbidden
                         )),
                         "to": integer_arg("The 1-based position."),
-                        "cell": text_arg("A1 address, like B7."),
+                        "cell": string_property("A1 address, like B7."),
                         "value": cell_arg(),
-                        "number_format": text_arg(&format!(
+                        "number_format": string_property(format!(
                             "An Excel format code, at most {} characters.",
                             RULES.number_format_max
                         )),
-                        "range": text_arg(&format!(
+                        "range": string_property(format!(
                             "Cells, like B2:D2, corners in either order; at most {} cells.",
                             RULES.format_cells_max
                         )),
-                        "column": text_arg(&format!(
+                        "column": string_property(format!(
                             "Column letters, up to the {}th column.",
                             RULES.sheet_column_max
                         )),
@@ -1006,7 +1006,7 @@ pub(crate) fn action_schema(action: &str) -> Value {
                             "Row height, {} points.",
                             RULES.row_height_points.bounds()
                         )),
-                        "font": text_arg(&format!(
+                        "font": string_property(format!(
                             "Font name, at most {} characters.",
                             RULES.font_name_max
                         )),
@@ -1041,9 +1041,9 @@ pub(crate) fn action_schema(action: &str) -> Value {
                     Family::Pptx,
                     &json!({
                         "slide": integer_arg("Slide number, as a reading prints it, 1-based."),
-                        "find": text_arg("Text to find on the slide."),
-                        "replace": text_arg("Text to write."),
-                        "text": text_arg("The text to write."),
+                        "find": string_property("Text to find on the slide."),
+                        "replace": string_property(REPLACE_TEXT_DESC),
+                        "text": string_property("The text to write."),
                         "after": {
                             "type": ["string", "integer"],
                             "description": "add_paragraph: the text it follows; add_slide: the slide.",
@@ -1084,7 +1084,7 @@ pub(crate) fn action_schema(action: &str) -> Value {
                             "Height, {} of the slide's height.",
                             RULES.slide_size_fraction.bounds()
                         )),
-                        "title": text_arg("The slide's title."),
+                        "title": string_property("The slide's title."),
                         "bullets": array_arg(
                             &scalar_arg(),
                             &format!("The slide's bullets, at most {}.", RULES.bullets_max),
@@ -1144,7 +1144,7 @@ pub(crate) fn action_schema(action: &str) -> Value {
             &["path", "text"],
             &json!({
                 "path": path_arg(),
-                "text": text_arg("The text to draw."),
+                "text": string_property("The text to draw."),
                 "pages": pages_arg(false),
                 "x": point_arg("X position"),
                 "y": point_arg("Y position"),

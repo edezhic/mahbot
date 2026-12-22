@@ -9,6 +9,7 @@
 //! Every refusal is the tool's ordinary answer with the reason, not an error: the model must be
 //! told what to do instead, and only a durable hand-over earns "passed on".
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
@@ -41,11 +42,10 @@ impl Tool for ReportGapTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "report": {
-                    "type": "string",
-                    "description": "What the user needed and what was missing, described \
-                                    together in general terms.",
-                }
+                "report": string_property(
+                    "What the user needed and what was missing, described together in general \
+                     terms."
+                )
             }),
             &["report"],
         )

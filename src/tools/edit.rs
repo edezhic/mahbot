@@ -18,6 +18,7 @@
 
 use super::document::{ACTIONS as DOCUMENT_ACTIONS, DocumentTool};
 use super::path::PathAccess;
+use super::string_property;
 use crate::tools::ToolAnswer;
 use crate::{Tool, Workspace};
 use anyhow::Result;
@@ -26,6 +27,9 @@ use serde_json::{Value, json};
 use std::path::Path;
 #[cfg(test)]
 use std::path::PathBuf;
+
+/// The replacement text of an edit, shared by the text and document schemas.
+const REPLACEMENT_TEXT_DESC: &str = "The replacement text; empty deletes.";
 
 /// The document actions with `replace` beside `create`.
 const fn edit_actions() -> [&'static str; DOCUMENT_ACTIONS.len() + 1] {
@@ -140,14 +144,10 @@ impl Tool for EditTool {
     fn parameters_schema(&self) -> Value {
         let mut schema = DocumentTool::parameters_schema();
         let replacement = json!({
-            "old_string": {
-                "type": "string",
-                "description": "The text to find; it must match exactly once unless `multiple` is set."
-            },
-            "new_string": {
-                "type": "string",
-                "description": "The replacement text; empty deletes."
-            },
+            "old_string": string_property(
+                "The text to find; it must match exactly once unless `multiple` is set."
+            ),
+            "new_string": string_property(REPLACEMENT_TEXT_DESC),
             "multiple": {
                 "type": "boolean",
                 "description": "Replace every occurrence (default: false).",
@@ -155,10 +155,13 @@ impl Tool for EditTool {
             }
         });
         if let Some(properties) = schema["properties"].as_object_mut() {
-            properties.insert("path".to_string(), json!({
-                "type": "string",
-                "description": "The input to work on, or the file to create — a bare name lands in the documents folder."
-            }));
+            properties.insert(
+                "path".to_string(),
+                string_property(
+                    "The input to work on, or the file to create — a bare name lands in the \
+                     documents folder.",
+                ),
+            );
             // `create` reads this one field for both faces: a string is a text file's whole
             // content, an array is a document's blocks. `path`'s extension says which.
             properties.insert("content".to_string(), json!({
@@ -167,10 +170,10 @@ impl Tool for EditTool {
             }));
             // The output name belongs to the document actions; `create` names its file by `path`.
             if let Some(file_name) = properties.get_mut("file_name") {
-                *file_name = json!({
-                    "type": "string",
-                    "description": "(document actions) The name of the produced file; `create` takes its name from `path`."
-                });
+                *file_name = string_property(
+                    "(document actions) The name of the produced file; `create` takes its name \
+                     from `path`.",
+                );
             }
         }
         if let Some(entries) = schema["properties"]["action"]["oneOf"].as_array_mut() {
@@ -179,21 +182,15 @@ impl Tool for EditTool {
                     continue;
                 };
                 if let Some(create) = properties.get_mut("create") {
-                    create["properties"]["path"] = json!({
-                        "type": "string",
-                        "description": "The file to write: a text file, or the document to produce — a path, or a bare name under the documents folder; a name already taken gets a suffix."
-                    });
+                    create["properties"]["path"] = string_property(
+                        "The file to write: a text file, or the document to produce — a path, or a \
+                         bare name under the documents folder; a name already taken gets a suffix.",
+                    );
                     // The action's own `content` is the document blocks; a text file's content is
                     // the same field as a string, so both spellings are expressible here.
                     let blocks = create["properties"]["content"].clone();
                     create["properties"]["content"] = json!({
-                        "oneOf": [
-                            {
-                                "type": "string",
-                                "description": "A text file's whole content."
-                            },
-                            blocks
-                        ],
+                        "oneOf": [string_property("A text file's whole content."), blocks],
                         "description": "A text file's whole content as a string, or a document's blocks as an array."
                     });
                     // The target's own extension says which family is written, so a `format`
@@ -233,9 +230,11 @@ impl Tool for EditTool {
                 "Edit a text file in place, replacing a string that matches exactly once unless `multiple` is set.",
                 &["path", "old_string", "new_string"],
                 &json!({
-                    "path": {"type": "string", "description": "The text file to edit in place."},
-                    "old_string": {"type": "string", "description": "The text to find; exactly once unless `multiple` is set."},
-                    "new_string": {"type": "string", "description": "The replacement text; empty deletes."},
+                    "path": string_property("The text file to edit in place."),
+                    "old_string": string_property(
+                        "The text to find; exactly once unless `multiple` is set."
+                    ),
+                    "new_string": string_property(REPLACEMENT_TEXT_DESC),
                     "multiple": {"type": "boolean", "default": false, "description": "Replace every occurrence."}
                 }),
             ));

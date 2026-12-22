@@ -5,6 +5,7 @@
 //!
 //! The whole text is the `reference` asset, which `mahbot config reference` prints too, so the two
 //! cannot drift; the Telegram policy lives in [`crate::users::telegram`].
+use super::string_property;
 use crate::config::{
     CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_WEB_SEARCH_PROVIDER,
@@ -74,7 +75,6 @@ fn schema() -> &'static serde_json::Value {
     &SCHEMA
 }
 
-#[expect(clippy::too_many_lines)]
 fn build_schema() -> serde_json::Value {
     super::tool_params_schema(
         &json!({
@@ -104,76 +104,48 @@ fn build_schema() -> serde_json::Value {
                 ],
                 "description": "Which action. Its `reference` action gives every action and field in full."
             },
-            "setting": {
-                "type": "string",
-                "description": "(get / set) The setting's name; its `reference` action lists them."
-            },
-            "value": {
-                "type": "string",
-                "description": "(set) Its new value."
-            },
-            "provider_key": {
-                "type": "string",
-                "description": "(setup) The OpenRouter key."
-            },
-            "provider_endpoint": {
-                "type": "string",
-                "description": "(setup) A custom OpenAI-compatible chat endpoint."
-            },
-            "provider_endpoint_key": {
-                "type": "string",
-                "description": "(setup) That endpoint's own key."
-            },
+            "setting": string_property(
+                "(get / set) The setting's name; its `reference` action lists them."
+            ),
+            "value": string_property("(set) Its new value."),
+            "provider_key": string_property("(setup) The OpenRouter key."),
+            "provider_endpoint": string_property(
+                "(setup) A custom OpenAI-compatible chat endpoint."
+            ),
+            "provider_endpoint_key": string_property("(setup) That endpoint's own key."),
             "clear_provider_endpoint": {
                 "type": "boolean",
                 "description": "(setup) Settle back to OpenRouter's own endpoint, dropping the custom key with it."
             },
-            "telegram_token": {
-                "type": "string",
-                "description": "(setup) The Telegram bot token."
-            },
-            "owner": {
-                "type": "string",
-                "description": "(setup) The owner's Telegram @username or numeric id."
-            },
+            "telegram_token": string_property("(setup) The Telegram bot token."),
+            "owner": string_property("(setup) The owner's Telegram @username or numeric id."),
             "unbind_owner": {
                 "type": "boolean",
                 "description": "(setup) Remove the owner's Telegram binding."
             },
-            "token": {
-                "type": "string",
-                "description": "(setup_telegram_bot) The bot token from BotFather."
-            },
-            "handle": {
-                "type": "string",
-                "description": "(bind_telegram) The @username or numeric id to bind — the owner's own, or a guest named by `user`."
-            },
-            "name": {
-                "type": "string",
-                "description": "(add_user) The account's name, also its folder; (custom roles) the role's name."
-            },
-            "telegram": {
-                "type": "string",
-                "description": "(add_user) Its Telegram @username or numeric id; omit for an account with no way in yet."
-            },
-            "user": {
-                "type": "string",
-                "description": "(bind_telegram / unbind_telegram / delete_user / grant_tool / revoke_tool / list_grants) The account. `bind_telegram` defaults to the owner and `list_grants` to every account; the other four require it."
-            },
-            "provider": {
-                "type": "string",
-                "description": "(setup_web_search) `deepseek` or `exa`."
-            },
-            "key": {
-                "type": "string",
-                "description": "(setup_web_search) That backend's key."
-            },
-            "tool": {
-                "type": "string",
-                "description": "(grant_tool / revoke_tool) The tool's name — `agents`, `image_gen`, \
-                                `video_gen`, or a script in the 'shared' folder of your personal \
-                                workspace."
-            },
+            "token": string_property("(setup_telegram_bot) The bot token from BotFather."),
+            "handle": string_property(
+                "(bind_telegram) The @username or numeric id to bind — the owner's own, or a guest \
+                 named by `user`."
+            ),
+            "name": string_property(
+                "(add_user) The account's name, also its folder; (custom roles) the role's name."
+            ),
+            "telegram": string_property(
+                "(add_user) Its Telegram @username or numeric id; omit for an account with no way \
+                 in yet."
+            ),
+            "user": string_property(
+                "(bind_telegram / unbind_telegram / delete_user / grant_tool / revoke_tool / \
+                 list_grants) The account. `bind_telegram` defaults to the owner and `list_grants` \
+                 to every account; the other four require it."
+            ),
+            "provider": string_property("(setup_web_search) `deepseek` or `exa`."),
+            "key": string_property("(setup_web_search) That backend's key."),
+            "tool": string_property(
+                "(grant_tool / revoke_tool) The tool's name — `agents`, `image_gen`, `video_gen`, \
+                 or a script in the 'shared' folder of your personal workspace."
+            ),
             "tools": {
                 "type": "array",
                 "items": { "type": "string" },
@@ -184,10 +156,9 @@ fn build_schema() -> serde_json::Value {
                 "enum": ["continuous", "one_off"],
                 "description": "(custom roles) Its launch behaviour."
             },
-            "prompt": {
-                "type": "string",
-                "description": "(custom roles) Its whole definition — everything the role is told."
-            }
+            "prompt": string_property(
+                "(custom roles) Its whole definition — everything the role is told."
+            )
         }),
         &["action"],
     )

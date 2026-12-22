@@ -1,6 +1,7 @@
 //! Search archived tickets by title text across the installation (every workspace), Manager only.
 //! At most [`RESULT_LIMIT`] matches as `[workspace] [phase] id: title`, best-scoring first.
 
+use super::string_property;
 use crate::Workspace;
 use crate::tools::Tool;
 use anyhow::Result;
@@ -24,10 +25,7 @@ impl Tool for SearchArchivedTicketsTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "query": {
-                    "type": "string",
-                    "description": "Search query — matched against ticket titles"
-                }
+                "query": string_property("Search query — matched against ticket titles")
             }),
             &["query"],
         )

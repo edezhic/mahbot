@@ -12,6 +12,7 @@
 //! The two engines stay where they were — [`SendTool`] and [`AnalyzeTool`] — and this tool is the
 //! single door onto them.
 
+use super::string_property;
 use crate::agent::registry::AGENT_REGISTRY;
 use crate::db::Connection;
 use crate::jobs::{
@@ -1833,10 +1834,11 @@ impl Tool for AgentsTool {
         if carries_text {
             properties.insert(
                 "message".to_string(),
-                json!({
-                    "type": "string",
-                    "description": "The work of a `dispatch`, the note of a `message`, the question of a `research` — self-contained: the addressee sees this text and nothing of this conversation."
-                }),
+                string_property(
+                    "The work of a `dispatch`, the note of a `message`, the question of a \
+                     `research` — self-contained: the addressee sees this text and nothing of this \
+                     conversation.",
+                ),
             );
         }
         let names_an_agent = self.actions.iter().any(|action| {
@@ -1852,26 +1854,26 @@ impl Tool for AgentsTool {
         if names_an_agent {
             properties.insert(
                 "agent".to_string(),
-                json!({
-                    "type": "string",
-                    "description": "(message / stop / result) The branch name or the agent id, as `list` shows it."
-                }),
+                string_property(
+                    "(message / stop / result) The branch name or the agent id, as `list` shows \
+                     it.",
+                ),
             );
             if self.send.is_none() {
                 properties.insert(
                     "branch".to_string(),
-                    json!({
-                        "type": "string",
-                        "description": "(message / stop / result) The branch name, when that is what the call addresses."
-                    }),
+                    string_property(
+                        "(message / stop / result) The branch name, when that is what the call \
+                         addresses.",
+                    ),
                 );
                 if self.actions.contains(&AgentsAction::Message) {
                     properties.insert(
                         "name".to_string(),
-                        json!({
-                            "type": "string",
-                            "description": "(message) The custom role to start with the note, when it has never run."
-                        }),
+                        string_property(
+                            "(message) The custom role to start with the note, when it has never \
+                             run.",
+                        ),
                     );
                 }
             }
@@ -1879,10 +1881,7 @@ impl Tool for AgentsTool {
         if names_a_job {
             properties.insert(
                 "job_id".to_string(),
-                json!({
-                    "type": "string",
-                    "description": "(stop / result) The id a dispatch's acknowledgement printed."
-                }),
+                string_property("(stop / result) The id a dispatch's acknowledgement printed."),
             );
         }
         // The dispatch engine's own choices and optional arguments, declared here once.
@@ -1907,10 +1906,7 @@ impl Tool for AgentsTool {
                     send_argument_description(send, arg)
                 };
                 if let Some(description) = description {
-                    properties.insert(
-                        arg.as_str().to_string(),
-                        json!({ "type": "string", "description": description }),
-                    );
+                    properties.insert(arg.as_str().to_string(), string_property(description));
                 }
             }
             if send.caller_role.is_owner_assistant() {
@@ -1945,12 +1941,9 @@ impl Tool for AgentsTool {
                 );
             }
             if research.accepts_place {
-                properties.entry("place".to_string()).or_insert_with(|| {
-                    json!({
-                        "type": "string",
-                        "description": place_description(false),
-                    })
-                });
+                properties
+                    .entry("place".to_string())
+                    .or_insert_with(|| string_property(place_description(false)));
             }
         }
         let mut schema = super::tool_params_schema(&Value::Object(properties), &["action"]);

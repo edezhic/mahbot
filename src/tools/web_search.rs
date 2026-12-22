@@ -2,6 +2,7 @@
 //! session-scoped expand-id cache — an id is valid only in the session that earned it. A search
 //! flagged `pictures` lists pictures of the results' subjects, discovery only.
 
+use super::string_property;
 use crate::Tool;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
@@ -901,10 +902,7 @@ impl Tool for WebSearchTool {
         let mut schema = json!({
             "type": "object",
             "properties": {
-                "query": {
-                    "type": "string",
-                    "description": "The search query; one of `query` and `expand` per call."
-                },
+                "query": string_property("The search query; one of `query` and `expand` per call."),
                 "expand": {
                     "type": "integer",
                     "description": "An expand ID; returns its cached text."

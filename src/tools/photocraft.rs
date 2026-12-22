@@ -11,6 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
+use super::string_property;
 use async_trait::async_trait;
 use serde_json::json;
 
@@ -47,10 +48,6 @@ const DPX_BITS_VALUES: [u32; 4] = [8, 10, 12, 16];
 const DDS_COMPRESSION_VALUES: [&str; 4] = ["none", "bc1", "bc2", "bc3"];
 const JPEG_FORMAT_VALUES: [&str; 3] = ["baseline", "optimized", "progressive"];
 
-fn text_arg(description: &str) -> serde_json::Value {
-    json!({ "type": "string", "description": description })
-}
-
 fn bool_arg(description: &str) -> serde_json::Value {
     json!({ "type": "boolean", "description": description })
 }
@@ -83,9 +80,9 @@ fn export_properties() -> serde_json::Map<String, serde_json::Value> {
     let mut props = serde_json::Map::new();
     props.insert(
         "format".to_string(),
-        text_arg(
-            "Output format extension: names a fresh `generated/` output; with `output`, must \
-             match its extension; batch converts to it when there is no `chain`/`actions`.",
+        string_property(
+            "Output format extension: names a fresh `generated/` output; with `output`, must match \
+             its extension; batch converts to it when there is no `chain`/`actions`.",
         ),
     );
     props.insert(
@@ -167,7 +164,7 @@ fn action_schema(action: &str) -> serde_json::Value {
             "List the engine's command registry, optionally narrowed by filter.",
             &[],
             &json!({
-                "filter": text_arg("Text to narrow the command registry by."),
+                "filter": string_property("Text to narrow the command registry by."),
             }),
         ),
         "inspect" => super::action_entry_schema(
@@ -176,13 +173,16 @@ fn action_schema(action: &str) -> serde_json::Value {
              JSON, or a plain-text note keeping the format when the report is too large to capture.",
             &["input"],
             &json!({
-                "input": text_arg("The document to inspect."),
+                "input": string_property("The document to inspect."),
                 "detail": bool_arg("Also list text runs, paragraph runs, anti-aliasing and full layer effects."),
             }),
         ),
         "run" => {
             let mut props = export_properties();
-            props.insert("input".to_string(), text_arg("The document to open."));
+            props.insert(
+                "input".to_string(),
+                string_property("The document to open."),
+            );
             props.insert(
                 "canvas".to_string(),
                 json!({
@@ -192,7 +192,7 @@ fn action_schema(action: &str) -> serde_json::Value {
             );
             props.insert(
                 "output".to_string(),
-                text_arg("The file to write; a fresh file in `generated/` when omitted."),
+                string_property("The file to write; a fresh file in `generated/` when omitted."),
             );
             props.insert("chain".to_string(), chain_arg());
             props.insert(
@@ -205,7 +205,9 @@ fn action_schema(action: &str) -> serde_json::Value {
             );
             props.insert(
                 "pdf_pages".to_string(),
-                text_arg("PDF pages to import, 1-based, like \"3\" or \"2-7\" (default all)."),
+                string_property(
+                    "PDF pages to import, 1-based, like \"3\" or \"2-7\" (default all).",
+                ),
             );
             super::action_entry_schema(
                 "run",
@@ -223,20 +225,20 @@ fn action_schema(action: &str) -> serde_json::Value {
             }
             props.insert(
                 "input".to_string(),
-                text_arg("The folder of documents to process."),
+                string_property("The folder of documents to process."),
             );
             props.insert(
                 "output".to_string(),
-                text_arg("The folder to write the results into; new or empty."),
+                string_property("The folder to write the results into; new or empty."),
             );
             props.insert("chain".to_string(), chain_arg());
             props.insert(
                 "actions".to_string(),
-                text_arg("An existing actions file: a .atn, actions.json or droplet."),
+                string_property("An existing actions file: a .atn, actions.json or droplet."),
             );
             props.insert(
                 "action_name".to_string(),
-                text_arg("With `actions`: which named action of an Actions set to play."),
+                string_property("With `actions`: which named action of an Actions set to play."),
             );
             props.insert(
                 "recursive".to_string(),
@@ -244,7 +246,7 @@ fn action_schema(action: &str) -> serde_json::Value {
             );
             props.insert(
                 "naming".to_string(),
-                text_arg(
+                string_property(
                     "Name each result with tokens such as {name}, {serial}, {date}, {ext}; the \
                      extension is appended only when the template includes {ext}.",
                 ),
@@ -263,8 +265,9 @@ fn action_schema(action: &str) -> serde_json::Value {
             );
             props.insert(
                 "error_log".to_string(),
-                text_arg(
-                    "Write failed inputs and reasons to this text file, replacing any file already there.",
+                string_property(
+                    "Write failed inputs and reasons to this text file, replacing any file already \
+                     there.",
                 ),
             );
             super::action_entry_schema(

@@ -12,6 +12,7 @@
 use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
@@ -49,18 +50,16 @@ impl Tool for FilesTool {
                     "enum": ["move", "rename", "delete"],
                     "description": "What to do with `path`: move it into a folder, rename it in place, or delete it for good."
                 },
-                "path": {
-                    "type": "string",
-                    "description": "The one file or folder to act on, relative to your workspace root (`~` is that root)."
-                },
-                "to": {
-                    "type": "string",
-                    "description": "`move` only: the destination folder, created when missing; `~` and `.` are your workspace root, an empty value its top level, and `archive` today's dated shelf. `..` is refused."
-                },
-                "name": {
-                    "type": "string",
-                    "description": "The new name: required by `rename`, optional for `move`."
-                }
+                "path": string_property(
+                    "The one file or folder to act on, relative to your workspace root (`~` is \
+                     that root)."
+                ),
+                "to": string_property(
+                    "`move` only: the destination folder, created when missing; `~` and `.` are \
+                     your workspace root, an empty value its top level, and `archive` today's \
+                     dated shelf. `..` is refused."
+                ),
+                "name": string_property("The new name: required by `rename`, optional for `move`.")
             }),
             &["operation", "path"],
         )

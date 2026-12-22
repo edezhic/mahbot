@@ -1,5 +1,6 @@
 //! Chrome automation tool.
 
+use super::string_property;
 use crate::chrome::actions::{ChromeAction, expected_action_shape, is_tool_action};
 use crate::chrome::contract::{
     ChromeResponse, ERROR_PAGE_PROBE_JS, EXPECT_TIMEOUT_NOTE, Reader, chrome_leftover_pipe_note,
@@ -1035,14 +1036,8 @@ impl Tool for ChromeTool {
             "type": "object",
             "properties": {
                 "action": { "oneOf": entries },
-                "tab": {
-                    "type": "string",
-                    "description": TAB_ARG
-                },
-                "profile": {
-                    "type": "string",
-                    "description": PROFILE_ARG
-                }
+                "tab": string_property(TAB_ARG),
+                "profile": string_property(PROFILE_ARG)
             },
             "required": ["action"]
         })

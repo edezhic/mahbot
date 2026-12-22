@@ -8,6 +8,7 @@
 //! check comes before the engine is asked, so a phrase spoken to an empty room never pays a cold
 //! load. The admin's Assistant is the tool's only holder.
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::json;
@@ -31,13 +32,10 @@ impl Tool for SayTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "text": {
-                    "type": "string",
-                    "description": format!(
-                        "The phrase to speak, in the language the user speaks — at most \
-                         {MAX_PHRASE_CHARS} characters."
-                    ),
-                }
+                "text": string_property(format!(
+                    "The phrase to speak, in the language the user speaks — at most \
+                     {MAX_PHRASE_CHARS} characters."
+                ))
             }),
             &["text"],
         )

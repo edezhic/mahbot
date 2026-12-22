@@ -2,6 +2,7 @@
 //! and file contents in one answer — and `exact` over the working tree with a regular expression
 //! that may span lines. Both honour the same filters and cap; neither ranks, scores nor pages.
 
+use super::string_property;
 use crate::Tool;
 use crate::workspace_index;
 use async_trait::async_trait;
@@ -626,10 +627,11 @@ impl Tool for SearchTool {
                     "enum": ["fuzzy", "exact"],
                     "description": "'fuzzy' (default) matches file names and contents tolerantly; 'exact' matches contents with a regular expression that may span lines."
                 },
-                "query": {
-                    "type": "string",
-                    "description": "What to look for. 'fuzzy': text, misspellings tolerated, may carry inline `*.rs`/`src/` constraints. 'exact': a regular expression, a plain literal included."
-                },
+                "query": string_property(
+                    "What to look for. 'fuzzy': text, misspellings tolerated, may carry inline \
+                     `*.rs`/`src/` constraints. 'exact': a regular expression, a plain literal \
+                     included."
+                ),
                 "case_sensitive": {
                     "type": "boolean",
                     "description": "Default true; false is smart-case: insensitive while the pattern is all lowercase."
@@ -642,14 +644,8 @@ impl Tool for SearchTool {
                     "type": "integer",
                     "description": "Context lines before and after each content match (default 0)."
                 },
-                "path": {
-                    "type": "string",
-                    "description": "Path filter: a relative path prefix, e.g. `src/tools`."
-                },
-                "ext": {
-                    "type": "string",
-                    "description": "File extension filter, e.g. `rs` or `.rs`."
-                }
+                "path": string_property("Path filter: a relative path prefix, e.g. `src/tools`."),
+                "ext": string_property("File extension filter, e.g. `rs` or `.rs`.")
             }),
             &["query"],
         )

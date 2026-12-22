@@ -1,6 +1,7 @@
 //! The `image_gen` tool: text-to-image and image-to-image through OpenRouter's dedicated Image API,
 //! using the one global image model and returning the file paths the reply can embed.
 
+use super::string_property;
 use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker};
 use crate::retry::RETRY_AFTER_MAX_MS;
 use crate::tools::media_catalog::image::{ImageModelInfo, resolve_image_model};
@@ -38,10 +39,7 @@ impl Tool for ImageGenTool {
     fn parameters_schema(&self) -> serde_json::Value {
         super::tool_params_schema(
             &json!({
-                "prompt": {
-                    "type": "string",
-                    "description": "The picture to generate."
-                },
+                "prompt": string_property("The picture to generate."),
                 "generations": {
                     "type": "array",
                     "minItems": 1,
@@ -55,14 +53,12 @@ impl Tool for ImageGenTool {
                                 "items": { "type": "string" },
                                 "description": "Reference images for this generation; none makes it text-to-image."
                             },
-                            "aspect_ratio": {
-                                "type": "string",
-                                "description": "This generation's aspect ratio, e.g. `16:9`."
-                            },
-                            "size": {
-                                "type": "string",
-                                "description": "This generation's size, e.g. `1K` or `1024x1024`."
-                            }
+                            "aspect_ratio": string_property(
+                                "This generation's aspect ratio, e.g. `16:9`."
+                            ),
+                            "size": string_property(
+                                "This generation's size, e.g. `1K` or `1024x1024`."
+                            )
                         }
                     }
                 }

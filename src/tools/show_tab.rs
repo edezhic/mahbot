@@ -23,6 +23,7 @@
 use std::path::Path;
 use std::time::{Duration, Instant};
 
+use super::string_property;
 use anyhow::Result;
 use async_trait::async_trait;
 use serde_json::{Value, json};
@@ -78,11 +79,10 @@ impl Tool for ShowTabTool {
     fn parameters_schema(&self) -> Value {
         super::tool_params_schema(
             &json!({
-                "session": {
-                    "type": "string",
-                    "description": "The session name you gave `mahbot chrome --session` — the \
-                                    session whose tab should be raised."
-                }
+                "session": string_property(
+                    "The session name you gave `mahbot chrome --session` — the session whose tab \
+                     should be raised."
+                )
             }),
             &["session"],
         )
