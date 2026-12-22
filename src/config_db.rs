@@ -124,15 +124,9 @@ impl ConfigStore {
         let tx = self.conn.begin_tx().await?;
         for (key, value) in rows {
             if value.is_empty() {
-                tx.execute(DELETE_KV_SQL, db::params![key]).await?;
+                delete_kv_in_tx(&tx, key).await?;
             } else {
-                tx.upsert_row(
-                    UPDATE_KV_SQL,
-                    || db::params![value, key],
-                    INSERT_KV_SQL,
-                    db::params![key, value],
-                )
-                .await?;
+                set_kv_in_tx(&tx, key, value).await?;
             }
         }
         tx.commit().await?;
@@ -186,7 +180,7 @@ impl ConfigStore {
     // row is deleted).
 
     /// UPSERT a media model's stored override, or clear it when `provider_order` is `None`.
-    pub async fn save_model_routing(
+    pub async fn save_media_routing(
         &self,
         model: &str,
         provider_order: Option<&str>,
@@ -355,17 +349,8 @@ mod tests {
             store.get_kv("provider_endpoint").await.unwrap(),
         ];
 
-        let err = crate::config::persist_provider_choice(crate::config::ProviderConfig {
-            endpoint: Some(("not-a-url", "k")),
-            provider_key: None,
-            manager_model: "other-model",
-            worker_model: "other-model",
-        })
-        .await
-        .unwrap_err();
-        assert!(err.to_string().contains("valid URL"), "got: {err}");
-
         for (endpoint, expected) in [
+            ("not-a-url", "valid URL"),
             (crate::config::DEFAULT_PROVIDER_ENDPOINT, "OpenRouter"),
             ("", "needs a URL"),
         ] {

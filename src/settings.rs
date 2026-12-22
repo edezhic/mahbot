@@ -71,8 +71,8 @@ pub(crate) enum Setting {
 }
 
 impl Setting {
-    /// Every setting, in the order `list` prints them — the declaration order, from the derive, so
-    /// a variant cannot be left out of the list the reference and `list` print.
+    /// Every setting, in the declaration order `list` prints them — the derive keeps `list`
+    /// complete, so a variant cannot be left out of the summary.
     pub(crate) fn all() -> impl Iterator<Item = Self> {
         <Self as strum::IntoEnumIterator>::iter()
     }
@@ -124,15 +124,12 @@ pub(crate) fn mask(value: Option<&str>) -> String {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         None => "not set".to_string(),
         Some(value) if value.chars().count() > 8 => {
-            let tail: String = value
-                .chars()
+            let start = value
+                .char_indices()
                 .rev()
-                .take(4)
-                .collect::<Vec<_>>()
-                .into_iter()
-                .rev()
-                .collect();
-            format!("set (…{tail})")
+                .nth(3)
+                .map_or(0, |(index, _)| index);
+            format!("set (…{})", &value[start..])
         }
         Some(_) => "set".to_string(),
     }
@@ -194,41 +191,41 @@ enum OrderTarget {
     Slot(ModelSlot),
 }
 
+impl OrderTarget {
+    /// In the order [`order_setting`] matches them.
+    const ALL: [Self; 3] = [
+        Self::Media,
+        Self::Slot(ModelSlot::Manager),
+        Self::Slot(ModelSlot::Worker),
+    ];
+
+    const fn prefix(self) -> &'static str {
+        match self {
+            Self::Media => PROVIDER_ORDER_PREFIX,
+            Self::Slot(ModelSlot::Manager) => MANAGER_PROVIDER_ORDER_PREFIX,
+            Self::Slot(ModelSlot::Worker) => WORKER_PROVIDER_ORDER_PREFIX,
+        }
+    }
+}
+
 /// The routing form's target and model, when `name` is one. A bare word yields an empty model, so
 /// the caller's own "needs a model" message answers it. Splitting at the first colon after the
 /// prefix keeps model ids containing a colon working.
 fn order_setting(name: &str) -> Option<(OrderTarget, &str)> {
-    for (prefix, target) in [
-        (PROVIDER_ORDER_PREFIX, OrderTarget::Media),
-        (
-            MANAGER_PROVIDER_ORDER_PREFIX,
-            OrderTarget::Slot(ModelSlot::Manager),
-        ),
-        (
-            WORKER_PROVIDER_ORDER_PREFIX,
-            OrderTarget::Slot(ModelSlot::Worker),
-        ),
-    ] {
+    OrderTarget::ALL.into_iter().find_map(|target| {
+        let prefix = target.prefix();
         if let Some(model) = name.strip_prefix(prefix) {
-            return Some((target, model));
+            Some((target, model))
+        } else if name == prefix.trim_end_matches(':') {
+            Some((target, ""))
+        } else {
+            None
         }
-        if name == prefix.trim_end_matches(':') {
-            return Some((target, ""));
-        }
-    }
-    None
-}
-
-fn order_prefix(target: OrderTarget) -> &'static str {
-    match target {
-        OrderTarget::Media => PROVIDER_ORDER_PREFIX,
-        OrderTarget::Slot(ModelSlot::Manager) => MANAGER_PROVIDER_ORDER_PREFIX,
-        OrderTarget::Slot(ModelSlot::Worker) => WORKER_PROVIDER_ORDER_PREFIX,
-    }
+    })
 }
 
 fn provider_order_usage(target: OrderTarget) -> String {
-    let prefix = order_prefix(target);
+    let prefix = target.prefix();
     let example = match target {
         OrderTarget::Media => CONFIG.image_gen_model(),
         OrderTarget::Slot(slot) => CONFIG.slot_model(slot),
@@ -272,12 +269,7 @@ pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
     let setting = Setting::parse(name).ok_or_else(|| unknown_setting(name))?;
     whole_read(
         name,
-        read_back_line(
-            name,
-            &setting
-                .describe(&config, Detail::Full { probe: true })
-                .await,
-        ),
+        read_back_line(name, &setting.describe(&config, true).await),
     )
 }
 
@@ -291,16 +283,13 @@ async fn summary(config: &ConfigData) -> String {
     use std::fmt::Write as _;
     let mut out = String::new();
     for setting in Setting::all().filter(|setting| !setting.is_secret()) {
-        let line = read_back_line(
-            setting.name(),
-            &setting.describe(config, Detail::Summary).await,
-        );
+        let line = read_back_line(setting.name(), &setting.describe(config, false).await);
         let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
     }
     for slot in ModelSlot::ALL {
         let model = config.slot_model(slot);
         let line = read_back_line(
-            &format!("{}{model}", order_prefix(OrderTarget::Slot(slot))),
+            &format!("{}{model}", OrderTarget::Slot(slot).prefix()),
             &slot_order_answer(config, slot, &model),
         );
         let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
@@ -375,20 +364,6 @@ fn routing_answer(name: &str, cleared: bool, order: &str) -> String {
     }
 }
 
-#[derive(Clone, Copy)]
-enum Detail {
-    /// One setting's value in full. `probe` also pays for the OS reads only a single-setting read
-    /// needs.
-    Full { probe: bool },
-    /// One line of [`list`]: the value clipped to [`SUMMARY_LINE_BYTES`].
-    Summary,
-}
-
-impl Detail {
-    /// One setting's value in full, without the OS reads — what a write answers with.
-    const SETTLED: Self = Self::Full { probe: false };
-}
-
 /// The longest line [`list`] prints for one setting, in bytes — the unit the tool-output budget
 /// uses, so [`crate::util::cut_bytes`] holds the bound and the whole summary arrives uncut.
 const SUMMARY_LINE_BYTES: usize = 200;
@@ -442,8 +417,9 @@ fn whole_answer(name: &str, answer: String) -> anyhow::Result<String> {
 
 impl Setting {
     /// The effective value, defaults resolved. The match is exhaustive: a setting with no read-back
-    /// is a compile error.
-    async fn describe(self, config: &ConfigData, detail: Detail) -> String {
+    /// is a compile error. `probe` reads the OS login registration, which only a single-setting
+    /// read needs; a summary and a settled write pass `false`.
+    async fn describe(self, config: &ConfigData, probe: bool) -> String {
         use std::fmt::Write as _;
         match self {
             Self::ProviderKey => mask(config.provider_key.as_deref()),
@@ -504,7 +480,7 @@ impl Setting {
                 crate::config::flag_on(config.autoupdate.as_deref()),
                 (!autoupdate_available()).then_some(AUTOUPDATE_INERT),
             ),
-            Self::Autolaunch => describe_autolaunch(config, detail).await,
+            Self::Autolaunch => describe_autolaunch(config, probe).await,
         }
     }
 }
@@ -562,14 +538,13 @@ fn describe_search(config: &ConfigData) -> String {
 /// The start-at-login read-back: the owner's decision, whether the login registration is really in
 /// place, and — on a build that cannot register — that the decision is inert, since the machine may
 /// still carry an earlier copy's registration.
-async fn describe_autolaunch(config: &ConfigData, detail: Detail) -> String {
+async fn describe_autolaunch(config: &ConfigData, probe: bool) -> String {
     let decision = crate::config::flag_on(config.autolaunch.as_deref());
-    match detail {
+    if probe {
         // The mask comes from the same read, so the switch cannot describe two hosts.
-        Detail::Full { probe: true } => {
-            autolaunch_line(decision, read_login_registration().await.into())
-        }
-        _ => autolaunch_line(decision, Registration::NotRead),
+        autolaunch_line(decision, read_login_registration().await.into())
+    } else {
+        autolaunch_line(decision, Registration::NotRead)
     }
 }
 
@@ -603,21 +578,26 @@ impl From<crate::autostart::LoginRead> for Registration {
 
 /// The start-at-login line, shared by the read-back and the write so the two cannot disagree.
 fn autolaunch_line(decision: bool, registration: Registration) -> String {
-    use std::borrow::Cow;
     use std::fmt::Write as _;
     let mut line = on_off(decision).to_string();
-    let answer: Option<Cow<'static, str>> = match registration {
-        Registration::NotRead => None,
-        Registration::Unknown => Some(Cow::Borrowed("unknown")),
-        Registration::Known(true) => Some(Cow::Borrowed("in place")),
-        Registration::Known(false) => Some(Cow::Borrowed("not in place")),
-        Registration::Masked(mask) => Some(Cow::Owned(format!(
-            "masked — {}",
-            crate::autostart::masked_at_login(mask)
-        ))),
-    };
-    if let Some(registration) = answer {
-        let _ = write!(line, " (login registration: {registration})");
+    match registration {
+        Registration::NotRead => {}
+        Registration::Unknown => {
+            let _ = write!(line, " (login registration: unknown)");
+        }
+        Registration::Known(true) => {
+            let _ = write!(line, " (login registration: in place)");
+        }
+        Registration::Known(false) => {
+            let _ = write!(line, " (login registration: not in place)");
+        }
+        Registration::Masked(mask) => {
+            let _ = write!(
+                line,
+                " (login registration: masked — {})",
+                crate::autostart::masked_at_login(mask)
+            );
+        }
     }
     if !autolaunch_available() {
         let _ = write!(line, " (inert — {AUTOLAUNCH_INERT})");
@@ -750,7 +730,7 @@ impl Setting {
 /// What [`get`] answers for `setting`: its effective value, defaults resolved. Every write answers
 /// with this too.
 async fn settled_description(setting: Setting) -> String {
-    setting.describe(&CONFIG.snapshot(), Detail::SETTLED).await
+    setting.describe(&CONFIG.snapshot(), false).await
 }
 
 async fn settled_line(setting: Setting) -> String {
@@ -797,8 +777,7 @@ async fn set_search_provider(value: &str) -> anyhow::Result<String> {
     } else {
         provider.as_str()
     };
-    crate::config::persist_settled_string_field(CONFIG_KEY_WEB_SEARCH_PROVIDER, stored).await?;
-    Ok(settled_line(Setting::WebSearchProvider).await)
+    set_stored_string(Setting::WebSearchProvider, stored).await
 }
 
 /// The local Bot API mode is an action, not a value: it journals a switch and answers at once. The
@@ -1022,6 +1001,11 @@ mod tests {
         let masked = mask(Some(key));
         assert_eq!(masked, "set (…cdef)");
         assert!(!masked.contains(key) && !masked.contains("0123456789"));
+        assert_eq!(
+            mask(Some("sk-ключ-абвг")),
+            "set (…абвг)",
+            "a multi-byte credential is sliced on a character boundary"
+        );
     }
 
     #[tokio::test]

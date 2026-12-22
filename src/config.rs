@@ -1091,7 +1091,7 @@ pub async fn persist_settled_routing_order(model: &str, order: &str) -> Result<S
 /// Write a media model's stored override (UPSERT or clear) and mirror it into CONFIG.
 async fn save_routing_row(model: &str, order: Option<String>) -> Result<String> {
     let store = crate::config_db::store();
-    store.save_model_routing(model, order.as_deref()).await?;
+    store.save_media_routing(model, order.as_deref()).await?;
     CONFIG.set_model_routing_row(model, order.clone());
     Ok(order.unwrap_or_default())
 }
@@ -1472,7 +1472,7 @@ mod tests {
         let (store, _dir) = crate::open_test_store!(crate::config_db::ConfigStore, "config");
         let model = "vendor/slot-model";
         store
-            .save_model_routing(model, Some("shared"))
+            .save_media_routing(model, Some("shared"))
             .await
             .unwrap();
         store
@@ -1502,7 +1502,7 @@ mod tests {
         assert_eq!(rows[0].provider_order.as_deref(), Some("shared"));
         assert_eq!(rows[0].worker_provider_order.as_deref(), Some("worker"));
 
-        store.save_model_routing(model, None).await.unwrap();
+        store.save_media_routing(model, None).await.unwrap();
         store
             .save_slot_routing(ModelSlot::Worker, model, None)
             .await
