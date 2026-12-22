@@ -9,15 +9,17 @@
 //! `-wal` to zero bytes, not to a header), safe because the exit path is single-writer (agents
 //! cancelled, shutdown signalled first, browser sessions left open — `chrome::cli_sessions`).
 //! It is avoided under live writers: resetting the shared frame index while a writer is live is the
-//! corruption vector, so the periodic loop uses PASSIVE below the 32 MiB cap. Known turso reopen
-//! defect: a crash mid-transaction can leave un-published frame-index entries that abort the next
-//! append — turso's reopen, not a loss of committed data.
+//! corruption vector, so the periodic loop uses PASSIVE below the 32 MiB cap and TRUNCATE above it
+//! (behind the free-space gate). Known turso reopen defect: a crash mid-transaction can leave
+//! un-published frame-index entries that abort the next append — turso's reopen, not a loss of
+//! committed data.
 //!
-//! Entry points: [`checkpoint_all_databases`] (TRUNCATE, exit-time paths only) and
-//! [`periodic_checkpoint_and_verify`] (PASSIVE below the cap, TRUNCATE above, plus an independent
-//! per-store `quick_check`). Both release the store's readers first, so a reader still in flight
-//! can only make the attempt answer blocked — a warn, never a filed failure. A compaction the
-//! engine could not run comes back as one wordless row the parse refuses; the captured reason
+//! Entry points: [`checkpoint_all_databases`] (the exit-time round: TRUNCATE when free space
+//! allows) and [`periodic_checkpoint_and_verify`] (PASSIVE below the cap, TRUNCATE above, plus an
+//! independent per-store `quick_check`). The exit round releases the store's readers first, so a
+//! reader still in flight can only make the attempt answer blocked — a warn, never a filed failure;
+//! the periodic round leaves readers alone and retries a blocked attempt. A compaction the engine
+//! could not run comes back as one wordless row the parse refuses; the captured reason
 //! ([`crate::db::checkpoint_cause`]) tells blocked from broken, and blocked is retried.
 //!
 //! # A failing round never stops the service by itself
@@ -29,8 +31,10 @@
 //! [`CHECKPOINT_FAILURE_MIN_ROUNDS`] rounds AND [`CHECKPOINT_FAILURE_WINDOW`] of elapsed time —
 //! decides the stop, and then once.
 //!
-//! A round reports itself once: per-attempt lines and completions are DEBUG, and the round keeps
-//! one warning carrying its first failure as the cause. The only cure is a completed checkpoint; a
+//! A round reports itself once: per-attempt lines for genuine failures and completions are DEBUG,
+//! while blocked attempts, partial folds and rounds ending without a completion log at INFO, and
+//! the round keeps one warning carrying its first failure as the cause. The only cure is a
+//! completed checkpoint; a
 //! round ending without a genuine failure closes the window too, since counting a blocked or
 //! partially folded round as failing would let non-consecutive failures stop the service.
 //!
@@ -97,25 +101,17 @@ const CHECKPOINT_FAILURE_WINDOW: Duration = Duration::from_secs(120);
 /// The `record` field's value when the durable block could not be filed: the block went to stderr.
 const BLOCK_ON_STDERR: &str = "(could not be filed — block on stderr)";
 
-fn checkpoint_min_free_bytes() -> u64 {
-    std::env::var("MAHBOT_CHECKPOINT_MIN_FREE_BYTES")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(DEFAULT_CHECKPOINT_MIN_FREE_BYTES)
-}
-
-fn available_free_bytes(path: &Path) -> u64 {
-    crate::util::disk::free_and_capacity(path).map_or(0, |(free, _)| free)
-}
-
 /// True when the store's disk has enough free space for a TRUNCATE; below it only PASSIVE runs and
 /// the condition is logged (never corruption).
 fn truncate_allowed(root: &Path) -> bool {
-    let min = checkpoint_min_free_bytes();
+    let min = std::env::var("MAHBOT_CHECKPOINT_MIN_FREE_BYTES")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_CHECKPOINT_MIN_FREE_BYTES);
     if min == 0 {
         return true;
     }
-    let free = available_free_bytes(root);
+    let free = crate::util::disk::free_and_capacity(root).map_or(0, |(free, _)| free);
     let allowed = free >= min;
     if !allowed {
         warn!(
@@ -125,20 +121,6 @@ fn truncate_allowed(root: &Path) -> bool {
         );
     }
     allowed
-}
-
-#[derive(Debug, Clone, Copy)]
-enum CheckpointPolicy {
-    /// TRUNCATE every checkpoint (exit-time paths; the round releases the store's readers first,
-    /// and a reader in flight only makes the attempt answer blocked → warn).
-    Truncate,
-    PassiveCapped(u64),
-}
-
-impl CheckpointPolicy {
-    fn periodic() -> Self {
-        Self::PassiveCapped(WAL_CHECKPOINT_CAP_BYTES)
-    }
 }
 
 /// Run an async operation on every initialised store in parallel via
@@ -169,8 +151,9 @@ where
 
 /// Checkpoint all stores before hard process termination: `std::process::exit(0)` bypasses
 /// destructors, so WAL connections are never closed. TRUNCATE for a clean handoff, PASSIVE below
-/// the ENOSPC gate — why TRUNCATE is safe here and avoided by the periodic loop is the module
-/// invariant above; a failure is filed durably, since the exit path can neither recover nor drain.
+/// the ENOSPC gate — why TRUNCATE is safe here and avoided by the periodic loop under live writers
+/// is the module invariant above; a failure is filed durably, since the exit path can neither
+/// recover nor drain.
 pub async fn checkpoint_all_databases() {
     checkpoint_stores(CheckpointRound::Exit).await;
 }
@@ -187,7 +170,8 @@ pub async fn periodic_checkpoint_and_verify() {
 /// retry/recovery rule; Exit must never recover or shut down.
 #[derive(Clone, Copy)]
 enum CheckpointRound {
-    /// Exit-time round: TRUNCATE; a failure is recorded durably, never recovered.
+    /// Exit-time round: TRUNCATE when the free-space gate allows, PASSIVE otherwise; a failure is
+    /// recorded durably, never recovered.
     Exit,
     Periodic,
 }
@@ -196,42 +180,32 @@ async fn checkpoint_stores(round: CheckpointRound) {
     let root = crate::config::CONFIG.try_storage_root();
     let truncate_gate =
         crate::util::with_block_in_place(|| root.as_deref().is_none_or(truncate_allowed));
-    let policy = match round {
-        CheckpointRound::Exit => CheckpointPolicy::Truncate,
-        CheckpointRound::Periodic => CheckpointPolicy::periodic(),
-    };
     for_each_store(|name, conn| {
         let root = root.clone();
         async move {
+            let root = root.as_deref();
             // Single-process mode: no external writer, so no coordination identity to re-check and
             // no structural-corruption class decides here — the attempt is made and its failure
             // logged, the pre-shrink gate being the only thing that withholds a reclaiming
             // checkpoint. The TRUNCATE-vs-PASSIVE cap is the only inspection consumer: STAT-ONLY,
             // per wal_guard's lock rule.
-            let truncate = match policy {
+            match round {
                 // Exit-time TRUNCATE: the ENOSPC gate applies here too, a TRUNCATE running out of
                 // space mid-way being worse than the passive compaction it skips. Only the
                 // reclaimed-journal handoff is dropped, not the handoff contract.
-                CheckpointPolicy::Truncate => truncate_gate,
-                CheckpointPolicy::PassiveCapped(cap) => {
+                CheckpointRound::Exit => exit_checkpoint(name, conn, truncate_gate, root).await,
+                CheckpointRound::Periodic => {
                     // PASSIVE while the WAL is absent or unmeasurable (an unresolvable root) or
                     // below the cap; TRUNCATE only above it. `truncate_gate` adds the free-space
                     // check for resolvable roots.
-                    root.as_deref()
+                    let truncate = root
                         .map(|r| {
                             let db_path = crate::db::store_db_path(r, name);
                             crate::db::wal_guard::wal_size(&db_path)
                         })
-                        .is_some_and(|wal_size| wal_size > cap)
-                        && truncate_gate
-                }
-            };
-            match round {
-                CheckpointRound::Exit => {
-                    exit_checkpoint(name, conn, truncate, root.as_deref()).await;
-                }
-                CheckpointRound::Periodic => {
-                    periodic_store_round(name, conn, truncate, root.as_deref()).await;
+                        .is_some_and(|wal_size| wal_size > WAL_CHECKPOINT_CAP_BYTES)
+                        && truncate_gate;
+                    periodic_store_round(name, conn, truncate, root).await;
                 }
             }
         }
@@ -422,11 +396,6 @@ struct FailureWindow {
 }
 
 impl FailureWindow {
-    fn extend(&mut self, attempts: u64) {
-        self.rounds += 1;
-        self.attempts += attempts;
-    }
-
     fn elapsed(&self) -> Duration {
         self.since.elapsed()
     }
@@ -461,8 +430,9 @@ fn failure_window_key(conn: &Connection) -> PathBuf {
 /// another round extends it. An exhausted window is spent, not put back, so its block is filed
 /// once. `key` is by value because it goes back unless the window is spent; `since` and
 /// `first_failure` are the round's own first failure, kept only when this round opens the window;
-/// `span` is the round's span floor, so a test can compress it. Deciding and filing are outside the
-/// lock, which only lets two rounds of one store race there — one round per store runs at a time.
+/// `span` is the round's span floor, so a test can compress it. Exhaustion is decided under the
+/// lock; filing the block is outside it, which only lets two rounds of one store race there — one
+/// round per store runs at a time.
 fn extend_failure_window(
     key: PathBuf,
     attempts: u64,
@@ -477,7 +447,8 @@ fn extend_failure_window(
         since,
         first_failure: first_failure.to_string(),
     });
-    window.extend(attempts);
+    window.rounds += 1;
+    window.attempts += attempts;
     let exhausted = window.exhausted(span);
     if !exhausted {
         windows.insert(key, window.clone());
@@ -528,7 +499,7 @@ fn cure_failure_window(name: &'static str, key: &Path, round_failures: usize) {
 /// failing engine checkpoint cannot be provoked here; `conn` is the writing connection, which owns
 /// the window's key and must run the FTS repair, while `upkeep` is the connection the round's own
 /// upkeep runs on, where the terminal report's integrity probe is taken. `retry_pauses` and `span`
-/// are the round's only seam: the tests compress both, production passes the constants.
+/// are the round's timing seam: the tests compress both, production passes the constants.
 #[expect(clippy::too_many_lines)] // one arm per engine answer, each owning its own window step, reads as one flow
 async fn periodic_checkpoint_inner<'a, Fut>(
     name: &'static str,
@@ -576,8 +547,8 @@ async fn periodic_checkpoint_inner<'a, Fut>(
                 return;
             }
             // Not a completion but a partially folded journal: normal — a reader capped the fold.
-            // No retry, no record, just an INFO line; with no genuine failure pending it ends the
-            // round, closing any window.
+            // No record, just an INFO line; with no genuine failure pending it ends the round,
+            // closing any window, otherwise it retries after the pause.
             Attempted::Ran(Ok(o)) => {
                 info!(
                     db = %name,
@@ -590,9 +561,11 @@ async fn periodic_checkpoint_inner<'a, Fut>(
                     return;
                 }
             }
-            // A blocked attempt: retried like any failure, told from a genuine pager error by the
-            // reason it carries. A store blocked through the budget keeps serving with its journal
-            // unfolded.
+            // A blocked attempt: retried after the pause, told from a genuine pager error by the
+            // reason it carries. Not pushed to `failures` and never sets `first_failure_at`, so it
+            // does not count toward the failure window, though it does increment `attempts_made`
+            // (and so `window.attempts` when the round also has a genuine failure). A store blocked
+            // through the budget keeps serving with its journal unfolded.
             Attempted::Ran(Err(e)) if checkpoint_cause::is_blocked_checkpoint(&e) => {
                 info!(attempt = attempt_no, error = %e, db = %name, "Checkpoint blocked — retrying");
             }
@@ -686,21 +659,6 @@ async fn periodic_checkpoint_inner<'a, Fut>(
     crate::shutdown::drain_begin();
 }
 
-/// The common body of a per-store runtime failure report: the store, its db path, the reason, the
-/// environment note and the artifact state — shared so the blocks cannot drift apart.
-fn store_failure_report(
-    kind: FailureKind,
-    name: &'static str,
-    e: &anyhow::Error,
-    db_path: &Path,
-) -> FailureReport {
-    let report = FailureReport::new(kind)
-        .store(name)
-        .reason(format!("{e:#}"))
-        .environment(crate::db::is_actionable_signal(e));
-    with_store_file_state(report, db_path)
-}
-
 /// Add the store's db path and its stat-only artifact state — the `-wal` size from
 /// [`crate::db::wal_guard::stat_size`], never a header read (wal_guard's lock rule), a failing stat
 /// reported as not obtainable.
@@ -711,6 +669,9 @@ fn with_store_file_state(report: FailureReport, db_path: &Path) -> FailureReport
         .extra(failure_record::artifact_state_line(wal_bytes))
 }
 
+/// File one per-store runtime failure block and point the log at it: the shared entry point for
+/// the exit, periodic and integrity paths, with [`with_store_file_state`] supplying the artifact
+/// state every block shares.
 fn record_store_failure(
     kind: FailureKind,
     what: &str,
@@ -719,7 +680,11 @@ fn record_store_failure(
     e: &anyhow::Error,
     root: Option<&Path>,
 ) {
-    let report = store_failure_report(kind, name, e, db_path);
+    let report = FailureReport::new(kind)
+        .store(name)
+        .reason(format!("{e:#}"))
+        .environment(crate::db::is_actionable_signal(e));
+    let report = with_store_file_state(report, db_path);
     failure_record::record_and_point(root, what, &report);
 }
 

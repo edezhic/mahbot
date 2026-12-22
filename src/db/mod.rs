@@ -1415,8 +1415,8 @@ impl Upkeep<'_> {
 ///
 /// Made for the round that uses it and dropped when it ends, and `query_only` for its whole life,
 /// which keeps "only the writing connection may change the store" structural. Its three statements
-/// are unaffected: `PRAGMA page_count`, the compaction (`PRAGMA wal_checkpoint`, which writes
-/// nothing) and `PRAGMA quick_check`.
+/// are unaffected: `PRAGMA page_count`, the compaction (`PRAGMA wal_checkpoint`, which writes no
+/// new logical content but does write the database file) and `PRAGMA quick_check`.
 pub(crate) struct Maintenance {
     conn: Arc<store::Connection>,
     db_path: Arc<Path>,

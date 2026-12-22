@@ -75,7 +75,7 @@ pub(crate) fn stat_size(path: &Path) -> std::io::Result<u64> {
     }
 }
 
-/// The store's `-wal` size, stat-only; a failed stat reads as 0, the conservative side.
+/// The store's `-wal` size, stat-only; a failed stat reads as 0 (no journal).
 #[must_use]
 pub(super) fn wal_size(db_path: &Path) -> u64 {
     stat_size(&crate::db::wal_path(db_path)).unwrap_or(0)
