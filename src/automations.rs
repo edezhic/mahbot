@@ -504,11 +504,10 @@ pub(crate) async fn list_automations(session_id: &str) -> Result<Vec<Automation>
          WHERE session_id = ?1 AND status = 'active' \
          ORDER BY next_fire_at ASC"
     );
-    let rows = store().conn.query(&sql, db::params![session_id]).await?;
-    Ok(rows
-        .iter()
-        .map(automation_from_row)
-        .collect::<Result<_, _>>()?)
+    store()
+        .conn
+        .query_map_strict(&sql, db::params![session_id], automation_from_row)
+        .await
 }
 
 /// List the active automations for a user across all their sessions, ordered by next fire time —
@@ -519,11 +518,10 @@ pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automat
          WHERE user_name = ?1 AND status = 'active' \
          ORDER BY next_fire_at ASC"
     );
-    let rows = store().conn.query(&sql, db::params![user_name]).await?;
-    Ok(rows
-        .iter()
-        .map(automation_from_row)
-        .collect::<Result<_, _>>()?)
+    store()
+        .conn
+        .query_map_strict(&sql, db::params![user_name], automation_from_row)
+        .await
 }
 
 /// Every active automation of every owner, ordered by owner name, then next fire time, then id —
@@ -534,11 +532,10 @@ pub(crate) async fn list_all_active_automations() -> Result<Vec<Automation>> {
          WHERE status = 'active' \
          ORDER BY user_name ASC, next_fire_at ASC, id ASC"
     );
-    let rows = store().conn.query(&sql, db::params![]).await?;
-    Ok(rows
-        .iter()
-        .map(automation_from_row)
-        .collect::<Result<_, _>>()?)
+    store()
+        .conn
+        .query_map_strict(&sql, db::params![], automation_from_row)
+        .await
 }
 
 pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Option<Automation>> {
@@ -557,13 +554,7 @@ pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Opti
     // The SELECT and the UPDATE are separate statements, so a concurrent second removal can pass
     // the SELECT too and report it twice; the UPDATE is idempotent, so the duplicate report is not
     // a wrong outcome.
-    store()
-        .conn
-        .execute(
-            "UPDATE automations SET status = 'removed' WHERE id = ?1 AND session_id = ?2",
-            db::params![id, session_id],
-        )
-        .await?;
+    mark_automation_removed(&automation).await?;
     Ok(Some(automation))
 }
 
@@ -579,9 +570,8 @@ pub(crate) async fn delete_automations_for_role(role_name: &str) -> Result<usize
     Ok(changed as usize)
 }
 
-/// Soft-delete an automation regardless of status (idempotent) — unlike [`remove_automation`] it
-/// has no `status = 'active'` gate, so it also deletes an already-fired one-shot.
-async fn delete_automation_after_run(automation: &Automation) -> Result<()> {
+/// Soft-delete an automation regardless of status (idempotent).
+async fn mark_automation_removed(automation: &Automation) -> Result<()> {
     store()
         .conn
         .execute(
@@ -603,11 +593,10 @@ async fn due_automations(now: &str) -> Result<Vec<Automation>> {
          AND (retry_at IS NULL OR retry_at <= ?1) \
          ORDER BY next_fire_at ASC"
     );
-    let rows = store().conn.query(&sql, db::params![now]).await?;
-    Ok(rows
-        .iter()
-        .map(automation_from_row)
-        .collect::<Result<_, _>>()?)
+    store()
+        .conn
+        .query_map_strict(&sql, db::params![now], automation_from_row)
+        .await
 }
 
 /// Route a due automation into the Assistant's own session and settle it. A role-addressed
@@ -736,7 +725,7 @@ async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
         }
     };
     if removed {
-        delete_automation_after_run(automation).await?;
+        mark_automation_removed(automation).await?;
     }
     let workspace_line = match &automation.workspace {
         Some(workspace) => format!(" in {workspace}"),
@@ -886,14 +875,14 @@ fn fire_trigger_automation(automation: &Automation, trigger: &StoredTrigger, mis
     ));
 }
 
-/// What one trigger evaluation produced. **Only [`Self::Broken`] takes an automation with it, and
-/// only a fact about the check itself may produce it** — its name, its entitlement, its arguments,
-/// or its own exit status.
+/// What one trigger evaluation produced. **A failed [`Self::Ran`] check and a [`Self::Broken`] check
+/// each take an automation with them, and only a fact about the check itself may produce either** —
+/// its name, its entitlement, its arguments, or its own exit status.
 enum TriggerOutcome {
     /// The check ran and reported nothing at all — the automation stays armed, nothing is
     /// delivered.
     Silent,
-    /// A program the check ran: its own outcome.
+    /// A program the check ran: its own outcome. A failed run removes the automation.
     Ran(ProgramOutcome),
     /// A tool the check named: the text it answered with.
     Answered(String),
@@ -1162,43 +1151,36 @@ async fn run_automation_trigger_task(
     }
 }
 
-/// Settle one finished attempt against its automation: what a check produced is delivered, a broken
-/// check is delivered with its reason and the automation soft-deleted, and one that could not run
-/// is left pending.
+/// Settle one finished attempt against its automation: what a check produced is delivered, a failed
+/// run or a broken check is delivered with its status and the automation soft-deleted, and one that
+/// could not run is left pending.
 async fn settle_trigger_attempt(
     automation: &Automation,
     trigger: &StoredTrigger,
     outcome: TriggerOutcome,
     missed: bool,
 ) -> Result<()> {
-    match &outcome {
+    let deletion = match &outcome {
         TriggerOutcome::Unfinished => return defer_trigger_attempt(automation, trigger).await,
         TriggerOutcome::Silent
         | TriggerOutcome::Answered(_)
-        | TriggerOutcome::Ran(ProgramOutcome { success: true, .. }) => {}
+        | TriggerOutcome::Ran(ProgramOutcome { success: true, .. }) => None,
         TriggerOutcome::Ran(_) | TriggerOutcome::Broken(_) => {
-            // Track whether the delete actually committed — the notification must not claim a
-            // deletion that didn't happen.
-            let deletion = delete_automation_after_run(automation).await;
-            if let Some(content) =
-                trigger_notification(automation, trigger, &outcome, Some(&deletion), missed)
-            {
-                deliver_automation_notification(automation, content).await;
-            }
-            // A deletion that did not commit leaves the automation due, so the broken check would
-            // notify on every sweep.
-            if deletion.is_err() {
-                advance_automation_state(automation, &db::now()).await?;
-            }
-            return Ok(());
+            Some(mark_automation_removed(automation).await)
         }
-    }
+    };
     // Delivered before the state advance, so a crash in between replays the report rather than
-    // losing it.
-    if let Some(content) = trigger_notification(automation, trigger, &outcome, None, missed) {
+    // losing it; a deletion that did not commit leaves the automation due, so the failed or broken
+    // check would notify on every sweep.
+    if let Some(content) =
+        trigger_notification(automation, trigger, &outcome, deletion.as_ref(), missed)
+    {
         deliver_automation_notification(automation, content).await;
     }
-    advance_automation_state(automation, &db::now()).await
+    if !matches!(deletion, Some(Ok(()))) {
+        advance_automation_state(automation, &db::now()).await?;
+    }
+    Ok(())
 }
 
 /// Keep the occurrence pending after an attempt that did not finish in time: nothing is delivered,
@@ -1244,8 +1226,8 @@ async fn defer_trigger_attempt(automation: &Automation, trigger: &StoredTrigger)
 
 /// Decide the delivery for a finished evaluation: `None` stays silent; `Some` is the rendered
 /// `<automation-notification>` with the text, the trigger, the status line, the deletion note and
-/// the check's output. `deletion` carries the result of [`delete_automation_after_run`], `None`
-/// when none was attempted; `missed` is the firing's lateness.
+/// the check's output. `deletion` carries the result of [`mark_automation_removed`], `None` when
+/// none was attempted; `missed` is the firing's lateness.
 fn trigger_notification(
     automation: &Automation,
     trigger: &StoredTrigger,
