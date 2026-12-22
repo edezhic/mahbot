@@ -801,47 +801,38 @@ async fn deliver_automation_notification(automation: &Automation, content: Strin
 /// `next_fire_at` past every missed whole period, so a schedule that waited out retries resumes on
 /// its own grid; daily → the next future local occurrence.
 async fn advance_automation_state(automation: &Automation, now: &str) -> Result<()> {
-    match automation.kind.as_str() {
-        "one-shot" => {
-            store()
-                .conn
-                .execute(
-                    "UPDATE automations SET status = 'fired', retry_at = NULL, unfinished_attempts = 0 \
-                     WHERE id = ?1 AND status = 'active'",
-                    db::params![automation.id.as_str()],
-                )
-                .await?;
-        }
+    if automation.kind == "one-shot" {
+        store()
+            .conn
+            .execute(
+                "UPDATE automations SET status = 'fired', retry_at = NULL, unfinished_attempts = 0 \
+                 WHERE id = ?1 AND status = 'active'",
+                db::params![automation.id.as_str()],
+            )
+            .await?;
+        return Ok(());
+    }
+    let next = match automation.kind.as_str() {
         "daily" => {
             let raw_time = automation.daily_time.as_deref().with_context(|| {
                 format!("Daily automation {} has no valid daily_time", automation.id)
             })?;
-            let next = next_daily_fire(now, raw_time)?;
-            store()
-                .conn
-                .execute(
-                    "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
-                     WHERE id = ?2 AND status = 'active'",
-                    db::params![next, automation.id.as_str()],
-                )
-                .await?;
+            next_daily_fire(now, raw_time)?
         }
-        _ => {
-            let next = next_periodic_fire(
-                now,
-                &automation.next_fire_at,
-                periodic_interval(automation)?,
-            )?;
-            store()
-                .conn
-                .execute(
-                    "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
-                     WHERE id = ?2 AND status = 'active'",
-                    db::params![next, automation.id.as_str()],
-                )
-                .await?;
-        }
-    }
+        _ => next_periodic_fire(
+            now,
+            &automation.next_fire_at,
+            periodic_interval(automation)?,
+        )?,
+    };
+    store()
+        .conn
+        .execute(
+            "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
+             WHERE id = ?2 AND status = 'active'",
+            db::params![next, automation.id.as_str()],
+        )
+        .await?;
     Ok(())
 }
 
@@ -2704,6 +2695,63 @@ mod tests {
         assert!(
             !is_due(&automation.id).await,
             "missed days are not replayed"
+        );
+    }
+
+    #[tokio::test]
+    async fn advancing_a_daily_automation_clears_retry_state() {
+        crate::util::test::init_test_stores().await;
+        let session = "daily-advance-session";
+        let automation = add_automation(
+            session,
+            "alice",
+            "daily",
+            Schedule::Daily("09:00".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        store()
+            .conn
+            .execute(
+                "UPDATE automations SET retry_at = ?1, unfinished_attempts = 2 WHERE id = ?2",
+                db::params!["2099-01-01T00:00:00+00:00", automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let stored = active_automation(session, &automation.id).await;
+        let now = db::now();
+        advance_automation_state(&stored, &now).await.unwrap();
+        let advanced = active_automation(session, &automation.id).await;
+        assert!(automation_retry_at(&automation.id).await.is_none());
+        assert_eq!(advanced.unfinished_attempts, 0);
+        assert_eq!(
+            advanced.next_fire_at,
+            next_daily_fire(&now, "09:00").unwrap()
+        );
+        let missing_time = Automation {
+            daily_time: None,
+            ..stored
+        };
+        let err = advance_automation_state(&missing_time, &now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("has no valid daily_time"),
+            "got: {err}"
+        );
+        let no_interval = Automation {
+            kind: "periodic".to_string(),
+            interval_seconds: None,
+            ..missing_time
+        };
+        let err = advance_automation_state(&no_interval, &now)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("has no valid interval"),
+            "got: {err}"
         );
     }
 
