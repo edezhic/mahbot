@@ -12,8 +12,7 @@ use crate::gui::widgets;
 
 use super::{
     DeleteConfirmTarget, EditorMessage, GLOBAL_SEARCH_INPUT_ID, GlobalSearchState,
-    GlobalSearchStatus, NEW_ITEM_INPUT_ID, NewItemTarget, OwnedGrepMatch, QUICK_OPEN_INPUT_ID,
-    QuickOpenState,
+    GlobalSearchStatus, NEW_ITEM_INPUT_ID, NewItemTarget, QUICK_OPEN_INPUT_ID, QuickOpenState,
 };
 
 /// Dialog chrome over a backdrop that closes on Escape.
@@ -73,10 +72,10 @@ pub(super) fn build_quick_open_overlay(qo: &QuickOpenState) -> Element<'_, Edito
 
     let search_elem: Element<'_, EditorMessage> = search_input;
 
-    let results_owned: Vec<String> = qo.results.clone();
     let selected_index = qo.selected_index;
 
-    let results: Vec<Element<'static, EditorMessage>> = results_owned
+    let results: Vec<Element<'static, EditorMessage>> = qo
+        .results
         .iter()
         .enumerate()
         .map(|(i, path)| {
@@ -332,10 +331,10 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
         }
     };
 
-    let results_owned: Vec<OwnedGrepMatch> = gs.results.clone();
     let selected_index = gs.selected_index;
 
-    let results: Vec<Element<'static, EditorMessage>> = results_owned
+    let results: Vec<Element<'static, EditorMessage>> = gs
+        .results
         .iter()
         .enumerate()
         .map(|(i, m)| {
@@ -347,8 +346,6 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
             };
 
             let path_text = format!("{}:{}", m.rel_path, m.line_number);
-            let line_content = m.line_content.clone();
-            let offsets = m.match_byte_offsets.clone();
             let accent = if is_selected {
                 theme::ACCENT
             } else {
@@ -360,12 +357,11 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
                 .color(accent)
                 .font(theme::FONT_BOLD);
 
-            let trimmed = line_content.trim().to_string();
+            let content = &m.line_content;
             let snippet_label: Element<'static, EditorMessage> =
-                if let Some(&(start, end)) = offsets.first() {
+                if let Some(&(start, end)) = m.match_byte_offsets.first() {
                     let start_us = start as usize;
                     let end_us = end as usize;
-                    let content = &line_content;
                     let pre = if start_us <= content.len() {
                         content[..start_us.min(content.len())]
                             .trim_start()
@@ -401,7 +397,7 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
                     .spacing(0)
                     .into()
                 } else {
-                    text(trimmed)
+                    text(content.trim().to_string())
                         .size(theme::TEXT_12)
                         .color(if is_selected {
                             theme::TEXT_PRIMARY
@@ -419,9 +415,7 @@ pub(super) fn build_global_search_overlay(gs: &GlobalSearchState) -> Element<'_,
 
     let results_column = column(results).spacing(0).width(Length::Fill);
 
-    let has_results = !gs.results.is_empty();
-
-    let content: Element<'_, EditorMessage> = if !has_results {
+    let content: Element<'_, EditorMessage> = if gs.results.is_empty() {
         column![search_elem, status_elem]
             .spacing(theme::SPACE_4)
             .into()

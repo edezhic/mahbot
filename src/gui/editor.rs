@@ -1106,6 +1106,15 @@ struct QuickOpenState {
     results: Vec<String>,
 }
 
+/// Tree-node color for a git status; `fallback` when there is none.
+fn git_status_color(status: Option<&GitFileStatus>, fallback: Color) -> Color {
+    match status {
+        Some(GitFileStatus::Modified) => theme::STATUS_WARNING,
+        Some(GitFileStatus::Added) => theme::STATUS_SUCCESS,
+        None => fallback,
+    }
+}
+
 impl EditorState {
     #[must_use]
     pub fn new() -> Self {
@@ -1957,7 +1966,7 @@ impl EditorState {
                 let mut loaded: Vec<SavedTabData> = Vec::new();
                 for record in &records {
                     // Belt-and-suspenders: `load_editor_tabs` filters these, but guard anyway.
-                    if record.file_path.is_empty() || record.file_path.trim().is_empty() {
+                    if record.file_path.trim().is_empty() {
                         tracing::warn!(
                             workspace = %tab_ws,
                             tab_order = record.tab_order,
@@ -3896,22 +3905,17 @@ impl EditorState {
     /// The most interesting child git status (Modified > Added); only meaningful for an expanded
     /// dir.
     fn dir_git_status(&self, node: &widgets::TreeNode) -> Option<GitFileStatus> {
-        let mut best: Option<GitFileStatus> = None;
+        let mut best = None;
         for child in &node.children {
-            if child.is_dir {
-                if let Some(status) = self.dir_git_status(child) {
-                    if best != Some(GitFileStatus::Modified) {
-                        best = Some(status);
-                    }
-                }
+            let status = if child.is_dir {
+                self.dir_git_status(child)
             } else {
-                match self.git_status_cache.get(&child.full_path) {
-                    Some(&GitFileStatus::Modified) => return Some(GitFileStatus::Modified),
-                    Some(&GitFileStatus::Added) => {
-                        best = Some(GitFileStatus::Added);
-                    }
-                    None => {}
-                }
+                self.git_status_cache.get(&child.full_path).copied()
+            };
+            match status {
+                Some(GitFileStatus::Modified) => return Some(GitFileStatus::Modified),
+                Some(GitFileStatus::Added) => best = Some(GitFileStatus::Added),
+                None => {}
             }
         }
         best
@@ -3992,14 +3996,8 @@ impl EditorState {
         };
         let icon_color = if is_ignored {
             theme::TEXT_FAINT
-        } else if is_expanded && dir_status.is_some() {
-            match dir_status {
-                Some(GitFileStatus::Modified) => theme::STATUS_WARNING,
-                Some(GitFileStatus::Added) => theme::STATUS_SUCCESS,
-                _ => theme::ACCENT_LIGHT,
-            }
         } else if is_expanded {
-            theme::ACCENT_LIGHT
+            git_status_color(dir_status.as_ref(), theme::ACCENT_LIGHT)
         } else {
             theme::TEXT_MUTED
         };
@@ -4010,15 +4008,11 @@ impl EditorState {
             (format!("{} [⚠ {err}]", node.name), theme::STATUS_ERROR)
         } else if is_ignored {
             (node.name.clone(), theme::TEXT_FAINT)
-        } else if dir_status.is_some() {
-            let color = match dir_status {
-                Some(GitFileStatus::Modified) => theme::STATUS_WARNING,
-                Some(GitFileStatus::Added) => theme::STATUS_SUCCESS,
-                _ => theme::TEXT_SECONDARY,
-            };
-            (node.name.clone(), color)
         } else {
-            (node.name.clone(), theme::TEXT_SECONDARY)
+            (
+                node.name.clone(),
+                git_status_color(dir_status.as_ref(), theme::TEXT_SECONDARY),
+            )
         };
 
         let is_focused = widgets::tree_node_focused(&self.file_tree, &node.full_path);
@@ -4104,12 +4098,8 @@ impl EditorState {
             theme::STATUS_ERROR
         } else if is_ignored {
             theme::TEXT_FAINT
-        } else if git_status == Some(&GitFileStatus::Modified) {
-            theme::STATUS_WARNING
-        } else if git_status == Some(&GitFileStatus::Added) {
-            theme::STATUS_SUCCESS
         } else {
-            theme::TEXT_SECONDARY
+            git_status_color(git_status, theme::TEXT_SECONDARY)
         };
         let name_weight = if is_selected {
             iced::font::Weight::Bold
@@ -4119,29 +4109,23 @@ impl EditorState {
 
         let name_text: Element<'a, EditorMessage> =
             self.build_rename_input(node).unwrap_or_else(|| {
+                let name = text(&node.name)
+                    .size(widgets::TREE_FONT_SIZE)
+                    .color(name_color)
+                    .font(iced::Font {
+                        weight: name_weight,
+                        ..theme::FONT_REGULAR
+                    });
                 if node.error.is_some() {
                     row![
-                        text(&node.name)
-                            .size(widgets::TREE_FONT_SIZE)
-                            .color(name_color)
-                            .font(iced::Font {
-                                weight: name_weight,
-                                ..theme::FONT_REGULAR
-                            }),
+                        name,
                         Space::new().width(theme::SPACE_4),
                         text("[⚠]").size(theme::TEXT_11).color(theme::STATUS_ERROR),
                     ]
                     .align_y(Alignment::Center)
                     .into()
                 } else {
-                    text(&node.name)
-                        .size(widgets::TREE_FONT_SIZE)
-                        .color(name_color)
-                        .font(iced::Font {
-                            weight: name_weight,
-                            ..theme::FONT_REGULAR
-                        })
-                        .into()
+                    name.into()
                 }
             });
 

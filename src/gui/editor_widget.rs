@@ -1130,7 +1130,7 @@ impl EditorBuffer {
         if let Some(pair) = find_matching_bracket(&text, cl, cc) {
             // On the opening bracket jump to the close, on the closing one jump to the open.
             let ((ol, oc), (close_l, close_c)) = pair;
-            let at_open = cl == ol && (cc == oc || cc == oc + 1 || (cc > 0 && cc - 1 == oc));
+            let at_open = cl == ol && (cc == oc || cc == oc + 1);
             let at_close = cl == close_l && cc == close_c;
 
             if at_open {
