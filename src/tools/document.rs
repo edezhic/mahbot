@@ -35,7 +35,8 @@ use document_engine::vocabulary::{Family, pdf_metadata_fields, rules};
 
 use super::GENERATED_DIR;
 
-/// The marker every produced file reaches a caller through: `[FILE:<path>]`.
+/// The prefix of the `[FILE:<path>]` marker a produced file reaches a caller through;
+/// [`produced_file_marker`] wraps deliverable pictures in `[IMAGE:<path>]` instead.
 pub(crate) const FILE_MARKER: &str = "[FILE:";
 
 /// Longest base name kept from `file_name`; the extension and suffix are added on top.
@@ -315,7 +316,7 @@ struct Rules {
     paragraph_style_max: usize,
     /// A pptx `format_text` size in points; `<a:rPr sz>` counts hundredths.
     slide_text_size_points: Span,
-    /// A xlsx `format_cells` font size in points; Excel's own box holds 1 to 409.
+    /// An xlsx `format_cells` font size in points; Excel's own box holds 1 to 409.
     cell_font_points: Span,
     column_width_chars: Span,
     row_height_points: Span,
@@ -599,7 +600,8 @@ fn values_arg(kind: &str) -> Value {
     })
 }
 
-/// `pages`: `"all"` or a comma-separated list of `N` and `N-M`.
+/// `pages`: page selections — absent, null or empty means every page, and an element is `"all"` or
+/// a comma-separated list of `N` and `N-M`; `split` requires at least one entry.
 fn pages_arg(split: bool) -> Value {
     let element = text_arg("A page, a range, or a comma list like \"1-3,5\".");
     if split {

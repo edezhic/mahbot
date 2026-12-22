@@ -299,7 +299,7 @@ impl Tool for PhotocraftTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // The reference document must arrive whole; every other answer is capped in this module.
+        // The reference document arrives whole; every other answer is capped at MAX_ANSWER_BYTES.
         true
     }
 
