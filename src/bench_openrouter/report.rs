@@ -1,14 +1,16 @@
 //! Report artifacts for `mahbot bench-openrouter` full runs: four per run under
 //! `<output-dir>/bench-openrouter/<run-ts>/` — `report.json` (run meta, one entry per discovered
 //! endpoint, artifact paths), `summary.md` (meta table, counts and privacy/ZDR notes, endpoint
-//! table, methodology, abort note), `providers.json` (the verbatim discovery snapshot with the key
-//! redacted, plus derived `privacy` and `zdr` sections) and `manifest.json` (scrubbed argv + env +
-//! config + outcome; the key is ALWAYS scrubbed).
+//! table, methodology, abort note), `providers.json` (the verbatim discovery snapshot — the raw
+//! `/key` envelope is a usage/limit metadata record, not the secret — plus derived `privacy` and
+//! `zdr` sections) and `manifest.json` (scrubbed argv + env + config + outcome; the key is ALWAYS
+//! scrubbed).
 //!
 //! `<output-dir>` defaults to `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of different
 //! models take separate folders and locks; every artifact is mirrored into
-//! `<output-dir>/bench-openrouter/latest/`. The `build_*` functions do no I/O — [`build_manifest`]
-//! reads process env vars; [`write_artifacts`] and [`acquire_run_lock`] are the I/O boundaries.
+//! `<output-dir>/bench-openrouter/latest/`. [`build_report`] and [`build_summary_md`] are pure;
+//! [`build_manifest`] reads the three bench env vars; [`write_artifacts`] and [`acquire_run_lock`]
+//! are the I/O boundaries.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -141,14 +143,15 @@ pub(crate) fn build_manifest(
     }
 
     let mut env = serde_json::Map::new();
-    if let Ok(v) = std::env::var("MAHBOT_BENCH_MODEL") {
+    if let Ok(v) = std::env::var("MAHBOT_BENCH_MODEL")
+        && !v.is_empty()
+    {
         env.insert("MAHBOT_BENCH_MODEL".to_string(), json!(v));
     }
-    if std::env::var("MAHBOT_BENCH_API_KEY").is_ok() {
-        env.insert("MAHBOT_BENCH_API_KEY".to_string(), json!("***"));
-    }
-    if std::env::var("OPENROUTER_API_KEY").is_ok() {
-        env.insert("OPENROUTER_API_KEY".to_string(), json!("***"));
+    for name in ["MAHBOT_BENCH_API_KEY", "OPENROUTER_API_KEY"] {
+        if std::env::var(name).is_ok_and(|v| !v.is_empty()) {
+            env.insert(name.to_string(), json!("***"));
+        }
     }
 
     json!({
@@ -257,7 +260,8 @@ pub(crate) fn build_report(
 
     let endpoints_healthy = decisions.iter().filter(|d| d.is_healthy()).count();
     let endpoints_selected = decisions.iter().filter(|d| d.selected).count();
-    // False when any row is truncated.
+    // False when any selected provider run was truncated; vacuously true when none ran (an early
+    // abort).
     let ladder_completed = !providers.iter().any(|run| run.truncated);
     let privacy_source = if privacy.source.is_some() {
         "provider"
@@ -471,7 +475,8 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
          stays text-only. Filtering is skipped when the model does not accept image input.\n\
          - Static price: the blended cost of 1B tokens at the {cached_pct}% cached / \
          {input_pct}% input / {output_pct}% output usage mix, volume-independent and without \
-         per-request fees; `n/a` when the endpoint advertises no pricing. It assumes the \
+         per-request fees; `n/a` when the endpoint's advertised prompt or completion price is \
+         absent or unparseable. It assumes the \
          advertised cache-read price applies (the full prompt price stands in where none is \
          advertised), and applies no cache-write fee and no time-of-day price override. The \
          advertised prices are used as listed — they are already net of any discount.\n\
@@ -506,7 +511,7 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
 }
 
 /// Static price per [`PRICE_TOKENS`] tokens at the usage mix, no per-request fee and no discount.
-/// `None` when pricing is absent.
+/// `None` when pricing is absent or its prompt/completion price is missing or unparseable.
 #[must_use]
 pub(crate) fn static_price_usd_per_1b(pricing: Option<&Pricing>) -> Option<f64> {
     let p = pricing?;
@@ -519,51 +524,26 @@ pub(crate) fn static_price_usd_per_1b(pricing: Option<&Pricing>) -> Option<f64> 
     Some((price * PRICE_SCALE).round() / PRICE_SCALE)
 }
 
-/// The discovery snapshot for `providers.json`: the key flagged redacted, plus derived `privacy`
-/// and `zdr` sections, so the rest stays a verbatim upstream record.
+/// The discovery snapshot for `providers.json`: the raw discovery payloads verbatim (the `/key`
+/// body is a usage/limit envelope, not the secret), plus derived `privacy` and `zdr` sections.
 #[must_use]
 pub(crate) fn providers_snapshot_json(
     snapshot: &DiscoverySnapshot,
     privacy: &PrivacySnapshot,
     zdr: &ZdrSnapshot,
 ) -> serde_json::Value {
-    let entries: Vec<serde_json::Value> = privacy
-        .entries
-        .iter()
-        .map(|entry| {
-            json!({
-                "tag": entry.tag,
-                "trains": entry.trains,
-                "publishes": entry.publishes,
-            })
-        })
-        .collect();
-    let zdr_entries: Vec<serde_json::Value> = zdr
-        .entries
-        .as_deref()
-        .unwrap_or(&[])
-        .iter()
-        .map(|entry| {
-            json!({
-                "model_id": entry.model_id,
-                "tag": entry.tag,
-                "safety_retention": entry.safety_retention,
-            })
-        })
-        .collect();
     json!({
         "fetched_at": snapshot.fetched_at,
         "models": snapshot.raw_models_json,
         "endpoints": snapshot.raw_endpoints_json,
         "key": snapshot.raw_key_json,
-        "key_redacted": true,
         "privacy": {
             "source": privacy.source_label(),
-            "entries": entries,
+            "entries": privacy.entries,
         },
         "zdr": {
             "source": zdr.source_label(),
-            "entries": zdr_entries,
+            "entries": zdr.entries.as_deref().unwrap_or(&[]),
         },
     })
 }
@@ -575,7 +555,7 @@ mod tests {
     use crate::bench_openrouter::zdr::ZdrEntry as ZdrListEntry;
 
     /// The manifest leaves the machine, so the key must never appear in it, bare or in an
-    /// `--api-key=…` spelling.
+    /// `--api-key=…` spelling; empty env values resolve as unset at runtime, so they are omitted.
     #[test]
     fn build_manifest_redacts_keys() {
         let args = vec![
@@ -601,9 +581,9 @@ mod tests {
         };
         let _guard = crate::util::test::env_lock();
         unsafe {
-            std::env::remove_var("MAHBOT_BENCH_MODEL");
-            std::env::remove_var("MAHBOT_BENCH_API_KEY");
-            std::env::remove_var("OPENROUTER_API_KEY");
+            std::env::set_var("MAHBOT_BENCH_MODEL", "acme/m1");
+            std::env::set_var("MAHBOT_BENCH_API_KEY", "");
+            std::env::set_var("OPENROUTER_API_KEY", "");
         }
         let manifest = build_manifest(&args, &opts, &meta());
         let s = manifest.to_string();
@@ -615,6 +595,16 @@ mod tests {
         assert_eq!(manifest["config"]["model"], "acme/m1");
         assert_eq!(manifest["outcome"]["exit_code"], 0);
         assert_eq!(manifest["tool"], "bench-openrouter");
+        assert_eq!(
+            manifest["env"],
+            json!({"MAHBOT_BENCH_MODEL": "acme/m1"}),
+            "non-empty env is recorded, empty env is omitted"
+        );
+        unsafe {
+            std::env::remove_var("MAHBOT_BENCH_MODEL");
+            std::env::remove_var("MAHBOT_BENCH_API_KEY");
+            std::env::remove_var("OPENROUTER_API_KEY");
+        }
     }
 
     fn endpoint(tag: &str, pricing: &serde_json::Value) -> EndpointInfo {
@@ -914,6 +904,8 @@ mod tests {
             raw_key_json: json!({"data": {}}),
         };
         let providers = providers_snapshot_json(&snapshot, &privacy(), &zdr());
+        assert_eq!(providers["key"], snapshot.raw_key_json);
+        assert!(providers.get("key_redacted").is_none());
         assert_eq!(providers["zdr"]["source"], "openrouter");
         assert_eq!(
             providers["zdr"]["entries"].as_array().map(Vec::len),

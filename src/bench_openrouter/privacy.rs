@@ -35,7 +35,7 @@ static PAYLOAD_MARKER: LazyLock<regex::Regex> = LazyLock::new(|| {
         .expect("the data-policy marker regex compiles")
 });
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
 pub(crate) struct PolicyEntry {
     /// The payload's `provider_slug`, matched against a row's endpoint tag.
     pub tag: String,

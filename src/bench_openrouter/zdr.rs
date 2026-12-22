@@ -5,7 +5,7 @@
 //! reports for the benched model, not the requested id. Informational only: nothing in discovery,
 //! selection, ordering, routing or the benchmark requests depends on it.
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::bench_openrouter::discovery::DiscoveryClient;
 
@@ -17,7 +17,7 @@ pub(crate) const UNAVAILABLE: &str = "unavailable";
 /// The `source` of a snapshot whose list was obtained.
 pub(crate) const OBTAINED: &str = "openrouter";
 
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 pub(crate) struct ZdrEntry {
     pub model_id: String,
     pub tag: String,

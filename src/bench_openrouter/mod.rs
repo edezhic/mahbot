@@ -564,7 +564,8 @@ Exit codes:
   2  Usage error (unknown flag / bad value).
 
 Redaction: the API key is never printed. --api-key / env values are recorded
-as '***' in manifest.json; providers.json marks the key payload redacted.
+as '***' in manifest.json; providers.json keeps the raw /key metadata envelope
+verbatim (a usage/limit record, not the secret).
 
 Not implemented (design-only): --from-plan, --max-gap-min, --all-endpoints,
 the streaming probe, and the /generation audit.
@@ -1118,7 +1119,6 @@ pub(crate) fn build_plan(data: &PlanData<'_>) -> serde_json::Value {
             "limit_remaining": snapshot.key.limit_remaining,
             "limit_reset": snapshot.key.limit_reset,
             "is_free_tier": snapshot.key.is_free_tier,
-            "redacted": true,
         },
         "discovery": {
             "fetched_at": snapshot.fetched_at,
