@@ -414,7 +414,8 @@ async fn resolve_video_source(
         return Ok(video_url.to_string());
     }
     // Only clips already inside the caller's own workspace may be uploaded — an arbitrary file is
-    // an exfiltration risk.
+    // an exfiltration risk — except on the owner's command line, which `resolve_local_media_path`
+    // exempts.
     let canonical = super::resolve_local_media_path(video_url, ws, "clip").await?;
     if !crate::util::has_extension(&canonical, UPLOADABLE_CLIPS) {
         anyhow::bail!(
@@ -434,7 +435,7 @@ async fn resolve_video_source(
 }
 
 /// Resolve an image input: public URL (GET-validated) or a local file inside the caller's
-/// workspace.
+/// workspace (the owner's command line is exempt in `resolve_local_media_path`).
 async fn resolve_image_input(
     input: &str,
     ws: &crate::Workspace,

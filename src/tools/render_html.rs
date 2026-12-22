@@ -8,9 +8,9 @@
 //! refused.
 //!
 //! The capture runs through the interactive tool's dispatch, at a fixed 1280 px viewport clipped to
-//! the page's box; every browser step shares one budget. A render action takes a chrome-use session
-//! of its own and stops it, while a read's address picture uses the run's own tab, which the run
-//! releases with everything else it opened.
+//! the page's box; every browser step shares one budget. A capture with no caller session takes a
+//! chrome-use session of its own and stops it, while a read's address picture uses the run's own
+//! tab, which the run releases with everything else it opened.
 
 use std::io::{ErrorKind, Read as _, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
@@ -595,7 +595,8 @@ fn handle_request(request: &Request, context: &ServerContext) -> Vec<u8> {
     else {
         return error_response(404, "Not Found");
     };
-    // The hard boundary: a canonical target outside the workspace is not served.
+    // The hard boundary: a canonical target outside `context.root` (the page's own folder) is
+    // not served.
     if !crate::util::is_within(&canonical, &context.root) {
         return error_response(404, "Not Found");
     }

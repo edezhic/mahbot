@@ -470,8 +470,9 @@ impl SettingsState {
     }
 
     /// Re-sync the routing-order editors for the two model slots that [`Self::routing_group`]
-    /// renders: create a missing one, and correct one created before the config was read. The
-    /// saved slot list is the display's only source.
+    /// renders: create a missing one and refresh an existing one to the saved slot order.
+    /// [`Self::routing_group`] displays `slot_effective_order` (the saved order with the built-in
+    /// default fallback), while the editor is seeded from the saved `slot_order`.
     fn resync_routing_editors(&mut self) {
         for slot in ModelSlot::ALL {
             let model = self.config.slot_model(slot);
@@ -708,8 +709,8 @@ impl SettingsState {
             let _ = self
                 .config
                 .set_string_field(key, value.as_deref().unwrap_or_default());
-            // A model change re-keys the routing rows: sync the routing editors so the rows render
-            // without a missing-editor panic.
+            // A model change re-keys the routing rows: sync the routing editors before the next
+            // render, so a mid-keystroke name keeps its row.
             if matches!(key, CONFIG_KEY_MANAGER_MODEL | CONFIG_KEY_WORKER_MODEL) {
                 self.resync_routing_editors();
             }

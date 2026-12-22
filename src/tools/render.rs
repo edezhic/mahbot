@@ -5,7 +5,8 @@
 //! outside it is simply not drawn. Families come from the machine, the shipped font answering what
 //! it cannot supply (see [`fonts`]); a document page uses the engine's faces, so it can differ
 //! between machines. One page at a time: a PDF, a Word document, a workbook or a deck is rendered
-//! one named page at a time, and a `page` that is missing or past the end is refused with the
+//! one named page at a time. A single-page PDF with no `page` defaults to page 1; a missing page
+//! on a multi-page PDF or an Office document, and any out-of-range page, is refused with the
 //! count. Nothing interactive — form values, comments, links — reaches the picture.
 
 use std::borrow::Cow;
@@ -31,7 +32,7 @@ use crate::Workspace;
 /// drawing that names no family or one the machine cannot supply.
 const TEXT_FONT: &[u8] = include_bytes!("../../assets/render/NotoSans-Regular.ttf");
 
-/// The longest side this action fits a picture to, in pixels: a larger SVG, PDF page or HTML
+/// The longest side the renderer fits a picture to, in pixels: a larger SVG, PDF page or HTML
 /// capture is scaled down with its aspect ratio kept, a smaller one left alone (an Office page
 /// keeps the engine's own size). 2048 bounds one render at 16 MB of pixels.
 pub(super) const MAX_LONG_SIDE_PX: u32 = 2048;
@@ -59,8 +60,9 @@ enum RenderKind {
     Html,
 }
 
-/// Draw `requested` into a PNG, long side capped at [`MAX_LONG_SIDE_PX`] and never upscaled. `page`
-/// names a page of a PDF or Office document only.
+/// Draw `requested` into a PNG; an SVG, PDF page or HTML capture has its long side capped at
+/// [`MAX_LONG_SIDE_PX`] and is never upscaled, while an Office page keeps the engine's own size.
+/// `page` names a page of a PDF or Office document only.
 pub(crate) async fn picture(
     ws: &Workspace,
     access: PathAccess,
@@ -78,8 +80,8 @@ pub(crate) async fn picture(
             .map_err(|error| anyhow::anyhow!("cannot render {requested}: {error:#}"))?;
         let workspace = ws.as_path().to_string_lossy();
         let _permit = capture_permit().await;
-        // A read's address picture opens in the run's own tab and is released with the run; the
-        // render action takes a session of its own and stops it.
+        // A read's address picture opens in the run's own tab and is released with the run; a
+        // capture with no caller session takes a session of its own and stops it.
         return match chrome {
             Some(chrome) => {
                 let _tab = chrome.lock(super::chrome::DEFAULT_TAB).await;

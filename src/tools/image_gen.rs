@@ -347,7 +347,9 @@ impl ImageGenTool {
         let size_arg = super::get_opt_named_str(entry, "size")?;
         let images: Vec<String> = super::get_str_array(entry, "images")?;
 
-        // Confine every reference before any other access: a refused path is never stat'ed or read.
+        // Confine every reference before any other access: `resolve_local_media_path` canonicalizes
+        // and stats the path, and refuses one outside the workspace or a closed area before any
+        // bytes are read.
         let mut reference_paths = Vec::with_capacity(images.len());
         for img_path in &images {
             reference_paths
@@ -881,8 +883,8 @@ fn failure_cause(last: &AttemptFailure, has_references: bool) -> String {
             connect,
         } => {
             let secs = elapsed_ms / 1000;
-            // Only two combinations are reachable: a connect timeout inside the 10s cap, a request
-            // timeout at it.
+            // Only two combinations are reachable: a connect timeout at the 10 s connect limit, a
+            // request timeout at the 10-minute request limit.
             if *connect {
                 format!(
                     "connection timed out after {secs} s — the request never reached \
@@ -1176,8 +1178,8 @@ impl std::fmt::Display for ExtractImageError {
 
 /// Extract the first non-empty `data[].b64_json` payload and its optional `media_type`: raw base64
 /// (not a data URI), `media_type` possibly absent (PNG default). `Err` when the body carries a
-/// provider `error` object — a billed 200-with-error — or lacks image data; the variant picks the
-/// telemetry class.
+/// provider `error` object — a billed 200-with-error — or lacks image data; the variant is only
+/// formatted via `Display`.
 fn extract_response_image(
     body: &serde_json::Value,
 ) -> Result<(String, Option<String>), ExtractImageError> {

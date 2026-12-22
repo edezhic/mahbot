@@ -12,7 +12,7 @@ One call, three mutually exclusive shapes, decided by the inputs you pass:
 - `video_url` — the clip to edit; present, the call edits that clip, omitted, a new clip is generated.
 - `images` — a new clip's ONE start picture, or an edit's up to 9 guiding pictures.
 - `first_frame`, `last_frame` — the exact first and/or last frame of a new clip.
-- `duration` — output duration in seconds for a new clip; the active model's capability block gives the valid values.
+- `duration` — output duration in seconds for a new clip; an unanchored new clip's duration is checked against the active model's capability block, while a frame-anchored clip is checked only against the model's own duration rule.
 - `resolution` — desired resolution for a new clip, from the active model's capability block.
 - `aspect_ratio` — aspect ratio for a new clip, from the active model's capability block.
 - `size` — exact size of a new clip in `WxH` form (e.g. `1280x720`).
@@ -31,7 +31,7 @@ A new clip's reference must be PNG, JPEG or WebP. References over 1.5 MB are com
 
 An edit's guiding pictures and the frame anchors must be JPG/JPEG/PNG/WEBP/HEIC/HEIF and at most 30 MB; source clips are limited to 50 MB, and local MP4/MOV clips whose duration falls outside the active model's input range are rejected before upload.
 
-`resolution`, `aspect_ratio`, `size` and a new clip's `duration` are checked against the active model's capability block before submission — a value the model does not declare is refused, never sent — while an edit is not measured against that range. When the block is absent nothing is pre-checked, so keep those parameters conservative and model-agnostic.
+`resolution`, `aspect_ratio`, `size` and an unanchored new clip's `duration` are checked against the active model's capability block before submission — a value the model does not declare is refused, never sent — while an edit is not measured against that range and a frame-anchored clip's `duration` is checked only by the model's own duration rule, not the catalog range. When the block is absent, `resolution`, `aspect_ratio`, `size` and an unanchored `duration` are not pre-checked, so keep them conservative and model-agnostic.
 
 ## The result
 
