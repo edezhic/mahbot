@@ -4263,10 +4263,8 @@ mod tests {
         content: &str,
     ) -> (crate::Workspace, String, String, AgentJob) {
         let conn = &crate::session::store().conn;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join(format!("worker_launch_{suffix}"))
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            &format!("worker_launch_{suffix}"),
             &format!("worker_launch_ws_{suffix}"),
         )
         .await;
@@ -4406,10 +4404,8 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("stage_worker_replay")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "stage_worker_replay",
             &format!("stage_worker_replay_ws_{suffix}"),
         )
         .await;
@@ -4499,10 +4495,8 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join(format!("worker_report_{suffix}"))
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            &format!("worker_report_{suffix}"),
             &format!("worker_report_ws_{suffix}"),
         )
         .await;
@@ -7102,11 +7096,7 @@ mod tests {
         content: &str,
     ) -> ChainStepSeed {
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root().join(tag).to_string_lossy(),
-            &format!("{tag}_ws_{suffix}"),
-        )
-        .await;
+        let ws = crate::util::test::workspace_at(&tag, &format!("{tag}_ws_{suffix}")).await;
         let branch_name = format!("{branch_prefix}_{suffix}");
         let branch = crate::address::AgentAddress::worker_branch(branch_name.clone()).id();
         let chain = crate::launch::Chain {
@@ -7498,10 +7488,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("plain_worker_report")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "plain_worker_report",
             &format!("plain_worker_report_ws_{suffix}"),
         )
         .await;
@@ -7571,10 +7559,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("failed_custom_notice")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "failed_custom_notice",
             &format!("failed_custom_ws_{suffix}"),
         )
         .await;
@@ -7650,10 +7636,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("suppressed_empty_launch")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "suppressed_empty_launch",
             &format!("suppressed_empty_ws_{suffix}"),
         )
         .await;
@@ -7756,10 +7740,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("sleep_ended_launch")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "sleep_ended_launch",
             &format!("sleep_ended_launch_ws_{suffix}"),
         )
         .await;
@@ -7839,13 +7821,9 @@ mod tests {
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let user = format!("note_only_{suffix}");
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("note_only_turn")
-                .to_string_lossy(),
-            &format!("note_only_ws_{suffix}"),
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("note_only_turn", &format!("note_only_ws_{suffix}"))
+                .await;
         let target =
             crate::agent::message_router::user_message_agent_id(&user, Role::Assistant, &ws.name);
         let content = crate::agent::format_note_message("analyst", "remember the ticket");
@@ -8121,13 +8099,8 @@ mod tests {
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let user = format!("batch_probe_{suffix}");
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("batch_turn")
-                .to_string_lossy(),
-            &format!("batch_turn_ws_{suffix}"),
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("batch_turn", &format!("batch_turn_ws_{suffix}")).await;
         let target =
             crate::agent::message_router::user_message_agent_id(&user, Role::Assistant, &ws.name);
         let first_id = format!("batch_first_{suffix}");
@@ -8215,10 +8188,8 @@ mod tests {
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let user = format!("reclaimed_owner_{suffix}");
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("reclaimed_owner")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "reclaimed_owner",
             &format!("reclaimed_owner_ws_{suffix}"),
         )
         .await;
@@ -8302,10 +8273,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("note_attach_turn")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "note_attach_turn",
             &format!("note_attach_turn_ws_{suffix}"),
         )
         .await;
@@ -8392,10 +8361,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("note_worker_turn")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "note_worker_turn",
             &format!("note_worker_turn_ws_{suffix}"),
         )
         .await;
@@ -8481,10 +8448,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("note_only_worker")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "note_only_worker",
             &format!("note_only_worker_ws_{suffix}"),
         )
         .await;
@@ -8571,10 +8536,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("unpause_branch")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "unpause_branch",
             &format!("unpause_branch_ws_{suffix}"),
         )
         .await;
@@ -8782,13 +8745,9 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("stage_note_turn")
-                .to_string_lossy(),
-            &format!("stage_note_ws_{suffix}"),
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("stage_note_turn", &format!("stage_note_ws_{suffix}"))
+                .await;
         let stage =
             crate::jobs::stage_session_id(&format!("ticket_{suffix}"), Role::Engineer.as_str());
         let user = format!("stage_note_user_{suffix}");
@@ -8918,10 +8877,8 @@ mod tests {
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("extract_replay")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "extract_replay",
             &format!("extract_replay_ws_{suffix}"),
         )
         .await;

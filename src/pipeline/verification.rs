@@ -1295,13 +1295,7 @@ mod tests {
     async fn a_resumed_round_reads_the_profile_it_recorded() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("round_profile")
-                .to_string_lossy(),
-            "round_profile_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("round_profile", "round_profile_ws").await;
         let board = crate::pipeline::board::store();
         let id =
             crate::util::test::make_ticket(board, &ws, "A ticket", TicketPhase::Verification).await;

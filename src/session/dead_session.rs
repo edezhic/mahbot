@@ -764,10 +764,8 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("recovered_stage_worker")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "recovered_stage_worker",
             &format!("recovered_stage_worker_ws_{suffix}"),
         )
         .await;

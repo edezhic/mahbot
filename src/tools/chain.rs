@@ -1059,13 +1059,7 @@ mod tests {
     async fn a_schema_that_can_be_filled_replaces_the_answer() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_filled")
-                .to_string_lossy(),
-            "chain_filled_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("chain_filled", "chain_filled_ws").await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
@@ -1181,13 +1175,7 @@ mod tests {
     async fn the_last_answer_comes_back_to_the_conversation_that_started_it() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_last")
-                .to_string_lossy(),
-            "chain_last_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("chain_last", "chain_last_ws").await;
         let chain = chain(
             "laststep",
             "chain_last_ws",
@@ -1218,13 +1206,8 @@ mod tests {
     async fn a_step_that_cannot_be_dispatched_fails_the_chain() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_dispatch_fail")
-                .to_string_lossy(),
-            "chain_dispatch_fail_ws",
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("chain_dispatch_fail", "chain_dispatch_fail_ws").await;
         let chain = chain(
             "dispatch_fail",
             "chain_dispatch_fail_ws",
@@ -1260,13 +1243,7 @@ mod tests {
     async fn stopping_a_chain_drops_only_its_own_rows() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_stop")
-                .to_string_lossy(),
-            "chain_stop_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("chain_stop", "chain_stop_ws").await;
         let mine = chain(
             "mine",
             "chain_stop_ws",
@@ -1392,13 +1369,7 @@ mod tests {
     async fn a_step_woken_by_the_stop_does_not_start_the_next_one() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_woken_stop")
-                .to_string_lossy(),
-            "chain_woken_stop_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("chain_woken_stop", "chain_woken_stop_ws").await;
         let chain = chain(
             "woken_stop",
             "chain_woken_stop_ws",
@@ -1459,13 +1430,7 @@ mod tests {
     async fn a_queued_envelope_or_a_conversation_keeps_a_chain_in_flight() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_records")
-                .to_string_lossy(),
-            "chain_records_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("chain_records", "chain_records_ws").await;
         let chain = chain(
             "records",
             &ws.name,
@@ -1856,13 +1821,7 @@ mod tests {
     async fn a_step_on_a_frozen_workspace_ends_the_chain_stopped() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_frozen")
-                .to_string_lossy(),
-            "chain_frozen_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("chain_frozen", "chain_frozen_ws").await;
         let chain = chain(
             "frozen_step",
             "chain_frozen_ws",

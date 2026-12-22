@@ -1227,6 +1227,12 @@ pub async fn create_test_workspace(path: &str, name: &str) -> crate::Workspace {
     ws
 }
 
+/// Insert a workspace row at `test_root().join(dir)` named `name`; no directory is created.
+/// Requires [`init_test_stores`] (via [`create_test_workspace`]).
+pub(crate) async fn workspace_at(dir: &str, name: &str) -> crate::Workspace {
+    create_test_workspace(&test_root().join(dir).to_string_lossy(), name).await
+}
+
 /// Create `test_root().join(dir)` and insert it as a confirmed managed workspace named `name`.
 /// Requires [`init_test_stores`] (via [`create_test_workspace`]).
 pub(crate) async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {

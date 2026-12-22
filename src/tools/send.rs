@@ -1404,13 +1404,7 @@ mod tests {
     async fn a_chain_belongs_to_the_owner_assistant_alone() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("send_chain_gate")
-                .to_string_lossy(),
-            "send_chain_gate_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("send_chain_gate", "send_chain_gate_ws").await;
         let next = json!({"addressee": "worker"});
 
         // The Engineer's worker-only instance has no such argument.
@@ -1592,13 +1586,8 @@ mod tests {
     async fn a_malformed_schema_is_refused_before_anything_runs() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("send_schema_refused")
-                .to_string_lossy(),
-            "send_schema_refused_ws",
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("send_schema_refused", "send_schema_refused_ws").await;
         let conn = &crate::session::store().conn;
         let pending = || async {
             let mut ids: Vec<String> = crate::jobs::list_pending_jobs(conn)
@@ -1641,13 +1630,8 @@ mod tests {
     async fn a_step_that_would_inherit_a_folder_it_cannot_work_in_refuses_the_call() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("send_chain_refused")
-                .to_string_lossy(),
-            "send_chain_refused_ws",
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("send_chain_refused", "send_chain_refused_ws").await;
         let managed = crate::util::test::managed_workspace(
             "send_chain_refused_project",
             "send_chain_refused_project",

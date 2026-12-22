@@ -4202,13 +4202,8 @@ mod tests {
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(crate::util::test::FakeProvider::new().ok("never reached"));
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("frozen_before_turn")
-                .to_string_lossy(),
-            "frozen_before_turn_ws",
-        )
-        .await;
+        let ws =
+            crate::util::test::workspace_at("frozen_before_turn", "frozen_before_turn_ws").await;
         // The freeze is already in force when the turn is dequeued: no agent is registered yet.
         crate::workspace::store()
             .conn
@@ -4293,13 +4288,7 @@ mod tests {
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(crate::util::test::FakeProvider::new().ok("the answer"));
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("paused_roles")
-                .to_string_lossy(),
-            "paused_roles_ws",
-        )
-        .await;
+        let ws = crate::util::test::workspace_at("paused_roles", "paused_roles_ws").await;
         crate::workspace::store()
             .conn
             .execute(
@@ -4419,10 +4408,8 @@ mod tests {
         let channel_name = "__test_recovered_declared_channel";
         registry.declare(channel_name);
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("recovered_channel")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "recovered_channel",
             &format!("recovered_channel_ws_{suffix}"),
         )
         .await;
@@ -4518,10 +4505,8 @@ mod tests {
         let (ready_spy, ready_sent) = crate::util::test::SpyChannel::new(READY);
         registry.register(Arc::new(ready_spy) as Arc<dyn Channel>);
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("recovered_registered")
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            "recovered_registered",
             &format!("recovered_registered_ws_{suffix}"),
         )
         .await;
@@ -5622,10 +5607,8 @@ mod tests {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
         let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join(format!("share_turn_{suffix}"))
-                .to_string_lossy(),
+        let ws = crate::util::test::workspace_at(
+            &format!("share_turn_{suffix}"),
             &format!("share_turn_ws_{suffix}"),
         )
         .await;
@@ -6203,13 +6186,7 @@ mod tests {
         );
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
         let source_name = format!("real_env_source_{suffix}");
-        let source_ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join(&source_name)
-                .to_string_lossy(),
-            &source_name,
-        )
-        .await;
+        let source_ws = crate::util::test::workspace_at(&source_name, &source_name).await;
         let admin_id = admin_assistant_id();
         let admin_ws = "personal:admin";
         // Clear a stale registration an earlier test may have left behind.
@@ -6496,13 +6473,7 @@ mod tests {
         );
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
         let ws_name = format!("custom_branch_turn_{suffix}");
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join(&ws_name)
-                .to_string_lossy(),
-            &ws_name,
-        )
-        .await;
+        let ws = crate::util::test::workspace_at(&ws_name, &ws_name).await;
         let branch = crate::address::AgentAddress::custom_role(&role_name, Some("draft")).id();
         let admin_id = admin_assistant_id();
         let mut admin_rx = register_agent(&admin_id);
@@ -6592,13 +6563,7 @@ mod tests {
         );
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
         let ws_name = format!("real_env_manager_{suffix}");
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join(&ws_name)
-                .to_string_lossy(),
-            &ws_name,
-        )
-        .await;
+        let ws = crate::util::test::workspace_at(&ws_name, &ws_name).await;
         let manager_id = crate::address::AgentAddress::manager(ws.name.clone()).id();
         let admin_id = admin_assistant_id();
         let mut admin_rx = register_agent(&admin_id);
