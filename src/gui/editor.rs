@@ -133,13 +133,10 @@ fn make_tab_and_data(
     saved_text_hash: u64,
 ) -> (Tab, TabData, Option<SystemTime>) {
     let content = EditorBuffer::from_file(text, path);
-    let file_name = Path::new(path)
-        .file_name()
-        .map_or_else(|| path.to_string(), |n| n.to_string_lossy().to_string());
 
     let tab = Tab {
         path: path.to_string(),
-        file_name,
+        file_name: crate::util::file_name_or_path(path).to_string(),
         is_dirty,
         line_ending,
     };
@@ -2871,10 +2868,7 @@ impl EditorState {
         let abs_path = self
             .abs_path(path)
             .expect("RenameRequested: selected_workspace_path already guarded above");
-        let file_name = Path::new(&abs_path)
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_default();
+        let file_name = crate::util::file_name_or_path(&abs_path).to_string();
         let is_dir = Path::new(&abs_path).is_dir();
 
         self.active_modal = Some(ModalKind::Rename(RenameTarget {
@@ -2996,7 +2990,6 @@ impl EditorState {
         }
     }
 
-    #[expect(clippy::too_many_lines)]
     fn rename_completed(
         &mut self,
         old_path: &str,
@@ -3034,18 +3027,20 @@ impl EditorState {
                     return Task::none();
                 };
 
-                if is_dir {
-                    for tab in &mut self.tabs {
-                        if let Some(new_tab_path) = rebase_abs_path(&tab.path, &old_abs, &new_abs) {
-                            tab.path = new_tab_path;
-                            tab.file_name = Path::new(&tab.path)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                        }
+                for tab in &mut self.tabs {
+                    if let Some(new_tab_path) = rebase_abs_path(&tab.path, &old_abs, &new_abs) {
+                        tab.path = new_tab_path;
+                        tab.file_name = crate::util::file_name_or_path(&tab.path).to_string();
                     }
-                    rekey_abs_map(&mut self.tab_contents, &old_abs, &new_abs);
+                }
+                // Re-key from the old absolute path so auto-refresh does not stat it and in-flight
+                // FileLoaded results still validate.
+                rekey_abs_map(&mut self.tab_contents, &old_abs, &new_abs);
+                rekey_abs_map(&mut self.file_mtimes, &old_abs, &new_abs);
+                rekey_abs_set(&mut self.deleted_file_toasted, &old_abs, &new_abs);
+                rekey_abs_map(&mut self.file_generations, &old_abs, &new_abs);
 
+                if is_dir {
                     if self.file_tree.expanded_dirs.remove(old_path) {
                         self.file_tree.expanded_dirs.insert(new_path.to_string());
                     }
@@ -3078,38 +3073,6 @@ impl EditorState {
                             update_entry_path(entry, &old_entries_prefix, new_path);
                         }
                         self.dir_entries.insert(new_path.to_string(), own_entries);
-                    }
-                } else {
-                    for tab in &mut self.tabs {
-                        if tab.path == old_abs {
-                            tab.path.clone_from(&new_abs);
-                            tab.file_name = Path::new(&new_abs)
-                                .file_name()
-                                .map(|n| n.to_string_lossy().to_string())
-                                .unwrap_or_default();
-                            break;
-                        }
-                    }
-                    if let Some(data) = self.tab_contents.remove(&old_abs) {
-                        self.tab_contents.insert(new_abs.clone(), data);
-                    }
-                }
-
-                // Re-key from the old absolute path so auto-refresh does not stat it and in-flight
-                // FileLoaded results still validate.
-                if is_dir {
-                    rekey_abs_map(&mut self.file_mtimes, &old_abs, &new_abs);
-                    rekey_abs_set(&mut self.deleted_file_toasted, &old_abs, &new_abs);
-                    rekey_abs_map(&mut self.file_generations, &old_abs, &new_abs);
-                } else {
-                    if let Some(mtime) = self.file_mtimes.remove(&old_abs) {
-                        self.file_mtimes.insert(new_abs.clone(), mtime);
-                    }
-                    if self.deleted_file_toasted.remove(&old_abs) {
-                        self.deleted_file_toasted.insert(new_abs.clone());
-                    }
-                    if let Some(file_gen) = self.file_generations.remove(&old_abs) {
-                        self.file_generations.insert(new_abs.clone(), file_gen);
                     }
                 }
 
