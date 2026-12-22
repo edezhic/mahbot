@@ -544,6 +544,14 @@ const AGENTS_JOB_ID_FLAG: Flag = Flag {
     purpose: "The job id a dispatch's acknowledgement printed",
 };
 
+/// The operation every family that publishes a reference uses — `config` has no reference document
+/// yet still publishes it, and `mcp` lists it last.
+const REFERENCE_OPERATION: Operation = Operation {
+    action: Some("reference"),
+    purpose: "Print every action and field of this surface",
+    flags: &[],
+};
+
 /// The command lines this file fronts: the admin Assistant's own toolset — the tool each family
 /// names, and nothing else the owner holds. Words are derived from here, so no surface keeps a
 /// stale list.
@@ -556,11 +564,7 @@ pub(crate) const FAMILIES: &[Family] = &[
                   media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
                   and set it all up in one command",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some("reference"),
-                purpose: "Print every action and field of this surface",
-                flags: &[],
-            },
+            REFERENCE_OPERATION,
             Operation {
                 action: Some("about"),
                 purpose: "Print the product's own README — what this system is, for a machine you \
@@ -822,11 +826,7 @@ pub(crate) const FAMILIES: &[Family] = &[
                   its commands, its profile, the active project and its maintenance — \
                   plus their tickets and board",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some("reference"),
-                purpose: "Print every action and field of this surface",
-                flags: &[],
-            },
+            REFERENCE_OPERATION,
             Operation {
                 action: Some("list"),
                 purpose: "List the managed workspaces",
@@ -1375,11 +1375,7 @@ pub(crate) const FAMILIES: &[Family] = &[
                   operations, wide format conversion, export options, folder batches and recorded \
                   actions",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some("reference"),
-                purpose: "Print every action and field of this surface",
-                flags: &[],
-            },
+            REFERENCE_OPERATION,
             Operation {
                 action: Some("commands"),
                 purpose: "List the engine's full command registry a chain can name, optionally \
@@ -1565,11 +1561,7 @@ pub(crate) const FAMILIES: &[Family] = &[
                 purpose: "Take a granted connection back",
                 flags: &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
             },
-            Operation {
-                action: Some("reference"),
-                purpose: "Print every action and field of this surface",
-                flags: &[],
-            },
+            REFERENCE_OPERATION,
         ]),
     },
 ];
@@ -2431,13 +2423,7 @@ fn parse_flags(
             | FlagKind::PathList
             | FlagKind::Structured(_)
             | FlagKind::Destination => {
-                let value = match inline {
-                    Some(value) => value.to_string(),
-                    None => rest
-                        .next()
-                        .cloned()
-                        .ok_or_else(|| grammar::flag_value_missing(name))?,
-                };
+                let value = grammar::flag_value(name, inline, &mut rest)?;
                 take_value(flag, &value, &mut args, &mut lists, &mut output_dir)?;
             }
         }
@@ -3165,13 +3151,7 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
         family.word,
         crate::db::ipc::ipc_call_with_wait(&root, &call).await,
     );
-    if let Some(answer) = decision.answer {
-        crate::util::print_stdout(&answer);
-    }
-    if let Some(diagnostic) = decision.diagnostic {
-        crate::util::print_stderr(&diagnostic);
-    }
-    decision.code.code()
+    report_verdict(decision)
 }
 
 /// The running product's storage root, or the class to exit with when there is none to send to.
@@ -3218,7 +3198,7 @@ async fn running_root(word: &str) -> Result<std::path::PathBuf, i32> {
     }
 }
 
-fn misuse(word: &str, reason: &str) -> i32 {
+pub(crate) fn misuse(word: &str, reason: &str) -> i32 {
     crate::util::print_stderr(&format!("mahbot {word}: {reason}"));
     crate::util::print_stderr(&format!("run 'mahbot {word} -h' for usage."));
     Exit::Usage.code()
@@ -3250,13 +3230,7 @@ pub async fn run_ask(args: &[String]) -> i32 {
         output_dir: None,
     };
     let decision = ask_verdict(crate::db::ipc::ipc_call_with_wait(&root, &call).await);
-    if let Some(answer) = decision.answer {
-        crate::util::print_stdout(&answer);
-    }
-    if let Some(diagnostic) = decision.diagnostic {
-        crate::util::print_stderr(&diagnostic);
-    }
-    decision.code.code()
+    report_verdict(decision)
 }
 
 /// Parse `mahbot ask`'s own command line. Its `--turn` is bespoke — the value always begins with a
@@ -3272,13 +3246,7 @@ fn parse_ask(tokens: &[String]) -> Result<AskTail, String> {
             grammar::Token::Help => return Ok(AskTail::Help),
             grammar::Token::Flag { name, inline } => (name, inline),
         };
-        let value = match inline {
-            Some(value) => value.to_string(),
-            None => rest
-                .next()
-                .cloned()
-                .ok_or_else(|| grammar::flag_value_missing(name))?,
-        };
+        let value = grammar::flag_value(name, inline, &mut rest)?;
         match name {
             "turn" => turns.push(turn_of(&value)?),
             "extract" => {
@@ -3535,6 +3503,17 @@ struct Verdict {
     answer: Option<String>,
     diagnostic: Option<String>,
     code: Exit,
+}
+
+/// Print one verdict's streams and return its exit code.
+fn report_verdict(decision: Verdict) -> i32 {
+    if let Some(answer) = decision.answer {
+        crate::util::print_stdout(&answer);
+    }
+    if let Some(diagnostic) = decision.diagnostic {
+        crate::util::print_stderr(&diagnostic);
+    }
+    decision.code.code()
 }
 
 /// Classify one attempt at an operation. A pure function of the attempt, so the decision can be

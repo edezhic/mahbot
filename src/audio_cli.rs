@@ -9,8 +9,8 @@
 use std::fmt::Write as _;
 use std::path::PathBuf;
 
-use crate::cli::{Exit, grammar};
-use crate::util::{print_stderr, print_stdout};
+use crate::cli::{Exit, grammar, misuse};
+use crate::util::print_stdout;
 
 // One flag of one operation: its value and its help line.
 struct Flag {
@@ -131,13 +131,7 @@ fn parse_flags(operation: Operation, tokens: &[String]) -> Result<Tail, String> 
         if values.iter().any(|(given, _)| *given == flag.name) {
             return Err(grammar::repeated_flag(flag.name));
         }
-        let value = match inline {
-            Some(value) => value.to_string(),
-            None => rest
-                .next()
-                .cloned()
-                .ok_or_else(|| grammar::flag_value_missing(name))?,
-        };
+        let value = grammar::flag_value(name, inline, &mut rest)?;
         values.push((flag.name, value));
     }
     Ok(Tail::Values(values))
@@ -318,15 +312,8 @@ pub async fn run(args: &[String]) -> i32 {
         }
         Ok(Invocation::Transcribe { input }) => engine::transcribe(&input).await,
         Ok(Invocation::Speak(request)) => engine::speak(&request).await,
-        Err(reason) => misuse(&reason),
+        Err(reason) => misuse("audio", &reason),
     }
-}
-
-/// Refuse what was asked for as the caller's own mistake.
-fn misuse(reason: &str) -> i32 {
-    print_stderr(&format!("mahbot audio: {reason}"));
-    print_stderr("run 'mahbot audio -h' for usage.");
-    Exit::Usage.code()
 }
 
 mod engine {
@@ -352,24 +339,27 @@ mod engine {
             Ok(metadata) if metadata.is_file() => {}
             // A directory has metadata too, and is not a recording.
             Ok(_) => {
-                return Err(misuse(&format!(
-                    "'{}' is not a file to transcribe",
-                    input.display()
-                )));
+                return Err(misuse(
+                    "audio",
+                    &format!("'{}' is not a file to transcribe", input.display()),
+                ));
             }
-            Err(e) => return Err(misuse(&cannot_read(input, &e))),
+            Err(e) => return Err(misuse("audio", &cannot_read(input, &e))),
         }
         // The recogniser's own rule: an unreadable input is the caller's mistake.
         let sound = match sound_of_file(input) {
-            Err(e) => return Err(misuse(&cannot_read(input, &e))),
+            Err(e) => return Err(misuse("audio", &cannot_read(input, &e))),
             Ok(Some(sound)) => sound,
             Ok(None) => {
-                return Err(misuse(&format!(
-                    "'{}' is not a recording — the product reads the names {}, and a file under \
+                return Err(misuse(
+                    "audio",
+                    &format!(
+                        "'{}' is not a recording — the product reads the names {}, and a file under \
                      another name only when its content is one of those containers",
-                    input.display(),
-                    listed(AUDIO_EXTENSIONS.iter().map(|name| format!("'.{name}'"))),
-                )));
+                        input.display(),
+                        listed(AUDIO_EXTENSIONS.iter().map(|name| format!("'.{name}'"))),
+                    ),
+                ));
             }
         };
         // No decoder here: read through the installed ffmpeg, refused before the models.
@@ -434,11 +424,14 @@ mod engine {
     pub(super) async fn speak(request: &Speak) -> i32 {
         // What the caller asked for, before anything is fetched.
         if request.text.trim().is_empty() {
-            return misuse("the text to speak says nothing — it is empty or only whitespace");
+            return misuse(
+                "audio",
+                "the text to speak says nothing — it is empty or only whitespace",
+            );
         }
         let destination = match resolve_destination(&request.output) {
             Ok(destination) => destination,
-            Err(reason) => return misuse(&reason),
+            Err(reason) => return misuse("audio", &reason),
         };
 
         // The set is obtained before the reading.
@@ -470,7 +463,7 @@ mod engine {
                 Exit::Ok.code()
             }
             Ok(None) => Exit::Ok.code(),
-            Err(reason) => misuse(&reason),
+            Err(reason) => misuse("audio", &reason),
         }
     }
 

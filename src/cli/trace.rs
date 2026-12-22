@@ -5,8 +5,7 @@
 
 use std::io::Write as _;
 
-use crate::cli::Exit;
-use crate::cli::grammar;
+use crate::cli::{Exit, grammar, misuse};
 use crate::trace::Range;
 use crate::util::{print_stderr, print_stdout};
 
@@ -56,7 +55,7 @@ pub fn run(args: &[String]) -> i32 {
             return Exit::Ok.code();
         }
         Ok(Asked::Read(range)) => range,
-        Err(reason) => return refuse(&reason),
+        Err(reason) => return misuse("trace", &reason),
     };
     let Some(root) = crate::config::storage_root() else {
         print_stderr("mahbot trace: the storage root cannot be resolved");
@@ -85,7 +84,7 @@ pub fn run(args: &[String]) -> i32 {
             Exit::Ok.code()
         }
         // A range the read refuses as invalid is the caller's mistake, not a failed read.
-        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => refuse(&e.to_string()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => misuse("trace", &e.to_string()),
         Err(e) => {
             print_stderr(&format!("mahbot trace: {e}"));
             Exit::Failed.code()
@@ -113,13 +112,7 @@ fn parse(args: &[String]) -> Result<Asked, String> {
             // Unknown is judged before the value is looked at.
             _ => return Err(grammar::unknown_flag(name, "trace")),
         };
-        let value = match inline {
-            Some(value) => value.to_string(),
-            None => rest
-                .next()
-                .cloned()
-                .ok_or_else(|| grammar::flag_value_missing(name))?,
-        };
+        let value = grammar::flag_value(name, inline, &mut rest)?;
         if given {
             return Err(grammar::repeated_flag(name));
         }
@@ -151,13 +144,6 @@ fn number<T: std::str::FromStr>(name: &str, unit: &str, value: &str) -> Result<T
     value
         .parse::<T>()
         .map_err(|_| grammar::bad_number(name, unit))
-}
-
-/// Refuse as the caller's own mistake: the words cannot mean it.
-fn refuse(reason: &str) -> i32 {
-    print_stderr(&format!("mahbot trace: {reason}"));
-    print_stderr("run 'mahbot trace -h' for usage.");
-    Exit::Usage.code()
 }
 
 #[cfg(test)]
