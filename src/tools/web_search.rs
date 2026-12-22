@@ -458,27 +458,27 @@ async fn verified_pictures(groups: Vec<Vec<Picture>>, cap: usize) -> Vec<Picture
         .collect()
 }
 
-#[derive(Debug, Clone)]
-pub(crate) struct CachedResult {
-    pub(crate) title: String,
-    pub(crate) url: String,
-    pub(crate) text: String,
+#[derive(Debug)]
+struct CachedResult {
+    title: String,
+    url: String,
+    text: String,
 }
 
-pub(crate) struct WebSearchCache {
+struct WebSearchCache {
     cache: RwLock<HashMap<u64, CachedResult>>,
     next_id: AtomicU64,
 }
 
 impl WebSearchCache {
-    pub(crate) fn new() -> Self {
+    fn new() -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
             next_id: AtomicU64::new(1),
         }
     }
 
-    pub(crate) async fn cache_result(&self, title: String, url: String, text: String) -> u64 {
+    async fn cache_result(&self, title: String, url: String, text: String) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         self.cache
             .write()
@@ -487,7 +487,7 @@ impl WebSearchCache {
         id
     }
 
-    pub(crate) async fn expand_result(&self, id: u64) -> anyhow::Result<String> {
+    async fn expand_result(&self, id: u64) -> anyhow::Result<String> {
         let cache_guard = self.cache.read().await;
 
         let cached = cache_guard.get(&id).ok_or_else(|| {
@@ -511,15 +511,13 @@ impl WebSearchCache {
         ))
     }
 
-    pub(crate) fn next_counter(&self) -> u64 {
+    fn next_counter(&self) -> u64 {
         self.next_id.load(Ordering::Relaxed)
     }
 }
 
 /// Turn a failed response into an error, preferring the provider's detail.
-pub(crate) async fn check_search_error(
-    response: reqwest::Response,
-) -> anyhow::Result<reqwest::Response> {
+async fn check_search_error(response: reqwest::Response) -> anyhow::Result<reqwest::Response> {
     if response.status().is_success() {
         return Ok(response);
     }
@@ -543,10 +541,7 @@ fn search_error_detail(body: &str) -> Option<String> {
 }
 
 impl WebSearchCache {
-    pub(crate) fn validate_execute_args<'a>(
-        &self,
-        args: &'a Value,
-    ) -> anyhow::Result<(&'a str, Option<u64>)> {
+    fn validate_execute_args<'a>(&self, args: &'a Value) -> anyhow::Result<(&'a str, Option<u64>)> {
         let query = super::get_opt_str_strict(args, "query")?.map(str::trim);
         let expand_id = super::get_opt_u64(args, "expand")?;
 
@@ -759,7 +754,8 @@ impl WebSearchTool {
         Ok(SearchAnswer { rows, pictures })
     }
 
-    /// The agent-facing output: one line per result.
+    /// The agent-facing output: a header, then each result as a link, an optional snippet and its
+    /// `expand` id, followed by the picture section when one applies.
     async fn format_search_output(
         &self,
         query: &str,
@@ -983,7 +979,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_probe_allowed_rejects_non_web_and_private_hosts() {
+    async fn probe_allowed_rejects_non_web_and_private_hosts() {
         // Literal addresses only: a hostname would put DNS in the test.
         for url in [
             "https://93.184.216.34/hero.jpg",
@@ -1014,7 +1010,7 @@ mod tests {
     }
 
     #[test]
-    fn test_request_bodies_gate_pictures() {
+    fn request_bodies_gate_pictures() {
         assert_eq!(
             serde_json::to_value(deepseek_request_body("frogs")).unwrap(),
             json!({"query": "frogs", "count": 10, "need_content": true})
@@ -1035,7 +1031,7 @@ mod tests {
     }
 
     #[test]
-    fn test_picture_capability_shapes_schema() {
+    fn picture_capability_shapes_schema() {
         let with = WebSearchTool::new(
             WebSearchBackend::Exa { key: String::new() },
             Some(String::new()),
@@ -1056,7 +1052,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_picture_section_keeps_addresses_intact() {
+    async fn picture_section_keeps_addresses_intact() {
         let tool = WebSearchTool::new(
             WebSearchBackend::Exa {
                 key: "test-key".to_string(),
@@ -1094,7 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn test_picture_section_reports_empty_and_refused_separately() {
+    async fn picture_section_reports_empty_and_refused_separately() {
         let tool = WebSearchTool::new(
             WebSearchBackend::Exa {
                 key: "test-key".to_string(),

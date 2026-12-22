@@ -1,6 +1,10 @@
 //! Workspace search in exactly two modes: `fuzzy` over the shared `fff-search` index — file names
 //! and file contents in one answer — and `exact` over the working tree with a regular expression
-//! that may span lines. Both honour the same filters and cap; neither ranks, scores nor pages.
+//! that may span lines. The tool-level `path`, `ext`, `case_sensitive`, `context_lines` and cap
+//! arguments are shared, but file selection differs: `fuzzy` searches what the index holds (hidden
+//! files only in git repos, with non-git ignore overrides), while `exact` walks with
+//! `ignore::WalkBuilder` defaults (hidden files skipped, git ignore only inside a repo). Neither
+//! ranks, scores nor pages.
 
 use super::string_property;
 use crate::Tool;
@@ -688,13 +692,8 @@ impl Tool for SearchTool {
             .as_object()
             .map(|obj| {
                 obj.keys()
-                    .filter_map(|k| {
-                        if KNOWN_KEYS.contains(&k.as_str()) {
-                            None
-                        } else {
-                            Some(k.as_str())
-                        }
-                    })
+                    .filter(|k| !KNOWN_KEYS.contains(&k.as_str()))
+                    .map(String::as_str)
                     .collect()
             })
             .unwrap_or_default();
@@ -745,17 +744,6 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    struct ResolveCase {
-        name: &'static str,
-        input: serde_json::Value,
-        expected: Option<&'static str>,
-    }
-
-    fn assert_resolve(input: &serde_json::Value, expected: Option<&str>, name: &str) {
-        let result = resolve_query(input);
-        assert_eq!(result.as_deref(), expected, "case '{name}' failed");
-    }
-
     #[test]
     fn mode_parse_cases() {
         assert!(matches!(Mode::parse(None), Ok(Mode::Fuzzy)));
@@ -768,115 +756,95 @@ mod tests {
 
     #[test]
     fn resolve_query_cases() {
-        let cases = [
-            ResolveCase {
-                name: "path gets trailing slash",
-                input: json!({"path": "src"}),
-                expected: Some("src/"),
-            },
-            ResolveCase {
-                name: "path with trailing slash deduplicated",
-                input: json!({"path": "src/"}),
-                expected: Some("src/"),
-            },
-            ResolveCase {
-                name: "leading ./ stripped from path",
-                input: json!({"path": "./src"}),
-                expected: Some("src/"),
-            },
-            ResolveCase {
-                name: "empty path returns None",
-                input: json!({"path": ""}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "root path returns None",
-                input: json!({"path": "/"}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "ext gets glob prefix",
-                input: json!({"ext": "rs"}),
-                expected: Some("*.rs"),
-            },
-            ResolveCase {
-                name: "leading dot stripped from ext",
-                input: json!({"ext": ".rs"}),
-                expected: Some("*.rs"),
-            },
-            ResolveCase {
-                name: "leading asterisk stripped from ext",
-                input: json!({"ext": "*.rs"}),
-                expected: Some("*.rs"),
-            },
-            ResolveCase {
-                name: "multiple leading asterisks stripped from ext",
-                input: json!({"ext": "**.rs"}),
-                expected: Some("*.rs"),
-            },
-            ResolveCase {
-                name: "empty ext returns None",
-                input: json!({"ext": ""}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "query with path constraint",
-                input: json!({"query": "foo", "path": "src"}),
-                expected: Some("foo src/"),
-            },
-            ResolveCase {
-                name: "query with ext constraint",
-                input: json!({"query": "foo", "ext": "rs"}),
-                expected: Some("foo *.rs"),
-            },
-            ResolveCase {
-                name: "query with path and ext constraints",
-                input: json!({"query": "foo", "path": "src", "ext": "rs"}),
-                expected: Some("foo src/ *.rs"),
-            },
-            ResolveCase {
-                name: "path and ext without explicit query",
-                input: json!({"path": "src", "ext": "rs"}),
-                expected: Some("src/ *.rs"),
-            },
-            ResolveCase {
-                name: "no query components returns None",
-                input: json!({}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "explicit empty query string returns None",
-                input: json!({"query": ""}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "empty query with path returns path constraint only",
-                input: json!({"query": "", "path": "src"}),
-                expected: Some("src/"),
-            },
-            ResolveCase {
-                name: "empty query with ext returns ext constraint only",
-                input: json!({"query": "", "ext": "rs"}),
-                expected: Some("*.rs"),
-            },
-            ResolveCase {
-                name: "non-string query returns None",
-                input: json!({"query": 42}),
-                expected: None,
-            },
-            ResolveCase {
-                name: "non-string path silently skipped, query still resolves",
-                input: json!({"query": "foo", "path": 42}),
-                expected: Some("foo"),
-            },
-            ResolveCase {
-                name: "non-string ext silently skipped, query still resolves",
-                input: json!({"query": "foo", "ext": true}),
-                expected: Some("foo"),
-            },
+        let cases: [(&str, serde_json::Value, Option<&str>); 21] = [
+            (
+                "path gets trailing slash",
+                json!({"path": "src"}),
+                Some("src/"),
+            ),
+            (
+                "path with trailing slash deduplicated",
+                json!({"path": "src/"}),
+                Some("src/"),
+            ),
+            (
+                "leading ./ stripped from path",
+                json!({"path": "./src"}),
+                Some("src/"),
+            ),
+            ("empty path returns None", json!({"path": ""}), None),
+            ("root path returns None", json!({"path": "/"}), None),
+            ("ext gets glob prefix", json!({"ext": "rs"}), Some("*.rs")),
+            (
+                "leading dot stripped from ext",
+                json!({"ext": ".rs"}),
+                Some("*.rs"),
+            ),
+            (
+                "leading asterisk stripped from ext",
+                json!({"ext": "*.rs"}),
+                Some("*.rs"),
+            ),
+            (
+                "multiple leading asterisks stripped from ext",
+                json!({"ext": "**.rs"}),
+                Some("*.rs"),
+            ),
+            ("empty ext returns None", json!({"ext": ""}), None),
+            (
+                "query with path constraint",
+                json!({"query": "foo", "path": "src"}),
+                Some("foo src/"),
+            ),
+            (
+                "query with ext constraint",
+                json!({"query": "foo", "ext": "rs"}),
+                Some("foo *.rs"),
+            ),
+            (
+                "query with path and ext constraints",
+                json!({"query": "foo", "path": "src", "ext": "rs"}),
+                Some("foo src/ *.rs"),
+            ),
+            (
+                "path and ext without explicit query",
+                json!({"path": "src", "ext": "rs"}),
+                Some("src/ *.rs"),
+            ),
+            ("no query components returns None", json!({}), None),
+            (
+                "explicit empty query string returns None",
+                json!({"query": ""}),
+                None,
+            ),
+            (
+                "empty query with path returns path constraint only",
+                json!({"query": "", "path": "src"}),
+                Some("src/"),
+            ),
+            (
+                "empty query with ext returns ext constraint only",
+                json!({"query": "", "ext": "rs"}),
+                Some("*.rs"),
+            ),
+            ("non-string query returns None", json!({"query": 42}), None),
+            (
+                "non-string path silently skipped, query still resolves",
+                json!({"query": "foo", "path": 42}),
+                Some("foo"),
+            ),
+            (
+                "non-string ext silently skipped, query still resolves",
+                json!({"query": "foo", "ext": true}),
+                Some("foo"),
+            ),
         ];
-        for c in &cases {
-            assert_resolve(&c.input, c.expected, c.name);
+        for (name, input, expected) in cases {
+            assert_eq!(
+                resolve_query(&input).as_deref(),
+                expected,
+                "case '{name}' failed"
+            );
         }
     }
 
@@ -1059,6 +1027,23 @@ mod tests {
         );
     }
 
+    async fn wait_for_index(
+        ws: &crate::Workspace,
+        engine_error: &'static str,
+        index_error: &'static str,
+    ) {
+        let entry = resolve_workspace_engine(ws).await.expect(engine_error);
+        let picker = entry.picker.clone();
+        tokio::task::spawn_blocking(move || {
+            assert!(
+                picker.wait_for_indexing_complete(std::time::Duration::from_secs(30)),
+                "{index_error}"
+            );
+        })
+        .await
+        .unwrap();
+    }
+
     /// A compaction dump under `compactions/` is ordinary searchable material in both modes, in
     /// a git workspace and outside one, with no search exception.
     #[tokio::test]
@@ -1080,16 +1065,7 @@ mod tests {
             let name = format!("compaction_search_{suffix}_{}", std::process::id());
             let path = root.to_string_lossy().into_owned();
             let ws = crate::workspace::test_ws_named(&path, &name);
-            let entry = resolve_workspace_engine(&ws).await.expect("engine ready");
-            let picker = entry.picker.clone();
-            tokio::task::spawn_blocking(move || {
-                assert!(
-                    picker.wait_for_indexing_complete(std::time::Duration::from_secs(30)),
-                    "the index should finish building"
-                );
-            })
-            .await
-            .unwrap();
+            wait_for_index(&ws, "engine ready", "the index should finish building").await;
 
             let fuzzy = SearchTool::fuzzy(&ws, "unmistakable", 20, false, 0)
                 .await
@@ -1126,18 +1102,12 @@ mod tests {
         let root = crate::plans::ensure(&name).await.unwrap();
         std::fs::write(root.join("draft_plan.md"), "unmistakable plan marker\n").unwrap();
         let plans_ws = crate::plans::workspace(&ws).expect("plans workspace");
-        let entry = resolve_workspace_engine(&plans_ws)
-            .await
-            .expect("plans engine ready");
-        let picker = entry.picker.clone();
-        tokio::task::spawn_blocking(move || {
-            assert!(
-                picker.wait_for_indexing_complete(std::time::Duration::from_secs(30)),
-                "the plans index should finish building"
-            );
-        })
-        .await
-        .unwrap();
+        wait_for_index(
+            &plans_ws,
+            "plans engine ready",
+            "the plans index should finish building",
+        )
+        .await;
 
         let fuzzy = SearchTool::fuzzy(&plans_ws, "unmistakable", 20, false, 0)
             .await
