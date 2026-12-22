@@ -434,9 +434,6 @@ impl BoardState {
         }
     }
 
-    /// Apply fresh ticket detail to the modal. A changed (project, commit) pair triggers a stats
-    /// fetch, gated on the hash being `Some`; an unchanged pair keeps the loaded stats, since an
-    /// unconditional fetch would hammer the git CLI.
     /// Re-fetch the open ticket detail (CDC-driven). No-ops while the initial modal load is in
     /// flight, while a comment send is in progress (its snapshot would predate the optimistic
     /// push — `CommentSent` refetches on completion), or while a previous refresh is in flight.
@@ -450,21 +447,13 @@ impl BoardState {
         self.detail_refresh_in_flight = true;
         let id = ticket.id.clone();
         let generation = self.comment_generation;
-        Task::perform(
-            async move {
-                let board = crate::pipeline::board::store();
-                board.get_ticket(&id).await.map_err(|e| e.to_string())
-            },
-            move |res| match res {
-                Ok(Some(ticket)) => {
-                    BoardMessage::TicketDetailsRefreshed(generation, Box::new(ticket))
-                }
-                Ok(None) => {
-                    BoardMessage::TicketDetailsRefreshError(generation, "Ticket not found".into())
-                }
-                Err(e) => BoardMessage::TicketDetailsRefreshError(generation, e),
-            },
-        )
+        Task::perform(Self::load_ticket(id), move |res| match res {
+            Ok(Some(ticket)) => BoardMessage::TicketDetailsRefreshed(generation, Box::new(ticket)),
+            Ok(None) => {
+                BoardMessage::TicketDetailsRefreshError(generation, "Ticket not found".into())
+            }
+            Err(e) => BoardMessage::TicketDetailsRefreshError(generation, e),
+        })
     }
 
     fn parse_comments_md(comments: &[TicketComment]) -> Vec<(usize, Vec<markdown::Item>)> {
@@ -687,18 +676,19 @@ impl BoardState {
         (count, unfulfilled_ids)
     }
 
+    async fn load_ticket(id: String) -> Result<Option<Ticket>, String> {
+        crate::pipeline::board::store()
+            .get_ticket(&id)
+            .await
+            .map_err(|e| e.to_string())
+    }
+
     fn fetch_ticket(id: String) -> Task<BoardMessage> {
-        Task::perform(
-            async move {
-                let board = crate::pipeline::board::store();
-                board.get_ticket(&id).await.map_err(|e| e.to_string())
-            },
-            |res| match res {
-                Ok(Some(ticket)) => BoardMessage::TicketDetails(Box::new(ticket)),
-                Ok(None) => BoardMessage::DetailError("Ticket not found".into()),
-                Err(e) => BoardMessage::DetailError(e),
-            },
-        )
+        Task::perform(Self::load_ticket(id), |res| match res {
+            Ok(Some(ticket)) => BoardMessage::TicketDetails(Box::new(ticket)),
+            Ok(None) => BoardMessage::DetailError("Ticket not found".into()),
+            Err(e) => BoardMessage::DetailError(e),
+        })
     }
 
     #[expect(clippy::too_many_lines)]
