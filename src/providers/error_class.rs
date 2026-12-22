@@ -162,54 +162,53 @@ pub(crate) fn implied_status(body: &str) -> u16 {
 /// errors that never self-heal; (5) a 429 by body text: [`RETRYABLE_OVERRIDES`] first, then
 /// [`NON_RETRYABLE_HINTS`]; (6) otherwise retryable, 408 and every 5xx included.
 pub(crate) fn classify_err(err: &anyhow::Error) -> ErrorClass {
-    // Typed path: use the structured fields from HttpError directly.
-    if let Some(http_err) = err.downcast_ref::<HttpError>() {
-        let body_lower = http_err.body.to_lowercase();
-        // The two transient 4xx: their bodies quote upstream metadata, so the status decides.
-        let transient = http_err.status == 408 || http_err.status == 429;
+    let Some(http_err) = err.downcast_ref::<HttpError>() else {
+        return ErrorClass::Retryable;
+    };
+    let body_lower = http_err.body.to_lowercase();
+    // The two transient 4xx: their bodies quote upstream metadata, so the status decides.
+    let transient = http_err.status == 408 || http_err.status == 429;
 
-        // Step 1: a refusal, before the status rules, because a provider reports the same rejection
-        // with a 400 or inside a 200 body. A 408 and a 429 are excluded — their bodies quote
-        // upstream metadata that can contain this wording.
-        if http_err.status < 500
-            && !transient
-            && let Some(class) = refusal_class(&body_lower)
-        {
-            return class;
+    // Step 1: a refusal, before the status rules, because a provider reports the same rejection
+    // with a 400 or inside a 200 body. A 408 and a 429 are excluded — their bodies quote
+    // upstream metadata that can contain this wording.
+    if http_err.status < 500
+        && !transient
+        && let Some(class) = refusal_class(&body_lower)
+    {
+        return class;
+    }
+
+    // Step 2: the router has nowhere to send this model — a 404 or a 503, so the wording
+    // decides.
+    if !transient && UNAVAILABLE_HINTS.iter().any(|h| body_lower.contains(h)) {
+        return ErrorClass::Unavailable;
+    }
+
+    // Step 3: a status the router attributes to the upstream provider's own state — the
+    // provider, not the request, failed to serve the call. Retry it so the outage clock runs
+    // and the selection moves to the next provider after `MOVE_AFTER`.
+    if provider_side_failure(http_err.status, &http_err.body) {
+        return ErrorClass::Unavailable;
+    }
+
+    // Step 4: any other non-transient 4xx is a client error that never self-heals.
+    if (400..500).contains(&http_err.status) && !transient {
+        return ErrorClass::InvalidRequest;
+    }
+
+    // Step 5: a 429 by body text — retryable overrides first, since a proxy may embed billing
+    // keywords in transient metadata.
+    if http_err.status == 429 {
+        if RETRYABLE_OVERRIDES.iter().any(|h| body_lower.contains(h)) {
+            return ErrorClass::Retryable;
         }
-
-        // Step 2: the router has nowhere to send this model — a 404 or a 503, so the wording
-        // decides.
-        if !transient && UNAVAILABLE_HINTS.iter().any(|h| body_lower.contains(h)) {
-            return ErrorClass::Unavailable;
-        }
-
-        // Step 3: a status the router attributes to the upstream provider's own state — the
-        // provider, not the request, failed to serve the call. Retry it so the outage clock runs
-        // and the selection moves to the next provider after `MOVE_AFTER`.
-        if provider_side_failure(http_err.status, &http_err.body) {
-            return ErrorClass::Unavailable;
-        }
-
-        // Step 4: any other non-transient 4xx is a client error that never self-heals.
-        if (400..500).contains(&http_err.status) && !transient {
+        if NON_RETRYABLE_HINTS.iter().any(|h| body_lower.contains(h)) {
             return ErrorClass::InvalidRequest;
         }
-
-        // Step 5: a 429 by body text — retryable overrides first, since a proxy may embed billing
-        // keywords in transient metadata.
-        if http_err.status == 429 {
-            if RETRYABLE_OVERRIDES.iter().any(|h| body_lower.contains(h)) {
-                return ErrorClass::Retryable;
-            }
-            if NON_RETRYABLE_HINTS.iter().any(|h| body_lower.contains(h)) {
-                return ErrorClass::InvalidRequest;
-            }
-        }
-
-        // Step 6: otherwise retryable, 408 and every 5xx included.
-        return ErrorClass::Retryable;
     }
+
+    // Step 6: otherwise retryable, 408 and every 5xx included.
     ErrorClass::Retryable
 }
 
@@ -452,7 +451,7 @@ mod tests {
     }
 
     #[test]
-    fn classify_err_typed_path() {
+    fn transient_statuses_stay_retryable() {
         assert!(matches!(
             classify_err(&test_err(429, "Too Many Requests")),
             ErrorClass::Retryable

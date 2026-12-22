@@ -105,10 +105,7 @@ pub(crate) fn ensure_base_url(url: &str) -> String {
 /// slug. `allow_fallbacks` is explicitly `false`: a pinned provider that cannot serve the call is a
 /// failure the retry layer handles, not a silent re-route.
 pub(crate) fn provider_routing_json(provider: &str) -> Option<serde_json::Value> {
-    let provider = provider.trim();
-    if provider.is_empty() {
-        return None;
-    }
+    let provider = trimmed_or_none(provider)?;
     Some(serde_json::json!({
         "order": [provider],
         "allow_fallbacks": false,
@@ -118,10 +115,7 @@ pub(crate) fn provider_routing_json(provider: &str) -> Option<serde_json::Value>
 /// The same pin as [`provider_routing_json`], as the `/videos` API's exclusive `only` allow-list
 /// (that API has no `allow_fallbacks`), so a refusal is reported rather than silently re-routed.
 pub(crate) fn media_provider_json(provider: &str) -> Option<serde_json::Value> {
-    let provider = provider.trim();
-    if provider.is_empty() {
-        return None;
-    }
+    let provider = trimmed_or_none(provider)?;
     Some(serde_json::json!({ "only": [provider] }))
 }
 
@@ -175,12 +169,7 @@ pub fn init_global() -> anyhow::Result<()> {
 pub(crate) async fn warmup_provider_from_config(
     config: &crate::config::ConfigData,
 ) -> anyhow::Result<()> {
-    // The effective endpoint (a persisted custom value is honored) and the credential it would use.
-    let endpoint = crate::config::effective_chat_endpoint(config);
-    let credential = crate::config::chat_credential(config);
-    let provider = create_provider(credential.as_deref(), &endpoint);
-    provider.warmup().await?;
-    Ok(())
+    build_provider(config).warmup().await
 }
 
 /// Recreate the provider singleton after a GUI config save, so key, endpoint and model changes take

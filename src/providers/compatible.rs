@@ -239,49 +239,27 @@ struct ApiToolCall {
     parameters: Option<serde_json::Value>,
 }
 
-/// First non-empty of `function.name` and top-level `name`.
-#[must_use]
-fn resolve_tool_call_name(
-    function_name: Option<&str>,
-    direct_name: Option<&str>,
-) -> Option<String> {
-    function_name
-        .filter(|n| !n.is_empty())
-        .or_else(|| direct_name.filter(|n| !n.is_empty()))
-        .map(String::from)
-}
-
-/// First non-empty of `function.arguments`, top-level `arguments` and `parameters` (DeepSeek sends
-/// an object there).
-#[must_use]
-fn resolve_tool_call_arguments(
-    function_arguments: Option<&str>,
-    direct_arguments: Option<&str>,
-    parameters: Option<&serde_json::Value>,
-) -> Option<String> {
-    if let Some(args) = function_arguments.filter(|a| !a.is_empty()) {
-        return Some(args.to_string());
-    }
-    if let Some(args) = direct_arguments.filter(|a| !a.is_empty()) {
-        return Some(args.to_string());
-    }
-    parameters.and_then(|params| serde_json::to_string(params).ok())
-}
-
 impl ApiToolCall {
+    /// First non-empty of `function.name` and top-level `name`.
     fn function_name(&self) -> Option<String> {
-        resolve_tool_call_name(
-            self.function.as_ref().and_then(|f| f.name.as_deref()),
-            self.name.as_deref(),
-        )
+        let function_name = self.function.as_ref().and_then(|f| f.name.as_deref());
+        function_name
+            .filter(|n| !n.is_empty())
+            .or_else(|| self.name.as_deref().filter(|n| !n.is_empty()))
+            .map(String::from)
     }
 
+    /// First non-empty of `function.arguments`, top-level `arguments` and `parameters` (DeepSeek
+    /// sends an object there).
     fn function_arguments(&self) -> Option<String> {
-        resolve_tool_call_arguments(
-            self.function.as_ref().and_then(|f| f.arguments.as_deref()),
-            self.arguments.as_deref(),
-            self.parameters.as_ref(),
-        )
+        let function_arguments = self.function.as_ref().and_then(|f| f.arguments.as_deref());
+        if let Some(args) = function_arguments.filter(|a| !a.is_empty()) {
+            return Some(args.to_string());
+        }
+        if let Some(args) = self.arguments.as_deref().filter(|a| !a.is_empty()) {
+            return Some(args.to_string());
+        }
+        self.parameters.as_ref().map(ToString::to_string)
     }
 }
 
@@ -488,8 +466,7 @@ impl OpenAiCompatibleProvider {
             .iter()
             .map(|message| {
                 // Shared fields extracted from a `DecodedNativeHistoryMessage` used to build
-                // provider-native message types. Tool calls are returned as `Vec<ToolCall>` so each
-                // provider can convert them to its own tool-call type.
+                // provider-native message types.
                 let decoded = crate::session::decode_native_history_message(message);
                 let Some((role, content, tool_call_id, tool_calls, reasoning)) =
                     decoded.map(|msg| match msg {
@@ -539,10 +516,7 @@ impl OpenAiCompatibleProvider {
                             kind: Some("function".to_string()),
                             function: Some(ApiToolCallFunction {
                                 name: Some(tc.name),
-                                arguments: Some(
-                                    serde_json::to_string(&tc.arguments)
-                                        .unwrap_or_else(|_| "{}".into()),
-                                ),
+                                arguments: Some(tc.arguments.to_string()),
                             }),
                             name: None,
                             arguments: None,
@@ -599,18 +573,6 @@ fn parse_tool_call_arguments(name: &str, arguments: &str) -> serde_json::Value {
     })
 }
 
-/// Build a [`ProviderToolCall`] from parsed API data, delegating argument parsing and inventing an
-/// id when the provider sent none.
-#[must_use]
-fn make_provider_tool_call(id: Option<String>, name: String, arguments: &str) -> ProviderToolCall {
-    let arguments = parse_tool_call_arguments(&name, arguments);
-    ProviderToolCall {
-        id: id.unwrap_or_else(crate::generate_id),
-        name,
-        arguments,
-    }
-}
-
 /// Normalize provider cache tokens into `(cached, miss)`: OpenRouter reports only the hit side, the
 /// miss being `prompt_tokens − cached`; DeepSeek reports both and its native miss wins.
 #[must_use]
@@ -651,7 +613,11 @@ impl OpenAiCompatibleProvider {
             .filter_map(|tc| {
                 let name = tc.function_name()?;
                 let arguments = tc.function_arguments().unwrap_or_default();
-                Some(make_provider_tool_call(tc.id, name, &arguments))
+                Some(ProviderToolCall {
+                    id: tc.id.unwrap_or_else(crate::generate_id),
+                    arguments: parse_tool_call_arguments(&name, &arguments),
+                    name,
+                })
             })
             .collect::<Vec<_>>();
 

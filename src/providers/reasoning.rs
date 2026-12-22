@@ -75,25 +75,22 @@ pub(crate) fn strip_think_tags(s: &str) -> Option<String> {
     }
 }
 
-/// Prefer `reasoning_content`, then `reasoning`. **Display only**, never for API replay.
-fn merged_reasoning_string(
-    reasoning_content: Option<String>,
-    reasoning: Option<String>,
-) -> Option<String> {
-    reasoning_content
-        .filter(|s| !s.trim().is_empty())
-        .or_else(|| reasoning.filter(|s| !s.trim().is_empty()))
-}
-
+/// Prefer `reasoning_content`, then `reasoning`, then `reasoning_details`. **Display only**, never
+/// for API replay.
 #[must_use]
 pub(crate) fn plaintext_for_display(reasoning: Option<&Reasoning>) -> Option<String> {
     let r = reasoning?;
-    merged_reasoning_string(r.reasoning_content.clone(), r.reasoning.clone()).or_else(|| {
-        r.reasoning_details.as_ref().and_then(|d| {
-            let s = plaintext_from_reasoning_details(d);
-            (!s.trim().is_empty()).then_some(s)
+    r.reasoning_content
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| r.reasoning.as_deref().filter(|s| !s.trim().is_empty()))
+        .map(str::to_string)
+        .or_else(|| {
+            r.reasoning_details.as_ref().and_then(|d| {
+                let s = plaintext_from_reasoning_details(d);
+                (!s.trim().is_empty()).then_some(s)
+            })
         })
-    })
 }
 
 /// True when `reasoning_details` carries a block worth replaying.
@@ -232,7 +229,7 @@ pub(crate) fn assistant_replay_payload(
                 json!({
                     "id": tc.id,
                     "name": tc.name,
-                    "arguments": serde_json::to_string(&tc.arguments).unwrap_or_else(|_| "{}".to_string()),
+                    "arguments": tc.arguments.to_string(),
                 })
             })
             .collect();
