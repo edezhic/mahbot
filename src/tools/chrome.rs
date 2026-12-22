@@ -154,11 +154,15 @@ impl ChromeRunSessions {
     /// Stop every session this tracker opened and drop the records naming it, so a later [`Drop`]
     /// does not stop them twice.
     pub(crate) async fn stop_sessions(&self) {
-        for name in self.take_names() {
+        Self::stop_names(self.take_names()).await;
+        super::chrome_tab_ledger::forget_namespace(&self.namespace);
+    }
+
+    async fn stop_names(names: Vec<String>) {
+        for name in names {
             let _ = super::chrome_daemon::stop_session_by_name(&name).await;
             crate::chrome::cli_sessions::forget(&name);
         }
-        super::chrome_tab_ledger::forget_namespace(&self.namespace);
     }
 
     fn take_names(&self) -> Vec<String> {
@@ -174,16 +178,10 @@ impl Drop for ChromeRunSessions {
         if self.ephemeral {
             super::chrome_tab_ledger::forget_namespace(&self.namespace);
             let names = self.take_names();
-            if names.is_empty() {
-                return;
-            }
-            if let Ok(handle) = tokio::runtime::Handle::try_current() {
-                handle.spawn(async move {
-                    for name in names {
-                        let _ = super::chrome_daemon::stop_session_by_name(&name).await;
-                        crate::chrome::cli_sessions::forget(&name);
-                    }
-                });
+            if !names.is_empty()
+                && let Ok(handle) = tokio::runtime::Handle::try_current()
+            {
+                handle.spawn(Self::stop_names(names));
             }
         }
     }
@@ -291,8 +289,8 @@ impl ChromeTool {
         Ok(text.output)
     }
 
-    /// Close a session tab by name, verified (enumerate → close → re-enumerate), so a kill-based
-    /// close cannot orphan silently.
+    /// Sweep the shared instance's session for `tab`; a run-scoped session is left to its run's
+    /// release, so this is a no-op there.
     pub async fn close_session(&self, tab: &str) {
         if self.session_prefix.is_empty() {
             super::chrome_daemon::sweep_session(tab).await;
@@ -523,8 +521,9 @@ impl ChromeTool {
         )
     }
 
-    /// One chrome-use call in `session`: the child's EXIT decides; a success carrying chrome-use's
-    /// browser-replacement note is a failure; a leftover process is a NOTE.
+    /// One chrome-use call in `session`: the child's EXIT decides, except for `expect`, whose JSON
+    /// envelope verdict is trusted even on a non-zero exit ([`parse_run_output`]); a success
+    /// carrying chrome-use's browser-replacement note is a failure; a leftover process is a NOTE.
     pub(super) async fn dispatch_call(
         cli: &Path,
         session: &str,
@@ -1167,11 +1166,7 @@ impl ChromeTool {
                 output,
                 leftover_pipes,
             } = self.get_inner_text(selector, tab, workspace).await?;
-            let body = if output.is_empty() {
-                format!("[Tab: {tab}] (no output)")
-            } else {
-                format!("[Tab: {tab}] {output}")
-            };
+            let body = Self::framed_tab_output(tab, &output);
             ActionOutput {
                 output: body,
                 leftover_pipes,
@@ -1615,6 +1610,11 @@ impl ChromeTool {
         })
     }
 
+    fn framed_tab_output(tab: &str, body: &str) -> String {
+        let body = if body.is_empty() { "(no output)" } else { body };
+        format!("[Tab: {tab}] {body}")
+    }
+
     fn format_action_output(
         action: &ChromeAction,
         tab: &str,
@@ -1683,11 +1683,7 @@ impl ChromeTool {
             None => String::new(),
         };
 
-        let mut output = if output.is_empty() {
-            format!("[Tab: {tab}] (no output)")
-        } else {
-            format!("[Tab: {tab}] {output}")
-        };
+        let mut output = Self::framed_tab_output(tab, &output);
 
         if let Some(warning) = warning {
             let _ = write!(
@@ -2087,17 +2083,9 @@ fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
     }
     if let Some(inner) = s.strip_circumfix("<find>", "</find>") {
         let mut fields = serde_json::Map::new();
-        for (tag, key) in [
-            ("by", "by"),
-            ("value", "value"),
-            ("action", "action"),
-            ("text", "text"),
-            ("name", "name"),
-            ("exact", "exact"),
-            ("index", "index"),
-        ] {
+        for tag in ["by", "value", "action", "text", "name", "exact", "index"] {
             if let Some(v) = extract_xml_field(inner, tag) {
-                fields.insert(key.to_string(), json!(v));
+                fields.insert(tag.to_string(), json!(v));
             }
         }
         // exact/index arrive as XML text ("true", "3") — decode them to the JSON types serde
@@ -2122,7 +2110,7 @@ fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
     }
     // Mangled `<parameter name="open" ...>` serializations observed in production.
     if let Some(rest) = s.strip_prefix("<parameter name=\"open\"") {
-        let content = rest.split_once('>').map_or(rest, |(_, r)| r).trim();
+        let content = trim_parameter_content(rest.split_once('>').map_or(rest, |(_, r)| r));
         if content.starts_with('{') {
             if let Ok(parsed) = serde_json::from_str::<Value>(content) {
                 return Some((
@@ -2133,8 +2121,8 @@ fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
         } else if let Some(url) = content
             .strip_prefix("<parameter name=\"url\"")
             .and_then(|r| r.split_once('>').map(|(_, r)| r))
+            .map(trim_parameter_content)
         {
-            let url = url.trim().trim_end_matches("</parameter>").trim();
             if !url.is_empty() {
                 return Some((
                     json!({"open": {"url": url}}),
@@ -2149,6 +2137,12 @@ fn parse_xml_action(s: &str) -> Option<(Value, &'static str)> {
         }
     }
     None
+}
+
+/// One trailing `</parameter>` and surrounding whitespace trimmed off an XML parameter's text.
+fn trim_parameter_content(s: &str) -> &str {
+    let s = s.trim();
+    s.strip_suffix("</parameter>").unwrap_or(s).trim()
 }
 
 fn extract_xml_field(inner: &str, tag: &str) -> Option<String> {
@@ -2336,6 +2330,53 @@ mod tests {
                 expected: json!({"open":{"url":"https://example.com"}}),
             },
         ]);
+    }
+
+    #[test]
+    fn normalize_accepts_xml_action_shapes() {
+        for (xml, expected) in [
+            (
+                "<open><url>https://x</url></open>",
+                json!({"open": {"url": "https://x"}}),
+            ),
+            (
+                "<open>https://x</open>",
+                json!({"open": {"url": "https://x"}}),
+            ),
+            (
+                "<find><by>css</by><value>#x</value><action>fill</action><text>hi</text>\
+                 <exact>true</exact><index>3</index></find>",
+                json!({"find": {
+                    "by": "css", "value": "#x", "action": "fill", "text": "hi", "exact": true,
+                    "index": 3
+                }}),
+            ),
+            (
+                r#"<parameter name="open">https://x</parameter>"#,
+                json!({"open": {"url": "https://x"}}),
+            ),
+            (
+                r#"<parameter name="open">{"url":"x"}</parameter>"#,
+                json!({"open": {"url": "x"}}),
+            ),
+            (
+                r#"<parameter name="open"><parameter name="url">https://x</parameter></parameter>"#,
+                json!({"open": {"url": "https://x"}}),
+            ),
+        ] {
+            let (normalized, note) =
+                normalize_action(json!(xml), &json!({"action": xml, "tab": "t"}))
+                    .unwrap_or_else(|error| panic!("{xml}: {error}"));
+            assert_eq!(normalized, expected, "{xml}");
+            assert!(note.is_some(), "{xml}");
+        }
+        for rejected in [
+            "<open></open>",
+            r#"<parameter name="open"></parameter>"#,
+            "<unknown>x</unknown>",
+        ] {
+            assert_rejects(json!(rejected), &json!({"action": rejected, "tab": "t"}));
+        }
     }
 
     #[test]

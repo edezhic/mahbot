@@ -503,6 +503,16 @@ struct Door<'a> {
     deadline: Instant,
 }
 
+impl Door<'_> {
+    /// One browser read within this pass's deadline, noting an unreadable answer as it passes.
+    async fn read(&self, args: &[&str]) -> Result<Value, NoVerdict> {
+        let timeout = spawn_budget(self.deadline, TAB_READ_TIMEOUT).ok_or(NoVerdict::TimedOut)?;
+        door_call(self.cli, args, self.session, timeout)
+            .await
+            .map_err(note_unreadable)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct LiveGroup {
     id: i64,
@@ -514,10 +524,11 @@ pub(crate) fn spawn_budget(deadline: Instant, cap: Duration) -> Option<Duration>
     (!remaining.is_zero()).then(|| remaining.min(cap))
 }
 
-/// The bound for a `session stop` meant to run to completion: its whole
+/// The bound for a `session stop` whose failure may be charged: its whole
 /// [`crate::chrome::SESSION_STOP_TIMEOUT`] while `deadline` holds that much, `None` otherwise — a
-/// stop is never spawned truncated, or it would read as a route tried when it was not. Only a stop
-/// that got the whole bound is charged a failed attempt; a cut-short one is deferred.
+/// stop cut short would read as a route tried when it was not, so both callers defer on `None`.
+/// [`release_own_session`] and [`forget_settled_sessions`] spawn through [`spawn_budget`] instead;
+/// the latter charges only a stop that got its whole bound.
 fn stop_budget(deadline: Instant) -> Option<Duration> {
     let remaining = deadline.saturating_duration_since(Instant::now());
     (remaining >= crate::chrome::SESSION_STOP_TIMEOUT)
@@ -566,15 +577,9 @@ fn retry_all(
 }
 
 async fn read_live_groups(door: Door<'_>) -> Result<Vec<LiveGroup>, NoVerdict> {
-    let timeout = spawn_budget(door.deadline, TAB_READ_TIMEOUT).ok_or(NoVerdict::TimedOut)?;
-    let envelope = door_call(
-        door.cli,
-        &["extension", "call", "tabGroups.query", "{}"],
-        door.session,
-        timeout,
-    )
-    .await
-    .map_err(note_unreadable)?;
+    let envelope = door
+        .read(&["extension", "call", "tabGroups.query", "{}"])
+        .await?;
     parse_live_groups(&envelope).map_err(note_unreadable)
 }
 
@@ -595,34 +600,21 @@ async fn read_ownership(
 }
 
 async fn read_owned_tabs(door: Door<'_>) -> Result<HashSet<i64>, NoVerdict> {
-    let timeout = spawn_budget(door.deadline, TAB_READ_TIMEOUT).ok_or(NoVerdict::TimedOut)?;
-    let envelope = door_call(door.cli, &["extension", "state"], door.session, timeout)
-        .await
-        .map_err(note_unreadable)?;
+    let envelope = door.read(&["extension", "state"]).await?;
     parse_owned_tabs(&envelope).map_err(note_unreadable)
 }
 
 async fn read_tabs_by_group(door: Door<'_>) -> Result<HashMap<i64, Vec<i64>>, NoVerdict> {
-    let timeout = spawn_budget(door.deadline, TAB_READ_TIMEOUT).ok_or(NoVerdict::TimedOut)?;
-    let envelope = door_call(
-        door.cli,
-        &["extension", "call", "tabs.query", "{}"],
-        door.session,
-        timeout,
-    )
-    .await
-    .map_err(note_unreadable)?;
+    let envelope = door
+        .read(&["extension", "call", "tabs.query", "{}"])
+        .await?;
     parse_tabs_by_group(&envelope).map_err(note_unreadable)
 }
 
 /// Ask chrome-use what the browser side says about itself. `None` for every leg that answered
 /// nothing readable — the caller then treats the door as "cannot establish".
 async fn read_extension_status(door: Door<'_>) -> Option<ExtensionStatus> {
-    let timeout = spawn_budget(door.deadline, TAB_READ_TIMEOUT)?;
-    let envelope = door_call(door.cli, &["extension", "status"], door.session, timeout)
-        .await
-        .map_err(note_unreadable)
-        .ok()?;
+    let envelope = door.read(&["extension", "status"]).await.ok()?;
     Some(parse_extension_status(&envelope))
 }
 
@@ -700,7 +692,7 @@ async fn remove_and_verify(
 
 /// The fallback for an answer this module could not get: a host with no ownership door takes
 /// chrome-use's `session stop` by name for the names in `indices`; any other outcome leaves them
-/// `Retry`. The door is probed once per close ([`ownership_door_missing`]).
+/// `Retry`. The door is probed once per failing profile group ([`ownership_door_missing`]).
 async fn fallback_outcomes(
     door: Door<'_>,
     names: &[String],
@@ -1021,25 +1013,32 @@ fn owned_group_tabs(
 }
 
 /// One `(name, outcome)` per requested name, in the order given. Every name is decided by now; a
-/// gap is a bug, so it comes back as a retry — a panic here kills the release task for the whole
-/// boot.
+/// gap is a bug, so a missing or undecided slot comes back as a retry — a panic here kills the
+/// release task for the whole boot. Extra outcomes beyond `names.len()` are ignored.
 fn zip_outcomes(names: &[String], outcomes: Vec<Option<TabOutcome>>) -> Vec<(String, TabOutcome)> {
+    let mut outcomes = outcomes.into_iter();
     names
         .iter()
         .cloned()
-        .zip(outcomes)
-        .map(|(name, outcome)| {
-            (
-                name,
-                outcome.unwrap_or_else(|| {
-                    retry(
-                        RetryLeg::Silent,
-                        "this pass left a requested name undecided",
-                    )
-                }),
-            )
+        .map(|name| {
+            let outcome = outcomes.next().flatten().unwrap_or_else(|| {
+                retry(
+                    RetryLeg::Silent,
+                    "this pass left a requested name undecided",
+                )
+            });
+            (name, outcome)
         })
         .collect()
+}
+
+fn data_array<'a>(envelope: &'a Value, key: &str) -> Result<&'a [Value], NoVerdict> {
+    envelope
+        .get("data")
+        .and_then(|data| data.get(key))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .ok_or(NoVerdict::Unreadable)
 }
 
 /// The live group list out of a `tabGroups.query` envelope. `Err` when the answer carried no
@@ -1047,12 +1046,7 @@ fn zip_outcomes(names: &[String], outcomes: Vec<Option<TabOutcome>>) -> Vec<(Str
 /// `title`: a group dropped silently would read as gone, the one verdict this route must never
 /// invent.
 fn parse_live_groups(envelope: &Value) -> Result<Vec<LiveGroup>, NoVerdict> {
-    let result = envelope
-        .get("data")
-        .and_then(|data| data.get("result"))
-        .and_then(Value::as_array)
-        .ok_or(NoVerdict::Unreadable)?;
-    result
+    data_array(envelope, "result")?
         .iter()
         .map(|group| {
             Ok(LiveGroup {
@@ -1075,12 +1069,7 @@ fn parse_live_groups(envelope: &Value) -> Result<Vec<LiveGroup>, NoVerdict> {
 /// group list. A non-integer element makes the whole answer unreadable — a swallowed entry would
 /// read as a tab the extension does not hold.
 fn parse_owned_tabs(envelope: &Value) -> Result<HashSet<i64>, NoVerdict> {
-    let owned = envelope
-        .get("data")
-        .and_then(|data| data.get("ownedTabs"))
-        .and_then(Value::as_array)
-        .ok_or(NoVerdict::Unreadable)?;
-    owned
+    data_array(envelope, "ownedTabs")?
         .iter()
         .map(|tab| tab.as_i64().ok_or(NoVerdict::Unreadable))
         .collect()
@@ -1090,13 +1079,8 @@ fn parse_owned_tabs(envelope: &Value) -> Result<HashSet<i64>, NoVerdict> {
 /// which belongs to no session's group. A tab with no integer `id` or `groupId` makes the whole
 /// answer unreadable.
 fn parse_tabs_by_group(envelope: &Value) -> Result<HashMap<i64, Vec<i64>>, NoVerdict> {
-    let result = envelope
-        .get("data")
-        .and_then(|data| data.get("result"))
-        .and_then(Value::as_array)
-        .ok_or(NoVerdict::Unreadable)?;
     let mut by_group: HashMap<i64, Vec<i64>> = HashMap::new();
-    for tab in result {
+    for tab in data_array(envelope, "result")? {
         let id = tab
             .get("id")
             .and_then(Value::as_i64)
@@ -1154,6 +1138,24 @@ mod tests {
             "one step further along than the call before it"
         );
         assert_eq!(rotated_order(1).collect::<Vec<_>>(), vec![0]);
+    }
+
+    #[test]
+    fn zip_outcomes_retries_missing_and_undecided_slots() {
+        let names = vec!["a".to_string(), "b".to_string(), "c".to_string()];
+        let outcomes = vec![Some(TabOutcome::Gone), None];
+        let zipped = zip_outcomes(&names, outcomes);
+        assert_eq!(zipped.len(), names.len());
+        assert_eq!(zipped[0], ("a".to_string(), TabOutcome::Gone));
+        for (name, outcome) in &zipped[1..] {
+            assert_eq!(outcome, &TabOutcome::Retry(RetryLeg::Silent), "{name}");
+        }
+        // Extra outcomes beyond the requested names are ignored.
+        let extra = zip_outcomes(
+            &names[..1],
+            vec![Some(TabOutcome::Gone), Some(TabOutcome::Gone)],
+        );
+        assert_eq!(extra.len(), 1);
     }
 
     #[test]
