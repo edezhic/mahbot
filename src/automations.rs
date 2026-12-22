@@ -2331,15 +2331,6 @@ mod tests {
         );
     }
 
-    async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {
-        let path = crate::util::test::test_root().join(dir);
-        std::fs::create_dir_all(&path).unwrap();
-        let canonical = crate::stored_workspace_path(&path)
-            .to_string_lossy()
-            .into_owned();
-        crate::util::test::create_test_workspace(&canonical, name).await
-    }
-
     async fn point_at_workspace(automation: &mut Automation, workspace: &str) {
         automation.workspace = Some(workspace.to_string());
         store()
@@ -2363,8 +2354,11 @@ mod tests {
         )
         .await
         .unwrap();
-        let managed =
-            managed_workspace("automation-managed-refused", "automation_managed_ws").await;
+        let managed = crate::util::test::managed_workspace(
+            "automation-managed-refused",
+            "automation_managed_ws",
+        )
+        .await;
         let session = "assistant:automation-managed-refused";
         let nested =
             crate::stored_workspace_path(std::path::Path::new(&managed.path)).join("inner");

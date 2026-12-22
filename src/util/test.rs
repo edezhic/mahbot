@@ -1215,6 +1215,17 @@ pub async fn create_test_workspace(path: &str, name: &str) -> crate::Workspace {
     ws
 }
 
+/// Create `test_root().join(dir)` and insert it as a confirmed managed workspace named `name`.
+/// Requires [`init_test_stores`] (via [`create_test_workspace`]).
+pub(crate) async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {
+    let path = test_root().join(dir);
+    std::fs::create_dir_all(&path).expect("create managed workspace dir");
+    let canonical = crate::stored_workspace_path(&path)
+        .to_string_lossy()
+        .into_owned();
+    create_test_workspace(&canonical, name).await
+}
+
 /// Leave a test workspace's profile unconfirmed, as one added after the profile shipped is.
 pub async fn unconfirm_test_workspace(name: &str) {
     crate::workspace::store()

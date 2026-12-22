@@ -717,12 +717,10 @@ mod tests {
     fn sample(id: &str) -> Launch {
         Launch {
             id: Some(id.to_string()),
-            role: Role::Custom,
             name: "briefer".to_string(),
             identifier: Some("night".to_string()),
             prompt: "brief it".to_string(),
             tools: vec!["edit".to_string()],
-            agent_id: crate::address::AgentAddress::custom_role("briefer", Some("night")).id(),
             reply_to: Some(Box::new(Asker {
                 launch_id: Some("asking_launch".to_string()),
                 agent_id: "role_writer".to_string(),
@@ -731,12 +729,13 @@ mod tests {
                 identifier: None,
                 workspace: "ws".to_string(),
             })),
-            chain: None,
-            extract: None,
             workspace_name: "ws".to_string(),
             user_name: "admin".to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(
+                Role::Custom,
+                &crate::address::AgentAddress::custom_role("briefer", Some("night")).id(),
+            )
         }
     }
 

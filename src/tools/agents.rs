@@ -2136,19 +2136,12 @@ mod tests {
             .expect("the branch's row");
         let launch = crate::Launch {
             id: Some("lr_own_branch".to_string()),
-            role: Role::Worker,
-            name: String::new(),
             identifier: Some("own_branch".to_string()),
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: "worker_own_branch".to_string(),
             reply_to: Some(Box::new(asker)),
-            chain: None,
-            extract: None,
             workspace_name: "agents_ws".to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(Role::Worker, "worker_own_branch")
         };
         crate::util::test::save_launch_on_branch(&launch, "worker_own_branch").await;
 
@@ -2186,19 +2179,11 @@ mod tests {
         let conn = &crate::session::store().conn;
         let asker = crate::Launch {
             id: Some("lr_asker_launched_not_run".to_string()),
-            role: Role::Custom,
             name: "writer".to_string(),
-            identifier: None,
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: "role_writer".to_string(),
-            reply_to: None,
-            chain: None,
-            extract: None,
             workspace_name: "agents_ws".to_string(),
             user_name: "owner".to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(Role::Custom, "role_writer")
         };
         let tx = conn.begin_tx().await.expect("begin the launch handover");
         crate::launch_record::save_tx(&tx, &asker)
@@ -2206,19 +2191,12 @@ mod tests {
             .expect("save the asking launch");
         let branch_launch = crate::Launch {
             id: Some("agents_launched_not_run".to_string()),
-            role: Role::Worker,
-            name: String::new(),
             identifier: Some("launched_not_run".to_string()),
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: "worker_launched_not_run".to_string(),
             reply_to: Some(Box::new(crate::Asker::of(&asker, "agents_ws".to_string()))),
-            chain: None,
-            extract: None,
             workspace_name: "agents_ws".to_string(),
             user_name: "owner".to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(Role::Worker, "worker_launched_not_run")
         };
         crate::launch_record::save_tx(&tx, &branch_launch)
             .await

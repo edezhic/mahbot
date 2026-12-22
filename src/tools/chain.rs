@@ -1301,19 +1301,15 @@ mod tests {
             let record = record_id(&chain.id, 2);
             let launch = crate::Launch {
                 id: Some(record.clone()),
-                role: crate::Role::Worker,
-                name: String::new(),
                 identifier: Some("shared".to_string()),
-                prompt: String::new(),
-                tools: Vec::new(),
-                agent_id: crate::address::AgentAddress::worker_branch("shared".to_owned()).id(),
-                reply_to: None,
                 chain: Some(Box::new(queued)),
-                extract: None,
                 workspace_name: ws.name.clone(),
                 user_name: chain.user.clone(),
                 channel: "gui".to_string(),
-                suppressed: false,
+                ..crate::util::test::launch(
+                    crate::Role::Worker,
+                    &crate::address::AgentAddress::worker_branch("shared".to_owned()).id(),
+                )
             };
             let conn = &crate::session::store().conn;
             let tx = conn
@@ -1522,19 +1518,12 @@ mod tests {
         let record = record_id(&chain.id, 2);
         let launch = crate::Launch {
             id: Some(record.clone()),
-            role: crate::Role::Worker,
-            name: String::new(),
             identifier: Some("two".to_string()),
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: conversation.clone(),
-            reply_to: None,
             chain: Some(Box::new(second)),
-            extract: None,
             workspace_name: ws.name.clone(),
             user_name: chain.user.clone(),
             channel: chain.channel.clone(),
-            suppressed: false,
+            ..crate::util::test::launch(crate::Role::Worker, &conversation)
         };
         let conn = &crate::session::store().conn;
         let tx = conn.begin_tx().await.expect("begin the step's handover");
@@ -1588,15 +1577,6 @@ mod tests {
             .expect("clean up the step's envelope");
     }
 
-    async fn managed_workspace(dir: &str, name: &str) -> crate::Workspace {
-        let path = crate::util::test::test_root().join(dir);
-        std::fs::create_dir_all(&path).unwrap();
-        let canonical = crate::stored_workspace_path(&path)
-            .to_string_lossy()
-            .into_owned();
-        crate::util::test::create_test_workspace(&canonical, name).await
-    }
-
     async fn worked_in(chain: &Chain) -> Option<Workspace> {
         place_of(
             &chain.current,
@@ -1614,7 +1594,7 @@ mod tests {
     async fn a_step_that_names_no_folder_works_in_the_one_the_nearest_earlier_step_named() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let managed = managed_workspace("chain_folder", "chain_folder_ws").await;
+        let managed = crate::util::test::managed_workspace("chain_folder", "chain_folder_ws").await;
         let scratch = tempfile::tempdir().unwrap();
         let scratch_path = crate::stored_workspace_path(scratch.path())
             .to_string_lossy()
@@ -1657,7 +1637,8 @@ mod tests {
     async fn an_inherited_folder_a_step_cannot_work_in_refuses_the_chain_whole() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let managed = managed_workspace("chain_refused", "chain_refused_ws").await;
+        let managed =
+            crate::util::test::managed_workspace("chain_refused", "chain_refused_ws").await;
         crate::custom_role::create(
             "folder_writer",
             "you write",
@@ -1947,19 +1928,15 @@ mod tests {
             .expect("the previous run's chain record");
         let old = crate::Launch {
             id: Some(record.clone()),
-            role: crate::Role::Custom,
             name: name.clone(),
             identifier: Some(branch.clone()),
             prompt: "old prompt".to_string(),
             tools: vec!["read".to_string()],
-            agent_id: target.clone(),
-            reply_to: None,
             chain: Some(Box::new(chain.clone())),
-            extract: None,
             workspace_name: ws.name.clone(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(crate::Role::Custom, &target)
         };
         let conn = &crate::session::store().conn;
         let tx = conn.begin_tx().await.expect("begin the previous launch");

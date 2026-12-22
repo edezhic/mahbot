@@ -686,19 +686,12 @@ mod tests {
     ) -> crate::Launch {
         crate::Launch {
             id: Some(id.to_string()),
-            role,
             name: name.to_string(),
             identifier: identifier.map(str::to_string),
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: agent_id.to_string(),
-            reply_to: None,
-            chain: None,
-            extract: None,
             workspace_name: workspace.to_string(),
             user_name: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(role, agent_id)
         }
     }
 

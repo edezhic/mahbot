@@ -2524,19 +2524,12 @@ mod tests {
     ) -> crate::Launch {
         crate::Launch {
             id: Some(id.to_string()),
-            role,
             name: name.to_string(),
             identifier: identifier.map(str::to_string),
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: agent_id.to_string(),
-            reply_to: None,
-            chain: None,
-            extract: None,
             workspace_name: "test_ws".to_string(),
             user_name: "tester".to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(role, agent_id)
         }
     }
 
@@ -3341,19 +3334,12 @@ mod tests {
         let record = crate::launch::record_id(&chain.id, chain.step);
         let launch = crate::Launch {
             id: Some(record.clone()),
-            role: crate::Role::Custom,
             name: k.clone(),
-            identifier: None,
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: agent.clone(),
-            reply_to: None,
             chain: Some(Box::new(chain)),
-            extract: None,
             workspace_name: "test_ws".to_string(),
             user_name: "tester".to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(crate::Role::Custom, &agent)
         };
         let mut job = crate::agent::message_router::AgentJob::new(
             "step",

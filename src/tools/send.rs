@@ -1648,10 +1648,8 @@ mod tests {
             "send_chain_refused_ws",
         )
         .await;
-        let managed_dir = crate::util::test::test_root().join("send_chain_refused_project");
-        std::fs::create_dir_all(&managed_dir).unwrap();
-        let managed = crate::util::test::create_test_workspace(
-            &crate::stored_workspace_path(&managed_dir).to_string_lossy(),
+        let managed = crate::util::test::managed_workspace(
+            "send_chain_refused_project",
             "send_chain_refused_project",
         )
         .await;

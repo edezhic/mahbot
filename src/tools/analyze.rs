@@ -2459,20 +2459,12 @@ mod tests {
         let branch_job = "analyze_cancel_custom_job";
         let branch = "role_audit:1";
         let launch = crate::Launch {
-            id: None,
-            role: Role::Custom,
             name: "audit".to_string(),
             identifier: Some("1".to_string()),
-            prompt: String::new(),
-            tools: Vec::new(),
-            agent_id: branch.to_string(),
-            reply_to: None,
-            chain: None,
-            extract: None,
             workspace_name: ws.name.clone(),
             user_name: "branch-user".to_string(),
             channel: "gui".to_string(),
-            suppressed: false,
+            ..crate::util::test::launch(Role::Custom, branch)
         };
         seed_round_row(
             &ws,
