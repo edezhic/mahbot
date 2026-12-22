@@ -97,7 +97,7 @@ pub(super) async fn holders(procs: &[Proc], target: &Path) -> Result<Held> {
     use std::os::unix::fs::MetadataExt;
 
     let target = target.to_string_lossy();
-    let mut held = Held::none();
+    let mut held = Held::default();
     // Another user's process cannot hold our temp file; only an unreadable one of ours narrows it.
     let me = std::fs::metadata("/proc/self").ok().map(|meta| meta.uid());
     for proc in procs {
@@ -134,7 +134,7 @@ pub(super) async fn holders(procs: &[Proc], target: &Path) -> Result<Held> {
     let target = target.to_string_lossy();
     // SAFETY: `geteuid` is a read-only query.
     let me = unsafe { libc::geteuid() };
-    let mut held = Held::none();
+    let mut held = Held::default();
     for proc in procs {
         match open_files(proc.pid) {
             Some(paths) => {
@@ -179,7 +179,7 @@ pub(super) fn identity(pid: u32) -> Option<u64> {
 #[cfg(target_os = "linux")]
 fn start_ms(ticks: u64) -> Option<u64> {
     let boot = boot_ms()?;
-    Some(boot.saturating_add(ticks.saturating_mul(1000) / clk_tck().max(1)))
+    Some(boot.saturating_add(ticks.saturating_mul(1000) / clk_tck()))
 }
 
 #[cfg(target_os = "macos")]
@@ -451,7 +451,6 @@ async fn output(program: &str, args: &[&str]) -> Result<String> {
 mod tests {
     use super::*;
 
-    #[cfg(target_os = "macos")]
     fn ourselves() -> Proc {
         let pid = std::process::id();
         Proc {
@@ -465,7 +464,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
     #[test]
     fn the_working_directory_of_this_process_is_readable() {
         let cwd = cwd(std::process::id()).expect("this process's working directory");
@@ -474,7 +472,6 @@ mod tests {
         assert_eq!(cwd, here);
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_file_this_process_holds_open_is_found_under_its_directory() {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -490,7 +487,6 @@ mod tests {
         drop(held);
     }
 
-    #[cfg(target_os = "macos")]
     #[tokio::test]
     async fn a_file_held_from_a_deleted_tree_is_still_found() {
         let dir = tempfile::tempdir().expect("a temp dir");

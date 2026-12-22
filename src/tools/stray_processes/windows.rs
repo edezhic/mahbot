@@ -27,7 +27,14 @@ pub(super) async fn table() -> Result<Table> {
     let Some(entries) = crate::util::proc_table::process_table() else {
         return Err(anyhow::anyhow!("the process table could not be read"));
     };
-    let (commands, failure) = command_lines().await;
+    let mut probes = Vec::new();
+    let commands = match command_lines().await {
+        Ok(commands) => commands,
+        Err(reason) => {
+            probes.push(Probe::CommandLines(reason));
+            HashMap::new()
+        }
+    };
     let mut out = Vec::new();
     for (pid, ppid) in entries {
         if pid == 0 {
@@ -54,10 +61,6 @@ pub(super) async fn table() -> Result<Table> {
             holds: false,
         });
     }
-    let mut probes = Vec::new();
-    if let Some(reason) = failure {
-        probes.push(Probe::CommandLines(reason));
-    }
     Ok(Table { procs: out, probes })
 }
 
@@ -74,14 +77,14 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
     if walk.gone {
         return Ok(Held {
             partial: Some(Partial::Gone),
-            ..Held::none()
+            ..Held::default()
         });
     }
     let files: Vec<Vec<u16>> = walk.files.iter().map(|path| wide(path)).collect();
     if files.is_empty() {
         return Ok(Held {
             partial: walk.truncated.then_some(Partial::Truncated),
-            ..Held::none()
+            ..Held::default()
         });
     }
     let names: Vec<*const u16> = files.iter().map(Vec::as_ptr).collect();
@@ -158,7 +161,7 @@ pub(super) async fn holders(_procs: &[Proc], target: &Path) -> Result<Held> {
             Ok(Held {
                 pids: out,
                 partial: walk.truncated.then_some(Partial::Truncated),
-                ..Held::none()
+                ..Held::default()
             }),
             Err,
         )
@@ -242,8 +245,8 @@ pub(super) async fn signal(pid: u32, force: bool) {
     let _ = tokio::time::timeout(ASK_TIMEOUT, command.status()).await;
 }
 
-/// Command lines from the WMI class; a failing PowerShell leaves the map empty.
-async fn command_lines() -> (HashMap<u32, String>, Option<String>) {
+/// Command lines from the WMI class; a failure is why the probe is noted.
+async fn command_lines() -> Result<HashMap<u32, String>, String> {
     use windows_sys::Win32::System::Threading::CREATE_NO_WINDOW;
 
     let script = "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
@@ -258,27 +261,16 @@ async fn command_lines() -> (HashMap<u32, String>, Option<String>) {
         .kill_on_drop(true);
     let output = match tokio::time::timeout(PROBE_TIMEOUT, command.output()).await {
         Ok(Ok(output)) => output,
-        Ok(Err(e)) => {
-            return (
-                HashMap::new(),
-                Some(format!("the WMI query could not run: {e}")),
-            );
-        }
+        Ok(Err(e)) => return Err(format!("the WMI query could not run: {e}")),
         Err(_) => {
-            return (
-                HashMap::new(),
-                Some(format!(
-                    "the WMI query did not finish within {} seconds",
-                    PROBE_TIMEOUT.as_secs()
-                )),
-            );
+            return Err(format!(
+                "the WMI query did not finish within {} seconds",
+                PROBE_TIMEOUT.as_secs()
+            ));
         }
     };
     let Ok(value) = serde_json::from_slice::<serde_json::Value>(&output.stdout) else {
-        return (
-            HashMap::new(),
-            Some("the WMI query returned unreadable output".to_string()),
-        );
+        return Err("the WMI query returned unreadable output".to_string());
     };
     let mut lines = HashMap::new();
     let mut push = |entry: &serde_json::Value| {
@@ -297,7 +289,7 @@ async fn command_lines() -> (HashMap<u32, String>, Option<String>) {
         serde_json::Value::Array(entries) => entries.iter().for_each(&mut push),
         entry => push(entry),
     }
-    (lines, None)
+    Ok(lines)
 }
 
 fn image_path(pid: u32) -> Option<PathBuf> {
@@ -324,6 +316,7 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     Some(PathBuf::from(String::from_utf16_lossy(&buffer)))
 }
 
+#[derive(Default)]
 struct Walk {
     files: Vec<PathBuf>,
     /// The walk hit [`MAX_HELD_FILES`].
@@ -335,11 +328,7 @@ struct Walk {
 /// [`MAX_HELD_FILES`]. A cap or a vanished artifact is partial: a short list must never claim
 /// nothing is held.
 fn files_under(target: &Path) -> Result<Walk> {
-    let mut walk = Walk {
-        files: Vec::new(),
-        truncated: false,
-        gone: false,
-    };
+    let mut walk = Walk::default();
     let metadata = match std::fs::symlink_metadata(target) {
         Ok(metadata) => metadata,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {

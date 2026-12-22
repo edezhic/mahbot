@@ -95,21 +95,12 @@ struct Table {
 }
 
 /// Holder pids, processes that could not be checked, and whether every file was seen.
+#[derive(Default)]
 struct Held {
     pids: HashSet<u32>,
     /// Our own processes that would not give up their open files.
     unknown: usize,
     partial: Option<Partial>,
-}
-
-impl Held {
-    fn none() -> Self {
-        Held {
-            pids: HashSet::new(),
-            unknown: 0,
-            partial: None,
-        }
-    }
 }
 
 /// One artifact: the answer's spelling and a process's.
@@ -334,11 +325,7 @@ async fn stop(target: &Target, pid: u32, started: u64, graces: Graces) -> Result
     let belongs_now = belonging(&procs, &target.spellings())
         .iter()
         .any(|item| item.proc.pid == pid);
-    let before: HashSet<u32> = tree
-        .iter()
-        .filter(|proc| !still_ours(proc))
-        .map(|proc| proc.pid)
-        .collect();
+    let before = gone_pids(&tree);
     let ask_until = Instant::now() + ASK_BUDGET;
     for proc in tree.iter().rev() {
         if Instant::now() >= ask_until {
@@ -542,15 +529,19 @@ fn still_ours(proc: &Proc) -> bool {
     platform::identity(proc.pid) == Some(proc.start_ms)
 }
 
+/// The pids gone or reused.
+fn gone_pids(tree: &[Proc]) -> HashSet<u32> {
+    tree.iter()
+        .filter(|proc| !still_ours(proc))
+        .map(|proc| proc.pid)
+        .collect()
+}
+
 /// Wait out a grace; the pids gone or reused.
 async fn wait_gone(tree: &[Proc], grace: Duration) -> HashSet<u32> {
     let deadline = Instant::now() + grace;
     loop {
-        let gone: HashSet<u32> = tree
-            .iter()
-            .filter(|proc| !still_ours(proc))
-            .map(|proc| proc.pid)
-            .collect();
+        let gone = gone_pids(tree);
         if gone.len() == tree.len() || Instant::now() >= deadline {
             return gone;
         }
@@ -1077,13 +1068,6 @@ mod tests {
                 .expect("spawn a holder");
             let pid = child.id().expect("pid");
             wait_listed(pid, dir.path(), "holds the garbage's own files open").await;
-
-            let listed = list(&target(dir.path())).await.expect("list");
-            assert!(listed.contains(&format!("pid {pid}")), "{listed}");
-            assert!(
-                listed.contains("holds the garbage's own files open"),
-                "{listed}"
-            );
             let _ = child.kill().await;
         }
 
@@ -1116,10 +1100,6 @@ mod tests {
             let mut child = spawn_in(dir.path());
             let pid = child.id().expect("pid");
             wait_listed(pid, dir.path(), "runs from the garbage").await;
-
-            let listed = list(&target(dir.path())).await.expect("list");
-            assert!(listed.contains(&format!("pid {pid}")), "{listed}");
-            assert!(listed.contains("runs from the garbage"), "{listed}");
 
             let start = platform::identity(pid).expect("start time");
             let answer = stop(&target(dir.path()), pid, start, short_graces())
