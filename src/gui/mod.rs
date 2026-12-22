@@ -736,7 +736,7 @@ pub struct Dashboard {
     pending_stop: Option<running::StopTarget>,
     /// Expanded cards, keyed by (agent_id, generation) so a recycled id inherits no stale entry.
     running_expanded: HashSet<(String, u64)>,
-    /// The dispatched jobs the running-agents page lists, with their latest recorded action.
+    /// The active jobs the running-agents page polls for its durable chain rows.
     running_jobs: Vec<crate::jobs::ActiveJob>,
     logs_state: logs::LogsState,
     board_state: board::BoardState,
@@ -1001,7 +1001,7 @@ impl Dashboard {
         let refresh = match page {
             // These three need no refresh on entry: Logs keeps its own state, Editor receives
             // WorkspaceSelected, and Running Agents reads the registries live and re-reads its
-            // dispatched-job records on its own clock.
+            // chain records on its own clock.
             Page::Logs | Page::Editor | Page::RunningAgents => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
@@ -1355,8 +1355,8 @@ impl Dashboard {
                 Ok(text) => self.push_toast_msg(&ToastMessage::SuccessMsg(text)),
                 Err(text) => self.push_toast_msg(&ToastMessage::Error(text)),
             },
-            // The one list `agents` `list` prints, read on the page's own clock: the record of
-            // dispatched jobs is not in a live registry, so it cannot arrive by broadcast.
+            // The list `agents` `list` reads, polled for its durable chain rows: a waiting chain
+            // is not in a live registry, so it cannot arrive by broadcast.
             running::RunningMessage::Tick => Task::perform(crate::jobs::active_jobs(), |jobs| {
                 Message::RunningAgents(running::RunningMessage::Jobs(jobs.unwrap_or_default()))
             }),
@@ -2609,7 +2609,7 @@ impl Dashboard {
             match self.page {
                 Page::Automations => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
                     .map(|_| Message::Automations(automations::AutomationsMessage::Tick)),
-                // The dispatched jobs are records, not live registry entries: the page re-reads
+                // The chain records are durable, not live registry entries: the page re-reads
                 // them on the same clock.
                 Page::RunningAgents => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
                     .map(|_| Message::RunningAgents(running::RunningMessage::Tick)),

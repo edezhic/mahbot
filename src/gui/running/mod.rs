@@ -2,9 +2,9 @@
 //! work, grouped by WORKSPACE, then by DIRECT PARENT INVOCATION.
 //!
 //! Read-only: it reads the in-memory registries and live transcript snapshots at render time, so it
-//! reflects the unpersisted tail. The one durable input is the dispatched-job list its caller
-//! re-reads on its own clock (`crate::jobs::active_jobs`); re-renders otherwise follow coalesced
-//! runtime events.
+//! reflects the unpersisted tail. The one durable input is the active-job list its caller re-reads
+//! on its own clock (`crate::jobs::active_jobs`), whose chain rows keep a waiting chain visible;
+//! re-renders otherwise follow coalesced runtime events.
 //!
 //! Each trace group renders one line derived from its newest step ([`trace_line`]); a group with no
 //! text holds the line already on the card ([`visible_lines`]). Groups project the shared session
@@ -73,7 +73,7 @@ pub(crate) enum RunningMessage {
     /// Toggle a card's expansion, keyed by (agent_id, generation) so a recycled id inherits
     /// nothing.
     ToggleAgentExpanded { agent_id: String, generation: u64 },
-    /// Re-read the dispatched jobs the page lists, with each one's latest recorded action.
+    /// Re-read the active jobs the page polls for its durable chain rows.
     Tick,
     /// The jobs the tick read.
     Jobs(Vec<crate::jobs::ActiveJob>),
@@ -126,7 +126,6 @@ pub(crate) fn view(
 enum DisplayItem {
     Agent(Box<AgentCard>),
     Call(CallRow),
-    Job(Box<crate::jobs::ActiveJob>),
 }
 
 #[derive(Debug, Clone)]
@@ -146,7 +145,6 @@ enum GroupKind {
     Research,
     Launch,
     Chain,
-    Job,
     Singleton,
     Unattributed,
 }
@@ -183,9 +181,8 @@ impl DisplayGroup {
             GroupKind::Research => 2,
             GroupKind::Launch => 3,
             GroupKind::Chain => 4,
-            GroupKind::Job => 5,
-            GroupKind::Singleton => 6,
-            GroupKind::Unattributed => 7,
+            GroupKind::Singleton => 5,
+            GroupKind::Unattributed => 6,
         };
         (order, self.key.clone())
     }
@@ -203,11 +200,11 @@ fn parent_group_kind(work: &WorkUnit) -> GroupKind {
     }
 }
 
-/// Group agents, non-agent calls and dispatched jobs by DIRECT PARENT INVOCATION: tickets, analyze
-/// rounds, research runs, branch launches, `dispatch` chains, workspace singletons and unattributed
-/// calls. A chain's durable job row creates its Chain group — its task labels the group and marks
-/// it active — so a chain waiting on a step (even across a restart) is shown, and a live step joins
-/// the same group.
+/// Group agents, non-agent calls and durable chain jobs by DIRECT PARENT INVOCATION: tickets,
+/// analyze rounds, research runs, branch launches, `dispatch` chains, workspace singletons and
+/// unattributed calls. A chain's durable job row creates its Chain group — its task labels the
+/// group and marks it active — so a chain waiting on a step (even across a restart) is shown, and a
+/// live step joins the same group.
 ///
 /// Identity is (kind, key) plus the workspace for tickets/analyze rounds/singletons, closing
 /// cross-workspace collisions. Research, branch-launch and chain groups match on (kind, key) alone:
@@ -250,34 +247,19 @@ fn adopt_label(label: Option<&str>, group: &mut DisplayGroup) {
     }
 }
 
-/// Group one dispatched job: a chain's durable row supplies its Chain group's label and active
-/// mark; any other job keeps its own card.
-fn add_job_group(job: &crate::jobs::ActiveJob, groups: &mut Vec<DisplayGroup>) {
-    if job.row.kind == crate::jobs::CHAIN_KIND {
-        let idx = find_group(
-            GroupKind::Chain,
-            &job.row.id,
-            &job.row.workspace_name,
-            groups,
-        );
-        adopt_label(
-            (!job.row.task.is_empty()).then_some(job.row.task.as_str()),
-            &mut groups[idx],
-        );
-        groups[idx].run_lifetime = true;
-        return;
-    }
-    let (kind, key) = job
-        .row
-        .ticket_id
-        .as_deref()
-        .map_or((GroupKind::Job, job.row.id.as_str()), |ticket| {
-            (GroupKind::Ticket, ticket)
-        });
-    let idx = find_group(kind, key, &job.row.workspace_name, groups);
-    groups[idx]
-        .items
-        .push(DisplayItem::Job(Box::new(job.clone())));
+/// A chain's durable row supplies its Chain group's label and active mark.
+fn add_chain_group(job: &crate::jobs::ActiveJob, groups: &mut Vec<DisplayGroup>) {
+    let idx = find_group(
+        GroupKind::Chain,
+        &job.row.id,
+        &job.row.workspace_name,
+        groups,
+    );
+    adopt_label(
+        (!job.row.task.is_empty()).then_some(job.row.task.as_str()),
+        &mut groups[idx],
+    );
+    groups[idx].run_lifetime = true;
 }
 
 fn build_groups(
@@ -335,14 +317,11 @@ fn build_groups(
         }
     }
 
-    // A `turn` dispatch whose conversation is already listed as a live agent is that agent, not a
-    // second card beside it; a round keeps its card while its analysts run.
-    let live: std::collections::HashSet<String> = agents
+    for job in jobs
         .iter()
-        .map(|handle| handle.agent_id.clone())
-        .collect();
-    for job in jobs.iter().filter(|job| !job.is_live_agent(&live)) {
-        add_job_group(job, &mut groups);
+        .filter(|job| job.row.kind == crate::jobs::CHAIN_KIND)
+    {
+        add_chain_group(job, &mut groups);
     }
 
     groups
@@ -425,12 +404,11 @@ fn group_title(group: &DisplayGroup) -> (String, Option<String>) {
         ),
         GroupKind::Singleton => ("Standalone".to_string(), None),
         GroupKind::Unattributed => ("Other LLM work".to_string(), None),
-        GroupKind::Job => ("Dispatched job".to_string(), None),
     }
 }
 
-/// The manual stop a group header offers: the button label and its target. A job or ticket group
-/// has none — a ticket's stage agents are stopped on the board; the key is carried by the message,
+/// The manual stop a group header offers: the button label and its target. A ticket group has
+/// none — a ticket's stage agents are stopped on the board; the key is carried by the message,
 /// never rendered.
 fn group_stop(group: &DisplayGroup) -> Option<(&'static str, StopTarget)> {
     match group.kind {
@@ -494,9 +472,6 @@ fn render_group(
             }
             DisplayItem::Call(call) => {
                 items = items.push(render_call_row(call));
-            }
-            DisplayItem::Job(job) => {
-                items = items.push(render_job_row(job));
             }
         }
     }
@@ -1046,30 +1021,6 @@ fn render_call_row(call: &CallRow) -> Element<'static, RunningMessage> {
     .into()
 }
 
-/// One dispatched job: its kind, the latest tool call it recorded and its workspace — the record
-/// `agents` `list` also shows for it.
-fn render_job_row(job: &crate::jobs::ActiveJob) -> Element<'static, RunningMessage> {
-    let latest = job.latest.as_ref().map_or_else(
-        || "no call recorded yet".to_string(),
-        crate::jobs::LatestCall::display,
-    );
-    row![
-        lucide::zap::<iced::Theme, iced::Renderer>()
-            .size(theme::TEXT_16)
-            .color(theme::ACCENT),
-        text(format!("{} — {}", job.label, latest))
-            .size(theme::TEXT_12)
-            .color(theme::TEXT_SECONDARY),
-        Space::new().width(Length::Fill),
-        text(job.row.workspace_name.clone())
-            .size(theme::TEXT_11)
-            .color(theme::TEXT_SECONDARY),
-    ]
-    .spacing(theme::SPACE_6)
-    .align_y(Alignment::Center)
-    .into()
-}
-
 fn format_elapsed(started_at: DateTime<Utc>) -> String {
     let now = Utc::now();
     let secs = now.signed_duration_since(started_at).num_seconds().max(0);
@@ -1273,21 +1224,20 @@ mod tests {
         );
     }
 
-    /// A dispatched job of any other kind keeps its own card in its own group.
+    /// Non-chain dispatched jobs produce no group and no card: only a chain's durable row is
+    /// rendered here.
     #[test]
-    fn a_dispatched_job_keeps_its_card_and_group() {
-        let mut job = chain_job("turn-1", "say it");
-        job.row.kind = crate::jobs::TURN_KIND.to_string();
-        job.label = "dispatched message";
+    fn non_chain_dispatch_jobs_produce_no_groups() {
+        let mut message = chain_job("turn-1", "say it");
+        message.row.kind = crate::jobs::TURN_KIND.to_string();
+        message.label = "dispatched message";
+        let mut round = chain_job("analyze-1", "check it");
+        round.row.kind = crate::jobs::ANALYZE_KIND.to_string();
+        round.label = "quick research round";
 
-        let groups = build_groups(&[], &[], &[job]);
+        let groups = build_groups(&[], &[], &[message, round]);
 
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].kind, GroupKind::Job);
-        assert_eq!(groups[0].key, "turn-1");
-        assert!(!groups[0].run_lifetime);
-        assert_eq!(groups[0].items.len(), 1);
-        assert!(matches!(groups[0].items[0], DisplayItem::Job(_)));
+        assert!(groups.is_empty());
     }
 
     /// The durable chain row the page polls carries the chain's task, so a chain waiting on a step

@@ -2488,14 +2488,6 @@ pub(crate) struct LatestCall {
     pub recorded_at: String,
 }
 
-impl LatestCall {
-    /// The line the Running Agents page shows: the tool and its recorded timestamp.
-    #[must_use]
-    pub(crate) fn display(&self) -> String {
-        format!("{} at {}", self.tool, self.recorded_at)
-    }
-}
-
 /// One active job as the running list shows it: the record's own row, the conversations it names,
 /// and the latest tool call recorded for them.
 #[derive(Debug, Clone)]
@@ -2543,8 +2535,8 @@ pub(crate) fn is_dispatch_kind(kind: &str) -> bool {
 }
 
 /// Every dispatched job that can still move, each with the conversations it names and its latest
-/// recorded action. One logs read covers them all, whatever the length of the list: the page polls
-/// it every second.
+/// recorded action. One logs read covers them all, whatever the length of the list: the Running
+/// Agents page polls it every second for its durable chain rows.
 pub(crate) async fn active_jobs() -> Result<Vec<ActiveJob>> {
     let conn = &crate::session::store().conn;
     let rows = list_active_jobs(conn).await?;
