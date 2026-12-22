@@ -480,14 +480,9 @@ async fn run_shell(
         // not own the controlling terminal (SIGTTOU). `setsid` also makes the child its own group
         // leader, which lets a timed-out read kill the whole group.
         //
-        // SAFETY: `setsid` is async-signal-safe, and the child is freshly forked.
+        // SAFETY: `setsid_in_child` is async-signal-safe and the only call between fork and exec.
         unsafe {
-            cmd_builder.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd_builder.pre_exec(crate::util::setsid_in_child);
         }
         cmd_builder
             .spawn()

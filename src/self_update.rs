@@ -1871,15 +1871,9 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
         // A session of its own, so a hangup aimed at the replaced instance's session cannot reach
         // the replacement (the Bot API server child has one for the same reason).
         //
-        // SAFETY: `setsid` is async-signal-safe and the only call between fork and exec; the child
-        // is freshly forked, so not a group leader.
+        // SAFETY: `setsid_in_child` is async-signal-safe and the only call between fork and exec.
         unsafe {
-            cmd.pre_exec(|| {
-                if libc::setsid() == -1 {
-                    return Err(std::io::Error::last_os_error());
-                }
-                Ok(())
-            });
+            cmd.pre_exec(crate::util::setsid_in_child);
         }
     }
 

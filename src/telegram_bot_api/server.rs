@@ -359,16 +359,10 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
     command.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
     // A session of its own on unix, so a hangup aimed at the service's session cannot reach the
     // helper.
-    // SAFETY: `setsid` is async-signal-safe and is the only thing run between fork and
-    // exec; the child is freshly forked, so it is not a group leader.
+    // SAFETY: `setsid_in_child` is async-signal-safe and the only call between fork and exec.
     #[cfg(unix)]
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(crate::util::setsid_in_child);
     }
     command
         .current_dir(&root)

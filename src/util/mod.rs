@@ -196,6 +196,19 @@ pub(crate) fn process_alive(pid: u32) -> bool {
     true
 }
 
+/// Put a freshly forked child into its own session and process group via `setsid(2)`. Valid only
+/// as a `pre_exec` closure: called in the parent it would detach the running process from its
+/// controlling terminal.
+#[cfg(unix)]
+pub(crate) fn setsid_in_child() -> std::io::Result<()> {
+    // SAFETY: `setsid` is async-signal-safe and is the only call between fork and exec; the child
+    // is freshly forked, so it is not a process group leader.
+    if unsafe { libc::setsid() } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(())
+}
+
 #[must_use]
 pub(crate) fn millis_i64(elapsed: std::time::Duration) -> i64 {
     i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX)

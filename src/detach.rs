@@ -214,16 +214,11 @@ fn relaunch(root: &Path) -> anyhow::Result<()> {
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null());
-    // SAFETY: `setsid` is async-signal-safe and is the only thing run between the fork and the exec
-    // — the service leaves the shell's session and process group, so no hangup aimed at the shell
+    // SAFETY: `setsid_in_child` is async-signal-safe and the only call between fork and exec — the
+    // service leaves the shell's session and process group, so no hangup aimed at the shell
     // reaches it.
     unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                return Err(std::io::Error::last_os_error());
-            }
-            Ok(())
-        });
+        command.pre_exec(crate::util::setsid_in_child);
     }
     // Nothing waits on it: this process's exit makes the service nobody's child. The pid is kept
     // for the record the launcher may write.
