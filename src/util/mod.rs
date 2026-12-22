@@ -29,6 +29,7 @@ pub(crate) mod upload_bridge;
 
 use directories::UserDirs;
 use regex::Regex;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
@@ -90,6 +91,42 @@ pub(crate) fn listed<T: std::fmt::Display>(values: &[T], conjunction: &str) -> S
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
+    }
+}
+
+/// Render rows as a two-column table: two-space indent, first column padded to the widest.
+pub(crate) fn aligned_rows<K: AsRef<str>, V: AsRef<str>>(
+    rows: impl IntoIterator<Item = (K, V)>,
+) -> String {
+    let rows: Vec<(K, V)> = rows.into_iter().collect();
+    let width = rows
+        .iter()
+        .map(|(left, _)| left.as_ref().chars().count())
+        .max()
+        .unwrap_or_default();
+    let mut out = String::new();
+    for (left, right) in rows {
+        let _ = writeln!(out, "  {:<width$}  {}", left.as_ref(), right.as_ref());
+    }
+    out
+}
+
+#[cfg(test)]
+mod aligned_rows_tests {
+    use super::aligned_rows;
+
+    #[test]
+    fn pads_to_the_widest_first_column() {
+        assert_eq!(
+            aligned_rows([("a", "one"), ("longer", "two")]),
+            "  a       one\n  longer  two\n"
+        );
+        assert_eq!(aligned_rows(Vec::<(&str, &str)>::new()), "");
+        // Padding counts characters, not bytes.
+        assert_eq!(
+            aligned_rows([("é", "one"), ("wide", "two")]),
+            "  é     one\n  wide  two\n"
+        );
     }
 }
 

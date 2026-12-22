@@ -193,12 +193,11 @@ fn top_help() -> String {
         let _ = writeln!(out, "      {}", d.purpose);
     }
     out.push_str("\nGlobal flags:\n");
-    print_flags(
-        &mut out,
+    out.push_str(&crate::util::aligned_rows(
         actions::SESSION_FLAGS
             .iter()
             .map(|f| (f.spelling, f.description.as_str())),
-    );
+    ));
     out.push('\n');
     out.push_str("Sessions:\n");
     let minutes = cli_sessions::LIFETIME_MINUTES;
@@ -250,7 +249,7 @@ fn action_help(name: &str) -> String {
         .collect();
     if !flag_rows.is_empty() {
         out.push_str("\nFlags:\n");
-        print_flags(&mut out, flag_rows.into_iter());
+        out.push_str(&crate::util::aligned_rows(flag_rows));
     }
 
     out.push_str("\nKinds (stdout \"kind\" → exit code):\n");
@@ -271,14 +270,6 @@ fn action_help(name: &str) -> String {
         let _ = writeln!(out, "  {ex}");
     }
     out
-}
-
-fn print_flags<'a>(out: &mut String, rows: impl Iterator<Item = (&'a str, &'a str)>) {
-    let rows: Vec<(&str, &str)> = rows.collect();
-    let width = rows.iter().map(|(flag, _)| flag.len()).max().unwrap_or(0);
-    for (flag, description) in rows {
-        let _ = writeln!(out, "  {flag:<width$}  {description}");
-    }
 }
 
 /// A per-action help request: the first positional names an action, a later `-h`/`--help`; from

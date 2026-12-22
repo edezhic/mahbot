@@ -2778,8 +2778,8 @@ const LOCAL_TEXT_CONTRACT_HELP: &str = "\nA text this command carries itself, pr
 const OUTPUT_HELP: &str = "\nOutput:\n  stdout  the product's answer, word for word\n  stderr  \
      this command's own diagnostics\n";
 
-/// How a value may be given from a file — shared by every help, because the form belongs to this
-/// command line rather than to any family's flags.
+/// How a value may be given from a file — shared by the family and operation helps, because the
+/// form belongs to this command line rather than to any family's flags.
 const VALUE_FILE_HELP: &str = "\nValues:\n  A text value, a list or a structure may also be given \
      from a FILE by writing `@<file>`: a text value is the file's whole text (without one trailing \
      line break), while a list and a structure must hold JSON there. Write `./@…` for a value that \
@@ -2809,8 +2809,8 @@ fn family_help(family: &Family) -> String {
     let _ = writeln!(out, "mahbot {} — {}", family.word, family.purpose);
     match family.surface {
         Surface::Operations(operations) => {
-            // Named from the operation list alone: the help must not load either text to say which
-            // operations skip the instance.
+            // Named from the operation list alone: the help must not load any static text to say
+            // which operations skip the instance.
             let static_texts: Vec<String> = operations
                 .iter()
                 .filter_map(|operation| static_text(family, operation))
@@ -2836,19 +2836,9 @@ fn family_help(family: &Family) -> String {
             );
             let _ = write!(out, "\nUsage: {}\n", family_syntax(family));
             out.push_str("\nOperations:\n");
-            let width = operations
-                .iter()
-                .map(|operation| operation_word(family, operation).len())
-                .max()
-                .unwrap_or_default();
-            for operation in operations {
-                let _ = writeln!(
-                    out,
-                    "  {:<width$}  {}",
-                    operation_word(family, operation),
-                    operation.purpose
-                );
-            }
+            out.push_str(&crate::util::aligned_rows(operations.iter().map(
+                |operation| (operation_word(family, operation), operation.purpose),
+            )));
             if produces_files(family) {
                 out.push_str(&producing_help());
             }
@@ -2869,7 +2859,6 @@ fn family_help(family: &Family) -> String {
             }
             out.push_str("\nFlags:\n");
             out.push_str(&flag_table(flags));
-            out.push_str("\n  -h, --help  Print this help and exit\n");
         }
     }
     out.push_str(exit_class_help());
@@ -2918,54 +2907,47 @@ fn pdf_metadata_fields_spelled() -> String {
     crate::util::listed(&keys, "and")
 }
 
-fn flag_rows<'a>(flags: impl IntoIterator<Item = &'a Flag>) -> String {
-    let rows: Vec<(String, String)> = flags
-        .into_iter()
-        .map(|flag| {
-            let mut spelling = format!("--{}", flag_spelling(flag.arg));
-            match flag.kind {
-                FlagKind::Value => spelling.push_str(" <value>"),
-                FlagKind::Text => spelling.push_str(" <text>"),
-                FlagKind::Path
-                | FlagKind::UncheckedPath
-                | FlagKind::AddressOrPath
-                | FlagKind::Directory
-                | FlagKind::Output => {
-                    spelling.push_str(" <path>");
-                }
-                FlagKind::Number => spelling.push_str(" <number>"),
-                FlagKind::List => spelling.push_str(" <value> (repeatable; empty clears the list)"),
-                FlagKind::PathList => {
-                    spelling.push_str(" <path> (repeatable; empty clears the list)");
-                }
-                FlagKind::Structured(_) => spelling.push_str(" <json>"),
-                FlagKind::Present => spelling.push_str("[=<true|false>]"),
-                FlagKind::Destination => spelling.push_str(" <dir>"),
-            }
-            (spelling, flag_purpose(flag))
-        })
-        .collect();
-    let width = rows
-        .iter()
-        .map(|(spelling, _)| spelling.len())
-        .max()
-        .unwrap_or_default();
-    let mut out = String::new();
-    for (spelling, description) in rows {
-        let _ = writeln!(out, "  {spelling:<width$}  {description}");
+/// One flag as a row of the help table: its spelling with its value, and its purpose.
+fn flag_row(flag: &Flag) -> (String, String) {
+    let mut spelling = format!("--{}", flag_spelling(flag.arg));
+    match flag.kind {
+        FlagKind::Value => spelling.push_str(" <value>"),
+        FlagKind::Text => spelling.push_str(" <text>"),
+        FlagKind::Path
+        | FlagKind::UncheckedPath
+        | FlagKind::AddressOrPath
+        | FlagKind::Directory
+        | FlagKind::Output => {
+            spelling.push_str(" <path>");
+        }
+        FlagKind::Number => spelling.push_str(" <number>"),
+        FlagKind::List => spelling.push_str(" <value> (repeatable; empty clears the list)"),
+        FlagKind::PathList => {
+            spelling.push_str(" <path> (repeatable; empty clears the list)");
+        }
+        FlagKind::Structured(_) => spelling.push_str(" <json>"),
+        FlagKind::Present => spelling.push_str("[=<true|false>]"),
+        FlagKind::Destination => spelling.push_str(" <dir>"),
     }
-    out
+    (spelling, flag_purpose(flag))
 }
 
+fn flag_rows<'a>(flags: impl IntoIterator<Item = &'a Flag>) -> String {
+    crate::util::aligned_rows(flags.into_iter().map(flag_row))
+}
+
+/// The flag table closes with the `-h` row every help carries.
 fn flag_table(flags: &[Flag]) -> String {
-    let flags: Vec<&Flag> = flags
-        .iter()
-        .filter(|flag| !matches!(flag.kind, FlagKind::Destination))
-        .collect();
-    if flags.is_empty() {
-        return "  none\n".to_string();
-    }
-    flag_rows(flags)
+    crate::util::aligned_rows(
+        flags
+            .iter()
+            .filter(|flag| !matches!(flag.kind, FlagKind::Destination))
+            .map(flag_row)
+            .chain(std::iter::once((
+                "-h, --help".to_string(),
+                "Print this help and exit".to_string(),
+            ))),
+    )
 }
 
 /// `mahbot <word> <operation> -h`: what one operation does and the flags it takes — plus the
@@ -3002,8 +2984,9 @@ fn operation_help(family: &Family, operation: &Operation) -> String {
     out
 }
 
-/// The action whose answer is static text this command prints itself: the one embedded reference
-/// asset ([`crate::settings::config_reference`]).
+/// The action whose answer is static text this command prints itself: a family's own reference
+/// asset when it ships one, and otherwise the settings reference
+/// ([`crate::settings::config_reference`]).
 const REFERENCE: &str = "reference";
 
 const ABOUT: &str = "about";
@@ -3023,8 +3006,8 @@ impl StaticText {
         }
     }
 
-    /// The text itself. Both are static, so printing them here is what makes the terminal's bytes
-    /// and the tool's the same, and lets them answer with the product stopped.
+    /// The text itself. Every variant is static, so printing it here is what makes the terminal's
+    /// bytes and the tool's the same, and lets it answer with the product stopped.
     fn text(self) -> String {
         match self {
             Self::Reference => crate::settings::config_reference().to_string(),
@@ -3077,9 +3060,9 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
             };
             match parse_flags(operation.action, named, operation.flags, &args[1..]) {
                 Ok(Tail::Call(parsed)) => {
-                    // Static text — the reference or the README — is answered HERE, the way `-h`
-                    // is: no storage root, no lock and no call, and both routes print the same
-                    // bytes.
+                    // Static text — a family's reference or the README — is answered HERE, the
+                    // way `-h` is: no storage root, no lock and no call, and both routes print the
+                    // same bytes.
                     if let Some(text) = static_text(family, operation) {
                         crate::util::print_stdout(printed_line(&text.text()));
                         return Exit::Ok.code();
@@ -4258,8 +4241,7 @@ mod tests {
 
     /// Each family's `reference` operation prints its own surface and nothing else: the settings
     /// text for `config`, the workspaces text for `workspace`, the photocraft reference for
-    /// `photocraft` — the same bytes each tool's `reference` action answers with, since both are
-    /// the one embedded asset.
+    /// `photocraft` — the same bytes each tool's `reference` action answers with.
     #[tokio::test]
     async fn each_reference_operation_prints_its_own_surface() {
         let reference = |word: &str| -> String {

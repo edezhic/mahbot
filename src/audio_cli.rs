@@ -16,7 +16,7 @@ use crate::util::print_stdout;
 struct Flag {
     /// The spelling without its dashes.
     name: &'static str,
-    /// Whether the caller has to give it; [`parse`] refuses its absence before reading a value.
+    /// Whether the caller has to give it; [`parse`] refuses its absence after reading the flags.
     required: bool,
     /// One line for the operation's help.
     purpose: &'static str,
@@ -114,8 +114,8 @@ enum Tail {
 }
 
 /// Read one operation's flag tail: [`crate::cli::grammar`]'s, a value read VERBATIM as the next
-/// token, whatever it looks like (`--text -h` is the text `-h`). Only this command's own refusals,
-/// naming the flag.
+/// token, whatever it looks like (`--text -h` is the text `-h`). The refusals are the shared
+/// grammar's and this command's own.
 fn parse_flags(operation: Operation, tokens: &[String]) -> Result<Tail, String> {
     let flags = operation.flags();
     let mut values: Vec<(&'static str, String)> = Vec::new();
@@ -201,9 +201,10 @@ const ENGINE_HELP: &str = "\nA frontend onto the product's own speech engines: e
 
 /// The exit classes, the numbering a script reads.
 const EXIT_CLASS_HELP: &str = "\nExit codes:\n  0  the operation was carried out\n  1  the engine \
-     could not do the work\n  2  the environment — a component this command needs is not there: \
-     the model set, or the media toolchain a recording's format is read through\n  3  this \
-     command was misused — what was asked for cannot be done as asked\n\
+     could not do the work, or the spoken file could not be written\n  2  the environment — a \
+     component this command needs is not there: the model set, or the media toolchain a \
+     recording's format is read through\n  3  this command was misused — what was asked for \
+     cannot be done as asked\n\
      \nThe words are read before anything is fetched, so a malformed invocation is misuse and \
      never an environment failure.\n";
 
@@ -219,19 +220,11 @@ fn top_help() -> String {
     let mut out =
         String::from("mahbot audio — the product's own speech engines on the command line\n");
     out.push_str("\nUsage: mahbot audio <operation> [flags]\n\nOperations:\n");
-    let width = Operation::ALL
-        .iter()
-        .map(|operation| operation.word().len())
-        .max()
-        .unwrap_or_default();
-    for operation in Operation::ALL {
-        let _ = writeln!(
-            out,
-            "  {:<width$}  {}",
-            operation.word(),
-            operation.purpose()
-        );
-    }
+    out.push_str(&crate::util::aligned_rows(
+        Operation::ALL
+            .iter()
+            .map(|operation| (operation.word(), operation.purpose())),
+    ));
     out.push_str(
         "\nA flag is `--<name> <value>` or `--<name>=<value>`, and its value is taken verbatim \
          (so a text may begin with a dash). `mahbot audio <operation> -h` names one operation's \
@@ -255,26 +248,19 @@ fn operation_help(operation: Operation) -> String {
     );
     let _ = write!(out, "\nUsage: {}\n", operation.usage());
     out.push_str("\nFlags:\n");
-    let flags = operation.flags();
-    let rows: Vec<(String, &str)> = flags
-        .iter()
-        .map(|flag| {
-            let required = if flag.required { " (required)" } else { "" };
-            (format!("--{} <value>{required}", flag.name), flag.purpose)
-        })
-        .chain(std::iter::once((
-            "-h, --help".to_string(),
-            "Print this help and exit",
-        )))
-        .collect();
-    let width = rows
-        .iter()
-        .map(|(spelling, _)| spelling.len())
-        .max()
-        .unwrap_or_default();
-    for (spelling, purpose) in rows {
-        let _ = writeln!(out, "  {spelling:<width$}  {purpose}");
-    }
+    out.push_str(&crate::util::aligned_rows(
+        operation
+            .flags()
+            .iter()
+            .map(|flag| {
+                let required = if flag.required { " (required)" } else { "" };
+                (format!("--{} <value>{required}", flag.name), flag.purpose)
+            })
+            .chain(std::iter::once((
+                "-h, --help".to_string(),
+                "Print this help and exit",
+            ))),
+    ));
     out.push_str("\nA flag's value is the token right after it, taken verbatim.\n");
     out.push_str(match operation {
         Operation::Transcribe => {
@@ -298,7 +284,7 @@ fn operation_help(operation: Operation) -> String {
     out
 }
 
-// The process exit code: help on stdout, misuse answered from the words alone.
+// The process exit code: help on stdout; parsing and the operations answer the rest.
 
 pub async fn run(args: &[String]) -> i32 {
     match parse(args) {
@@ -357,7 +343,13 @@ mod engine {
                         "'{}' is not a recording — the product reads the names {}, and a file under \
                      another name only when its content is one of those containers",
                         input.display(),
-                        listed(AUDIO_EXTENSIONS.iter().map(|name| format!("'.{name}'"))),
+                        crate::util::listed(
+                            &AUDIO_EXTENSIONS
+                                .iter()
+                                .map(|name| format!("'.{name}'"))
+                                .collect::<Vec<_>>(),
+                            "or",
+                        ),
                     ),
                 ));
             }
@@ -463,7 +455,11 @@ mod engine {
                 Exit::Ok.code()
             }
             Ok(None) => Exit::Ok.code(),
-            Err(reason) => misuse("audio", &reason),
+            Err(WriteError::Taken(reason)) => misuse("audio", &reason),
+            Err(WriteError::Failed(reason)) => {
+                print_stderr(&format!("mahbot audio: {reason}"));
+                Exit::Failed.code()
+            }
         }
     }
 
@@ -505,7 +501,8 @@ mod engine {
                 output.display()
             ));
         }
-        // Nothing after a dot and nothing there: the caller named a directory.
+        // No extension and nothing there: it cannot be a new '.wav' name, so it is reported as
+        // not there.
         if output.extension().is_none() && !output.exists() {
             return Err(format!(
                 "'{}' is not there — this command creates nothing, so name a '.wav' file in a \
@@ -553,13 +550,22 @@ mod engine {
         format!("{} could not be written: {e}", path.display())
     }
 
+    /// Why the spoken audio could not be written: a destination already taken is the caller's
+    /// mistake, anything else is an engine failure.
+    enum WriteError {
+        Taken(String),
+        Failed(String),
+    }
+
     /// Write the rendered audio where the destination points.
-    fn write_audio(destination: &Destination, wav: &[u8]) -> Result<Option<PathBuf>, String> {
+    fn write_audio(destination: &Destination, wav: &[u8]) -> Result<Option<PathBuf>, WriteError> {
         match destination {
             Destination::Named(path) => match write_new(path, wav) {
                 Ok(()) => Ok(None),
-                Err(e) if e.kind() == ErrorKind::AlreadyExists => Err(already_exists(path)),
-                Err(e) => Err(cannot_write(path, &e)),
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                    Err(WriteError::Taken(already_exists(path)))
+                }
+                Err(e) => Err(WriteError::Failed(cannot_write(path, &e))),
             },
             Destination::Chosen(dir) => {
                 for _ in 0..CHOSEN_NAME_TRIES {
@@ -568,15 +574,18 @@ mod engine {
                         Ok(()) => return Ok(Some(path)),
                         // The name was taken between choosing and creating: another is a call away.
                         Err(e) if e.kind() == ErrorKind::AlreadyExists => {}
-                        Err(e) => return Err(cannot_write(&path, &e)),
+                        Err(e) => return Err(WriteError::Failed(cannot_write(&path, &e))),
                     }
                 }
-                Err(format!("no free name could be picked in {}", dir.display()))
+                Err(WriteError::Failed(format!(
+                    "no free name could be picked in {}",
+                    dir.display()
+                )))
             }
         }
     }
 
-    /// Create `path` and write the audio into it; a failed write removes it.
+    /// Create `path` and write the audio into it; a failed write removes it best-effort.
     fn write_new(path: &Path, wav: &[u8]) -> std::io::Result<()> {
         use std::io::Write as _;
         let mut file = std::fs::OpenOptions::new()
@@ -589,23 +598,6 @@ mod engine {
             return Err(e);
         }
         Ok(())
-    }
-
-    /// A list of names as a sentence reads them.
-    fn listed<I, S>(names: I) -> String
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<str>,
-    {
-        let names: Vec<String> = names
-            .into_iter()
-            .map(|name| name.as_ref().to_string())
-            .collect();
-        match names.split_last() {
-            Some((last, [])) => last.clone(),
-            Some((last, head)) => format!("{} or {last}", head.join(", ")),
-            None => String::new(),
-        }
     }
 }
 
@@ -640,13 +632,13 @@ mod tests {
                  for that whether or not it is there"
             );
         }
-        // A name with nothing after a dot and nothing there is the directory expected.
-        for absent_dir in ["no-such-dir", "no-extension"] {
+        // A name with no extension and nothing there is reported as not there.
+        for absent_name in ["no-such-dir", "no-extension"] {
             assert!(
-                resolve_destination(&dir.path().join(absent_dir)).is_err_and(|reason| {
+                resolve_destination(&dir.path().join(absent_name)).is_err_and(|reason| {
                     reason.contains("is not there") && reason.contains(".wav")
                 }),
-                "{absent_dir} is an absent directory, not a file name"
+                "{absent_name} has no extension and is absent, so it is reported as not there"
             );
         }
         assert!(
