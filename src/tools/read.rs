@@ -83,7 +83,8 @@ pub(super) struct Reading {
     /// it mid-clip.
     pub(super) preserve_text: bool,
     /// Part of the reading was lost (the document reader failed on every page, say). Read by the
-    /// command line's answer only.
+    /// command line's answer and by a turn's `@` read, which refuses a reading it cannot take
+    /// whole.
     pub(super) partial: bool,
     /// The typo-recovery note, beside the text rather than inside it, so an answer whose claim the
     /// annotation replaces still carries it.
@@ -91,7 +92,9 @@ pub(super) struct Reading {
 }
 
 impl Reading {
-    fn words(text: impl Into<String>) -> Self {
+    /// A plain words answer: never a failed call, and never the undecodable raw bytes reported as a
+    /// success.
+    pub(super) fn words(text: impl Into<String>) -> Self {
         Self {
             text: text.into(),
             pictures: Vec::new(),
@@ -105,13 +108,8 @@ impl Reading {
 
     pub(super) fn page_drawn(display: &str, picture: Picture) -> Self {
         Self {
-            text: note_line(display, "the page, drawn"),
             pictures: vec![picture],
-            notes: Vec::new(),
-            text_is_content: true,
-            preserve_text: false,
-            partial: false,
-            recovery_note: None,
+            ..Self::words(note_line(display, "the page, drawn"))
         }
     }
 
@@ -510,20 +508,17 @@ async fn media_reading(
             payload: Some(crate::tools::grid_payload(path, grid, index, count)),
         });
     }
+    // A pictures-only read with grids drops the timeline — the annotations say what they hold.
+    let text = if ask.wanted == Wanted::Pictures && !pictures.is_empty() {
+        String::new()
+    } else {
+        media.text
+    };
     Ok(Reading {
-        // A pictures-only read with grids drops the timeline — the annotations say what they hold.
-        text: if ask.wanted == Wanted::Pictures && !pictures.is_empty() {
-            String::new()
-        } else {
-            media.text
-        },
         pictures,
-        notes: Vec::new(),
-        text_is_content: true,
         // A timeline is not lines: the text budget would cut it mid-clip.
         preserve_text: true,
-        partial: false,
-        recovery_note: None,
+        ..Reading::words(text)
     })
 }
 
@@ -577,43 +572,32 @@ fn image_reading(path: &Path, bytes: &[u8], wanted: Wanted) -> Option<Reading> {
     let dimensions = image_dimensions(bytes);
     let size = u64::try_from(bytes.len()).unwrap_or(u64::MAX);
     match sniff_read_image(bytes)? {
-        SniffedImage::Native { label } => Some(match wanted {
-            Wanted::Words => Reading {
-                notes: vec![note_line(&display, "the picture itself was not asked for")],
-                text_is_content: false,
-                ..Reading::words(image_description(&display, &label, dimensions, size))
-            },
-            // The claim is deliberately neutral: the agent loop appends the 'attached' qualifier,
-            // with the post-EXIF size, from the payload it injects.
-            Wanted::Default | Wanted::Pictures => Reading {
-                text: format!("Read image file {display} ({label})."),
-                pictures: vec![Picture {
-                    path: path.to_path_buf(),
-                    source: crate::tools::ImagePayloadSource::Read,
-                    note: None,
-                    payload: None,
-                }],
-                notes: Vec::new(),
-                text_is_content: false,
-                preserve_text: false,
-                partial: false,
-                recovery_note: None,
-            },
-            Wanted::Both => Reading {
-                text: image_description(&display, &label, dimensions, size),
-                pictures: vec![Picture {
-                    path: path.to_path_buf(),
-                    source: crate::tools::ImagePayloadSource::Read,
-                    note: None,
-                    payload: None,
-                }],
-                notes: Vec::new(),
-                text_is_content: true,
-                preserve_text: false,
-                partial: false,
-                recovery_note: None,
-            },
-        }),
+        SniffedImage::Native { label } => {
+            let picture = Picture {
+                path: path.to_path_buf(),
+                source: crate::tools::ImagePayloadSource::Read,
+                note: None,
+                payload: None,
+            };
+            Some(match wanted {
+                Wanted::Words => Reading {
+                    notes: vec![note_line(&display, "the picture itself was not asked for")],
+                    text_is_content: false,
+                    ..Reading::words(image_description(&display, &label, dimensions, size))
+                },
+                // The claim is deliberately neutral: the agent loop appends the 'attached' qualifier,
+                // with the post-EXIF size, from the payload it injects.
+                Wanted::Default | Wanted::Pictures => Reading {
+                    pictures: vec![picture],
+                    text_is_content: false,
+                    ..Reading::words(format!("Read image file {display} ({label})."))
+                },
+                Wanted::Both => Reading {
+                    pictures: vec![picture],
+                    ..Reading::words(image_description(&display, &label, dimensions, size))
+                },
+            })
+        }
         SniffedImage::Unsupported { label } => Some(Reading {
             notes: if wants_pictures(wanted) {
                 vec![note_line(
@@ -738,9 +722,6 @@ fn body_of(path: &Path, bytes: &[u8]) -> Body {
             return Body::Binary;
         }
     }
-    if let Ok(text) = std::str::from_utf8(bytes) {
-        return Body::Text(text.to_string());
-    }
     Body::Text(String::from_utf8_lossy(bytes).into_owned())
 }
 
@@ -847,7 +828,7 @@ async fn file_reading(
     Ok(match body_of(path, bytes) {
         Body::Text(text) => Reading {
             notes: nothing_to_draw(&display, ask.wanted, "this is text"),
-            ..Reading::words(format_content(&text, ask.range))
+            ..Reading::words(format_content_with(&text, ask.range, None))
         },
         Body::Archive(kind) => Reading {
             notes: cannot_be_shown(&display, ask.wanted),
@@ -900,8 +881,7 @@ async fn page_reading(
     out_dir: &Path,
 ) -> anyhow::Result<Reading> {
     let display = path.display().to_string();
-    let requested = display.clone();
-    let drawn = rendered_page(ws, access, &requested, out_dir, None).await;
+    let drawn = rendered_page(ws, access, &display, out_dir, None).await;
     if ask.wanted == Wanted::Pictures {
         return Ok(Reading::page_drawn(&display, drawn?));
     }
@@ -916,13 +896,9 @@ async fn page_reading(
         Body::Archive(_) | Body::Binary => String::new(),
     };
     Ok(Reading {
-        text: format_content(&source, ask.range),
         pictures,
         notes,
-        text_is_content: true,
-        preserve_text: false,
-        partial: false,
-        recovery_note: None,
+        ..Reading::words(format_content_with(&source, ask.range, None))
     })
 }
 
@@ -968,11 +944,10 @@ pub(super) async fn rendered_page(
 
 fn rendered_name(requested: &str) -> String {
     let name = crate::util::file_name_or_path(requested);
-    let stem = name
-        .rsplit_once('.')
-        .filter(|(stem, _)| !stem.is_empty())
-        .map_or(name, |(stem, _)| stem);
-    format!("{}.png", super::document::sanitize_base(Some(stem), "page"))
+    format!(
+        "{}.png",
+        super::document::sanitize_base(Some(crate::util::name_stem(name)), "page")
+    )
 }
 
 /// The per-call area a reading writes its pictures into, created by the reading that first needs
@@ -1549,11 +1524,7 @@ async fn recover_wildcard_path(ws: &Workspace, path: &str) -> anyhow::Result<Str
     Ok(output)
 }
 
-fn format_content(contents: &str, range: UnitRange) -> String {
-    format_content_with(contents, range, None)
-}
-
-/// [`format_content`] with `preamble` between the line-count header and the numbered lines — where
+/// The numbered text with `preamble` between the line-count header and the numbered lines — where
 /// a page read says what the text is. The header stays first.
 pub(super) fn format_content_with(
     contents: &str,
@@ -1914,7 +1885,7 @@ mod tests {
         let err = tool()
             .execute(&ws, json!({"path": "*.missing"}))
             .await
-            .expect_err("a pattern that names nothing falls through to the listing");
+            .expect_err("a pattern that names nothing is refused as a wildcard error");
         assert!(err.to_string().to_lowercase().contains("wildcard"), "{err}");
 
         drop((dir, outside));
@@ -2437,13 +2408,9 @@ mod tests {
             });
         }
         Reading {
-            text: String::new(),
             pictures,
-            notes: Vec::new(),
-            text_is_content: true,
             preserve_text: true,
-            partial: false,
-            recovery_note: None,
+            ..Reading::words("")
         }
     }
 

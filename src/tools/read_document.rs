@@ -60,7 +60,10 @@ pub(super) async fn reading(
             error = %error,
             "Failed to create a document artifact directory"
         );
-        return Ok(Some(plain(&display, NO_ARTIFACT_DIR_REASON)));
+        return Ok(Some(Reading::words(note_line(
+            &display,
+            NO_ARTIFACT_DIR_REASON,
+        ))));
     }
     let request = Request {
         wanted: ask.wanted,
@@ -105,7 +108,7 @@ pub(super) async fn reading(
                 ));
             }
             DocOutcome::Refused { reason } => return Err(anyhow::anyhow!(reason)),
-            DocOutcome::Unreadable { reason } => plain(&display, &reason),
+            DocOutcome::Unreadable { reason } => Reading::words(note_line(&display, &reason)),
             // The container changed under the sniff, or names no document.
             DocOutcome::Unsupported => return Ok(None),
         },
@@ -178,26 +181,10 @@ async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: b
     }
 
     Reading {
-        text: text_block,
         pictures,
         notes,
-        text_is_content: true,
-        preserve_text: false,
         partial: reading.all_page_text_lost,
-        recovery_note: None,
-    }
-}
-
-/// Never a failed call, and never the undecodable raw bytes reported as a success.
-fn plain(display: &str, reason: &str) -> Reading {
-    Reading {
-        text: note_line(display, reason),
-        pictures: Vec::new(),
-        notes: Vec::new(),
-        text_is_content: true,
-        preserve_text: false,
-        partial: false,
-        recovery_note: None,
+        ..Reading::words(text_block)
     }
 }
 
