@@ -17,12 +17,11 @@ const POW_MAX_ATTEMPTS: u64 = 1 << 26;
 /// over-cap challenge fails fast. 0807.st's live challenge is 13 bits.
 const POW_MAX_BITS: u32 = 24;
 
-/// One ephemeral upload: bytes, host-facing file name, multipart MIME, required URL prefix.
+/// One ephemeral upload: bytes, host-facing file name, multipart MIME.
 struct UploadRequest<'a> {
     bytes: &'a [u8],
     file_name: &'a str,
     mime: &'a str,
-    expected_prefix: &'a str,
 }
 
 type Uploader<'a> =
@@ -71,7 +70,6 @@ async fn upload_ephemeral(
         bytes: &bytes,
         file_name: &file_name,
         mime,
-        expected_prefix,
     };
 
     let uploaders: [Uploader; 5] = [
@@ -84,13 +82,21 @@ async fn upload_ephemeral(
 
     let mut last_error: Option<anyhow::Error> = None;
     for upload in uploaders {
-        match upload(&req).await {
-            Ok(url) => {
+        let url = match upload(&req).await {
+            Ok(url) => url,
+            Err(e) => {
+                tracing::warn!(error = %e, "Ephemeral media upload failed; trying next host");
+                last_error = Some(e);
+                continue;
+            }
+        };
+        match verify_media_url(&url, expected_prefix).await {
+            Ok(()) => {
                 tracing::info!(%url, "Media uploaded to ephemeral host");
                 return Ok(url);
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Ephemeral media upload failed; trying next host");
+                tracing::warn!(error = %e, %url, "Ephemeral media URL verification failed; trying next host");
                 last_error = Some(e);
             }
         }
@@ -134,8 +140,18 @@ fn file_part(field: &str, req: &UploadRequest<'_>) -> anyhow::Result<Form> {
     Ok(Form::new().part(field.to_string(), part))
 }
 
-/// Bail with the raw body on non-2xx or a parse failure.
-async fn expect_json(resp: reqwest::Response, host: &str) -> anyhow::Result<serde_json::Value> {
+/// POST a multipart form to `url`, with `host` naming it in the error context.
+async fn post_form(url: &str, form: Form, host: &str) -> anyhow::Result<reqwest::Response> {
+    crate::util::http::media_http_client()
+        .post(url)
+        .multipart(form)
+        .send()
+        .await
+        .with_context(|| format!("{host} upload request failed"))
+}
+
+/// Read the response body and bail with it on a non-2xx status.
+async fn checked_body(resp: reqwest::Response, host: &str) -> anyhow::Result<String> {
     let status = resp.status();
     let body = resp
         .text()
@@ -144,20 +160,19 @@ async fn expect_json(resp: reqwest::Response, host: &str) -> anyhow::Result<serd
     if !status.is_success() {
         anyhow::bail!("{host} upload failed: HTTP {status}: {body}");
     }
+    Ok(body)
+}
+
+/// Bail with the raw body on non-2xx or a parse failure.
+async fn expect_json(resp: reqwest::Response, host: &str) -> anyhow::Result<serde_json::Value> {
+    let body = checked_body(resp, host).await?;
     serde_json::from_str(&body)
         .with_context(|| format!("{host} returned non-JSON response: {body}"))
 }
 
 /// Bail with the raw body on non-2xx or a non-HTTPS answer.
 async fn expect_url(resp: reqwest::Response, host: &str) -> anyhow::Result<String> {
-    let status = resp.status();
-    let body = resp
-        .text()
-        .await
-        .with_context(|| format!("{host} response body read failed"))?;
-    if !status.is_success() {
-        anyhow::bail!("{host} upload failed: HTTP {status}: {body}");
-    }
+    let body = checked_body(resp, host).await?;
     let url = body.trim();
     if !url.starts_with("https://") {
         anyhow::bail!("{host} returned an unexpected response: {body}");
@@ -168,31 +183,20 @@ async fn expect_url(resp: reqwest::Response, host: &str) -> anyhow::Result<Strin
 /// tmpfile.link — Cloudflare/R2 CDN, 7-day lifetime; a correct `mime` is required.
 async fn upload_tmpfile_link(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let form = file_part("file", req)?;
-    let resp = crate::util::http::media_http_client()
-        .post("https://tmpfile.link/api/upload")
-        .multipart(form)
-        .send()
-        .await
-        .context("tmpfile.link upload request failed")?;
+    let resp = post_form("https://tmpfile.link/api/upload", form, "tmpfile.link").await?;
     let json = expect_json(resp, "tmpfile.link").await?;
     let url = json
         .get("downloadLink")
         .or_else(|| json.get("downloadLinkEncoded"))
         .and_then(serde_json::Value::as_str)
         .context("tmpfile.link response missing downloadLink")?;
-    verify_media_url(url, req.expected_prefix).await?;
     Ok(url.to_string())
 }
 
 /// uguu.se — EU, 3-hour lifetime; the field is exactly `files[]`.
 async fn upload_uguu(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let form = file_part("files[]", req)?;
-    let resp = crate::util::http::media_http_client()
-        .post("https://uguu.se/upload")
-        .multipart(form)
-        .send()
-        .await
-        .context("uguu.se upload request failed")?;
+    let resp = post_form("https://uguu.se/upload", form, "uguu.se").await?;
     let json = expect_json(resp, "uguu.se").await?;
     if json.get("success").and_then(serde_json::Value::as_bool) != Some(true) {
         anyhow::bail!("uguu.se upload reported failure: {json}");
@@ -204,11 +208,10 @@ async fn upload_uguu(req: &UploadRequest<'_>) -> anyhow::Result<String> {
         .and_then(|f| f.get("url"))
         .and_then(serde_json::Value::as_str)
         .context("uguu.se response missing files[0].url")?;
-    verify_media_url(url, req.expected_prefix).await?;
     Ok(url.to_string())
 }
 
-/// 0807.st — hashcash proof-of-work, then one 302 to a signed URL, verified here.
+/// 0807.st — hashcash proof-of-work, then one 302 to a signed URL.
 async fn upload_0807_st(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let client = crate::util::http::media_http_client();
 
@@ -263,50 +266,30 @@ async fn upload_0807_st(req: &UploadRequest<'_>) -> anyhow::Result<String> {
         .text("pow_bits", bits.to_string())
         .text("pow_sig", sig)
         .text("pow_nonce", nonce.to_string());
-    let resp = client
-        .post("https://0807.st/upload")
-        .multipart(form)
-        .send()
-        .await
-        .context("0807.st upload request failed")?;
+    let resp = post_form("https://0807.st/upload", form, "0807.st").await?;
     let json = expect_json(resp, "0807.st").await?;
     let url = json
         .get("url")
         .and_then(serde_json::Value::as_str)
         .context("0807.st response missing url")?;
-    verify_media_url(url, req.expected_prefix).await?;
     Ok(url.to_string())
 }
 
-/// catbox.moe — hash-deduped: always GET-validate.
+/// catbox.moe — hash-deduped.
 async fn upload_catbox(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let part = Part::bytes(req.bytes.to_vec()).file_name(req.file_name.to_string());
     let form = Form::new()
         .text("reqtype", "fileupload")
         .part("fileToUpload", part);
-    let resp = crate::util::http::media_http_client()
-        .post("https://catbox.moe/user/api.php")
-        .multipart(form)
-        .send()
-        .await
-        .context("catbox.moe upload request failed")?;
-    let url = expect_url(resp, "catbox.moe").await?;
-    verify_media_url(&url, req.expected_prefix).await?;
-    Ok(url)
+    let resp = post_form("https://catbox.moe/user/api.php", form, "catbox.moe").await?;
+    expect_url(resp, "catbox.moe").await
 }
 
 /// x0.at — last resort; HEAD 404s even though GET works.
 async fn upload_x0_at(req: &UploadRequest<'_>) -> anyhow::Result<String> {
     let form = file_part("file", req)?;
-    let resp = crate::util::http::media_http_client()
-        .post("https://x0.at/")
-        .multipart(form)
-        .send()
-        .await
-        .context("x0.at upload request failed")?;
-    let url = expect_url(resp, "x0.at").await?;
-    verify_media_url(&url, req.expected_prefix).await?;
-    Ok(url)
+    let resp = post_form("https://x0.at/", form, "x0.at").await?;
+    expect_url(resp, "x0.at").await
 }
 
 /// Find a nonce such that `SHA-256(id + "." + nonce)` has `bits` leading zero bits.
