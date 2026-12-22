@@ -10,7 +10,7 @@
 - `format` — how a produced picture is written: `png` (default), `jpeg` or `webp`.
 - `size` — `<width>x<height>`: the produced picture is resized to it. At most 8192 pixels in either dimension and 16 megapixels in total; a bigger ask is refused, naming the cap. A resize whose working set would pass half a gigabyte — a very large source picture resized to a large size — is refused too, and the picture's note says so; `format` alone re-encodes without resizing.
 
-A drawn page is delivered the way every other picture is — attached to the conversation, never a PNG file named in the reply — and it lands in the call's scratch area, never in the project's own files. A `format`/`size` conversion is written the same way, into that scratch area: the picture that was read is left exactly as it was, byte for byte, and only the converted copy travels.
+A drawn page is delivered the way every other picture is — attached to the conversation, never a PNG file named in the reply — and it lands in the call's scratch area, never in the project's own files. A `format`/`size` conversion is written the same way, into that scratch area: the picture that was read is left exactly as it was, byte for byte, and only the converted copy travels. A video's frame grids are the reading's own files, so a conversion replaces them with the converted grids, whose annotations still name the frames they hold, and removes the reading's original grids.
 
 ## The range
 
@@ -50,7 +50,7 @@ An SVG or an HTML file — by extension, or by what its first bytes open as — 
 
 ## Video and recordings
 
-A video's answer is a timeline: frames with the second each marks, speech with its marks and text, and a sound label where there is no speech. Frames follow as pictures of up to four moments each, left to right then the next row, each annotation naming the frames it holds — `picture 1 of 6: frames 1–4`. `words` returns the timeline alone; `pictures` returns the grids alone, with no timeline.
+A video's answer is a timeline: frames with the second each marks, speech with its marks and text, and a sound label where there is no speech. Frames follow as pictures of up to four moments each, left to right then the next row, each annotation naming the frames it holds — `picture 1 of 6: frames 1–4`. `words` returns the timeline alone; `pictures` returns the grids alone, with no timeline. A `format`/`size` request applies to the grids; their frames annotations stay with them, and a conversion that cannot be produced is reported in the reply.
 
 A recording returns the same timeline without pictures: `pictures` and `both` add the note that a recording has no frames.
 

@@ -67,8 +67,8 @@ pub(super) struct Picture {
     pub(super) path: PathBuf,
     pub(super) source: crate::tools::ImagePayloadSource,
     pub(super) note: Option<String>,
-    /// The exact payload the picture is delivered as: re-encoding a frame grid's written file would
-    /// downscale it.
+    /// A prebuilt payload (a video's frame grid): delivered as it is unless a conversion rebuilds
+    /// it from the converted file — re-encoding an unconverted grid would downscale it.
     pub(super) payload: Option<crate::tools::ImagePayload>,
 }
 
@@ -158,6 +158,20 @@ impl PictureFormat {
             Self::Jpeg => "jpg",
             Self::Webp => "webp",
         }
+    }
+
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Png => "PNG",
+            Self::Jpeg => "JPEG",
+            Self::Webp => "WEBP",
+        }
+    }
+}
+
+impl Ask<'_> {
+    fn asks_conversion(&self) -> bool {
+        self.format.is_some() || self.size.is_some()
     }
 }
 
@@ -474,11 +488,13 @@ async fn media_reading(
     };
     let mut pictures = Vec::with_capacity(grids.len());
     let count = grids.len();
+    let write_grids = write_files || ask.asks_conversion();
     for (index, grid) in grids.into_iter().enumerate() {
         let picture = out_dir.join(format!("frame_grid_{}.jpg", index + 1));
-        // The grid's own data URI is what the model gets; the file beside it is only for the
-        // command line, and re-encoding would downscale it.
-        if write_files {
+        // The grid's own data URI is what the model gets; the file is for the command line and
+        // for a conversion the call asked for — re-encoding an unconverted grid would downscale
+        // it.
+        if write_grids {
             let Some(jpeg) = data_uri_bytes(&grid.data_uri) else {
                 continue;
             };
@@ -1313,66 +1329,136 @@ pub(super) async fn drawn_page(
     .await
 }
 
-/// Write each produced picture back in the format and size the call asked for, into the call's
-/// scratch area `out_dir` — never beside the picture that was read, which for a file on disk is the
-/// project's own file. A picture that cannot be converted keeps its own file and says so in its
-/// note: the reading is the answer, not the encoding.
+/// Write each produced picture back in the format and size the call asked for, into `out_dir` —
+/// the call's scratch area or the command line's folder — never over the picture that was read. A
+/// video's frame grids are the reading's own files: a converted grid replaces its original (which
+/// is removed once the converted copy exists) and keeps the annotation naming its frames. A
+/// picture that cannot be converted keeps its own file and says so in its note: the reading is the
+/// answer, not the encoding.
 pub(super) async fn apply_picture_options(
     reading: &mut Reading,
     ask: &Ask<'_>,
     out_dir: &Path,
 ) -> anyhow::Result<()> {
     // A format is what a conversion is for; `size` alone writes PNG, the format's default.
-    if ask.format.is_none() && ask.size.is_none() {
+    if !ask.asks_conversion() {
         return Ok(());
     }
     let format = ask.format.unwrap_or(PictureFormat::Png);
     for (index, picture) in reading.pictures.iter_mut().enumerate() {
-        match resize_picture(&picture.path, ask.size, format, out_dir, index).await {
-            Ok(converted) => picture.path = converted,
-            Err(error) => {
-                picture.note = Some(format!(
-                    "The requested {} conversion could not be produced — {error:#} — so the \
-                     picture was kept in its own format.",
-                    format.extension()
-                ));
+        let source = picture.path.clone();
+        let (converted, size) =
+            match resize_picture(&source, ask.size, format, out_dir, index, picture.source).await {
+                Ok(converted) => converted,
+                Err(error) => {
+                    picture.note = Some(conversion_failure(format, &error));
+                    continue;
+                }
+            };
+        if let Some(original) = picture.payload.take() {
+            match converted_grid_payload(&converted, format, size, &original).await {
+                Ok(payload) => picture.payload = Some(payload),
+                Err(error) => {
+                    let _ = tokio::fs::remove_file(&converted).await;
+                    picture.payload = Some(original);
+                    picture.note = Some(conversion_failure(format, &error));
+                    continue;
+                }
             }
         }
+        if picture.source == crate::tools::ImagePayloadSource::Grid
+            && source != converted
+            && let Err(error) = tokio::fs::remove_file(&source).await
+        {
+            tracing::warn!(
+                path = %source.display(),
+                %error,
+                "Could not remove a converted frame grid's original"
+            );
+        }
+        picture.path = converted;
     }
     Ok(())
 }
 
-/// The name a conversion takes in the call's scratch area: the source's own stem, numbered by the
-/// picture's place in the reading past the first, so two pictures of one call never share a file.
-fn converted_name(path: &Path, format: PictureFormat, index: usize) -> String {
+fn conversion_failure(format: PictureFormat, error: &anyhow::Error) -> String {
+    format!(
+        "The requested {} conversion could not be produced — {error:#} — so the picture was kept \
+         in its own format.",
+        format.extension()
+    )
+}
+
+/// The payload a converted frame grid is delivered as: the converted file's own data URI, format
+/// and pixels, keeping the annotation naming the frames it holds.
+async fn converted_grid_payload(
+    converted: &Path,
+    format: PictureFormat,
+    size: (u32, u32),
+    original: &crate::tools::ImagePayload,
+) -> anyhow::Result<crate::tools::ImagePayload> {
+    let data_uri = crate::util::local_image_to_data_uri(converted).await?;
+    Ok(crate::tools::ImagePayload {
+        path: converted.display().to_string(),
+        data_uri,
+        picture_size: size,
+        copy_size: size,
+        format: format.label().to_string(),
+        recovery_note: original.recovery_note.clone(),
+        note: original.note.clone(),
+        source: original.source,
+    })
+}
+
+/// The name a conversion takes in `out_dir`: the source's own stem, numbered by the picture's
+/// place in the reading past the first, so two pictures of one call never share a file. A frame
+/// grid's stem is already unique per picture, and when the converted name would be the grid's own
+/// name it gets a suffix so the reading's original is never written over.
+fn converted_name(
+    path: &Path,
+    format: PictureFormat,
+    index: usize,
+    source: crate::tools::ImagePayloadSource,
+) -> String {
     let stem =
         super::document::sanitize_base(path.file_stem().and_then(|stem| stem.to_str()), "picture");
-    match index {
-        0 => format!("{stem}.{}", format.extension()),
-        index => format!("{stem}_{}.{}", index + 1, format.extension()),
+    let name = match source {
+        crate::tools::ImagePayloadSource::Grid => format!("{stem}.{}", format.extension()),
+        _ => match index {
+            0 => format!("{stem}.{}", format.extension()),
+            index => format!("{stem}_{}.{}", index + 1, format.extension()),
+        },
+    };
+    let source_name = path.file_name().and_then(|name| name.to_str());
+    if source == crate::tools::ImagePayloadSource::Grid && source_name == Some(name.as_str()) {
+        format!("{stem}_converted.{}", format.extension())
+    } else {
+        name
     }
 }
 
-/// Re-encode `path` in `format`, into the call's scratch area `out_dir` under the source's own
-/// stem, resized to `size` when the call named one. A resize whose working set would exceed
-/// [`CONVERSION_BUDGET_BYTES`] refuses before allocating it. The original is left in place and
-/// untouched; the caller's picture points at the new file.
+/// Re-encode `path` in `format`, into `out_dir` under the source's own stem, resized to `size`
+/// when the call named one; returns the converted path and its pixel size. A resize whose working
+/// set would exceed [`CONVERSION_BUDGET_BYTES`] refuses before allocating it. The caller's picture
+/// is never written: the converted copy is a file of its own and the caller's picture points at
+/// it.
 async fn resize_picture(
     path: &Path,
     size: Option<(u32, u32)>,
     format: PictureFormat,
     out_dir: &Path,
     index: usize,
-) -> anyhow::Result<PathBuf> {
-    let source = path.to_path_buf();
-    let written = out_dir.join(converted_name(path, format, index));
+    source: crate::tools::ImagePayloadSource,
+) -> anyhow::Result<(PathBuf, (u32, u32))> {
+    let source_path = path.to_path_buf();
+    let written = out_dir.join(converted_name(path, format, index, source));
     ensure_out_dir(out_dir).await?;
     let target = written.clone();
-    tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+    let dimensions = tokio::task::spawn_blocking(move || -> anyhow::Result<(u32, u32)> {
         // From the header, before the source is decoded: the decode is part of the working set the
         // budget bounds.
         if let Some(target) = size {
-            let bytes = conversion_bytes(image::image_dimensions(&source)?, target);
+            let bytes = conversion_bytes(image::image_dimensions(&source_path)?, target);
             anyhow::ensure!(
                 bytes <= CONVERSION_BUDGET_BYTES,
                 "the conversion would hold {} MB at once, over the {} MB a conversion may use",
@@ -1380,24 +1466,25 @@ async fn resize_picture(
                 CONVERSION_BUDGET_BYTES / (1024 * 1024)
             );
         }
-        let image = image::open(&source)?;
+        let image = image::open(&source_path)?;
         let image = match size {
             Some((width, height)) => {
                 image.resize_exact(width, height, image::imageops::FilterType::Lanczos3)
             }
             None => image,
         };
+        let dimensions = image::GenericImageView::dimensions(&image);
         let encoding = match format {
             PictureFormat::Png => image::ImageFormat::Png,
             PictureFormat::Jpeg => image::ImageFormat::Jpeg,
             PictureFormat::Webp => image::ImageFormat::WebP,
         };
         image.save_with_format(&written, encoding)?;
-        Ok(())
+        Ok(dimensions)
     })
     .await
     .map_err(|_| anyhow::anyhow!("the picture encoder failed"))??;
-    Ok(target)
+    Ok((target, dimensions))
 }
 
 /// The payloads a reading's pictures become, and how many could not be encoded — counted, not
@@ -1407,9 +1494,13 @@ pub(super) async fn attach(pictures: Vec<Picture>) -> (Vec<crate::tools::ImagePa
     let mut unattached = 0usize;
     for picture in pictures {
         // A picture the reader already holds as the model's payload — a video's frame grid — is
-        // attached as it is, never re-encoded.
+        // attached as it is, never re-encoded; a conversion-failure note rides beside its frames
+        // annotation instead of being dropped.
         if let Some(mut payload) = picture.payload {
-            payload.note = payload.note.or(picture.note);
+            payload.note = match (payload.note.take(), picture.note) {
+                (Some(frames), Some(failure)) => Some(format!("{frames}\n{failure}")),
+                (frames, failure) => frames.or(failure),
+            };
             payloads.push(payload);
             continue;
         }
@@ -2308,6 +2399,175 @@ mod tests {
         assert!(
             beside.is_empty(),
             "nothing is written beside the picture: {beside:?}"
+        );
+    }
+
+    /// A synthetic video reading: two grids written where the reading put them, each with its own
+    /// frames annotation in the payload.
+    fn grid_reading(dir: &Path, count: usize) -> Reading {
+        let mut pictures = Vec::with_capacity(count);
+        for index in 0..count {
+            let path = dir.join(format!("frame_grid_{}.jpg", index + 1));
+            #[expect(clippy::cast_possible_truncation, reason = "two grid fixtures")]
+            let color = image::Rgb([(index as u8) * 80, 10, 20]);
+            let image = image::RgbImage::from_pixel(40, 30, color);
+            let mut jpeg = Vec::new();
+            image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, 80)
+                .encode_image(&image)
+                .expect("encode a grid fixture");
+            std::fs::write(&path, &jpeg).expect("write a grid fixture");
+            pictures.push(Picture {
+                path: path.clone(),
+                source: crate::tools::ImagePayloadSource::Grid,
+                note: None,
+                payload: Some(crate::tools::ImagePayload {
+                    path: path.display().to_string(),
+                    data_uri: crate::util::jpeg_data_uri(&jpeg),
+                    picture_size: (40, 30),
+                    copy_size: (40, 30),
+                    format: "JPEG".to_string(),
+                    recovery_note: None,
+                    note: Some(format!(
+                        "picture {} of {count}: frames {}",
+                        index + 1,
+                        index * 4 + 1
+                    )),
+                    source: crate::tools::ImagePayloadSource::Grid,
+                }),
+            });
+        }
+        Reading {
+            text: String::new(),
+            pictures,
+            notes: Vec::new(),
+            text_is_content: true,
+            preserve_text: true,
+            partial: false,
+            recovery_note: None,
+        }
+    }
+
+    fn grid_ask(format: Option<PictureFormat>, size: Option<(u32, u32)>) -> Ask<'static> {
+        Ask {
+            path: "clip.mp4",
+            wanted: Wanted::Default,
+            range: UnitRange {
+                start: None,
+                limit: None,
+            },
+            page: None,
+            format,
+            size,
+        }
+    }
+
+    /// A `format`/`size` ask applies to every frame grid: the converted grids carry the requested
+    /// format and size, keep their frames annotation, and the reading's own grid files are gone.
+    #[tokio::test]
+    async fn a_frame_grid_conversion_applies_to_every_grid_and_removes_the_originals() {
+        let dir = TempDir::new().expect("out dir");
+        let mut reading = grid_reading(dir.path(), 2);
+        let originals: Vec<PathBuf> = reading.pictures.iter().map(|p| p.path.clone()).collect();
+        let ask = grid_ask(Some(PictureFormat::Png), Some((20, 15)));
+        apply_picture_options(&mut reading, &ask, dir.path())
+            .await
+            .expect("the grids convert");
+        for (index, picture) in reading.pictures.iter().enumerate() {
+            assert_ne!(picture.path, originals[index]);
+            assert!(!originals[index].exists(), "the original grid is removed");
+            assert_eq!(
+                image::image_dimensions(&picture.path).expect("the converted grid"),
+                (20, 15)
+            );
+            assert_eq!(
+                picture.path.extension().and_then(|ext| ext.to_str()),
+                Some("png")
+            );
+            let payload = picture
+                .payload
+                .as_ref()
+                .expect("the grid payload is rebuilt");
+            assert_eq!(payload.picture_size, (20, 15));
+            assert_eq!(payload.copy_size, (20, 15));
+            assert_eq!(payload.format, "PNG");
+            assert!(
+                payload.data_uri.starts_with("data:image/png;base64,"),
+                "the delivered picture is the converted format: {}",
+                &payload.data_uri[..24.min(payload.data_uri.len())]
+            );
+            let expected = format!("picture {} of 2: frames {}", index + 1, index * 4 + 1);
+            assert_eq!(payload.note.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    /// A grid re-encoded in its own format lands in a file of its own, never written over the
+    /// reading's grid; the original is removed only after the converted copy exists.
+    #[tokio::test]
+    async fn a_frame_grid_reencoded_in_its_own_format_does_not_overwrite_the_original() {
+        let dir = TempDir::new().expect("out dir");
+        let mut reading = grid_reading(dir.path(), 2);
+        let originals: Vec<PathBuf> = reading.pictures.iter().map(|p| p.path.clone()).collect();
+        let ask = grid_ask(Some(PictureFormat::Jpeg), None);
+        apply_picture_options(&mut reading, &ask, dir.path())
+            .await
+            .expect("the grids re-encode");
+        for (index, picture) in reading.pictures.iter().enumerate() {
+            assert_ne!(
+                picture.path, originals[index],
+                "the reading's grid is never written over"
+            );
+            assert!(!originals[index].exists(), "the original grid is removed");
+            assert!(picture.path.exists(), "the converted grid is delivered");
+            let payload = picture
+                .payload
+                .as_ref()
+                .expect("the grid payload is rebuilt");
+            assert_eq!(payload.format, "JPEG");
+            assert_eq!(payload.picture_size, (40, 30));
+            let expected = format!("picture {} of 2: frames {}", index + 1, index * 4 + 1);
+            assert_eq!(payload.note.as_deref(), Some(expected.as_str()));
+        }
+    }
+
+    /// A conversion that cannot be performed keeps the original grid and its payload, and the
+    /// failure reason reaches the annotation beside the frames note instead of being dropped.
+    #[tokio::test]
+    async fn a_failed_frame_grid_conversion_reports_beside_its_frames_annotation() {
+        let dir = TempDir::new().expect("out dir");
+        let mut reading = grid_reading(dir.path(), 1);
+        std::fs::remove_file(&reading.pictures[0].path).expect("remove the grid fixture");
+        let original_uri = reading.pictures[0]
+            .payload
+            .as_ref()
+            .expect("the grid payload")
+            .data_uri
+            .clone();
+        let ask = grid_ask(Some(PictureFormat::Png), None);
+        apply_picture_options(&mut reading, &ask, dir.path())
+            .await
+            .expect("the reading survives a failed conversion");
+        assert_eq!(
+            reading.pictures[0]
+                .payload
+                .as_ref()
+                .expect("payload")
+                .data_uri,
+            original_uri,
+            "the original payload is kept"
+        );
+        let (payloads, unattached) = attach(reading.pictures).await;
+        assert_eq!(unattached, 0);
+        let payload = &payloads[0];
+        assert_eq!(payload.data_uri, original_uri);
+        assert_eq!(payload.format, "JPEG");
+        let note = payload.note.as_deref().expect("a combined note");
+        assert!(
+            note.contains("picture 1 of 1: frames 1"),
+            "the frames annotation survives: {note}"
+        );
+        assert!(
+            note.contains("conversion could not be produced"),
+            "the failure reason is reported: {note}"
         );
     }
 

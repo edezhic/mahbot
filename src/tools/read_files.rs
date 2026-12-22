@@ -117,6 +117,15 @@ async fn write_reading(
         summary.push(note.clone());
     }
     summary.extend(reading.notes.iter().cloned());
+    // A frame grid's conversion-failure note must reach the answer; other pictures' notes stay as
+    // they were.
+    for picture in &reading.pictures {
+        if picture.source == crate::tools::ImagePayloadSource::Grid
+            && let Some(note) = &picture.note
+        {
+            summary.push(note.clone());
+        }
+    }
 
     // Nothing written: the folder goes, the reader's words are the answer.
     if produced.is_empty() {
