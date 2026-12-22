@@ -177,16 +177,10 @@ fn pictures_attached(pictures: &[Picture]) -> String {
 
 /// Frame numbers as one phrase, runs as ranges: `frames 1–2, 4`.
 fn frame_numbers(frames: &[usize]) -> String {
-    let mut runs: Vec<(usize, usize)> = Vec::new();
-    for &frame in frames {
-        match runs.last_mut() {
-            Some((_, last)) if *last + 1 == frame => *last = frame,
-            _ => runs.push((frame, frame)),
-        }
-    }
-    let list = runs
-        .iter()
-        .map(|(first, last)| {
+    let list = frames
+        .chunk_by(|a, b| *a + 1 == *b)
+        .map(|run| {
+            let (first, last) = (run[0], run[run.len() - 1]);
             if first == last {
                 first.to_string()
             } else {
@@ -427,22 +421,18 @@ impl FramePlan {
             Window::Span { .. } => (WINDOW_FRAME_SIDE, WINDOW_FRAMES_PER_SECOND, 1),
         };
         // Nothing to spread over — at or past the end, or a length the probe could not give.
-        let empty = length <= 0.0;
         #[expect(
             clippy::cast_possible_truncation,
             clippy::cast_sign_loss,
             reason = "a clip's length in whole frames fits u32 by the count's own ceiling"
         )]
-        let count = if empty {
+        let count = if length <= 0.0 {
             0
         } else {
             ((length * per_second) as u32).clamp(min, FRAMES_MAX)
         };
-        let step = if count == 0 {
-            0.0
-        } else {
-            span.length() / f64::from(count)
-        };
+        // A zero count yields no marks, so the step only matters when there are frames.
+        let step = length / f64::from(count.max(1));
         let mut marks: Vec<f64> = (0..count)
             .map(|index| span.start + f64::from(index) * step)
             .collect();

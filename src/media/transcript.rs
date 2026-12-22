@@ -215,8 +215,9 @@ async fn transcribe(
                 failure: Some(error),
             };
         }
-        // Nothing left, or the pass was cut without a failure: what was read is cached.
-        if read.cut || read.reached.is_none() {
+        // A pass that reached nothing — nothing left, or cut without a failure: what was read
+        // is cached.
+        if read.reached.is_none() {
             break;
         }
     }
@@ -228,9 +229,9 @@ async fn transcribe(
 }
 
 struct Batch {
+    /// The last second reached; `None` when the pass reached nothing (nothing left, or cut
+    /// without a failure).
     reached: Option<f64>,
-    /// The pass was cut without a failure: nothing about the file is wrong.
-    cut: bool,
     failure: Option<MediaError>,
 }
 
@@ -255,7 +256,6 @@ async fn read_batch(
                 || error.downcast_ref::<crate::speech::Interrupted>().is_some();
             return Batch {
                 reached: None,
-                cut,
                 failure: (!cut).then(|| piece_failure(&error)),
             };
         }
@@ -275,7 +275,6 @@ async fn read_batch(
     // A piece the recogniser could not read stops the pass; what came before is cached.
     Batch {
         reached,
-        cut: false,
         failure: read.failure.as_ref().map(piece_failure),
     }
 }
