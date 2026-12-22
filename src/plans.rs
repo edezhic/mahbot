@@ -18,25 +18,20 @@ pub(crate) fn plans_root() -> PathBuf {
         .join("plans")
 }
 
-/// Whether `workspace` is a safe single folder name for a plans folder.
-fn is_safe_folder_name(workspace: &str) -> bool {
-    !workspace.is_empty()
-        && workspace != "."
-        && workspace != ".."
-        && !workspace.contains(['/', '\\'])
-        && !workspace.chars().any(char::is_control)
-}
-
-/// The plans folder of `workspace`, or `None` when the name is not a safe single folder name.
+/// The plans folder of `workspace`, or `None` when the canonical folder-name rule refuses the name.
 #[must_use]
 pub(crate) fn folder_path(workspace: &str) -> Option<PathBuf> {
-    is_safe_folder_name(workspace).then(|| plans_root().join(workspace))
+    crate::util::folder_name::folder_name_problem(workspace)
+        .is_none()
+        .then(|| plans_root().join(workspace))
 }
 
-/// The plans folder of `workspace`, or an error when the name is not a safe folder name.
+/// The plans folder of `workspace`, or an error when the canonical folder-name rule refuses the name.
 fn checked_folder(workspace: &str) -> anyhow::Result<PathBuf> {
-    folder_path(workspace)
-        .ok_or_else(|| anyhow::anyhow!("invalid workspace name for a plans folder: {workspace:?}"))
+    if let Some(problem) = crate::util::folder_name::folder_name_problem(workspace) {
+        anyhow::bail!("invalid workspace name for a plans folder: {workspace:?} ({problem})");
+    }
+    Ok(plans_root().join(workspace))
 }
 
 /// Canonicalize `path`, anchoring the missing tail on its deepest existing ancestor so a symlinked
@@ -80,18 +75,27 @@ pub(crate) fn overlaps_workspace(workspace_path: &Path) -> bool {
     workspace.starts_with(&root) || root.starts_with(&workspace)
 }
 
-/// The plans folder of `ws`, or `None` when its name is unsafe or its path overlaps the plans root
-/// (a legacy workspace added before the add-time guard).
+/// Why `ws` has no plans folder — its path overlaps the plans root, or the canonical folder-name
+/// rule refuses its name. `None` when it has one.
+#[must_use]
+pub(crate) fn folder_refusal(ws: &Workspace) -> Option<&'static str> {
+    if overlaps_workspace(ws.as_path()) {
+        return Some("it overlaps the plans root");
+    }
+    crate::util::folder_name::folder_name_problem(&ws.name)
+}
+
+/// The plans folder of `ws`, or `None` when [`folder_refusal`] refuses it (a legacy workspace added
+/// before the add-time guard).
 #[must_use]
 pub(crate) fn folder_for(ws: &Workspace) -> Option<PathBuf> {
-    if overlaps_workspace(ws.as_path()) {
+    if folder_refusal(ws).is_some() {
         return None;
     }
     folder_path(&ws.name)
 }
 
-/// Ensure the plans folder of `ws` exists, returning it — `None` when it would lie inside the
-/// workspace repository.
+/// Ensure the plans folder of `ws` exists, returning it — `None` when [`folder_refusal`] refuses it.
 pub(crate) async fn ensure_for(ws: &Workspace) -> anyhow::Result<Option<PathBuf>> {
     if folder_for(ws).is_none() {
         return Ok(None);
@@ -167,12 +171,7 @@ pub async fn ensure_all() {
         if ws.name.starts_with("personal:") {
             continue;
         }
-        if folder_for(&ws).is_none() {
-            let reason = if overlaps_workspace(ws.as_path()) {
-                "overlapping the plans root"
-            } else {
-                "an unsafe workspace name"
-            };
+        if let Some(reason) = folder_refusal(&ws) {
             tracing::warn!(
                 workspace_name = %ws.name,
                 reason,
@@ -220,7 +219,7 @@ mod tests {
             Some(root.join("project_one")),
             "a safe name maps to its folder under the plans root"
         );
-        for bad in ["", "..", "a/b", "bad\0name"] {
+        for bad in ["", "..", "a/b", "bad\0name", "con", "NUL", "trailing."] {
             assert!(
                 folder_path(bad).is_none(),
                 "{bad:?} must not name a plans folder"

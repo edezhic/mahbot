@@ -1193,7 +1193,8 @@ async fn fetch_assistant_context(
                 Ok(Some(_)) => {}
                 Ok(None) => tracing::warn!(
                     workspace_name = %w.name,
-                    "Skipping plans folder for a workspace overlapping the plans root"
+                    reason = crate::plans::folder_refusal(w).unwrap_or("no plans folder"),
+                    "Skipping plans folder for the workspace"
                 ),
                 Err(e) => tracing::warn!(
                     workspace_name = %w.name,

@@ -26,7 +26,8 @@ Bracketed fields are the ones the action reads.
   once the model provider is configured. A fresh plans folder is created for the workspace under
   the product's data directory (`plans/<workspace>/`). Managed workspaces are for software projects
   only — documents, notes and research files go in the personal workspace. The name is up to 40
-  ASCII letters and underscores, starting with a letter, and must be unique regardless of case;
+  ASCII letters and underscores, starting with a letter, not a name the platform reserves for a
+  device (`con`, `prn`, `aux`, `nul`, any casing), and must be unique regardless of case;
   `path` must be an existing directory (absolute, relative or `~`, resolved where the call runs)
   that does not overlap the product's plans folder.
 - `delete` (`workspace`) — remove a workspace, its jobs, its research runs, its plans folder and

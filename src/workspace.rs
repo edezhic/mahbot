@@ -674,6 +674,9 @@ fn validate_name(name: &str) -> Result<()> {
     if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
         anyhow::bail!("Workspace name must start with a letter");
     }
+    if let Some(problem) = crate::util::folder_name::folder_name_problem(name) {
+        anyhow::bail!("Workspace name cannot be used because {problem}");
+    }
     Ok(())
 }
 
@@ -2320,5 +2323,28 @@ mod tests {
             .expect_err("a case-only duplicate name is refused");
         assert!(err.to_string().contains("already exists"), "got: {err}");
         store.delete(name).await.expect("delete workspace");
+    }
+
+    #[tokio::test]
+    async fn add_refuses_a_reserved_device_name() {
+        crate::util::test::init_test_stores().await;
+        let (store, _tmp) = test_store().await;
+        crate::workspace_index::init_global();
+        let dir = TempDir::new().unwrap();
+        for name in ["con", "PRN", "aux", "nul"] {
+            let err = store
+                .add(name, dir.path().to_str().unwrap())
+                .await
+                .expect_err("a reserved device name is refused");
+            assert!(
+                err.to_string().contains("reserves for a device"),
+                "got: {err}"
+            );
+            assert_eq!(
+                crate::plans::folder_path(name),
+                None,
+                "{name:?} must not name a plans folder"
+            );
+        }
     }
 }
