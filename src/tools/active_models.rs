@@ -193,50 +193,31 @@ fn render_image_section(model: &str, info: &ImageModelInfo) -> Option<String> {
     (out.len() > header).then_some(out)
 }
 
+/// Write a `- {label}: …` line for a non-empty optional list; an absent or empty list writes
+/// nothing.
+fn push_list(out: &mut String, label: &str, values: Option<&[String]>) {
+    if let Some(values) = values
+        && !values.is_empty()
+    {
+        let _ = writeln!(out, "- {label}: {}", join_capped(values, MAX_LIST_VALUES));
+    }
+}
+
 /// The declared video capabilities (named as the `video_gen` schema) plus static editing nuances;
-/// `None` when there is neither. A helper collapsing repeated `- label: …` lines must write to the
-/// buffer, never return a flag.
+/// `None` when there is neither.
 fn render_video_section(model: &str, info: Option<&VideoModelInfo>) -> Option<String> {
     let mut out = format!("Video model: {model}\n");
     let header = out.len();
     if let Some(info) = info {
-        if let Some(resolutions) = &info.resolutions
-            && !resolutions.is_empty()
-        {
-            let _ = writeln!(
-                out,
-                "- resolution: {}",
-                join_capped(resolutions, MAX_LIST_VALUES)
-            );
-        }
-        if let Some(ratios) = &info.aspect_ratios
-            && !ratios.is_empty()
-        {
-            let _ = writeln!(
-                out,
-                "- aspect_ratio: {}",
-                join_capped(ratios, MAX_LIST_VALUES)
-            );
-        }
+        push_list(&mut out, "resolution", info.resolutions.as_deref());
+        push_list(&mut out, "aspect_ratio", info.aspect_ratios.as_deref());
         if let Some(durations) = &info.durations
             && !durations.is_empty()
         {
             let _ = writeln!(out, "- duration: {} seconds", format_durations(durations));
         }
-        if let Some(sizes) = &info.sizes
-            && !sizes.is_empty()
-        {
-            let _ = writeln!(out, "- size: {}", join_capped(sizes, MAX_LIST_VALUES));
-        }
-        if let Some(frames) = &info.frame_images
-            && !frames.is_empty()
-        {
-            let _ = writeln!(
-                out,
-                "- frame images: {}",
-                join_capped(frames, MAX_LIST_VALUES)
-            );
-        }
+        push_list(&mut out, "size", info.sizes.as_deref());
+        push_list(&mut out, "frame images", info.frame_images.as_deref());
         if let Some(audio) = info.generate_audio {
             let _ = writeln!(
                 out,
@@ -263,6 +244,38 @@ mod tests {
         assert!(ModelSnapshot::from_json("not json").is_none());
         assert!(ModelSnapshot::from_json("").is_none());
         assert!(ModelSnapshot::from_json("{\"image\":\"only\"}").is_some());
+    }
+
+    #[test]
+    fn video_section_renders_declared_capabilities_in_order() {
+        let info = VideoModelInfo {
+            resolutions: Some(vec!["720p".to_string(), "1080p".to_string()]),
+            aspect_ratios: Some(vec!["16:9".to_string()]),
+            durations: Some(vec![5, 6, 8]),
+            sizes: Some(vec!["1280x720".to_string()]),
+            frame_images: Some(vec!["first_frame".to_string()]),
+            generate_audio: Some(true),
+            seed: Some(false),
+        };
+        assert_eq!(
+            render_video_section("video-a", Some(&info)).as_deref(),
+            Some(
+                "Video model: video-a\n\
+                 - resolution: 720p, 1080p\n\
+                 - aspect_ratio: 16:9\n\
+                 - duration: 5, 6, 8 seconds\n\
+                 - size: 1280x720\n\
+                 - frame images: first_frame\n\
+                 - generate_audio: yes\n\
+                 - seed: no\n"
+            )
+        );
+
+        let empty = VideoModelInfo {
+            resolutions: Some(Vec::new()),
+            ..VideoModelInfo::default()
+        };
+        assert!(render_video_section("video-a", Some(&empty)).is_none());
     }
 
     #[tokio::test]
