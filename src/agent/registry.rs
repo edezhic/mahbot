@@ -190,6 +190,21 @@ impl AgentRegistry {
         (generation, transcript)
     }
 
+    /// Run `act` on the generation's live run and publish; no-op when the generation no longer
+    /// matches or the entry is retained-only. `act` runs under the registry lock, so it must not
+    /// re-enter `AgentRegistry`.
+    fn update_live(&self, agent_id: &str, generation: u64, act: impl FnOnce(&mut LiveRun)) {
+        let mut map = self.inner.lock().unwrap_poison();
+        if let Some(run) = map
+            .get_mut(agent_id)
+            .filter(|entry| entry.generation == generation)
+            .and_then(|entry| entry.live.as_mut())
+        {
+            act(run);
+            publish();
+        }
+    }
+
     /// Register a live activity label on a running agent's card. The returned guard clears it on
     /// drop, generation-gated both ways, so a stale guard cannot touch a replacement agent.
     pub(crate) fn activity_started(
@@ -198,17 +213,10 @@ impl AgentRegistry {
         generation: u64,
         label: &str,
     ) -> ActivityGuard {
-        {
-            let mut map = self.inner.lock().unwrap_poison();
-            if let Some(entry) = map.get_mut(agent_id)
-                && entry.generation == generation
-                && let Some(run) = entry.live.as_mut()
-            {
-                run.handle.activity = Some(label.to_string());
-                run.handle.activity_since = Some(Utc::now());
-                publish();
-            }
-        }
+        self.update_live(agent_id, generation, |run| {
+            run.handle.activity = Some(label.to_string());
+            run.handle.activity_since = Some(Utc::now());
+        });
         ActivityGuard {
             agent_id: agent_id.to_string(),
             generation,
@@ -217,65 +225,59 @@ impl AgentRegistry {
 
     /// Clear the entry's live activity label; no-op when the generation no longer matches.
     fn activity_finished(&self, agent_id: &str, generation: u64) {
-        let mut map = self.inner.lock().unwrap_poison();
-        if let Some(entry) = map.get_mut(agent_id)
-            && entry.generation == generation
-            && let Some(run) = entry.live.as_mut()
-        {
+        self.update_live(agent_id, generation, |run| {
             run.handle.activity = None;
             run.handle.activity_since = None;
-            publish();
-        }
+        });
     }
 
-    /// Cancel a specific agent by agent_id. Prefer the `cancel_by_*` predicates, which match on a
-    /// stable key instead of bypassing the generation safety check. The run leaves the live roster
-    /// at once; its entry stays to keep the transcript snapshot readable until the agent drops.
-    fn cancel(&self, agent_id: &str) {
-        let mut map = self.inner.lock().unwrap_poison();
-        if let Some(run) = map.get_mut(agent_id).and_then(|entry| entry.live.take()) {
-            run.stop.fire(crate::stop::StopReason::Cancelled);
-            publish();
-        }
-    }
-
-    /// Stop the run registered under `agent_id` — the public door to [`Self::cancel`], for a caller
-    /// that names one conversation rather than a stable predicate (a branch stop). The stop is
-    /// cooperative: the run finishes the model or tool call it is in and stops at the next
-    /// boundary, never mid-call.
+    /// Stop the run registered under `agent_id` for a caller that names one conversation rather
+    /// than a stable predicate (a branch stop). The stop is cooperative: the run finishes the
+    /// model or tool call it is in and stops at the next boundary, never mid-call.
+    ///
+    /// The run leaves the live roster at once; its entry stays to keep the transcript snapshot
+    /// readable until the agent drops. The stop is fired after releasing the registry lock so a
+    /// cancellation cannot re-enter `AgentRegistry` while it is held.
     pub fn cancel_by_agent_id(&self, agent_id: &str) -> bool {
-        let known = self
-            .inner
-            .lock()
-            .unwrap_poison()
-            .get(agent_id)
-            .is_some_and(|entry| entry.live.is_some());
-        if known {
-            self.cancel(agent_id);
-        }
-        known
+        let stop = {
+            let mut map = self.inner.lock().unwrap_poison();
+            map.get_mut(agent_id)
+                .and_then(|entry| entry.live.take())
+                .map(|run| run.stop)
+        };
+        let Some(stop) = stop else {
+            return false;
+        };
+        publish();
+        stop.fire(crate::stop::StopReason::Cancelled);
+        true
     }
 
-    /// The lock-ordering invariant every `cancel_by_*` method must follow: no lock held while
-    /// `cancel` runs, or the two deadlock.
+    /// Cancel every live run matching `predicate`. Takes the matching runs under one lock and
+    /// fires their stops after releasing it — a stop must never fire while the registry lock is
+    /// held, or a cancellation re-entering the registry deadlocks.
     fn cancel_matching<F>(&self, predicate: F)
     where
         F: Fn(&AgentHandle) -> bool,
     {
-        let to_cancel: Vec<String> = {
-            let map = self.inner.lock().unwrap_poison();
-            map.iter()
-                .filter(|(_, entry)| {
-                    entry
-                        .live
-                        .as_ref()
-                        .is_some_and(|run| predicate(&run.handle))
+        let stops: Vec<Arc<crate::stop::Stop>> = {
+            let mut map = self.inner.lock().unwrap_poison();
+            map.values_mut()
+                .filter_map(|entry| {
+                    let run = entry.live.as_ref()?;
+                    if !predicate(&run.handle) {
+                        return None;
+                    }
+                    entry.live.take().map(|run| run.stop)
                 })
-                .map(|(id, _)| id.clone())
                 .collect()
         };
-        for agent_id in to_cancel {
-            self.cancel(&agent_id);
+        if stops.is_empty() {
+            return;
+        }
+        publish();
+        for stop in stops {
+            stop.fire(crate::stop::StopReason::Cancelled);
         }
     }
 
@@ -363,6 +365,27 @@ impl AgentRegistry {
         targets
     }
 
+    /// Apply `act` to every live run the pause of `workspace` covers, publishing when it changed
+    /// something. `act` runs under the registry lock, so it must not re-enter `AgentRegistry`.
+    async fn on_pause_targets(&self, workspace: &crate::Workspace, act: impl Fn(&LiveRun) -> bool) {
+        let targets = self.pause_targets(workspace).await;
+        let mut changed = false;
+        {
+            let map = self.inner.lock().unwrap_poison();
+            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
+                if targets
+                    .iter()
+                    .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
+                {
+                    changed |= act(run);
+                }
+            }
+        }
+        if changed {
+            publish();
+        }
+    }
+
     /// Cancel every agent a pause stops in `workspace_name` as a workspace-pause (strict freeze):
     /// sets the pause-stop flag WITHOUT firing its cancel token, so the current round finishes and
     /// the run stops cooperatively at the next round boundary. The flag lets the failure classifier
@@ -371,46 +394,19 @@ impl AgentRegistry {
     /// A freeze stops every ticket round, reading ones included; reading outside a ticket never
     /// stops, and the Manager's triage is exempt because the pause notice has to be deliverable.
     pub async fn cancel_by_workspace_pause(&self, workspace: &crate::Workspace) {
-        let targets = self.pause_targets(workspace).await;
-        let mut changed = false;
-        {
-            let map = self.inner.lock().unwrap_poison();
-            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
-                if targets
-                    .iter()
-                    .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
-                    && stops_on_pause(&run.handle)
-                {
-                    changed |= run.stop.fire(crate::stop::StopReason::Paused);
-                }
-            }
-        }
         // No token fired: each agent stops at the next round boundary. The publish lets a live view
         // show the freeze.
-        if changed {
-            publish();
-        }
+        self.on_pause_targets(workspace, |run| {
+            stops_on_pause(&run.handle) && run.stop.fire(crate::stop::StopReason::Paused)
+        })
+        .await;
     }
 
     /// Clear the pause-stop flag for every agent in a workspace, so an agent mid-round when the
     /// pause fired does not bail "frozen" after the resume.
     pub async fn clear_workspace_pause(&self, workspace: &crate::Workspace) {
-        let targets = self.pause_targets(workspace).await;
-        let mut changed = false;
-        {
-            let map = self.inner.lock().unwrap_poison();
-            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
-                if targets
-                    .iter()
-                    .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
-                {
-                    changed |= run.stop.clear_pause();
-                }
-            }
-        }
-        if changed {
-            publish();
-        }
+        self.on_pause_targets(workspace, |run| run.stop.clear_pause())
+            .await;
     }
 
     /// Cancel all agents running for a role within a workspace path.
@@ -418,8 +414,8 @@ impl AgentRegistry {
         self.cancel_matching(|handle| handle.role == role && handle.workspace_path == ws_path);
     }
 
-    /// Cancel every agent of a direct parent invocation as a group. Follows the lock-ordering
-    /// invariant of [`cancel_matching`].
+    /// Cancel every agent of a direct parent invocation as a group. Follows the same
+    /// take-under-lock, fire-outside rule as [`cancel_matching`].
     pub(crate) fn cancel_by_work(&self, work: &WorkUnit) {
         let work = work.clone();
         self.cancel_matching(move |handle| handle.work == work);
