@@ -4,7 +4,7 @@
 //! Fourteen actions. `create` and `replace` write plain text, and `create` produces a document when
 //! the target names one. The rest are the document actions (`fill_template`, the three Office
 //! editors and every PDF operation), whose structural vocabulary — runs, cells, sheets, slides,
-//! pages, ranges, metadata and the output name — stays their own.
+//! pages, ranges and the output name — stays their own; the PDF actions also take `metadata`.
 //!
 //! One replacement vocabulary everywhere a string is found: `old_string`/`new_string` with a single
 //! `multiple` flag. A replacement must match exactly once unless `multiple` is set; any other count

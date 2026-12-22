@@ -421,7 +421,6 @@ impl DocumentTool {
                     "oneOf": ACTIONS.iter().map(|action| action_schema(action)).collect::<Vec<_>>()
                 },
                 "file_name": file_name_arg(),
-                "metadata": metadata_arg(),
             }),
             &["action"],
         )
@@ -530,22 +529,23 @@ fn file_name_arg() -> Value {
 }
 
 /// `metadata`: the PDF's own description; a field left out is left as the file has it.
-fn metadata_arg() -> Value {
-    let properties = pdf_metadata_fields()
+fn metadata_entry() -> Value {
+    let fields = pdf_metadata_fields();
+    let keys: Vec<&str> = fields.iter().map(|field| field.key.as_str()).collect();
+    let properties = fields
         .iter()
-        .map(|field| (field.key.clone(), text_arg(&field.description)))
+        .map(|field| (field.key.clone(), json!({ "type": "string" })))
         .collect::<serde_json::Map<_, _>>();
     json!({
         "type": "object",
         "minProperties": 1,
         "additionalProperties": false,
-        "description": "The PDF's own description; a field left out stays as the file has it.",
+        "description": format!(
+            "The PDF's own description — fields: {}; a field left out stays as the file has it.",
+            listed(&keys)
+        ),
         "properties": properties,
     })
-}
-
-fn metadata_entry() -> Value {
-    json!({ "type": "object" })
 }
 
 /// `path`: the one input document; its own bytes decide the format.
@@ -5041,5 +5041,108 @@ mod tests {
                 { "op": "add_slide" },
             ])
         );
+    }
+    /// `metadata` is the PDF actions' own: the top-level properties do not advertise it, and only
+    /// the entries that take it declare it.
+    #[test]
+    fn metadata_is_declared_only_by_the_actions_that_take_it() {
+        let schema = DocumentTool::parameters_schema();
+        assert!(
+            schema["properties"].get("metadata").is_none(),
+            "`metadata` is not an argument of every action"
+        );
+        assert!(
+            crate::Tool::parameters_schema(&crate::tools::edit::EditTool::confined())["properties"]
+                .get("metadata")
+                .is_none(),
+            "the edit schema does not advertise `metadata` either"
+        );
+        let entries = schema["properties"]["action"]["oneOf"]
+            .as_array()
+            .expect("one entry per action");
+        let declares = |action: &str| -> bool {
+            entries
+                .iter()
+                .find_map(|entry| entry["properties"].get(action))
+                .unwrap_or_else(|| panic!("no entry for `{action}`"))["properties"]
+                .get("metadata")
+                .is_some()
+        };
+        for action in [
+            "create",
+            "pdf_merge",
+            "pdf_split",
+            "pdf_rotate",
+            "pdf_crop",
+            "pdf_resize",
+            "pdf_text",
+            "pdf_image",
+            "pdf_form_fill",
+        ] {
+            assert!(declares(action), "`{action}` takes `metadata`");
+        }
+        for action in ["fill_template", "docx_edit", "xlsx_edit", "pptx_edit"] {
+            assert!(!declares(action), "`{action}` refuses `metadata`");
+        }
+    }
+    /// `require_declared_arguments` reads the same per-action entries, so it accepts `metadata`
+    /// exactly where the schema declares it.
+    #[test]
+    fn require_declared_arguments_accepts_metadata_only_where_declared() {
+        require_declared_arguments(
+            "pdf_rotate",
+            &json!({ "action": "pdf_rotate", "path": "a.pdf", "degrees": 90,
+                     "metadata": { "title": "T" } }),
+        )
+        .expect("`pdf_rotate` takes `metadata`");
+        let err = require_declared_arguments(
+            "docx_edit",
+            &json!({ "action": "docx_edit", "path": "a.docx", "edits": [],
+                     "metadata": { "title": "T" } }),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("takes no argument \"metadata\""), "got: {err}");
+    }
+    /// Arming resolves the action's own entry and validates `metadata` as an object, so a stored
+    /// call cannot pass arming only to fail at firing.
+    #[test]
+    fn arming_accepts_metadata_only_where_declared_and_keeps_its_constraints() {
+        let tool = crate::tools::edit::EditTool::confined();
+        let hint = "hint";
+        crate::tools::automations::refuse_unusable_arguments(
+            &tool,
+            &json!({ "action": "pdf_rotate", "path": "a.pdf", "degrees": 90,
+                     "metadata": { "title": "T" } }),
+            hint,
+        )
+        .expect("`pdf_rotate` takes `metadata`");
+        let err = crate::tools::automations::refuse_unusable_arguments(
+            &tool,
+            &json!({ "action": "docx_edit", "path": "a.docx", "edits": [],
+                     "metadata": { "title": "T" } }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field 'metadata'"), "got: {err}");
+        let err = crate::tools::automations::refuse_unusable_arguments(
+            &tool,
+            &json!({ "action": "pdf_rotate", "path": "a.pdf", "degrees": 90,
+                     "metadata": { "bogus": "x" } }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown field 'bogus'"), "got: {err}");
+        let err = crate::tools::automations::refuse_unusable_arguments(
+            &tool,
+            &json!({ "action": "pdf_rotate", "path": "a.pdf", "degrees": 90,
+                     "metadata": { "title": 5 } }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("field 'title' must be string"), "got: {err}");
     }
 }
