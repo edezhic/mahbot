@@ -2084,7 +2084,6 @@ fn check_input_arguments(input: &RawInput) -> Result<(), anyhow::Error> {
     }
 }
 
-#[expect(clippy::too_many_lines)] // one arm per input gesture reads as one table
 fn raw_input_blocking(
     target: &TargetSpec,
     input: &RawInput,
@@ -2127,11 +2126,7 @@ fn raw_input_blocking(
             let surface = surface_geometry_with(target, geometry)?;
             let (x, y) = core::normalized_to_surface(point.0, point.1, &surface)?;
             let local = core::surface_local((x, y), &surface);
-            let placement = core::Placement {
-                geometry: surface,
-                from: local,
-                to: None,
-            };
+            let placement = core::Placement::at(surface, local);
             // Where the point is put, recorded before posting: an exception must not lose it.
             *placed = Some(placement);
             // The check runs here, after the raise; a window of another app means nothing is sent.
@@ -2163,11 +2158,7 @@ fn raw_input_blocking(
         RawInput::MouseMove { point } => {
             let surface = surface_geometry_with(target, geometry)?;
             let (x, y) = core::normalized_to_surface(point.0, point.1, &surface)?;
-            let placement = core::Placement {
-                geometry: surface,
-                from: core::surface_local((x, y), &surface),
-                to: None,
-            };
+            let placement = core::Placement::at(surface, core::surface_local((x, y), &surface));
             *placed = Some(placement);
             let impact = mouse_move(CGPoint::new(x, y))?;
             Ok(core::Actuation::at(impact, placement))
@@ -2182,11 +2173,7 @@ fn raw_input_blocking(
             };
             let surface = surface_geometry_with(target, geometry)?;
             let (x, y) = core::normalized_to_surface(*nx, *ny, &surface)?;
-            let placement = core::Placement {
-                geometry: surface,
-                from: core::surface_local((x, y), &surface),
-                to: None,
-            };
+            let placement = core::Placement::at(surface, core::surface_local((x, y), &surface));
             *placed = Some(placement);
             let impact = scroll(Some(CGPoint::new(x, y)), *direction, *amount)?;
             Ok(core::Actuation::at(impact, placement))
@@ -2195,11 +2182,11 @@ fn raw_input_blocking(
             let surface = surface_geometry_with(target, geometry)?;
             let (fx, fy) = core::normalized_to_surface(from.0, from.1, &surface)?;
             let (tx, ty) = core::normalized_to_surface(to.0, to.1, &surface)?;
-            let placement = core::Placement {
-                geometry: surface,
-                from: core::surface_local((fx, fy), &surface),
-                to: Some(core::surface_local((tx, ty), &surface)),
-            };
+            let placement = core::Placement::span(
+                surface,
+                core::surface_local((fx, fy), &surface),
+                core::surface_local((tx, ty), &surface),
+            );
             *placed = Some(placement);
             let impact = drag(CGPoint::new(fx, fy), CGPoint::new(tx, ty))?;
             Ok(core::Actuation::at(impact, placement))

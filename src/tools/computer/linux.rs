@@ -1775,11 +1775,10 @@ fn raw_input_blocking(
             let impact = click(&mut session, x, y, enigo_button(button), double, &modifiers)?;
             Ok(core::Actuation::at(
                 impact,
-                core::Placement {
+                core::Placement::at(
                     geometry,
-                    from: core::surface_local((f64::from(x), f64::from(y)), &geometry),
-                    to: None,
-                },
+                    core::surface_local((f64::from(x), f64::from(y)), &geometry),
+                ),
             ))
         }
         RawInput::TypeText { text } => Ok(core::Actuation::of(type_text(&mut session, &text))),
@@ -1797,11 +1796,10 @@ fn raw_input_blocking(
                 .map_err(input_err)?;
             Ok(core::Actuation::placed(
                 Impact::Done,
-                Some(core::Placement {
+                Some(core::Placement::at(
                     geometry,
-                    from: core::surface_local((f64::from(x), f64::from(y)), &geometry),
-                    to: None,
-                }),
+                    core::surface_local((f64::from(x), f64::from(y)), &geometry),
+                )),
             ))
         }
         RawInput::Scroll {
@@ -1817,11 +1815,10 @@ fn raw_input_blocking(
                         .enigo
                         .move_mouse(x, y, Coordinate::Abs)
                         .map_err(input_err)?;
-                    Some(core::Placement {
+                    Some(core::Placement::at(
                         geometry,
-                        from: core::surface_local((f64::from(x), f64::from(y)), &geometry),
-                        to: None,
-                    })
+                        core::surface_local((f64::from(x), f64::from(y)), &geometry),
+                    ))
                 }
                 None => None,
             };
@@ -1835,11 +1832,7 @@ fn raw_input_blocking(
             let (tx, ty) = pixel_point(to, &geometry)?;
             let start = core::surface_local((f64::from(fx), f64::from(fy)), &geometry);
             let end = core::surface_local((f64::from(tx), f64::from(ty)), &geometry);
-            let placement = core::Placement {
-                geometry,
-                from: start,
-                to: Some(end),
-            };
+            let placement = core::Placement::span(geometry, start, end);
             let placed = |impact: Impact| core::Actuation::at(impact, placement);
             // The button goes down where the gesture starts: pressing at the pointer's previous
             // position would grab whatever window that was.

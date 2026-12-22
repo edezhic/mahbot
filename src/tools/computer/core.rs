@@ -289,7 +289,7 @@ pub(crate) const ERR_AMBIGUOUS_LOCATOR: &str = "ambiguous-locator";
 pub(crate) const ERR_NOT_MATCHED: &str = "not-matched";
 /// The surface a call names is gone: the window closed or was replaced, or its application quit.
 /// Deliberately not `not-matched`: that would report a followed surface's disappearance as a
-/// misnamed target. The typed [`Gone`] lets the tool drop a dead id.
+/// misnamed target. The typed [`Refusal`] lets the tool drop a dead id.
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", target_os = "windows")),
     expect(dead_code)
@@ -342,55 +342,62 @@ pub(crate) fn unsupported(what: &str) -> anyhow::Error {
     )
 }
 
+/// The kind of typed refusal a call carries through the error chain.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RefusalKind {
+    FrameworkFailed,
+    #[cfg_attr(
+        not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
+        expect(dead_code)
+    )]
+    Gone,
+    CeilingRefusal,
+    PermissionDenied,
+}
+
+/// A refusal whose [`RefusalKind`] lets callers classify it through any `.context()` layer.
+#[derive(Debug)]
+struct Refusal {
+    kind: RefusalKind,
+    inner: anyhow::Error,
+}
+
+impl fmt::Display for Refusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.inner.fmt(f)
+    }
+}
+
+impl std::error::Error for Refusal {}
+
+fn is_refusal(err: &anyhow::Error, kind: RefusalKind) -> bool {
+    err.downcast_ref::<Refusal>()
+        .is_some_and(|refusal| refusal.kind == kind)
+}
+
 #[cfg_attr(
     not(any(target_os = "macos", target_os = "windows")),
     expect(dead_code)
 )]
 pub(crate) fn framework_failed(what: &str, detail: impl fmt::Display) -> anyhow::Error {
-    anyhow::Error::new(FrameworkFailed(taxonomy_error(
-        ERR_FRAMEWORK_FAILED,
-        format!("{what} — {detail}"),
-    )))
+    anyhow::Error::new(Refusal {
+        kind: RefusalKind::FrameworkFailed,
+        inner: taxonomy_error(ERR_FRAMEWORK_FAILED, format!("{what} — {detail}")),
+    })
 }
 
 /// Whether `err` is the typed [`framework_failed`] failure, robust to a `.context()` layer above
 /// it.
 pub(crate) fn is_framework_failed(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<FrameworkFailed>().is_some()
+    is_refusal(err, RefusalKind::FrameworkFailed)
 }
-
-#[derive(Debug)]
-struct FrameworkFailed(anyhow::Error);
-
-impl fmt::Display for FrameworkFailed {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for FrameworkFailed {}
-
-#[cfg_attr(
-    not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
-    expect(dead_code)
-)]
-#[derive(Debug)]
-struct Gone(anyhow::Error);
-
-impl fmt::Display for Gone {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for Gone {}
 
 #[cfg_attr(
     not(any(target_os = "linux", target_os = "macos", target_os = "windows", test)),
     expect(dead_code)
 )]
 pub(crate) fn is_surface_gone(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<Gone>().is_some()
+    is_refusal(err, RefusalKind::Gone)
 }
 
 /// Whether `err` is a stale-element refusal: the surface moved on under the ref or point.
@@ -410,14 +417,17 @@ pub(crate) fn is_unsupported(err: &anyhow::Error) -> bool {
     expect(dead_code)
 )]
 pub(crate) fn surface_gone(app_name: &str) -> anyhow::Error {
-    anyhow::Error::new(Gone(taxonomy_error(
-        ERR_SURFACE_GONE,
-        format!(
-            "the window of '{app_name}' this target names can no longer be identified — it \
-             closed, was replaced, or its application quit; list windows again with the \
-             'windows' action"
+    anyhow::Error::new(Refusal {
+        kind: RefusalKind::Gone,
+        inner: taxonomy_error(
+            ERR_SURFACE_GONE,
+            format!(
+                "the window of '{app_name}' this target names can no longer be identified — it \
+                 closed, was replaced, or its application quit; list windows again with the \
+                 'windows' action"
+            ),
         ),
-    )))
+    })
 }
 
 #[cfg_attr(
@@ -441,13 +451,16 @@ pub(crate) enum AppAbsence {
 )]
 pub(crate) fn app_absent(app_name: &str, absence: AppAbsence) -> anyhow::Error {
     match absence {
-        AppAbsence::Quit => anyhow::Error::new(Gone(taxonomy_error(
-            ERR_SURFACE_GONE,
-            format!(
-                "'{app_name}' is no longer running — the application this identifier names has \
-                 quit; the 'apps' action lists what is running now"
+        AppAbsence::Quit => anyhow::Error::new(Refusal {
+            kind: RefusalKind::Gone,
+            inner: taxonomy_error(
+                ERR_SURFACE_GONE,
+                format!(
+                    "'{app_name}' is no longer running — the application this identifier names \
+                     has quit; the 'apps' action lists what is running now"
+                ),
             ),
-        ))),
+        }),
         AppAbsence::Windowless => taxonomy_error(
             ERR_SURFACE_GONE,
             format!(
@@ -631,52 +644,36 @@ pub(crate) fn click_under_point(check: &ClickCheck<'_>) -> anyhow::Result<Option
     expect(dead_code)
 )]
 pub(crate) fn permission_denied(msg: impl fmt::Display) -> anyhow::Error {
-    anyhow::Error::new(PermissionDenied(taxonomy_error(ERR_PERMISSION_DENIED, msg)))
+    anyhow::Error::new(Refusal {
+        kind: RefusalKind::PermissionDenied,
+        inner: taxonomy_error(ERR_PERMISSION_DENIED, msg),
+    })
 }
 
 /// The `degraded` refusal for a capture over the call's [`CAPTURE_BUDGET_PIXELS`] allowance. TYPED
 /// so the Windows route classifier can tell a ceiling refusal from every other degraded cause.
 fn ceiling_refused(what: &str, width: u32, height: u32, held: u64) -> anyhow::Error {
-    anyhow::Error::new(CeilingRefusal(degraded(format!(
-        "{what} needs {} MiB of RGBA ({width}x{height}) and this call already holds {} MiB \
+    anyhow::Error::new(Refusal {
+        kind: RefusalKind::CeilingRefusal,
+        inner: degraded(format!(
+            "{what} needs {} MiB of RGBA ({width}x{height}) and this call already holds {} MiB \
              of its {} MiB — a capture this large cannot be held whole; name a smaller surface \
              if one exists",
-        mib(u64::from(width) * u64::from(height)),
-        mib(held),
-        mib(CAPTURE_BUDGET_PIXELS),
-    ))))
+            mib(u64::from(width) * u64::from(height)),
+            mib(held),
+            mib(CAPTURE_BUDGET_PIXELS),
+        )),
+    })
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), expect(dead_code))]
 pub(crate) fn is_ceiling_refusal(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<CeilingRefusal>().is_some()
+    is_refusal(err, RefusalKind::CeilingRefusal)
 }
-
-#[derive(Debug)]
-struct CeilingRefusal(anyhow::Error);
-
-impl fmt::Display for CeilingRefusal {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for CeilingRefusal {}
 
 pub(crate) fn is_permission_denied(err: &anyhow::Error) -> bool {
-    err.downcast_ref::<PermissionDenied>().is_some()
+    is_refusal(err, RefusalKind::PermissionDenied)
 }
-
-#[derive(Debug)]
-struct PermissionDenied(anyhow::Error);
-
-impl fmt::Display for PermissionDenied {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.0.fmt(f)
-    }
-}
-
-impl std::error::Error for PermissionDenied {}
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SurfaceGeometry {
@@ -839,6 +836,24 @@ pub(crate) struct Placement {
 }
 
 impl Placement {
+    #[must_use]
+    pub(crate) fn at(geometry: SurfaceGeometry, from: (f64, f64)) -> Self {
+        Self {
+            geometry,
+            from,
+            to: None,
+        }
+    }
+
+    #[must_use]
+    pub(crate) fn span(geometry: SurfaceGeometry, from: (f64, f64), to: (f64, f64)) -> Self {
+        Self {
+            geometry,
+            from,
+            to: Some(to),
+        }
+    }
+
     #[must_use]
     pub(crate) fn describe(&self) -> String {
         match self.to {
@@ -2597,28 +2612,6 @@ pub(crate) fn same_size(a: &SurfaceGeometry, b: &SurfaceGeometry) -> bool {
 #[must_use]
 pub(crate) fn same_frame(a: &SurfaceGeometry, b: &SurfaceGeometry) -> bool {
     same_place((a.x, a.y), (b.x, b.y)) && same_size(a, b)
-}
-
-/// Render the observation as an indented element tree with pre-order refs. The header carries the
-/// totals and every ceiling the read hit.
-#[cfg(test)]
-#[must_use]
-fn render_tree(obs: &Observation, counts: Counts) -> String {
-    let mut tree = String::new();
-    let mut counter = 0usize;
-    let mut values_cut = 0usize;
-    let _ = render_node(
-        &obs.root,
-        0,
-        &mut tree,
-        &mut counter,
-        &mut values_cut,
-        usize::MAX,
-    );
-
-    let mut out = observation_header(obs, counts, values_cut);
-    out.push_str(&tree);
-    out
 }
 
 fn count_values_cut(root: &UiNode) -> usize {
@@ -4729,7 +4722,7 @@ mod tests {
         assert!(text.contains("depth") && text.contains("kind"), "{text}");
 
         let small = sample_observation();
-        let full = render_tree(&small, counts(&small.root));
+        let full = render_tree_bounded(&small, counts(&small.root), usize::MAX);
         assert_eq!(
             render_tree_bounded(&small, counts(&small.root), full.len()),
             full

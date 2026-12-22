@@ -82,11 +82,7 @@ fn move_pointer(
     let geometry = surface_of(resolved.as_ref())?;
     let (fx, fy) = core::normalized_to_surface(point.0, point.1, &geometry)?;
     let (x, y) = (round_i32(fx), round_i32(fy));
-    let placement = core::Placement {
-        geometry,
-        from: core::surface_local((fx, fy), &geometry),
-        to: None,
-    };
+    let placement = core::Placement::at(geometry, core::surface_local((fx, fy), &geometry));
     record_placement(placed, placement);
     // Hover never raises or activates the target: only the desktop and elevation refusals apply.
     window::ensure_actuation_allowed(match resolved.as_ref() {
@@ -204,11 +200,7 @@ fn click(
     let geometry = surface_of(resolved.as_ref())?;
     let (fx, fy) = core::normalized_to_surface(point.0, point.1, &geometry)?;
     let (x, y) = (round_i32(fx), round_i32(fy));
-    let placement = core::Placement {
-        geometry,
-        from: core::surface_local((fx, fy), &geometry),
-        to: None,
-    };
+    let placement = core::Placement::at(geometry, core::surface_local((fx, fy), &geometry));
     record_placement(placed, placement);
     // A coordinate click is never pinned: raise the window, then check the window under the point.
     activate_target(
@@ -264,11 +256,7 @@ fn scroll(
         let geometry = surface_of(resolved.as_ref())?;
         let (x, y) = core::normalized_to_surface(nx, ny, &geometry)?;
         at = Some((round_i32(x), round_i32(y)));
-        let gesture = core::Placement {
-            geometry,
-            from: core::surface_local((x, y), &geometry),
-            to: None,
-        };
+        let gesture = core::Placement::at(geometry, core::surface_local((x, y), &geometry));
         placement = Some(gesture);
         record_placement(placed, gesture);
     }
@@ -310,11 +298,11 @@ fn drag(
     let geometry = surface_of(resolved.as_ref())?;
     let (fx, fy) = core::normalized_to_surface(from.0, from.1, &geometry)?;
     let (tx, ty) = core::normalized_to_surface(to.0, to.1, &geometry)?;
-    let placement = core::Placement {
+    let placement = core::Placement::span(
         geometry,
-        from: core::surface_local((fx, fy), &geometry),
-        to: Some(core::surface_local((tx, ty), &geometry)),
-    };
+        core::surface_local((fx, fy), &geometry),
+        core::surface_local((tx, ty), &geometry),
+    );
     record_placement(placed, placement);
     // The gesture starts at `from`, the landing a screen-target drag is checked against.
     activate_target(
@@ -343,11 +331,7 @@ fn drag(
                     round_i32(fx),
                     round_i32(fy)
                 )),
-                core::Placement {
-                    geometry,
-                    from: core::surface_local((fx, fy), &geometry),
-                    to: None,
-                },
+                core::Placement::at(geometry, core::surface_local((fx, fy), &geometry)),
             ));
         }
         std::thread::sleep(DRAG_STEP_PAUSE);
