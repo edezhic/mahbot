@@ -210,22 +210,20 @@ impl ImageAction {
 
 /// A data-URI under the encoded-payload cap; over-cap re-encodes, then fails closed.
 async fn bounded_image_data_uri(path: &std::path::Path) -> anyhow::Result<String> {
-    match crate::util::local_image_to_data_uri(path).await {
-        Ok(uri) if uri.len() <= media_target::MAX_DATA_URI_ENCODED_BYTES => Ok(uri),
-        Ok(_) => {
-            tracing::warn!(path = %path.display(), "image data-URI exceeds the encoded-payload cap — re-encoding to a bounded JPEG");
-            let reencoded = crate::util::local_image_to_compressed_data_uri_with_meta(path)
-                .await?
-                .data_uri;
-            if reencoded.len() <= media_target::MAX_DATA_URI_ENCODED_BYTES {
-                Ok(reencoded)
-            } else {
-                Err(anyhow::Error::msg(
-                    "image exceeds the compressed data-URI cap",
-                ))
-            }
-        }
-        Err(e) => Err(e),
+    let uri = crate::util::local_image_to_data_uri(path).await?;
+    if uri.len() <= media_target::MAX_DATA_URI_ENCODED_BYTES {
+        return Ok(uri);
+    }
+    tracing::warn!(path = %path.display(), "image data-URI exceeds the encoded-payload cap — re-encoding to a bounded JPEG");
+    let reencoded = crate::util::local_image_to_compressed_data_uri_with_meta(path)
+        .await?
+        .data_uri;
+    if reencoded.len() <= media_target::MAX_DATA_URI_ENCODED_BYTES {
+        Ok(reencoded)
+    } else {
+        Err(anyhow::Error::msg(
+            "image exceeds the compressed data-URI cap",
+        ))
     }
 }
 
@@ -240,7 +238,7 @@ async fn handle_image(
         return ImageAction::Keep;
     }
 
-    if !path_obj.exists() || !path_obj.is_file() {
+    if !path_obj.is_file() {
         tracing::warn!(%path, "Image file not found for enrichment");
         return ImageAction::Invalid { delete_temp: false };
     }
@@ -262,22 +260,17 @@ async fn handle_image(
         return ImageAction::Invalid { delete_temp: true };
     }
 
-    let data_uri = bounded_image_data_uri(path_obj).await;
-
-    // The workspace copy waits until the image converts, so a dead file leaves no junk.
-    let saved = match &data_uri {
-        Ok(_) => save_media_to_workspace(path_obj, uploads_dir, "image", Some("png"))
-            .await
-            .map(|saved| saved.annotation),
-        Err(_) => None,
-    };
-    let data_uri = match data_uri {
+    let data_uri = match bounded_image_data_uri(path_obj).await {
         Ok(data_uri) => data_uri,
         Err(e) => {
             tracing::warn!(%path, error = %e, "Failed to convert image to data URI");
             return ImageAction::Invalid { delete_temp: true };
         }
     };
+    // The workspace copy waits until the image converts, so a dead file leaves no junk.
+    let saved = save_media_to_workspace(path_obj, uploads_dir, "image", Some("png"))
+        .await
+        .map(|saved| saved.annotation);
 
     ImageAction::Replace {
         replacement: format!("[IMAGE:{data_uri}]"),
@@ -286,9 +279,10 @@ async fn handle_image(
     }
 }
 
-/// The replacement text, whether the temp file was copied, and the optional timeline.
+/// What one VIDEO marker turned into.
 struct VideoAction {
     replacement: String,
+    /// Whether the source temp file may be deleted.
     delete_temp: bool,
     /// The clip's timeline: the model's with pictures, the bubble's without.
     timeline: Option<Annotation>,
@@ -313,7 +307,7 @@ async fn handle_video(
     if is_http_url(path) {
         return VideoAction::annotation(format!("[Video link: {path}]"));
     }
-    if !path_obj.exists() || !path_obj.is_file() {
+    if !path_obj.is_file() {
         tracing::warn!(%path, "Video file not found for enrichment");
         return VideoAction::annotation(format!("[Invalid video reference: {path}]"));
     }
@@ -454,29 +448,27 @@ async fn handle_file(
             "[File {name}: could not be retrieved — the downloaded attachment is missing]"
         ));
     }
+    let not_saved = || format!("[File {name}: received, not saved to the workspace]");
     let Some(uploads_dir) = uploads_dir else {
         // No workspace path: nowhere to copy and no agent to convert.
-        return Some(format!(
-            "[File {name}: received, not saved to the workspace]"
-        ));
+        return Some(not_saved());
     };
 
     let copy = copy_to_uploads(path_obj, uploads_dir, name).await;
-    let copied_to_workspace = copy.is_some();
     let replacement = match &copy {
         Some(dest) => format!("[FILE:{}]", dest.display()),
-        None => format!("[File {name}: received, not saved to the workspace]"),
+        None => not_saved(),
+    };
+    let saved = if copy.is_some() {
+        " — open the saved file directly"
+    } else {
+        ""
     };
 
     // Above the bound the file could only have come through the local Bot API server.
     if let Some(bound) = processing_bound
         && too_large_to_process(path_obj, bound).await
     {
-        let saved = if copied_to_workspace {
-            " — open the saved file directly"
-        } else {
-            ""
-        };
         batch.annotate(format!(
             "[File {name}: received but not converted (larger than the {} MB the bot reads \
              automatically){saved}]",
@@ -501,8 +493,9 @@ async fn handle_file(
             let delivered =
                 deliver_document_images(name, &images, uploads_dir, staging_dirs, batch).await;
             let images_complete = delivered.kept > 0 && delivered.left_out == 0;
+            let has_text = !text.trim().is_empty();
             // The reader failed on every page: naming an absence would report a failure.
-            if !all_page_text_lost || !text.trim().is_empty() {
+            if !all_page_text_lost || has_text {
                 batch.annotate(
                     extracted_text_annotation(uploads_dir, name, &text, images_complete).await,
                 );
@@ -513,7 +506,7 @@ async fn handle_file(
             for note in notes {
                 batch.annotate(format!("[File {name}: {note}]"));
             }
-            if !page_text && !all_page_text_lost && !text.trim().is_empty() {
+            if !page_text && !all_page_text_lost && has_text {
                 let note = crate::document::no_text_note(images_complete);
                 batch.annotate(format!("[File {name}: {note}]"));
             }
@@ -524,11 +517,6 @@ async fn handle_file(
         // Unreachable from the request above; exhaustiveness needs the arm.
         DocOutcome::NeedsRange { .. } => {}
         DocOutcome::Unsupported => {
-            let saved = if copied_to_workspace {
-                " — open the saved file directly"
-            } else {
-                ""
-            };
             batch.annotate(format!(
                 "[File {name}: received but not converted (unsupported format){saved}]"
             ));
@@ -537,8 +525,9 @@ async fn handle_file(
     Some(replacement)
 }
 
-/// Delivered through the IMAGE pipeline: a data-URI part plus a workspace copy.
+/// Counters from delivering a document's extracted pictures through the IMAGE pipeline.
 struct DeliveredImages {
+    /// How many pictures were delivered.
     kept: usize,
     /// How many pictures the document held beyond the limit.
     left_out: usize,
@@ -712,29 +701,27 @@ impl EnrichmentBatch {
             let _ = write!(body, "\n\n{annotation_block}");
         }
 
-        // Strip only the kinds this pass consumed (AUDIO, VIDEO).
-        let cleaned = MEDIA_MARKER_RE
-            .replace_all(&body, |caps: &regex::Captures| {
-                if matches!(
-                    parse_media_marker(caps).0,
-                    MediaMarkerKind::Audio | MediaMarkerKind::Video
-                ) {
-                    String::new()
-                } else {
-                    caps.get_match().as_str().to_string()
-                }
-            })
-            .to_string();
-        let cleaned = cleaned.trim().to_string();
+        // Strip the markers left in the body: AUDIO is annotation-only, while FILE and IMAGE were
+        // replaced in place during the marker pass; VIDEO is stripped as well.
+        let cleaned = MEDIA_MARKER_RE.replace_all(&body, |caps: &regex::Captures| {
+            if matches!(
+                parse_media_marker(caps).0,
+                MediaMarkerKind::Audio | MediaMarkerKind::Video
+            ) {
+                String::new()
+            } else {
+                caps.get_match().as_str().to_string()
+            }
+        });
 
         // Prepend the descriptions, keeping marker-shaped text inside a document away from the
         // strip.
-        let content = composed(&self.annotations, &cleaned, Annotation::model);
+        let content = composed(&self.annotations, cleaned.trim(), Annotation::model);
         let display = self
             .annotations
             .iter()
             .any(|annotation| annotation.display.is_some())
-            .then(|| composed(&self.annotations, &cleaned, Annotation::display));
+            .then(|| composed(&self.annotations, cleaned.trim(), Annotation::display));
         (content, display)
     }
 }
@@ -872,12 +859,11 @@ fn extract_urls(text: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut result = Vec::new();
     for m in URL_RE.find_iter(text) {
-        let mut url = m.as_str().to_string();
-        while url.ends_with(&[',', '.', ')', ']', '}', ':', ';', '!', '?'][..]) {
-            url.pop();
-        }
-        if seen.insert(url.clone()) {
-            result.push(url);
+        let url = m
+            .as_str()
+            .trim_end_matches([',', '.', ')', ']', '}', ':', ';', '!', '?']);
+        if seen.insert(url) {
+            result.push(url.to_string());
         }
     }
     result
@@ -921,11 +907,11 @@ pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<
 
     // Gate on the cached daemon advertisement; a stale state passes and the fetch re-discovers
     // liveness.
-    if !(crate::tools::chrome_daemon::is_advertised()
-        && matches!(
+    if !crate::tools::chrome_daemon::is_advertised()
+        || !matches!(
             crate::tools::chrome_daemon::cli_probe().await,
             crate::tools::chrome_daemon::CliStatus::Available
-        ))
+        )
     {
         tracing::debug!("chrome-use not available, skipping link enrichment");
         return Cow::Borrowed(content);
@@ -1023,6 +1009,14 @@ mod tests {
         tokio::fs::create_dir_all(staging_root()).await.unwrap();
     }
 
+    /// A unique scratch dir with a fake workspace.
+    async fn workspace_fixture(prefix: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let tmp_root = crate::util::test::test_root().join(prefix);
+        let ws_path = tmp_root.join("myworkspace");
+        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        (tmp_root, ws_path)
+    }
+
     /// A unique scratch dir with a fake workspace and one media file.
     async fn out_of_scope_fixture(
         prefix: &str,
@@ -1030,9 +1024,7 @@ mod tests {
         contents: &[u8],
     ) -> (std::path::PathBuf, std::path::PathBuf, std::path::PathBuf) {
         ensure_staging_dir().await;
-        let tmp_root = crate::util::test::test_root().join(prefix);
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        let (tmp_root, ws_path) = workspace_fixture(prefix).await;
         let arbitrary = tmp_root.join(file_name);
         tokio::fs::write(&arbitrary, contents).await.unwrap();
         (tmp_root, ws_path, arbitrary)
@@ -1072,34 +1064,14 @@ mod tests {
         std::path::PathBuf,
         std::path::PathBuf,
     ) {
-        let tmp_root = crate::util::test::test_root().join(prefix);
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        let (tmp_root, ws_path) = workspace_fixture(prefix).await;
         let (msg_dir, attachment) = inbound_attachment_fixture(message_id, file_name, bytes).await;
         (tmp_root, ws_path, msg_dir, attachment)
     }
 
-    fn real_png(w: u32, h: u32) -> Vec<u8> {
-        let img = image::RgbImage::from_fn(w, h, |x, y| {
-            image::Rgb([
-                u8::try_from(x % 256).expect("x % 256 fits in u8"),
-                u8::try_from(y % 256).expect("y % 256 fits in u8"),
-                128,
-            ])
-        });
-        let mut bytes = Vec::new();
-        image::DynamicImage::ImageRgb8(img)
-            .write_to(
-                &mut std::io::Cursor::new(&mut bytes),
-                image::ImageFormat::Png,
-            )
-            .expect("fixture PNG must encode");
-        bytes
-    }
-
     #[tokio::test]
     async fn enrich_image_valid_file_converts_to_data_uri_and_deletes_temp() {
-        let source_bytes = real_png(2, 1);
+        let source_bytes = crate::util::test::noisy_png(2, 1);
         let (msg_dir, tmp) = inbound_attachment_fixture(7001, "photo.png", &source_bytes).await;
         let path_str = tmp.to_string_lossy().to_string();
 
@@ -1121,7 +1093,7 @@ mod tests {
         );
         assert!(!msg_dir.exists(), "Per-message directory must be deleted");
 
-        let source_bytes = real_png(64, 48);
+        let source_bytes = crate::util::test::noisy_png(64, 48);
         let (_msg_dir, tmp) = inbound_attachment_fixture(7006, "art.png", &source_bytes).await;
         let path_str = tmp.to_string_lossy().to_string();
         let mut msg = inbound_msg(7006, &format!("Art: [IMAGE:{path_str}]"));
@@ -1143,11 +1115,9 @@ mod tests {
 
     #[tokio::test]
     async fn enrich_image_with_workspace_creates_upload_annotation() {
-        let tmp_root = crate::util::test::test_root().join("test_enrich_ws");
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        let (tmp_root, ws_path) = workspace_fixture("test_enrich_ws").await;
 
-        let source_bytes = real_png(2, 1);
+        let source_bytes = crate::util::test::noisy_png(2, 1);
         let (_msg_dir, tmp_img) =
             inbound_attachment_fixture(7002, "photo.png", &source_bytes).await;
         let img_path_str = tmp_img.to_string_lossy().to_string();
@@ -1172,9 +1142,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(ffmpeg_releases)]
     async fn enrich_video_with_workspace_copies_and_annotates() {
-        let tmp_root = crate::util::test::test_root().join("test_enrich_video_ws");
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        let (tmp_root, ws_path) = workspace_fixture("test_enrich_video_ws").await;
 
         let mp4_header: &[u8] = &[
             0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00,
@@ -1213,7 +1181,6 @@ mod tests {
             !tmp_video.exists(),
             "Temp video file must be deleted after enrichment"
         );
-        let _ = tokio::fs::remove_file(&tmp_video).await;
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
@@ -1302,15 +1269,15 @@ mod tests {
             "No junk data URI may be produced for a corrupt file, got: {}",
             msg.content
         );
-        // Defensive cleanup in case an assertion above fails.
-        let _ = tokio::fs::remove_file(&tmp).await;
+        assert!(
+            !tmp.exists(),
+            "In-scope corrupt temp file must be cleaned up"
+        );
     }
 
     #[tokio::test]
     async fn enrich_audio_saved_to_workspace_when_transcription_fails() {
-        let tmp_root = crate::util::test::test_root().join("test_enrich_audio_ws");
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        let (tmp_root, ws_path) = workspace_fixture("test_enrich_audio_ws").await;
 
         let bytes: &[u8] = b"fake audio content";
         let (msg_dir, tmp) = inbound_attachment_fixture(7010, "voice.oga", bytes).await;
@@ -1368,9 +1335,7 @@ mod tests {
     /// Above the bound the recording is saved and never read.
     #[tokio::test]
     async fn enrich_audio_above_processing_bound_is_saved_not_transcribed() {
-        let tmp_root = crate::util::test::test_root().join("test_enrich_audio_large");
-        let ws_path = tmp_root.join("myworkspace");
-        tokio::fs::create_dir_all(&ws_path).await.unwrap();
+        let (tmp_root, ws_path) = workspace_fixture("test_enrich_audio_large").await;
 
         let (msg_dir, tmp) = inbound_attachment_fixture(7027, "song.mp3", b"").await;
         let oversized = 4096;
@@ -1766,6 +1731,19 @@ mod tests {
             "A vanished attachment must not be copied into the workspace"
         );
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[test]
+    fn extract_urls_trims_trailing_punctuation_and_dedupes_in_order() {
+        let text =
+            "See (https://example.com/a), https://example.com/a. and https://example.com/b?!";
+        assert_eq!(
+            extract_urls(text),
+            vec![
+                "https://example.com/a".to_string(),
+                "https://example.com/b".to_string()
+            ]
+        );
     }
 
     #[cfg(unix)]
