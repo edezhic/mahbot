@@ -41,6 +41,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use crate::tools::shell::ProgramOutcome;
+use crate::util::one_line;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Format {
@@ -523,10 +524,6 @@ fn after_write_failure(failure: &Envelope) -> PostWrite {
         ),
         message,
     }
-}
-
-fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `text`'s words, lowercased and punctuation aside — the form two tellings are compared in, so a

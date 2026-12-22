@@ -20,10 +20,11 @@ use crate::tools::custom::AccountTools;
 use crate::workspace::WORKSPACES;
 
 use crate::agent::skills;
-use crate::automations::{Automation, one_line};
+use crate::automations::Automation;
 use crate::custom_role::{CUSTOM_ROLES, CustomRole};
 use crate::tools::active_models::{ModelKind, ModelSnapshot};
 use crate::user_activity::Location;
+use crate::util::one_line;
 use crate::{ChatMessage, ChatRole, Role, Workspace};
 
 use super::TranscriptSnapshot;
@@ -1350,10 +1351,7 @@ fn render_workspace_lines(workspaces: &[(Workspace, Option<String>)]) -> Option<
             let _ = writeln!(
                 out,
                 "  {}",
-                crate::util::truncate(
-                    &summary.split_whitespace().collect::<Vec<_>>().join(" "),
-                    MAX_WORKSPACE_SUMMARY_CHARS,
-                )
+                crate::util::truncate(&one_line(summary), MAX_WORKSPACE_SUMMARY_CHARS)
             );
         }
     }
@@ -1391,8 +1389,7 @@ fn render_custom_role_lines(roles: &[CustomRole]) -> Option<String> {
 /// [`MAX_ROLE_EXCERPT_CHARS`] on a char boundary (a role's text may be Russian) with an ellipsis.
 /// Never a model-written summary.
 fn role_prompt_excerpt(prompt: &str) -> String {
-    let collapsed = prompt.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::util::truncate(&collapsed, MAX_ROLE_EXCERPT_CHARS)
+    crate::util::truncate(&one_line(prompt), MAX_ROLE_EXCERPT_CHARS)
 }
 
 /// The session-start `<workspace-structure>` picture for the user's personal folder: its immediate

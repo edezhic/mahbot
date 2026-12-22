@@ -80,6 +80,11 @@ pub(crate) fn strip_data_uris(text: &str) -> String {
         .into_owned()
 }
 
+/// Collapse every run of whitespace, line breaks included, to a single space and trim the ends.
+pub(crate) fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub(crate) fn listed<T: std::fmt::Display>(values: &[T], conjunction: &str) -> String {
     match values {
         [] => String::new(),

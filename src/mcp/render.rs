@@ -46,7 +46,7 @@ static BLOCK_END: LazyLock<Regex> =
 /// closing tag neutralised — a newline forges a line, a marker names a local file, a tag ends the
 /// block.
 pub(crate) fn one_line(text: &str) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = crate::util::one_line(text);
     BLOCK_END
         .replace_all(&defuse(&collapsed), "(/mcp-servers)")
         .into_owned()

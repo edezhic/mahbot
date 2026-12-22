@@ -131,8 +131,7 @@ async fn release(sender: &str, day: &str, digest: &str) -> Result<()> {
 
 // The duplicate check's identity: whitespace collapsed, so a re-sent copy is caught.
 fn digest(text: &str) -> String {
-    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    crate::util::hex_string(&Sha256::digest(normalized.as_bytes()))
+    crate::util::hex_string(&Sha256::digest(crate::util::one_line(text).as_bytes()))
 }
 
 // The notice the owner's Assistant receives; the report is escaped into the envelope, so it cannot

@@ -19,7 +19,7 @@ use crate::db;
 use crate::tools::custom::AccountTools;
 use crate::tools::custom::{CallRefusal, ScriptGrant};
 use crate::tools::shell::ProgramOutcome;
-use crate::util::UnwrapPoison;
+use crate::util::{UnwrapPoison, one_line};
 
 crate::define_store! {
     pub(crate) static AUTOMATIONS: AutomationStore,
@@ -94,12 +94,6 @@ impl Automation {
             None => self.kind.clone(),
         }
     }
-}
-
-/// Collapse a text's line breaks and repeated whitespace to single spaces for one-line listings
-/// and notice openings.
-pub(crate) fn one_line(text: &str) -> String {
-    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// When an automation fires: once at an absolute time, every interval, or daily at a local time.

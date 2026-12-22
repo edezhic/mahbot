@@ -18,10 +18,11 @@ use serde_json::json;
 use crate::Workspace;
 use crate::automations::{
     AutomationTarget, Entitlement, Schedule, Trigger, add_automation, format_fire_time,
-    list_automations, one_line, remove_automation,
+    list_automations, remove_automation,
 };
 use crate::tools::Tool;
 use crate::tools::one_action;
+use crate::util::one_line;
 
 const TRIGGER_ARGUMENTS_HINT: &str =
     "a trigger passes only the arguments the tool declares, with its own types and required fields";
