@@ -312,7 +312,7 @@ impl Session {
                 crate::session::store()
                     .batch_append_with_context(agent_id, &msgs, meta)
                     .await?;
-                self.take_persisted(msgs);
+                self.history.extend(msgs);
 
                 if matches!(role, Role::Assistant) {
                     Self::persist_active_models_snapshot(agent_id, &snapshot).await;
@@ -370,7 +370,7 @@ impl Session {
                 if let Some(snapshot) = new_snapshot {
                     Self::persist_active_models_snapshot(agent_id, &snapshot).await;
                 }
-                self.take_persisted(batch);
+                self.history.extend(batch);
             }
             self.record_post_append(agent_id, activity).await;
             self.persisted_len = self.history.len();
@@ -517,10 +517,6 @@ impl Session {
         self.publish_transcript();
     }
 
-    fn take_persisted(&mut self, messages: impl IntoIterator<Item = ChatMessage>) {
-        self.history.extend(messages);
-    }
-
     pub(crate) fn push_assistant(&mut self, content: String) {
         let mut message = ChatMessage::assistant(content);
         message.turn_id.clone_from(&self.turn_id);
@@ -555,7 +551,7 @@ impl Session {
             .batch_append(agent_id, &batch)
             .await?;
         self.persisted_len += batch.len();
-        self.take_persisted(stored);
+        self.history.extend(stored);
         self.publish_transcript();
         Ok(())
     }
@@ -630,14 +626,14 @@ impl Session {
             let role = row.role.parse::<ChatRole>().map_err(|e| {
                 anyhow::anyhow!("settled session role {} is invalid: {e}", row.role)
             })?;
-            self.take_persisted(std::iter::once(ChatMessage {
+            self.history.push(ChatMessage {
                 role,
                 content: row.content,
                 turn_id: row.turn_id,
                 pending_job_id: row.pending_job_id,
                 round_job_id: row.round_job_id,
                 note: row.note,
-            }));
+            });
         }
         self.persisted_len = self.history.len();
         self.publish_transcript();
@@ -645,7 +641,7 @@ impl Session {
     }
 
     pub(crate) fn push_messages_unpersisted(&mut self, messages: &[ChatMessage]) {
-        self.take_persisted(messages.iter().cloned());
+        self.history.extend(messages.iter().cloned());
         self.publish_transcript();
     }
 
@@ -771,10 +767,9 @@ impl Session {
         true
     }
 
-    // Flush any unpersisted history tail and advance the persisted prefix. No-op on an empty tail,
-    // so a retained answer is never duplicated; the no-op surfaces as
-    // [`SessionFlush::NoUnpersistedTail`]. Skipped by the agent-level cancel path.
-
+    /// Flush any unpersisted history tail and advance the persisted prefix. No-op on an empty tail,
+    /// so a retained answer is never duplicated; the no-op surfaces as
+    /// [`SessionFlush::NoUnpersistedTail`]. Skipped by the agent-level cancel path.
     pub(crate) async fn finalize(&mut self, agent_id: &str) -> Result<SessionFlush> {
         debug_assert!(self.persisted_len <= self.history.len());
         if self.persisted_len == self.history.len() {

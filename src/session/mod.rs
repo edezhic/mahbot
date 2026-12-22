@@ -69,18 +69,22 @@ fn is_tool_call_frame(msg: &ChatMessage) -> bool {
     decoded_tool_calls(msg).is_some()
 }
 
-/// Native assistant tool-call frame with at least one call — the dead-session poller's
-/// dangling-tail signal.
-fn is_dangling_tool_call_frame(role: ChatRole, content: &str) -> bool {
-    decoded_tool_calls(&ChatMessage {
+/// A throwaway message carrying only the fields the history decoders read.
+fn plain_message(role: ChatRole, content: impl Into<String>) -> ChatMessage {
+    ChatMessage {
         role,
-        content: content.to_string(),
+        content: content.into(),
         turn_id: None,
         pending_job_id: None,
         round_job_id: None,
         note: false,
-    })
-    .is_some_and(|calls| !calls.is_empty())
+    }
+}
+
+/// Native assistant tool-call frame with at least one call — the dead-session poller's
+/// dangling-tail signal.
+fn is_dangling_tool_call_frame(role: ChatRole, content: &str) -> bool {
+    decoded_tool_calls(&plain_message(role, content)).is_some_and(|calls| !calls.is_empty())
 }
 
 /// Latest [`RETENTION_PER_SIDE`] user and assistant messages, merged chronologically, plus
@@ -294,40 +298,6 @@ impl NoteContext {
             channel: "gui".to_string(),
         })
     }
-}
-
-#[expect(clippy::too_many_arguments)]
-fn session_metadata_from_row(
-    agent_id: &str,
-    activity_str: &str,
-    count: i64,
-    token_length: Option<i64>,
-    role: Option<String>,
-    user_name: Option<String>,
-    workspace_name: Option<String>,
-    launch_role: Option<&str>,
-    launch_name: Option<String>,
-    custom_identifier: Option<String>,
-    launch_stopped: Option<String>,
-) -> Result<SessionMetadata> {
-    let custom_role = (launch_role == Some(crate::Role::Custom.as_str()))
-        .then_some(launch_name)
-        .flatten();
-    let last_activity = db::parse_utc_timestamp(activity_str).with_context(|| {
-        format!("invalid last_activity {activity_str:?} for session {agent_id}")
-    })?;
-    Ok(SessionMetadata {
-        agent_id: agent_id.to_string(),
-        last_activity,
-        message_count: usize::try_from(count).unwrap_or(0),
-        token_length: token_length.and_then(|t| u64::try_from(t).ok()),
-        role,
-        user_name,
-        workspace_name,
-        custom_role,
-        custom_identifier,
-        launch_stopped: launch_stopped.is_some_and(|flag| flag == "1"),
-    })
 }
 
 /// Row insert shared by the append and settle paths.
@@ -601,20 +571,30 @@ fn session_messages_sql() -> String {
 
 /// Decode one [`SESSION_LIST_COLUMNS`] row — shared by the infallible and checked list readers.
 fn session_metadata_row(row: &Row) -> Result<SessionMetadata> {
+    let agent_id = row.get::<String>(COL_SL_AGENT_ID)?;
+    let activity_str = row.get::<String>(COL_SL_LAST_ACTIVITY)?;
     let launch_role = row.get::<Option<String>>(COL_SL_LAUNCH_ROLE)?;
-    session_metadata_from_row(
-        &row.get::<String>(COL_SL_AGENT_ID)?,
-        &row.get::<String>(COL_SL_LAST_ACTIVITY)?,
-        row.get::<i64>(COL_SL_MESSAGE_COUNT)?,
-        row.get::<Option<i64>>(COL_SL_TOKEN_LENGTH)?,
-        row.get::<Option<String>>(COL_SL_ROLE)?,
-        row.get::<Option<String>>(COL_SL_USER_NAME)?,
-        row.get::<Option<String>>(COL_SL_WORKSPACE_NAME)?,
-        launch_role.as_deref(),
-        row.get::<Option<String>>(COL_SL_CUSTOM_ROLE)?,
-        row.get::<Option<String>>(COL_SL_CUSTOM_IDENTIFIER)?,
-        row.get::<Option<String>>(COL_SL_LAUNCH_STOPPED)?,
-    )
+    let launch_name = row.get::<Option<String>>(COL_SL_CUSTOM_ROLE)?;
+    let last_activity = db::parse_utc_timestamp(&activity_str).with_context(|| {
+        format!("invalid last_activity {activity_str:?} for session {agent_id}")
+    })?;
+    Ok(SessionMetadata {
+        agent_id,
+        last_activity,
+        message_count: usize::try_from(row.get::<i64>(COL_SL_MESSAGE_COUNT)?).unwrap_or(0),
+        token_length: row
+            .get::<Option<i64>>(COL_SL_TOKEN_LENGTH)?
+            .and_then(|t| u64::try_from(t).ok()),
+        role: row.get::<Option<String>>(COL_SL_ROLE)?,
+        user_name: row.get::<Option<String>>(COL_SL_USER_NAME)?,
+        workspace_name: row.get::<Option<String>>(COL_SL_WORKSPACE_NAME)?,
+        custom_role: launch_name
+            .filter(|_| launch_role.as_deref() == Some(crate::Role::Custom.as_str())),
+        custom_identifier: row.get::<Option<String>>(COL_SL_CUSTOM_IDENTIFIER)?,
+        launch_stopped: row
+            .get::<Option<String>>(COL_SL_LAUNCH_STOPPED)?
+            .is_some_and(|flag| flag == "1"),
+    })
 }
 
 /// Decode one [`SESSION_MESSAGE_COLUMNS`] row into a [`ChatMessage`] — shared by both reads.
@@ -1013,14 +993,7 @@ impl SessionStore {
 
         let mut frame: Option<(i64, Vec<ToolCall>)> = None;
         for (id, content) in candidates {
-            let msg = ChatMessage {
-                role: ChatRole::Assistant,
-                content,
-                turn_id: None,
-                pending_job_id: None,
-                round_job_id: None,
-                note: false,
-            };
+            let msg = plain_message(ChatRole::Assistant, content);
             if let Some(calls) = decoded_tool_calls(&msg) {
                 // Frame call order is the provider-valid result order.
                 frame = Some((id, calls));
@@ -1251,14 +1224,7 @@ impl SessionStore {
         if role != ChatRole::Assistant {
             return None;
         }
-        let message = ChatMessage {
-            role,
-            content: content.to_string(),
-            turn_id: None,
-            pending_job_id: None,
-            round_job_id: None,
-            note: false,
-        };
+        let message = plain_message(role, content);
         match decode_native_history_message(&message) {
             Some(DecodedNativeHistoryMessage::Assistant {
                 content,
