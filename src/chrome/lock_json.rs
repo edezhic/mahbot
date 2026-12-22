@@ -42,18 +42,6 @@ where
         })
     }
 
-    /// Like [`Self::open`], but `None` when the record does not exist, creating no file.
-    pub(crate) fn open_existing() -> Option<Self> {
-        let root = crate::config::storage_root()?;
-        if !root.join(crate::chrome::profile::PINS_FILE_NAME).exists() {
-            return None;
-        }
-        Self::open(
-            crate::chrome::profile::PINS_FILE_NAME,
-            crate::chrome::profile::LOCK_FILE_NAME,
-        )
-    }
-
     /// The record as written, read WITHOUT the lock: the writer renames a whole file into place, so
     /// a reader sees one version; `Ok(None)` when no record exists, `Err(())` when one exists but
     /// cannot be read or parsed. A read-only caller uses this: it neither creates the lock file nor

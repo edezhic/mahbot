@@ -146,6 +146,14 @@ pub(crate) enum LaunchTarget {
     Mixed,
 }
 
+/// The pin record under its lock, or `None` when it does not exist, creating no lock file.
+fn open_pins_existing() -> Option<LockedJson<Pins>> {
+    if !crate::config::storage_root()?.join(PINS_FILE_NAME).exists() {
+        return None;
+    }
+    LockedJson::open(PINS_FILE_NAME, LOCK_FILE_NAME)
+}
+
 /// The distinct profiles the live sessions are pinned to; `owned` is the caller's liveness rule for
 /// a pin the CLI record does not know.
 #[must_use]
@@ -153,7 +161,7 @@ pub(crate) fn launch_target(owned: impl Fn(&str) -> bool) -> LaunchTarget {
     // The CLI record supplies ownership; its lock is released before the pin lock, so the two never
     // nest.
     let recorded = crate::chrome::cli_sessions::recorded_names();
-    let Some(mut store) = LockedJson::<Pins>::open_existing() else {
+    let Some(mut store) = open_pins_existing() else {
         return LaunchTarget::None;
     };
     // An unreadable record says nothing about which profiles are live: launch nothing.
@@ -482,7 +490,7 @@ pub(crate) fn forget(session: &str) {
 }
 
 pub(crate) fn forget_all<'a>(sessions: impl IntoIterator<Item = &'a str>) {
-    let Some(mut store) = LockedJson::<Pins>::open_existing() else {
+    let Some(mut store) = open_pins_existing() else {
         return;
     };
     // A record that cannot be read is left for the owner rather than emptied.
