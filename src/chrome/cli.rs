@@ -1679,54 +1679,39 @@ async fn preflight(
     Box<DispatchOutcome>,
 > {
     let name = session.name.as_str();
+    let refuse = |kind: OutKind, error: &str, profile: Option<&crate::chrome::profile::Profile>| {
+        Box::new(refusal_envelope(
+            action, name, kind, error, started, profile,
+        ))
+    };
     if let Some(mut refused) = validate_action_args(action) {
         situate(&mut refused, name, started);
         return Err(Box::new(DispatchOutcome::plain(refused)));
     }
     let recorded = match cli_sessions::check_keep(name, session.keep) {
         Ok(recorded) => recorded,
-        Err(error) => {
-            return Err(Box::new(refusal(
-                action,
-                name,
-                OutKind::Usage,
-                &error,
-                started,
-            )));
-        }
+        Err(error) => return Err(refuse(OutKind::Usage, &error, None)),
     };
     // The pre-action gate: nothing is dispatched until the owner's REAL browser is connected.
     let Some(path) = cli_path() else {
-        return Err(Box::new(refusal(
-            action,
-            name,
+        return Err(refuse(
             OutKind::Environment,
             "chrome-use CLI not found",
-            started,
-        )));
+            None,
+        ));
     };
     // `--keep` on an unseen session creates only if chrome-use is not already running it.
     if session.keep && !recorded && session_running(&path, name).await {
-        return Err(Box::new(refusal(
-            action,
-            name,
+        return Err(refuse(
             OutKind::Usage,
             &cli_sessions::mark_refusal(name),
-            started,
-        )));
+            None,
+        ));
     }
     // This call's use restarts the lifetime, applies `--keep` and marks it in-flight first.
     let use_outcome = match cli_sessions::note_use(name, session.keep) {
         Ok(outcome) => outcome,
-        Err(error) => {
-            return Err(Box::new(refusal(
-                action,
-                name,
-                OutKind::Usage,
-                &error,
-                started,
-            )));
-        }
+        Err(error) => return Err(refuse(OutKind::Usage, &error, None)),
     };
     SESSION_RECORD_CREATED.store(use_outcome.created, Ordering::Relaxed);
     // The profile is brought up BEFORE the readiness gate, so a bad name is a bad argument. The
@@ -1750,14 +1735,7 @@ async fn preflight(
             } else {
                 cli_sessions::note_end(name);
             }
-            return Err(Box::new(refusal_envelope(
-                action,
-                name,
-                refused.kind(),
-                refused.message(),
-                started,
-                refused.profile(),
-            )));
+            return Err(refuse(refused.kind(), refused.message(), refused.profile()));
         }
     };
     // A named profile was brought up, so the profile-blind relay gate is skipped.
@@ -1770,26 +1748,9 @@ async fn preflight(
         } else {
             cli_sessions::forget(name);
         }
-        return Err(Box::new(refusal(
-            action,
-            name,
-            OutKind::Environment,
-            &why,
-            started,
-        )));
+        return Err(refuse(OutKind::Environment, &why, None));
     }
     Ok((use_outcome, resolved))
-}
-
-/// An action's refusal envelope: printed on stderr with the resolved session.
-fn refusal(
-    action: &Action,
-    name: &str,
-    kind: OutKind,
-    error: &str,
-    started: Instant,
-) -> DispatchOutcome {
-    refusal_envelope(action, name, kind, error, started, None)
 }
 
 /// Replace a step's answer with a profile conflict, keeping the CALL's facts.

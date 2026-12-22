@@ -102,12 +102,9 @@ impl ChromeRunSessions {
     pub(crate) fn for_run(agent_id: &str) -> std::sync::Arc<Self> {
         let namespace = run_session_namespace(agent_id);
         super::chrome_release::register_run_namespace(&namespace);
-        std::sync::Arc::new(Self {
-            namespace,
-            ephemeral: false,
-            names: std::sync::Mutex::new(BTreeSet::new()),
-            tab_locks: std::sync::Mutex::new(HashMap::new()),
-        })
+        let mut sessions = Self::default();
+        sessions.namespace = namespace;
+        std::sync::Arc::new(sessions)
     }
 
     pub(crate) fn namespace(&self) -> &str {
@@ -144,16 +141,14 @@ impl ChromeRunSessions {
     /// The tracker a caller with no run opens its sessions under: ephemeral, so the orphan sweep
     /// reclaims it.
     pub(crate) fn ephemeral() -> std::sync::Arc<Self> {
-        std::sync::Arc::new(Self {
-            namespace: format!(
-                "{}cli-{:016x}-",
-                crate::chrome::CLI_EPHEMERAL_PREFIX,
-                rand::random::<u64>()
-            ),
-            ephemeral: true,
-            names: std::sync::Mutex::new(BTreeSet::new()),
-            tab_locks: std::sync::Mutex::new(HashMap::new()),
-        })
+        let mut sessions = Self::default();
+        sessions.namespace = format!(
+            "{}cli-{:016x}-",
+            crate::chrome::CLI_EPHEMERAL_PREFIX,
+            rand::random::<u64>()
+        );
+        sessions.ephemeral = true;
+        std::sync::Arc::new(sessions)
     }
 
     /// Stop every session this tracker opened and drop the records naming it, so a later [`Drop`]
@@ -256,10 +251,6 @@ impl ChromeTool {
         )
     }
 
-    async fn acquire_tab_lock(&self, tab: &str) -> tokio::sync::OwnedMutexGuard<()> {
-        self.chrome_sessions.tab_lock(tab).lock_owned().await
-    }
-
     /// Open a URL, wait for network idle, extract clean visible text via `innerText`: no markup,
     /// hidden content or `<script>`/`<style>` noise. Falls back to the `get text` verb when the
     /// eval fails or answers empty, and the text then says so — that `textContent` side can
@@ -270,7 +261,7 @@ impl ChromeTool {
 
         Self::require_browser(Gate::ProfileBlind).await?;
 
-        let _guard = self.acquire_tab_lock(tab).await;
+        let _guard = self.chrome_sessions.lock(tab).await;
         let started = Instant::now();
         let mut leftover_pipes = false;
 
@@ -432,7 +423,22 @@ impl ChromeTool {
         tab: &str,
         workspace: &str,
     ) -> anyhow::Result<ActionOutput<ChromeResponse>> {
-        let outcome = self.dispatch_command(args, tab, workspace).await;
+        let outcome = match super::chrome_daemon::cli_path() {
+            Some(cli) => {
+                let session = self.resolve_session(tab);
+                self.chrome_sessions.track(&session);
+                Self::dispatch_call(
+                    &cli,
+                    &session,
+                    args,
+                    Self::call_clocks(args),
+                    ProfileWindow::Caller,
+                    workspace,
+                )
+                .await
+            }
+            None => Err(Self::helper_missing_for_agent()),
+        };
         self.record_addressed(tab, outcome.as_ref().err());
         outcome
     }
@@ -515,29 +521,6 @@ impl ChromeTool {
              again.",
             super::chrome_tab_ledger::MAX_AGENT_TABS
         )
-    }
-
-    /// Run one chrome-use command in this run's session and parse the response, the session
-    /// resolved here.
-    async fn dispatch_command(
-        &self,
-        args: &[&str],
-        tab: &str,
-        workspace: &str,
-    ) -> anyhow::Result<ActionOutput<ChromeResponse>> {
-        let cli = super::chrome_daemon::cli_path().ok_or_else(Self::helper_missing_for_agent)?;
-        let session = self.resolve_session(tab);
-        self.chrome_sessions.track(&session);
-
-        Self::dispatch_call(
-            &cli,
-            &session,
-            args,
-            Self::call_clocks(args),
-            ProfileWindow::Caller,
-            workspace,
-        )
-        .await
     }
 
     /// One chrome-use call in `session`: the child's EXIT decides; a success carrying chrome-use's
@@ -820,8 +803,11 @@ impl ChromeTool {
             ChromeAction::GetText { selector } => {
                 Ok(vec!["get".into(), "text".into(), selector.clone()])
             }
-            ChromeAction::GetInnertext { .. } => {
-                anyhow::bail!("GetInnertext is handled in execute(), not build_args")
+            ChromeAction::GetInnertext { .. }
+            | ChromeAction::Screenshot { .. }
+            | ChromeAction::Upload { .. }
+            | ChromeAction::Extract { .. } => {
+                anyhow::bail!("this action is handled in run_step(), not build_args")
             }
             ChromeAction::GetUrl { .. } => Ok(vec!["get".into(), "url".into()]),
             ChromeAction::Press { key, selector } => {
@@ -878,12 +864,6 @@ impl ChromeTool {
                 }
                 Ok(args)
             }
-            ChromeAction::Screenshot { .. } => {
-                anyhow::bail!("Screenshot is handled in execute(), not build_args")
-            }
-            ChromeAction::Upload { .. } => {
-                anyhow::bail!("Upload is handled in execute(), not build_args")
-            }
             ChromeAction::Wait {
                 selector,
                 url,
@@ -912,9 +892,6 @@ impl ChromeTool {
                     expected.as_ref(),
                 )?;
                 Ok(expect_args(&cond, Self::EXPECT_DEADLINE.as_millis()))
-            }
-            ChromeAction::Extract { .. } => {
-                anyhow::bail!("Extract is handled in execute(), not build_args")
             }
         }
     }
@@ -1094,7 +1071,7 @@ impl Tool for ChromeTool {
             Self::validate_find(&action)?;
         }
 
-        let _guard = self.acquire_tab_lock(&tab).await;
+        let _guard = self.chrome_sessions.lock(&tab).await;
 
         let workspace = ws.as_path().to_string_lossy().into_owned();
 
@@ -1200,23 +1177,9 @@ impl ChromeTool {
                 leftover_pipes,
             }
         } else if let ChromeAction::Screenshot { .. } = &action {
-            let ActionOutput {
-                output,
-                leftover_pipes,
-            } = self.capture_screenshot(tab, workspace).await?;
-            ActionOutput {
-                output,
-                leftover_pipes,
-            }
+            self.capture_screenshot(tab, workspace).await?
         } else if let ChromeAction::Upload { selector, files } = &action {
-            let ActionOutput {
-                output,
-                leftover_pipes,
-            } = self.upload(selector, files, tab, workspace).await?;
-            ActionOutput {
-                output,
-                leftover_pipes,
-            }
+            self.upload(selector, files, tab, workspace).await?
         } else if let ChromeAction::Extract { schema, limit } = &action {
             let (schema, schema_note) = Self::normalize_extract_schema(schema)?;
             if let Some(note) = &schema_note {
