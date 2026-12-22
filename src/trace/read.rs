@@ -11,7 +11,7 @@ use std::path::Path;
 
 use super::{HEADER_PREFIX, unescape_field};
 
-/// Longer than this is not a header.
+/// Kept only up to this cap; a longer line is truncated, and a truncated header can still parse.
 const MAX_HEADER_LINE: usize = 8 * 1024;
 
 /// Kept only up to this cap.
@@ -125,16 +125,15 @@ impl Reader {
         let mut body = String::new();
         for _ in 0..header.lines {
             let line_start = self.offset;
-            let Some(line) = self.read_line(MAX_BODY_LINE)? else {
+            let Some(Line {
+                mut text,
+                complete: true,
+            }) = self.read_line(MAX_BODY_LINE)?
+            else {
                 self.finished = true;
                 return Ok(Some(Piece::Tail));
             };
-            if !line.complete {
-                self.finished = true;
-                return Ok(Some(Piece::Tail));
-            }
             // Strip the writer's backslash so header-like output stays in this event.
-            let mut text = line.text;
             if let Some(rest) = text.strip_prefix(b"\\") {
                 text = rest.to_vec();
             } else if text.starts_with(HEADER_PREFIX.as_bytes()) && parse_header(&text).is_some() {

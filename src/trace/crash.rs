@@ -511,12 +511,7 @@ mod unix {
     fn wait_ms(bound: u64) {
         let mut elapsed = 0;
         while !DONE.load(Ordering::Acquire) && elapsed < bound {
-            let pause = libc::timespec {
-                tv_sec: 0,
-                tv_nsec: 1_000_000,
-            };
-            // SAFETY: a zeroed remaining-time pointer is allowed.
-            unsafe { libc::nanosleep(&raw const pause, std::ptr::null_mut()) };
+            sleep_ms(1);
             elapsed += 1;
         }
     }
@@ -785,25 +780,15 @@ mod unix {
             if libc::dladdr(address as *const libc::c_void, &raw mut info) == 0 {
                 return None;
             }
-            let symbol = if info.dli_sname.is_null() {
-                None
-            } else {
-                Some(
-                    std::ffi::CStr::from_ptr(info.dli_sname)
+            // SAFETY: `dladdr` sets each pointer to a NUL-terminated string while mapped.
+            let name = |pointer: *const libc::c_char| {
+                (!pointer.is_null()).then(|| {
+                    std::ffi::CStr::from_ptr(pointer)
                         .to_string_lossy()
-                        .into_owned(),
-                )
+                        .into_owned()
+                })
             };
-            let image = if info.dli_fname.is_null() {
-                None
-            } else {
-                Some(
-                    std::ffi::CStr::from_ptr(info.dli_fname)
-                        .to_string_lossy()
-                        .into_owned(),
-                )
-            };
-            match (symbol, image) {
+            match (name(info.dli_sname), name(info.dli_fname)) {
                 (Some(symbol), Some(image)) => Some(format!("{symbol} ({image})")),
                 (Some(symbol), None) => Some(symbol),
                 (None, Some(image)) => Some(format!("({image})")),

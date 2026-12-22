@@ -28,11 +28,12 @@
 //!
 //! Nothing removes or rewrites what is there, and a repeating condition is collapsed per run
 //! ([`record_once`]). A failed write is reported through [`report_write_failure`], into the file
-//! when it can be, else on the launch's original stream ([`fallback_write`]); the panic hook never
-//! waits for a lock and appends straight to the file ([`record_now`], [`record_once_now`]). An
-//! event that cannot be written is held in a bounded buffer and retried by the next write, so the
-//! only windows for losing a record are that buffer overflowing and a panic before the hook is
-//! installed.
+//! when it can be, else on the launch's original stream ([`fallback_write`]), though the panic
+//! hook's path skips the report when its lock is busy; the hook never waits for a lock and appends
+//! straight to the file when the sink is locked ([`record_now`], [`record_once_now`]). An event
+//! that cannot be written is held in a bounded buffer and retried by the next write, except on
+//! that lock-busy path, which drops it; a record is lost when the buffer overflows, on such a drop,
+//! when the process dies with events still held, or for a panic before the hook is installed.
 //!
 //! Death records live in [`crash`], issues delivery in [`delivery`], output capture in
 //! [`install_output_capture`].
@@ -137,15 +138,7 @@ impl Event {
     /// The bytes appended: header, then each body line with its newline.
     #[must_use]
     pub(crate) fn render(&self) -> Vec<u8> {
-        let lines: Vec<&str> = if self.body.is_empty() {
-            Vec::new()
-        } else {
-            let mut lines: Vec<&str> = self.body.split('\n').collect();
-            if self.body.ends_with('\n') {
-                lines.pop();
-            }
-            lines
-        };
+        let lines: Vec<&str> = self.body.split_terminator('\n').collect();
         let timestamp = self
             .timestamp
             .clone()
@@ -267,7 +260,6 @@ impl Sink {
         };
         let held = std::mem::take(&mut self.pending);
         self.pending_bytes = 0;
-        let mut remaining: Vec<Vec<u8>> = Vec::new();
         let mut failure = None;
         for event in held {
             if failure.is_none()
@@ -276,7 +268,7 @@ impl Sink {
                 failure = Some(e);
             }
             if failure.is_some() {
-                remaining.push(event);
+                hold_event(&mut self.pending, &mut self.pending_bytes, &event);
             }
         }
         if failure.is_none()
@@ -284,11 +276,8 @@ impl Sink {
         {
             failure = Some(e);
         }
-        for event in remaining {
-            self.hold(&event);
-        }
         if failure.is_some() {
-            self.hold(bytes);
+            hold_event(&mut self.pending, &mut self.pending_bytes, bytes);
         }
         match failure {
             None => Ok(()),
@@ -299,22 +288,25 @@ impl Sink {
     /// Hold an unwritten event, dropping the oldest to keep the bound. A record lost here is
     /// counted and said by [`report_dropped_records`], never written back to the failing file.
     fn hold(&mut self, bytes: &[u8]) {
-        if bytes.len() > MAX_PENDING_BYTES {
-            // Larger than the whole buffer: holding it would break the bound.
-            DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-        // Only with a non-empty buffer: one that cannot fit alone was refused.
-        while self.pending.len() >= MAX_PENDING_EVENTS
-            || self.pending_bytes + bytes.len() > MAX_PENDING_BYTES
-        {
-            let oldest = self.pending.remove(0);
-            self.pending_bytes = self.pending_bytes.saturating_sub(oldest.len());
-            DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
-        }
-        self.pending_bytes += bytes.len();
-        self.pending.push(bytes.to_vec());
+        hold_event(&mut self.pending, &mut self.pending_bytes, bytes);
     }
+}
+
+/// Hold one unwritten event, dropping the oldest to keep the bound.
+fn hold_event(pending: &mut Vec<Vec<u8>>, pending_bytes: &mut usize, bytes: &[u8]) {
+    if bytes.len() > MAX_PENDING_BYTES {
+        // Larger than the whole buffer: holding it would break the bound.
+        DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
+        return;
+    }
+    // Only with a non-empty buffer: one that cannot fit alone was refused.
+    while pending.len() >= MAX_PENDING_EVENTS || *pending_bytes + bytes.len() > MAX_PENDING_BYTES {
+        let oldest = pending.remove(0);
+        *pending_bytes = pending_bytes.saturating_sub(oldest.len());
+        DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
+    }
+    *pending_bytes += bytes.len();
+    pending.push(bytes.to_vec());
 }
 
 /// One write call; a short write leaves a torn event.

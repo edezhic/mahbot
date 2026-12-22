@@ -103,7 +103,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     if !super::CAPTURE_STATE
         .compare_exchange(super::CaptureState::Arming, super::CaptureState::Live)
     {
-        silence_standard_streams();
+        detach_standard_streams();
         return Err(std::io::Error::other(
             "the output capture's reader ended as its pipe was installed",
         ));
@@ -168,7 +168,7 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     if !super::CAPTURE_STATE
         .compare_exchange(super::CaptureState::Arming, super::CaptureState::Live)
     {
-        silence_standard_streams();
+        detach_standard_streams();
         drop(writer);
         return Err(std::io::Error::other(
             "the output capture's reader ended before the standard handles became its pipe",
@@ -219,13 +219,13 @@ fn reader_loop(mut reader: std::fs::File, tx: &SyncSender<Vec<u8>>) {
     std::mem::forget(reader);
 }
 
-/// Point the standard streams at a sink that cannot block and stop the fault recorder reading the
-/// capture pipe. Called once the drain has ended for good — and only when the capture was
-/// installed, since a capture that failed to start left the launch's own streams in place.
+/// Take the standard streams off the capture pipe for good, and on Unix stop the fault recorder
+/// reading it. Called once the drain has ended for good — and only when the capture was installed,
+/// since a capture that failed to start left the launch's own streams in place.
 #[cfg(any(unix, windows))]
 fn abandon_capture() {
     if super::CAPTURE_STATE.swap(super::CaptureState::Abandoned) == super::CaptureState::Live {
-        silence_standard_streams();
+        detach_standard_streams();
     }
 }
 
@@ -235,7 +235,7 @@ fn abandon_capture() {}
 /// Put the launch's own handles back once the capture is given up; a handle it never had is
 /// cleared.
 #[cfg(windows)]
-fn silence_standard_streams() {
+fn detach_standard_streams() {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Console::{STD_ERROR_HANDLE, STD_OUTPUT_HANDLE, SetStdHandle};
     for (saved, standard) in [
@@ -257,7 +257,7 @@ fn silence_standard_streams() {
 
 /// Point the standard streams at `/dev/null`: a later print must not block.
 #[cfg(unix)]
-fn silence_standard_streams() {
+fn detach_standard_streams() {
     super::point_standard_streams(-1, -1);
 }
 
@@ -434,7 +434,7 @@ fn register_exit_flush() {
 
 #[cfg(unix)]
 extern "C" fn flush_at_exit() {
-    silence_standard_streams();
+    detach_standard_streams();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FLUSH_MS);
     while !DRAINED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(1));

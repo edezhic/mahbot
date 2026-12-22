@@ -126,13 +126,7 @@ async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
             Piece::Tail => {}
         }
         if rows.len() >= DELIVERY_BATCH {
-            commit(
-                store,
-                &rows,
-                &[(POSITION_KEY, complete.to_string())],
-                new_anchor.take().as_deref(),
-            )
-            .await?;
+            commit(store, &rows, complete, new_anchor.take().as_deref()).await?;
             delivered += rows.len() as u64;
             rows.clear();
             position = complete;
@@ -141,13 +135,7 @@ async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
     // An idle tick writes nothing, or the store's single writing connection churns every five
     // seconds; a reset must still be written, or every later tick re-detects it.
     if !rows.is_empty() || complete != position || reset {
-        commit(
-            store,
-            &rows,
-            &[(POSITION_KEY, complete.to_string())],
-            new_anchor.take().as_deref(),
-        )
-        .await?;
+        commit(store, &rows, complete, new_anchor.take().as_deref()).await?;
         delivered += rows.len() as u64;
     }
     *REPORTED_FAILURE.lock().unwrap_poison() = None;
@@ -211,16 +199,11 @@ fn read_pass(
 /// — leaving the cursor where it stopped.
 fn head_of(file: &mut std::fs::File) -> std::io::Result<String> {
     use std::io::Read as _;
-    let mut buffer = [0_u8; ANCHOR_BYTES];
-    let mut filled = 0;
-    while filled < buffer.len() {
-        let read = file.read(&mut buffer[filled..])?;
-        if read == 0 {
-            break;
-        }
-        filled += read;
-    }
-    Ok(String::from_utf8_lossy(&buffer[..filled]).into_owned())
+    let mut buffer = Vec::with_capacity(ANCHOR_BYTES);
+    (&mut *file)
+        .take(ANCHOR_BYTES as u64)
+        .read_to_end(&mut buffer)?;
+    Ok(String::from_utf8_lossy(&buffer).into_owned())
 }
 
 /// Whether the head is no longer what it was when the position was stored: shorter or different
@@ -309,14 +292,12 @@ async fn stored_position(store: &LogStore) -> anyhow::Result<Option<u64>> {
 async fn commit(
     store: &LogStore,
     rows: &[LogEntry],
-    values: &[(&str, String)],
+    position: u64,
     anchor: Option<&str>,
 ) -> anyhow::Result<()> {
     let tx = store.conn.begin_tx().await?;
     LogStore::insert_batch_in(&tx, rows).await?;
-    for (key, value) in values {
-        upsert_in(&tx, key, value).await?;
-    }
+    upsert_in(&tx, POSITION_KEY, &position.to_string()).await?;
     if let Some(anchor) = anchor {
         upsert_in(&tx, ANCHOR_KEY, anchor).await?;
     }
