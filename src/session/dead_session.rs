@@ -58,9 +58,6 @@ struct RetryState {
     backoff_minutes: i64,
     /// Signature of the history tail at the last deterministic (refusal) failure, if any.
     deterministic_signature: Option<u64>,
-    /// The exhausted entry's pending launch was already abandoned, so a later poll does not query
-    /// it again.
-    abandoned: bool,
 }
 
 impl RetryState {
@@ -70,56 +67,40 @@ impl RetryState {
             last_attempt_at: None,
             backoff_minutes: BASE_BACKOFF_MINUTES,
             deterministic_signature: None,
-            abandoned: false,
         }
     }
 }
 
 /// Per-session recovery bookkeeping, in memory only: a restart treats every session as fresh. An
-/// entry goes when the session self-heals and persists once `MAX_RETRIES` is exhausted.
+/// entry goes when the session self-heals or is abandoned after exhausting `MAX_RETRIES`.
+#[derive(Default)]
 struct DeadSessionTracker {
     inner: Mutex<HashMap<String, RetryState>>,
 }
 
 impl DeadSessionTracker {
-    fn new() -> Self {
-        Self {
-            inner: Mutex::new(HashMap::new()),
-        }
-    }
-
     /// Whether this entry's retries ran out and its pending launches still need abandoning.
     fn needs_abandon(&self, agent_id: &str) -> bool {
         self.inner
             .lock()
             .unwrap_poison()
             .get(agent_id)
-            .is_some_and(|state| state.attempt_count >= MAX_RETRIES && !state.abandoned)
-    }
-
-    /// Record that the exhausted entry's launches were fully abandoned, so a later poll does not
-    /// query them again.
-    fn mark_abandoned(&self, agent_id: &str) {
-        if let Some(state) = self.inner.lock().unwrap_poison().get_mut(agent_id) {
-            state.abandoned = true;
-        }
+            .is_some_and(|state| state.attempt_count >= MAX_RETRIES)
     }
 
     /// Whether the session may be retried: under the retry cap AND the adaptive backoff has
     /// elapsed.
     fn should_retry(&self, agent_id: &str) -> bool {
-        let map = self.inner.lock().unwrap_poison();
-        match map.get(agent_id) {
-            Some(state) => {
-                if state.attempt_count >= MAX_RETRIES {
-                    return false;
-                }
-                state
-                    .last_attempt_at
-                    .is_none_or(|at| (Utc::now() - at).num_minutes() >= state.backoff_minutes)
-            }
-            None => true,
-        }
+        self.inner
+            .lock()
+            .unwrap_poison()
+            .get(agent_id)
+            .is_none_or(|state| {
+                state.attempt_count < MAX_RETRIES
+                    && state
+                        .last_attempt_at
+                        .is_none_or(|at| (Utc::now() - at).num_minutes() >= state.backoff_minutes)
+            })
     }
 
     /// Record a recovery attempt (increments the counter, updates the backoff).
@@ -141,7 +122,7 @@ impl DeadSessionTracker {
 
     /// Remember the history tail `agent_id` failed on, when the failure was deterministic. A no-op
     /// for a missing tail and for a conversation the poller never resumes.
-    pub(crate) fn record_deterministic_failure(&self, agent_id: &str, last: Option<&ChatMessage>) {
+    fn record_deterministic_failure(&self, agent_id: &str, last: Option<&ChatMessage>) {
         let Some(last) = last else {
             return;
         };
@@ -193,9 +174,9 @@ impl DeadSessionTracker {
 }
 
 static DEAD_SESSION_TRACKER: std::sync::LazyLock<DeadSessionTracker> =
-    std::sync::LazyLock::new(DeadSessionTracker::new);
+    std::sync::LazyLock::new(DeadSessionTracker::default);
 
-/// [`DeadSessionTracker::record_deterministic_failure`] for the agent runner.
+/// Record a deterministic failure for the agent runner.
 pub(crate) fn record_deterministic_failure(agent_id: &str, last: Option<&ChatMessage>) {
     DEAD_SESSION_TRACKER.record_deterministic_failure(agent_id, last);
 }
@@ -356,9 +337,8 @@ async fn recover_dead_sessions() -> anyhow::Result<()> {
             // Retries exhausted: release a stage that would otherwise wait for this branch. A
             // failed store write is retried on a later poll; a backoff wait leaves the launch
             // pending.
-            if DEAD_SESSION_TRACKER.needs_abandon(agent_id) && forget_after_abandon(agent_id).await
-            {
-                DEAD_SESSION_TRACKER.mark_abandoned(agent_id);
+            if DEAD_SESSION_TRACKER.needs_abandon(agent_id) {
+                forget_after_abandon(agent_id).await;
             }
             continue;
         }
@@ -652,23 +632,13 @@ fn is_worker_branch(agent_id: &str) -> bool {
         .is_some_and(|address| address.branch_name().is_some())
 }
 
-/// Abandon a recovered worker branch's kept launch records; other conversations have none.
-async fn abandon_stage_worker_launches(agent_id: &str) -> bool {
-    if !is_worker_branch(agent_id) {
-        return true;
-    }
-    crate::jobs::abandon_stage_worker_launch(agent_id).await
-}
-
 /// Abandon what a permanently un-recoverable branch launched and forget its tracker entry once the
 /// abandon really succeeded; a failed store write is retried on a later poll.
-async fn forget_after_abandon(agent_id: &str) -> bool {
-    if abandon_stage_worker_launches(agent_id).await {
-        DEAD_SESSION_TRACKER.cleanup(agent_id);
-        true
-    } else {
-        false
+async fn forget_after_abandon(agent_id: &str) {
+    if is_worker_branch(agent_id) && !crate::jobs::abandon_stage_worker_launch(agent_id).await {
+        return;
     }
+    DEAD_SESSION_TRACKER.cleanup(agent_id);
 }
 
 #[cfg(test)]
@@ -1397,6 +1367,41 @@ mod tests {
             ChatRole::User,
             ""
         ));
+    }
+
+    /// Retry budget: an entry backs off under the cap, is abandoned once exhausted, and cleanup
+    /// resets it; a non-worker branch has no launches to abandon.
+    #[tokio::test]
+    async fn retry_budget_exhaustion_abandons_and_clears_the_entry() {
+        let agent_id = "test_retry_budget_agent";
+        DEAD_SESSION_TRACKER.cleanup(agent_id);
+        assert!(DEAD_SESSION_TRACKER.should_retry(agent_id));
+
+        DEAD_SESSION_TRACKER.record_attempt(agent_id);
+        assert!(
+            !DEAD_SESSION_TRACKER.should_retry(agent_id),
+            "backoff blocks the next attempt"
+        );
+        assert!(
+            !DEAD_SESSION_TRACKER.needs_abandon(agent_id),
+            "the budget is not exhausted yet"
+        );
+
+        for _ in 1..MAX_RETRIES {
+            DEAD_SESSION_TRACKER.record_attempt(agent_id);
+        }
+        assert!(!DEAD_SESSION_TRACKER.should_retry(agent_id));
+        assert!(
+            DEAD_SESSION_TRACKER.needs_abandon(agent_id),
+            "the budget is exhausted"
+        );
+
+        forget_after_abandon(agent_id).await;
+        assert!(
+            DEAD_SESSION_TRACKER.should_retry(agent_id),
+            "abandon clears the entry"
+        );
+        assert!(!DEAD_SESSION_TRACKER.needs_abandon(agent_id));
     }
 
     // The process-global test DB, retry tracker and agent registry; each test carries the serial
