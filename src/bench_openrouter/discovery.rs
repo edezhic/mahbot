@@ -88,26 +88,18 @@ impl DiscoveryClient {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ModelCatalogEntry {
     pub id: String,
-    #[serde(default)]
     pub canonical_slug: Option<String>,
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub context_length: Option<i64>,
-    #[serde(default)]
     pub supported_parameters: Option<Vec<String>>,
-    #[serde(default)]
     pub reasoning: Option<ModelReasoning>,
-    #[serde(default)]
     pub architecture: Option<ModelArchitecture>,
 }
 
 /// The catalog's capability block.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ModelArchitecture {
-    #[serde(default)]
     pub modality: Option<String>,
-    #[serde(default)]
     pub input_modalities: Option<Vec<String>>,
 }
 
@@ -135,20 +127,15 @@ impl ModelCatalogEntry {
 /// Price strings in USD per token.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct Pricing {
-    #[serde(default)]
     pub prompt: Option<String>,
-    #[serde(default)]
     pub completion: Option<String>,
-    #[serde(default)]
     pub request: Option<String>,
-    #[serde(default)]
     pub input_cache_read: Option<String>,
 }
 
 /// OMITTED for non-reasoning models.
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct ModelReasoning {
-    #[serde(default)]
     pub supported_efforts: Option<Vec<String>>,
 }
 
@@ -160,7 +147,6 @@ pub(crate) struct EndpointsResponse {
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct EndpointsData {
     /// The model's permaslug as the endpoints listing reports it; the ZDR list is keyed by it.
-    #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub endpoints: Vec<EndpointInfo>,
@@ -171,34 +157,24 @@ pub(crate) struct EndpointInfo {
     /// Provider-pinning slug used in `provider.order`.
     pub tag: String,
     /// The permaslug this endpoint belongs to, when the listing states it per row.
-    #[serde(default)]
     pub model_id: Option<String>,
     pub name: String,
     pub provider_name: String,
-    #[serde(default)]
     pub context_length: Option<i64>,
-    #[serde(default)]
     pub quantization: Option<String>,
     /// A string enum in the docs, an integer on the live API.
     #[serde(default, deserialize_with = "deserialize_status")]
     pub status: Option<String>,
-    #[serde(default)]
     pub supports_implicit_caching: Option<bool>,
-    #[serde(default)]
     pub pricing: Option<Pricing>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 pub(crate) struct KeyInfo {
-    #[serde(default)]
     pub limit: Option<f64>,
-    #[serde(default)]
     pub limit_remaining: Option<f64>,
-    #[serde(default)]
     pub limit_reset: Option<String>,
-    #[serde(default)]
     pub is_free_tier: Option<bool>,
-    #[serde(default)]
     pub label: Option<String>,
 }
 

@@ -73,7 +73,6 @@ chrome_tool_actions! {
     /// (e.g. `body`) the key lands wherever focus already is.
     Press {
         key: String,
-        #[serde(default)]
         selector: Option<String>,
     },
     /// Clear the field and fill it, reading the value back to verify.
@@ -112,38 +111,28 @@ chrome_tool_actions! {
     },
     /// Wait until a selector matches, the URL matches or text appears; bounded mahbot-side.
     Wait {
-        #[serde(default)]
         selector: Option<String>,
-        #[serde(default)]
         url: Option<String>,
-        #[serde(default)]
         text: Option<String>,
     },
     /// Assert a page condition with a bounded wait — PASS/FAIL.
     Expect {
         condition: String,
         /// CSS selector (all but url).
-        #[serde(default)]
         selector: Option<String>,
         /// count comparison: == != > < >= <= (default ==).
-        #[serde(default)]
         op: Option<String>,
-        #[serde(default)]
         count: Option<u64>,
         /// equals | contains | matches (default equals).
-        #[serde(default)]
         predicate: Option<String>,
-        #[serde(default)]
         name: Option<String>,
         /// Expected value, or the URL pattern.
-        #[serde(default)]
         expected: Option<String>,
     },
     /// An empty region is reported honestly; `limit` trims rows, `total` stays honest.
     Extract {
         /// A "rows" CSS selector plus one field per selector.
         schema: Value,
-        #[serde(default)]
         limit: Option<usize>,
     },
 }

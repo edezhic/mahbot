@@ -45,9 +45,7 @@ struct DeepSeekSearchResponse {
 struct DeepSeekResult {
     title: Option<String>,
     url: String,
-    #[serde(default)]
     snippet: Option<String>,
-    #[serde(default)]
     content: Option<String>,
 }
 
@@ -127,9 +125,7 @@ struct ExaSearchBody {
 
 #[derive(Deserialize, Debug)]
 struct ExaImageLink {
-    #[serde(default)]
     url: Option<String>,
-    #[serde(default)]
     alt: Option<String>,
 }
 

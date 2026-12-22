@@ -2364,11 +2364,8 @@ struct LegacyLaunch {
     prompt: String,
     tools: Vec<String>,
     agent_id: String,
-    #[serde(default)]
     reply_to: Option<Box<LegacyAsker>>,
-    #[serde(default)]
     chain: Option<Box<crate::launch::Chain>>,
-    #[serde(default)]
     extract: Option<crate::extract::Extract>,
 }
 
@@ -2452,16 +2449,12 @@ struct LegacyAgentJob {
     role: crate::Role,
     reply_target: Option<String>,
     pending_job_id: Option<String>,
-    #[serde(default)]
     pause_notice_id: Option<String>,
     originating_workspace: Option<String>,
-    #[serde(default)]
     custom_role: Option<LegacyLaunch>,
-    #[serde(default)]
     reply_to_custom: Option<LegacyAsker>,
     #[serde(default, rename = "urgent")]
     _urgent: bool,
-    #[serde(default)]
     extract: Option<crate::extract::Extract>,
     #[serde(default)]
     suppressed: bool,

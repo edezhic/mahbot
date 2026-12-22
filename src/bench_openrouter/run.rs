@@ -197,28 +197,21 @@ fn build_request_body(
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct PromptTokensDetails {
-    #[serde(default)]
     pub cached_tokens: Option<u64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawUsage {
-    #[serde(default)]
     pub prompt_tokens: Option<u64>,
-    #[serde(default)]
     pub prompt_tokens_details: Option<PromptTokensDetails>,
-    #[serde(default)]
     pub prompt_cache_hit_tokens: Option<u64>,
-    #[serde(default)]
     pub cost: Option<f64>,
 }
 
 /// Raw chat-completions envelope. Every field is optional, so a missing one is a parse failure.
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawEnvelope {
-    #[serde(default)]
     pub provider: Option<String>,
-    #[serde(default)]
     pub usage: Option<RawUsage>,
     #[serde(default)]
     pub choices: Vec<RawChoice>,
@@ -226,7 +219,6 @@ struct RawEnvelope {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawChoice {
-    #[serde(default)]
     pub finish_reason: Option<String>,
     #[serde(default)]
     pub message: RawMessage,
@@ -234,29 +226,21 @@ struct RawChoice {
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawMessage {
-    #[serde(default)]
     pub tool_calls: Option<Vec<RawToolCall>>,
-    #[serde(default)]
     pub reasoning_content: Option<String>,
-    #[serde(default)]
     pub reasoning: Option<String>,
-    #[serde(default)]
     pub reasoning_details: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawToolCall {
-    #[serde(default)]
     pub id: Option<String>,
-    #[serde(default)]
     pub function: Option<RawToolCallFunction>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 struct RawToolCallFunction {
-    #[serde(default)]
     pub name: Option<String>,
-    #[serde(default)]
     pub arguments: Option<String>,
 }
 

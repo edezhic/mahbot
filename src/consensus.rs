@@ -63,7 +63,6 @@ pub(crate) struct GroupingOutput {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct GroupingDelta {
-    #[serde(default)]
     pub summary: Option<String>,
     #[serde(default)]
     pub groups: Vec<GroupingGroup>,

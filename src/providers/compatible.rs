@@ -114,7 +114,6 @@ struct ChatCompletionRequest {
 #[derive(Debug, Deserialize)]
 struct ApiChatResponse {
     choices: Vec<Choice>,
-    #[serde(default)]
     usage: Option<UsageInfo>,
     /// Telemetry fields are permissive (`opt_field`): a wrong-typed value yields NULL instead of
     /// failing the envelope parse — telemetry never breaks the request path.
@@ -128,18 +127,13 @@ struct ApiChatResponse {
 
 #[derive(Debug, Deserialize)]
 struct UsageInfo {
-    #[serde(default)]
     prompt_tokens: Option<u64>,
-    #[serde(default)]
     completion_tokens: Option<u64>,
     /// OpenRouter-normalized shape: `usage.prompt_tokens_details.cached_tokens`.
-    #[serde(default)]
     prompt_tokens_details: Option<PromptTokensDetails>,
     /// DeepSeek shape: `usage.prompt_cache_hit_tokens` / `prompt_cache_miss_tokens` (sum equals
     /// `prompt_tokens`).
-    #[serde(default)]
     prompt_cache_hit_tokens: Option<u64>,
-    #[serde(default)]
     prompt_cache_miss_tokens: Option<u64>,
     /// Invoice amount from `usage.cost` (OpenRouter-only).
     #[serde(default, deserialize_with = "opt_field")]
@@ -168,34 +162,26 @@ where
 
 #[derive(Debug, Deserialize)]
 struct PromptTokensDetails {
-    #[serde(default)]
     cached_tokens: Option<u64>,
 }
 
 #[derive(Debug, Deserialize)]
 struct Choice {
     message: ResponseMessage,
-    #[serde(default)]
     finish_reason: Option<String>,
     /// A provider error reported inside a 2xx response, alongside any partial content.
-    #[serde(default)]
     error: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
 struct ResponseMessage {
-    #[serde(default)]
     content: Option<String>,
     /// Reasoning/thinking models (e.g. Qwen3, GLM-4) may return their output in `reasoning_content`
     /// instead of `content`. Preserved on the response for replay/display — never promoted into
     /// visible text (see [`effective_content_optional`](Self::effective_content_optional)).
-    #[serde(default)]
     reasoning_content: Option<String>,
-    #[serde(default)]
     reasoning: Option<String>,
-    #[serde(default)]
     reasoning_details: Option<serde_json::Value>,
-    #[serde(default)]
     tool_calls: Option<Vec<ApiToolCall>>,
 }
 
@@ -265,9 +251,7 @@ impl ApiToolCall {
 
 #[derive(Debug, Deserialize, Serialize)]
 struct ApiToolCallFunction {
-    #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
     arguments: Option<String>,
 }
 

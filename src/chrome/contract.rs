@@ -14,14 +14,11 @@ use std::sync::LazyLock;
 /// else `success:true`), so tolerance is structural: every field is [`Option`].
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ChromeResponse {
-    #[serde(default)]
     pub(crate) success: Option<bool>,
-    #[serde(default)]
     pub(crate) ok: Option<bool>,
     pub(crate) data: Option<Value>,
     pub(crate) error: Option<String>,
     pub(crate) code: Option<String>,
-    #[serde(default)]
     pub(crate) retryable: Option<bool>,
     /// Any other top-level keys, so chrome-use's degraded-success `warning` field is visible
     /// ([`chrome_use_warning`]).

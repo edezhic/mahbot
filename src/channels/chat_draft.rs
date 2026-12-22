@@ -17,7 +17,6 @@ const DRAFT_FILE_NAME: &str = "chat-draft.json";
 pub(crate) struct ChatDraft {
     #[serde(default)]
     pub(crate) text: String,
-    #[serde(default)]
     pub(crate) reply: Option<ReplyReference>,
 }
 

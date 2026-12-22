@@ -473,7 +473,6 @@ pub enum ChatEvent {
         /// Optional ID the GUI sender generated, so the Home page can replace its optimistic
         /// message.
         optimistic_id: Option<String>,
-        #[serde(default)]
         reply_reference: Option<crate::channels::ReplyReference>,
     },
     Typing {
