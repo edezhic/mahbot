@@ -206,6 +206,112 @@ fn test_rename_validation_target_already_exists() {
 }
 
 #[test]
+fn test_rename_destination_occupied_predicate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("Foo.txt");
+    std::fs::write(&src, "x").unwrap();
+    let other = tmp.path().join("other.txt");
+    std::fs::write(&other, "y").unwrap();
+
+    assert!(!rename_destination_is_occupied(
+        &src,
+        &tmp.path().join("missing.txt")
+    ));
+    assert!(rename_destination_is_occupied(&src, &other));
+    assert!(
+        !rename_destination_is_occupied(&src, &src),
+        "the source itself is not a collision"
+    );
+    // A case variant is either the same entry (case-insensitive FS) or absent (case-sensitive).
+    assert!(!rename_destination_is_occupied(
+        &src,
+        &tmp.path().join("foo.txt")
+    ));
+    assert!(
+        rename_destination_is_occupied(&tmp.path().join("gone.txt"), &other),
+        "a missing source cannot match an existing destination"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn test_rename_destination_symlink_is_occupied() {
+    let tmp = tempfile::tempdir().unwrap();
+    let src = tmp.path().join("real.txt");
+    std::fs::write(&src, "x").unwrap();
+    let link = tmp.path().join("link.txt");
+    std::os::unix::fs::symlink(&src, &link).unwrap();
+    assert!(
+        rename_destination_is_occupied(&src, &link),
+        "a symlink to the source is a distinct directory entry"
+    );
+    let dangling = tmp.path().join("dangling.txt");
+    std::os::unix::fs::symlink(tmp.path().join("nowhere"), &dangling).unwrap();
+    assert!(
+        rename_destination_is_occupied(&src, &dangling),
+        "a dangling symlink still occupies the destination"
+    );
+}
+
+#[test]
+fn test_rename_case_only_accepted_on_case_insensitive_fs() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    std::fs::write(tmp_dir.path().join("CaseProbe.txt"), "").unwrap();
+    if !tmp_dir.path().join("caseprobe.txt").exists() {
+        return; // Case-sensitive filesystem: the case-only branch is already reachable.
+    }
+    std::fs::write(tmp_dir.path().join("Foo.txt"), "x").unwrap();
+    let mut state = make_editor_with_tree();
+    state.selected_workspace_path = Some(tmp_dir.path().to_string_lossy().to_string());
+    let _ = state.update(EditorMessage::RenameRequested("Foo.txt".into()));
+    if let Some(ModalKind::Rename(ref mut rt)) = state.active_modal {
+        rt.input_text.set_text("foo.txt");
+    }
+    let _ = state.update(EditorMessage::RenameSubmit);
+    assert!(
+        state.active_modal.is_none(),
+        "case-only rename must not be rejected as already existing"
+    );
+}
+
+#[test]
+fn test_rename_unchanged_name_is_noop() {
+    let tmp_dir = tempfile::tempdir().unwrap();
+    let file = tmp_dir.path().join("same.txt");
+    std::fs::write(&file, "x").unwrap();
+    let mut state = make_editor_with_tree();
+    state.selected_workspace_path = Some(tmp_dir.path().to_string_lossy().to_string());
+    let _ = state.update(EditorMessage::RenameRequested("same.txt".into()));
+    let _ = state.update(EditorMessage::RenameSubmit);
+    assert!(state.active_modal.is_none());
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "x");
+}
+
+#[tokio::test]
+async fn test_create_item_never_overwrites_existing() {
+    let tmp = tempfile::tempdir().unwrap();
+
+    let existing = tmp.path().join("note.txt");
+    std::fs::write(&existing, "keep me").unwrap();
+    assert_eq!(
+        create_item_on_disk(&existing, false).await.unwrap_err(),
+        "A file or directory with that name already exists"
+    );
+    assert_eq!(std::fs::read_to_string(&existing).unwrap(), "keep me");
+
+    let fresh = tmp.path().join("fresh.txt");
+    create_item_on_disk(&fresh, false).await.unwrap();
+    assert!(fresh.exists());
+
+    let dir = tmp.path().join("dir");
+    create_item_on_disk(&dir, true).await.unwrap();
+    assert_eq!(
+        create_item_on_disk(&dir, true).await.unwrap_err(),
+        "A file or directory with that name already exists"
+    );
+}
+
+#[test]
 fn test_rename_stale_generation_discarded() {
     let mut state = make_editor_with_tree();
     state.selected_workspace_path = Some("/tmp".to_string());

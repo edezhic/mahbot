@@ -1247,43 +1247,12 @@ impl EditorBuffer {
 
     /// Move the current line (or selected lines) up or down by one; no-op at the boundaries.
     fn do_move_line(&self, up: bool) {
-        let line_count = self.line_count();
-        if line_count <= 1 {
-            return;
-        }
-
         let Some((start_line, end_line)) = self.selected_line_range() else {
             return;
         };
-
-        let (swap_line, insert_at) = if up {
-            if start_line == 0 {
-                return; // Already at top.
-            }
-            let above = start_line.saturating_sub(1);
-            (above, above)
-        } else {
-            if end_line + 1 >= line_count {
-                return; // Already at bottom.
-            }
-            (end_line + 1, start_line + 1)
-        };
-
-        self.edit_text(|text| {
-            let default_ending = detect_line_ending(text);
-            let had_trailing = has_trailing_newline(text);
-            let mut lines = logical_lines(text);
-            if swap_line >= lines.len() || end_line >= lines.len() {
-                return (text.to_string(), None);
-            }
-            if start_line == end_line {
-                swap_lines_with_endings(&mut lines, start_line, swap_line);
-            } else {
-                let block: Vec<_> = lines.drain(start_line..=end_line).collect();
-                lines.splice(insert_at..insert_at, block);
-            }
-            fix_line_endings(&mut lines, had_trailing, default_ending);
-            (reassemble_lines(&lines), Some((insert_at, 0)))
+        self.edit_text(|text| match move_lines(text, start_line, end_line, up) {
+            Some((new_text, cursor_line)) => (new_text, Some((cursor_line, 0))),
+            None => (text.to_string(), None),
         });
     }
 }
@@ -1511,8 +1480,12 @@ fn logical_lines(text: &str) -> Vec<(String, String)> {
     let mut lines = Vec::new();
     let mut idx = 0;
     while let Some((ls, le)) = line_byte_range(text, idx) {
-        let slice = &text[ls..le];
-        let (body, ending) = split_line_body_and_ending(slice);
+        // The post-loop range is empty: the phantom line after a trailing newline. Excluding it
+        // keeps a trailing newline from being treated as a movable empty line.
+        if ls == le {
+            break;
+        }
+        let (body, ending) = split_line_body_and_ending(&text[ls..le]);
         lines.push((body.to_string(), ending.to_string()));
         idx += 1;
     }
@@ -1520,6 +1493,40 @@ fn logical_lines(text: &str) -> Vec<(String, String)> {
         lines.push((String::new(), String::new()));
     }
     lines
+}
+
+/// Move lines `start_line..=end_line` up or down by one, returning the new text and the target
+/// cursor line; `None` when the move is a no-op (empty text, boundary, or trailing phantom line).
+fn move_lines(text: &str, start_line: usize, end_line: usize, up: bool) -> Option<(String, usize)> {
+    let mut lines = logical_lines(text);
+    if start_line >= lines.len() {
+        return None;
+    }
+    let end_line = end_line.min(lines.len() - 1);
+    let (swap_line, insert_at) = if up {
+        if start_line == 0 {
+            return None;
+        }
+        let above = start_line - 1;
+        (above, above)
+    } else {
+        if end_line + 1 >= lines.len() {
+            return None;
+        }
+        (end_line + 1, start_line + 1)
+    };
+    if start_line == end_line {
+        swap_lines_with_endings(&mut lines, start_line, swap_line);
+    } else {
+        let block: Vec<_> = lines.drain(start_line..=end_line).collect();
+        lines.splice(insert_at..insert_at, block);
+    }
+    fix_line_endings(
+        &mut lines,
+        has_trailing_newline(text),
+        detect_line_ending(text),
+    );
+    Some((reassemble_lines(&lines), insert_at))
 }
 
 fn reassemble_lines(lines: &[(String, String)]) -> String {

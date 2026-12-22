@@ -81,6 +81,63 @@ fn test_line_helpers_preserve_crlf_on_move_down() {
 }
 
 #[test]
+fn test_move_lines_preserves_trailing_newline() {
+    let cases: &[(&str, usize, usize, bool, Option<(&str, usize)>)] = &[
+        ("a\nb\n", 0, 0, false, Some(("b\na\n", 1))),
+        ("a\nb\n", 1, 1, true, Some(("b\na\n", 0))),
+        ("a\nb\n", 0, 0, true, None),
+        ("a\nb\n", 1, 1, false, None),
+        ("a\nb\n", 2, 2, true, None),
+        ("a\nb\n", 2, 2, false, None),
+        ("a\n\n", 0, 0, false, Some(("\na\n", 1))),
+        ("a\nb", 0, 0, false, Some(("b\na", 1))),
+        ("a\nb\nc\n", 0, 1, false, Some(("c\na\nb\n", 1))),
+        ("a\nb\nc\n", 1, 2, true, Some(("b\nc\na\n", 0))),
+        ("a\nb\nc\n", 1, 2, false, None),
+    ];
+    for &(text, start, end, up, expected) in cases {
+        let got = move_lines(text, start, end, up);
+        assert_eq!(
+            got.as_ref().map(|(t, c)| (t.as_str(), *c)),
+            expected,
+            "move_lines({text:?}, {start}..={end}, up={up})"
+        );
+    }
+}
+
+#[test]
+fn test_move_lines_preserves_crlf_trailing_newline() {
+    let cases: &[(&str, usize, usize, bool, Option<&str>)] = &[
+        ("a\r\nb\r\n", 0, 0, false, Some("b\r\na\r\n")),
+        ("a\r\nb\r\n", 1, 1, true, Some("b\r\na\r\n")),
+        ("a\r\nb\r\n", 1, 1, false, None),
+        ("a\r\nb\r\n", 2, 2, true, None),
+        ("a\r\nb", 0, 0, false, Some("b\r\na")),
+    ];
+    for &(text, start, end, up, expected) in cases {
+        let got = move_lines(text, start, end, up);
+        assert_eq!(
+            got.as_ref().map(|(t, _)| t.as_str()),
+            expected,
+            "move_lines({text:?}, {start}..={end}, up={up})"
+        );
+    }
+}
+
+#[test]
+fn test_move_line_down_preserves_trailing_newline() {
+    let buf = EditorBuffer::with_text("a\nb\n", None);
+    buf.move_to(0, 0);
+    buf.perform_action(EditorAction::MoveLineDown);
+    assert_eq!(buf.text(), "b\na\n");
+    assert_eq!(buf.cursor().line, 1);
+
+    buf.perform_action(EditorAction::MoveLineUp);
+    assert_eq!(buf.text(), "a\nb\n");
+    assert_eq!(buf.cursor().line, 0);
+}
+
+#[test]
 fn test_select_to_duplicate_endpoint_cases() {
     let cases = [
         ("duplicate_endpoint", "hello world", 0, 5, "hello"),

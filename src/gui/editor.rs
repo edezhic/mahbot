@@ -457,6 +457,87 @@ fn validate_item_name(name: &str) -> Option<&'static str> {
     None
 }
 
+const NAME_ALREADY_EXISTS: &str = "A file or directory with that name already exists";
+
+fn create_item_error(label: &str, e: &std::io::Error) -> String {
+    if e.kind() == std::io::ErrorKind::AlreadyExists {
+        NAME_ALREADY_EXISTS.to_string()
+    } else {
+        format!("Failed to create {label}: {e}")
+    }
+}
+
+/// Create a new file or directory at `path`; an existing entry is never replaced.
+async fn create_item_on_disk(path: &Path, is_dir: bool) -> Result<(), String> {
+    if is_dir {
+        tokio::fs::create_dir(path)
+            .await
+            .map_err(|e| create_item_error("directory", &e))
+    } else {
+        tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .await
+            .map(|_| ())
+            .map_err(|e| create_item_error("file", &e))
+    }
+}
+
+/// Whether `dst` names an existing entry distinct from `src`, so renaming over it would replace
+/// it. A case-only variant of `src` on a case-insensitive filesystem resolves to the same entry
+/// and is not occupied; `symlink_metadata` keeps a symlink destination distinct from its target.
+fn rename_destination_is_occupied(src: &Path, dst: &Path) -> bool {
+    let Ok(dst_meta) = std::fs::symlink_metadata(dst) else {
+        return false;
+    };
+    let Ok(src_meta) = std::fs::symlink_metadata(src) else {
+        return true;
+    };
+    !same_file_identity(src, dst, &src_meta, &dst_meta)
+}
+
+#[cfg(unix)]
+fn same_file_identity(
+    _src: &Path,
+    _dst: &Path,
+    src_meta: &std::fs::Metadata,
+    dst_meta: &std::fs::Metadata,
+) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    src_meta.dev() == dst_meta.dev() && src_meta.ino() == dst_meta.ino()
+}
+
+/// On Windows `canonicalize` resolves the on-disk casing, so a case-only variant on a
+/// case-insensitive filesystem yields the same path while a distinct entry in a case-sensitive
+/// directory stays distinct. Links are never treated as the source: a symlink is its own
+/// directory entry even when it resolves to the source.
+#[cfg(windows)]
+fn same_file_identity(
+    src: &Path,
+    dst: &Path,
+    src_meta: &std::fs::Metadata,
+    dst_meta: &std::fs::Metadata,
+) -> bool {
+    if src_meta.file_type().is_symlink() || dst_meta.file_type().is_symlink() {
+        return false;
+    }
+    match (std::fs::canonicalize(src), std::fs::canonicalize(dst)) {
+        (Ok(src), Ok(dst)) => src == dst,
+        _ => false,
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn same_file_identity(
+    _src: &Path,
+    _dst: &Path,
+    _src_meta: &std::fs::Metadata,
+    _dst_meta: &std::fs::Metadata,
+) -> bool {
+    false
+}
+
 // One applier pair serves both key families: the `/`-joined relative tree keys and the absolute
 // paths of tabs and caches.
 
@@ -2929,9 +3010,13 @@ impl EditorState {
             .to_string_lossy()
             .to_string();
 
-        if Path::new(&new_abs_path).exists() {
+        if new_rel_path == target.path {
+            return Task::none(); // Unchanged name: nothing to rename.
+        }
+
+        if rename_destination_is_occupied(Path::new(&target.abs_path), Path::new(&new_abs_path)) {
             let mut rt = target;
-            rt.error = Some("A file or directory with that name already exists".into());
+            rt.error = Some(NAME_ALREADY_EXISTS.into());
             self.active_modal = Some(ModalKind::Rename(rt));
             return Task::none();
         }
@@ -4607,30 +4692,17 @@ impl EditorState {
     }
 
     fn perform_create_item(&mut self, target: &NewItemTarget, name: &str) -> Task<EditorMessage> {
-        let abs_parent = target.abs_parent.clone();
+        let abs_new_path = Path::new(&target.abs_parent).join(name);
         let parent_dir = target.parent_dir.clone();
         let is_dir = target.is_dir;
         let ws_root = target.ws_root.clone();
-
-        let abs_new_path_str = Path::new(&abs_parent)
-            .join(name)
-            .to_string_lossy()
-            .to_string();
         let r#gen = self.bump_generation();
         self.dir_generations.insert(parent_dir.clone(), r#gen);
 
         Task::perform(
             async move {
-                if is_dir {
-                    if let Err(e) = tokio::fs::create_dir(&abs_new_path_str).await {
-                        return EditorMessage::Toast(super::ToastMessage::Error(format!(
-                            "Failed to create directory: {e}"
-                        )));
-                    }
-                } else if let Err(e) = tokio::fs::write(&abs_new_path_str, "").await {
-                    return EditorMessage::Toast(super::ToastMessage::Error(format!(
-                        "Failed to create file: {e}"
-                    )));
+                if let Err(msg) = create_item_on_disk(&abs_new_path, is_dir).await {
+                    return EditorMessage::Toast(super::ToastMessage::Error(msg));
                 }
                 dir_expanded_msg(ws_root, parent_dir, r#gen, false).await
             },
