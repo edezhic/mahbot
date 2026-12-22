@@ -43,7 +43,8 @@ const GUTTER_DIGIT_WIDTH: f32 = GUTTER_FONT_SIZE * 0.62;
 
 const SELECTION_COLOR: Color = theme::ACCENT_DIM;
 
-/// All string formatting and span computation happens at build time, not per-frame.
+/// Span computation and buffer text are built once at build time; only the visible gutter
+/// numbers are formatted per frame.
 pub struct DiffFileBuffer {
     pub text: String,
     pub span_data: Vec<(usize, usize, Color)>,
@@ -240,11 +241,7 @@ fn selection_text(text: &str, anchor: usize, cursor: usize) -> Option<String> {
     if anchor == cursor {
         return None;
     }
-    let (start, end) = if anchor < cursor {
-        (anchor, cursor)
-    } else {
-        (cursor, anchor)
-    };
+    let (start, end) = (anchor.min(cursor), anchor.max(cursor));
     if !text.is_char_boundary(start) || !text.is_char_boundary(end) {
         return None;
     }
@@ -349,7 +346,6 @@ where
             buffer.set_size(font_sys, Some(text_area_width), None);
             buffer.shape_until_scroll(font_sys, false);
 
-            // Cap each source line at MAX_VISUAL_LINES_PER_SOURCE visual lines.
             let total_height: f32 = compute_total_height(&mut buffer, font_sys, metrics);
 
             (buffer, total_height)
@@ -447,6 +443,9 @@ where
             gutter_width,
             text_area_height,
         );
+        let half_gutter = gutter_width / 2.0;
+        let (old_right_x, new_right_x) =
+            gutter_column_right_edges(bounds.x, self.h_padding, gutter_width);
 
         // Only the first visual run of each logical line gets its numbers; `last_drawn_line`
         // updates even off-screen, so a scrolled-out first run never numbers a visible
@@ -473,15 +472,10 @@ where
             }
 
             let (old_num, new_num) = self.data.line_numbers[run.line_i];
-
-            let half_gutter = gutter_width / 2.0;
-            let (old_right_x, new_right_x) =
-                gutter_column_right_edges(bounds.x, self.h_padding, gutter_width);
-
-            let old_str = old_num.map_or_else(String::new, |n| n.to_string());
-            if !old_str.is_empty() {
+            let mut draw_number = |num: Option<usize>, x: f32| {
+                let Some(num) = num else { return };
                 let num_text = text::Text {
-                    content: old_str,
+                    content: num.to_string(),
                     bounds: Size::new(half_gutter, run.line_height),
                     size: iced::Pixels(GUTTER_FONT_SIZE),
                     line_height: text::LineHeight::Relative(1.3),
@@ -493,41 +487,18 @@ where
                 };
                 renderer.fill_text(
                     num_text,
-                    Point::new(old_right_x, text_y + run.line_top + run.line_height / 2.0),
+                    Point::new(x, text_y + run.line_top + run.line_height / 2.0),
                     number_color,
                     gutter_clip,
                 );
-            }
-
-            let new_str = new_num.map_or_else(String::new, |n| n.to_string());
-            if !new_str.is_empty() {
-                let num_text = text::Text {
-                    content: new_str,
-                    bounds: Size::new(half_gutter, run.line_height),
-                    size: iced::Pixels(GUTTER_FONT_SIZE),
-                    line_height: text::LineHeight::Relative(1.3),
-                    font: theme::FONT_REGULAR,
-                    align_x: iced::alignment::Horizontal::Right.into(),
-                    align_y: iced::alignment::Vertical::Center,
-                    shaping: text::Shaping::Advanced,
-                    wrapping: text::Wrapping::None,
-                };
-                renderer.fill_text(
-                    num_text,
-                    Point::new(new_right_x, text_y + run.line_top + run.line_height / 2.0),
-                    number_color,
-                    gutter_clip,
-                );
-            }
+            };
+            draw_number(old_num, old_right_x);
+            draw_number(new_num, new_right_x);
         }
 
         if has_selection(state.sel_anchor, state.sel_cursor) {
             let (anchor, cursor) = (state.sel_anchor.unwrap(), state.sel_cursor.unwrap());
-            let (start, end) = if anchor < cursor {
-                (anchor, cursor)
-            } else {
-                (cursor, anchor)
-            };
+            let (start, end) = (anchor.min(cursor), anchor.max(cursor));
             let start_cur = global_byte_to_cursor(&buffer_for_draw, start);
             let end_cur = global_byte_to_cursor(&buffer_for_draw, end);
             let filter = move |_run: &cosmic_text::LayoutRun| {
@@ -683,7 +654,8 @@ pub fn build_file_buffers(
             }
         }
 
-        // Headers, binary and too-large files are Iced widgets; no buffer for the last two.
+        // The file-header and binary/too-large placeholder rows are Iced widgets in `diff.rs`;
+        // only parseable content gets a buffer.
         if !file.has_parseable_content() {
             continue;
         }
