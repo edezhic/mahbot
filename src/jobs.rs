@@ -7083,26 +7083,34 @@ mod tests {
         assert_eq!(read.answer.as_deref(), Some("the answer"));
     }
 
-    /// A crash between a chain step's message landing and its answer: the boot replay keeps the
-    /// step's envelope (the conversation's derived chain mark), recovery sees the chain step, and
-    /// consuming the step clears it.
-    #[serial_test::serial(recover_from_restart, handover_records)]
-    #[tokio::test]
-    async fn the_boot_replay_keeps_a_chain_step_envelope_for_recovery() {
-        crate::util::test::init_management_test_stores().await;
-        let conn = &crate::session::store().conn;
+    struct ChainStepSeed {
+        ws: crate::Workspace,
+        chain: crate::launch::Chain,
+        record: String,
+        content: String,
+        branch: String,
+        launch: crate::Launch,
+        job: AgentJob,
+    }
+
+    /// Build a one-step worker-branch chain fixture without persisting anything: callers settle the
+    /// chain record first, then write the launch and envelope with `save_launch_with_pending`.
+    async fn chain_step_seed(
+        tag: &str,
+        branch_prefix: &str,
+        chain_prefix: &str,
+        content: &str,
+    ) -> ChainStepSeed {
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_replay")
-                .to_string_lossy(),
-            &format!("chain_replay_ws_{suffix}"),
+            &crate::util::test::test_root().join(tag).to_string_lossy(),
+            &format!("{tag}_ws_{suffix}"),
         )
         .await;
-        let branch_name = format!("chain_step_{suffix}");
+        let branch_name = format!("{branch_prefix}_{suffix}");
         let branch = crate::address::AgentAddress::worker_branch(branch_name.clone()).id();
         let chain = crate::launch::Chain {
-            id: format!("replay_chain_{suffix}"),
+            id: format!("{chain_prefix}_{suffix}"),
             task: "do the chain".to_string(),
             user: crate::users::ADMIN_USER_NAME.to_string(),
             channel: "gui".to_string(),
@@ -7119,7 +7127,6 @@ mod tests {
             next: Vec::new(),
             suppressed: false,
         };
-        let content = "the chain step's task".to_string();
         let record = crate::launch::record_id(&chain.id, chain.step);
         let mut launch = crate::util::test::worker_launch(&branch, &branch_name, None);
         launch.id = Some(record.clone());
@@ -7128,7 +7135,7 @@ mod tests {
         launch.channel = "gui".to_string();
         launch.chain = Some(Box::new(chain.clone()));
         let mut job = AgentJob::new(
-            content.clone(),
+            content.to_string(),
             ws.name.clone(),
             crate::users::ADMIN_USER_NAME,
             "gui",
@@ -7136,33 +7143,44 @@ mod tests {
             Role::Worker,
         );
         job.launch_id = Some(record.clone());
-        let created_at = db::now();
         job.launch_own = true;
-        let tx = conn.begin_tx().await.expect("begin the chain step seed");
-        crate::launch_record::save_tx(&tx, &launch)
-            .await
-            .expect("save the chain step's launch");
-        tx.execute(
-            PENDING_JOB_INSERT_SQL,
-            pending_job_params(&record, &job, "", Some(record.as_str()), &created_at)
-                .expect("encode the envelope"),
+        ChainStepSeed {
+            ws,
+            chain,
+            record,
+            content: content.to_string(),
+            branch,
+            launch,
+            job,
+        }
+    }
+
+    /// A crash between a chain step's message landing and its answer: the boot replay keeps the
+    /// step's envelope (the conversation's derived chain mark), recovery sees the chain step, and
+    /// consuming the step clears it.
+    #[serial_test::serial(recover_from_restart, handover_records)]
+    #[tokio::test]
+    async fn the_boot_replay_keeps_a_chain_step_envelope_for_recovery() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let ChainStepSeed {
+            ws,
+            chain,
+            record,
+            content,
+            branch,
+            launch,
+            job,
+        } = chain_step_seed(
+            "chain_replay",
+            "chain_step",
+            "replay_chain",
+            "the chain step's task",
         )
-        .await
-        .expect("seed the chain step's envelope");
-        tx.commit().await.expect("commit the chain step seed");
-        conn.execute(
-            "INSERT INTO session_metadata (agent_id, last_activity, channel, user_name, \
-             workspace_name, role, message_count) \
-             VALUES (?1, ?2, 'gui', ?3, ?4, 'worker', 1)",
-            params![
-                branch.as_str(),
-                created_at.as_str(),
-                crate::users::ADMIN_USER_NAME,
-                ws.name.as_str()
-            ],
-        )
-        .await
-        .expect("seed the conversation without a chain mark");
+        .await;
+        crate::util::test::save_launch_with_pending(&launch, &record, "", &job, Some(&record))
+            .await;
+        crate::util::test::seed_session_metadata(conn, &branch, "worker", &ws.name).await;
         crate::util::test::seed_session_row_with_identity(
             conn,
             &branch,
@@ -7225,67 +7243,26 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
-        let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_advance")
-                .to_string_lossy(),
-            &format!("chain_advance_ws_{suffix}"),
+        let ChainStepSeed {
+            ws,
+            chain,
+            record,
+            content,
+            branch,
+            launch,
+            job,
+        } = chain_step_seed(
+            "chain_advance",
+            "chain_advance_step",
+            "advance_chain",
+            "the chain step's task",
         )
         .await;
-        let branch_name = format!("chain_advance_step_{suffix}");
-        let branch = crate::address::AgentAddress::worker_branch(branch_name.clone()).id();
-        let chain = crate::launch::Chain {
-            id: format!("advance_chain_{suffix}"),
-            task: "do the chain".to_string(),
-            user: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            workspace: ws.name.clone(),
-            inherited: None,
-            current: crate::launch::Step {
-                addressee: crate::tools::send::Addressee::WorkerBranch,
-                place: None,
-                branch: Some(branch_name.clone()),
-                name: None,
-                extract: None,
-            },
-            step: 1,
-            next: Vec::new(),
-            suppressed: false,
-        };
-        let record = crate::launch::record_id(&chain.id, chain.step);
-        let content = "the chain step's task".to_string();
-        let mut launch = crate::util::test::worker_launch(&branch, &branch_name, None);
-        launch.id = Some(record.clone());
-        launch.workspace_name.clone_from(&ws.name);
-        launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
-        launch.channel = "gui".to_string();
-        launch.chain = Some(Box::new(chain.clone()));
-        let mut job = AgentJob::new(
-            content.clone(),
-            ws.name.clone(),
-            crate::users::ADMIN_USER_NAME,
-            "gui",
-            MessageKind::UserMessage,
-            Role::Worker,
-        );
-        job.launch_id = Some(record.clone());
-        job.launch_own = true;
-        crate::jobs::open_chain_record(&chain)
+        open_chain_record(&chain)
             .await
             .expect("the chain's record row");
-        let tx = conn.begin_tx().await.expect("begin the chain step seed");
-        crate::launch_record::save_tx(&tx, &launch)
-            .await
-            .expect("save the chain step's launch");
-        tx.execute(
-            PENDING_JOB_INSERT_SQL,
-            pending_job_params(&record, &job, "", Some(record.as_str()), &db::now())
-                .expect("encode the envelope"),
-        )
-        .await
-        .expect("seed the chain step's envelope");
-        tx.commit().await.expect("commit the chain step seed");
+        crate::util::test::save_launch_with_pending(&launch, &record, "", &job, Some(&record))
+            .await;
         crate::util::test::seed_session_row_with_identity(
             conn,
             &branch,
@@ -7366,67 +7343,26 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
-        let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_sleep")
-                .to_string_lossy(),
-            &format!("chain_sleep_ws_{suffix}"),
+        let ChainStepSeed {
+            ws,
+            chain,
+            record,
+            content,
+            branch,
+            launch,
+            job,
+        } = chain_step_seed(
+            "chain_sleep",
+            "chain_sleep_step",
+            "sleep_chain",
+            "the chain step's task",
         )
         .await;
-        let branch_name = format!("chain_sleep_step_{suffix}");
-        let branch = crate::address::AgentAddress::worker_branch(branch_name.clone()).id();
-        let chain = crate::launch::Chain {
-            id: format!("sleep_chain_{suffix}"),
-            task: "do the chain".to_string(),
-            user: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            workspace: ws.name.clone(),
-            inherited: None,
-            current: crate::launch::Step {
-                addressee: crate::tools::send::Addressee::WorkerBranch,
-                place: None,
-                branch: Some(branch_name.clone()),
-                name: None,
-                extract: None,
-            },
-            step: 1,
-            next: Vec::new(),
-            suppressed: false,
-        };
-        let record = crate::launch::record_id(&chain.id, chain.step);
-        let content = "the chain step's task".to_string();
-        let mut launch = crate::util::test::worker_launch(&branch, &branch_name, None);
-        launch.id = Some(record.clone());
-        launch.workspace_name.clone_from(&ws.name);
-        launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
-        launch.channel = "gui".to_string();
-        launch.chain = Some(Box::new(chain.clone()));
-        let mut job = AgentJob::new(
-            content.clone(),
-            ws.name.clone(),
-            crate::users::ADMIN_USER_NAME,
-            "gui",
-            MessageKind::UserMessage,
-            Role::Worker,
-        );
-        job.launch_id = Some(record.clone());
-        job.launch_own = true;
-        crate::jobs::open_chain_record(&chain)
+        open_chain_record(&chain)
             .await
             .expect("the chain's record row");
-        let tx = conn.begin_tx().await.expect("begin the chain step seed");
-        crate::launch_record::save_tx(&tx, &launch)
-            .await
-            .expect("save the chain step's launch");
-        tx.execute(
-            PENDING_JOB_INSERT_SQL,
-            pending_job_params(&record, &job, "", Some(record.as_str()), &db::now())
-                .expect("encode the envelope"),
-        )
-        .await
-        .expect("seed the chain step's envelope");
-        tx.commit().await.expect("commit the chain step seed");
+        crate::util::test::save_launch_with_pending(&launch, &record, "", &job, Some(&record))
+            .await;
         crate::util::test::seed_session_metadata(conn, &branch, "worker", &ws.name).await;
         crate::util::test::seed_session_row_with_identity(
             conn,
@@ -7489,69 +7425,28 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
-        let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_redeliver")
-                .to_string_lossy(),
-            &format!("chain_redeliver_ws_{suffix}"),
+        let ChainStepSeed {
+            ws,
+            chain,
+            record,
+            content,
+            branch,
+            launch,
+            job,
+        } = chain_step_seed(
+            "chain_redeliver",
+            "chain_redeliver_step",
+            "redeliver_chain",
+            "the chain step's task",
         )
         .await;
-        let branch_name = format!("chain_redeliver_step_{suffix}");
-        let branch = crate::address::AgentAddress::worker_branch(branch_name.clone()).id();
-        let chain = crate::launch::Chain {
-            id: format!("redeliver_chain_{suffix}"),
-            task: "do the chain".to_string(),
-            user: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            workspace: ws.name.clone(),
-            inherited: None,
-            current: crate::launch::Step {
-                addressee: crate::tools::send::Addressee::WorkerBranch,
-                place: None,
-                branch: Some(branch_name.clone()),
-                name: None,
-                extract: None,
-            },
-            step: 1,
-            next: Vec::new(),
-            suppressed: false,
-        };
-        let record = crate::launch::record_id(&chain.id, chain.step);
-        let content = "the chain step's task".to_string();
-        let mut launch = crate::util::test::worker_launch(&branch, &branch_name, None);
-        launch.id = Some(record.clone());
-        launch.workspace_name.clone_from(&ws.name);
-        launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
-        launch.channel = "gui".to_string();
-        launch.chain = Some(Box::new(chain.clone()));
-        let mut job = AgentJob::new(
-            content.clone(),
-            ws.name.clone(),
-            crate::users::ADMIN_USER_NAME,
-            "gui",
-            MessageKind::UserMessage,
-            Role::Worker,
-        );
-        job.launch_id = Some(record.clone());
-        job.launch_own = true;
-        crate::jobs::open_chain_record(&chain)
+        open_chain_record(&chain)
             .await
             .expect("the chain's record row");
         // The step settled the chain and stopped before delivering its final answer.
         settle_record_answered(&chain.id, Outcome::Done, Some("the settled final answer")).await;
-        let tx = conn.begin_tx().await.expect("begin the chain step seed");
-        crate::launch_record::save_tx(&tx, &launch)
-            .await
-            .expect("save the chain step's launch");
-        tx.execute(
-            PENDING_JOB_INSERT_SQL,
-            pending_job_params(&record, &job, "", Some(record.as_str()), &db::now())
-                .expect("encode the envelope"),
-        )
-        .await
-        .expect("seed the chain step's envelope");
-        tx.commit().await.expect("commit the chain step seed");
+        crate::util::test::save_launch_with_pending(&launch, &record, "", &job, Some(&record))
+            .await;
         crate::util::test::seed_session_row_with_identity(
             conn,
             &branch,
@@ -8068,70 +7963,29 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
-        let suffix = crate::generate_suffix();
-        let ws = crate::util::test::create_test_workspace(
-            &crate::util::test::test_root()
-                .join("chain_stopped")
-                .to_string_lossy(),
-            &format!("chain_stopped_ws_{suffix}"),
+        let ChainStepSeed {
+            ws,
+            chain,
+            record,
+            content,
+            branch,
+            launch,
+            job,
+        } = chain_step_seed(
+            "chain_stopped",
+            "stopped_step",
+            "stopped_chain",
+            "the stopped step's task",
         )
         .await;
-        let branch_name = format!("stopped_step_{suffix}");
-        let branch = crate::address::AgentAddress::worker_branch(branch_name.clone()).id();
-        let chain = crate::launch::Chain {
-            id: format!("stopped_chain_{suffix}"),
-            task: "do the chain".to_string(),
-            user: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            workspace: ws.name.clone(),
-            inherited: None,
-            current: crate::launch::Step {
-                addressee: crate::tools::send::Addressee::WorkerBranch,
-                place: None,
-                branch: Some(branch_name.clone()),
-                name: None,
-                extract: None,
-            },
-            step: 1,
-            next: Vec::new(),
-            suppressed: false,
-        };
-        let record = crate::launch::record_id(&chain.id, chain.step);
-        let content = "the stopped step's task".to_string();
-        let mut launch = crate::util::test::worker_launch(&branch, &branch_name, None);
-        launch.id = Some(record.clone());
-        launch.workspace_name.clone_from(&ws.name);
-        launch.user_name = crate::users::ADMIN_USER_NAME.to_string();
-        launch.channel = "gui".to_string();
-        launch.chain = Some(Box::new(chain.clone()));
-        let mut job = AgentJob::new(
-            content.clone(),
-            ws.name.clone(),
-            crate::users::ADMIN_USER_NAME,
-            "gui",
-            MessageKind::UserMessage,
-            Role::Worker,
-        );
-        job.launch_id = Some(record.clone());
-        job.launch_own = true;
         open_chain_record(&chain)
             .await
             .expect("the chain's record row");
         stop_chain_record(&chain.id, crate::agent::PAUSED_REASON)
             .await
             .expect("record the stop");
-        let tx = conn.begin_tx().await.expect("begin the chain step seed");
-        crate::launch_record::save_tx(&tx, &launch)
-            .await
-            .expect("save the chain step's launch");
-        tx.execute(
-            PENDING_JOB_INSERT_SQL,
-            pending_job_params(&record, &job, "", Some(record.as_str()), &db::now())
-                .expect("encode the envelope"),
-        )
-        .await
-        .expect("seed the chain step's envelope");
-        tx.commit().await.expect("commit the chain step seed");
+        crate::util::test::save_launch_with_pending(&launch, &record, "", &job, Some(&record))
+            .await;
         crate::util::test::seed_session_row_with_identity(
             conn,
             &branch,
