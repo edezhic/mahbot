@@ -950,7 +950,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn failed_checkpoint_with_broken_fts_repairs_and_retries() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = a_store_with_a_corrupt_fts_index(tmp.path()).await;
         assert!(
@@ -1028,7 +1028,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_rebuilt_index_does_not_exempt_a_persistently_failing_round() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = a_store_with_a_corrupt_fts_index(tmp.path()).await;
         let store = &conn;
@@ -1073,13 +1073,12 @@ mod tests {
             crate::shutdown::is_draining(),
             "a rebuilt index must not exempt a round in which no attempt completed a checkpoint"
         );
-        crate::shutdown::drain_clear();
     }
 
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_panicking_attempt_is_a_failed_attempt_and_stops_after_the_window() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let (tmp, conn) = temp_store("core").await;
 
         let rounds = window_rounds();
@@ -1113,7 +1112,6 @@ mod tests {
             body.contains("injected attempt panic"),
             "the panicking attempt's message must be in the report: {body}"
         );
-        crate::shutdown::drain_clear();
     }
 
     /// A refused shrink is neither a failure nor an attempt: the round makes exactly one attempt
@@ -1121,7 +1119,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_refused_shrink_is_not_a_failure_and_not_an_attempt() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         // The gate files its refusal block on the first refusal for a store file in this process
         // (process-global count, keyed by file); this test's temp dir makes the file unique.
         let name = "refused_shrink_probe";
@@ -1172,7 +1170,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_refusal_on_a_retry_still_stops_on_the_rounds_real_failure() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let (tmp, conn) = temp_store("core").await;
 
         let rounds = window_rounds();
@@ -1213,13 +1211,12 @@ mod tests {
             crate::shutdown::is_draining(),
             "the round's real failure must still stop the service"
         );
-        crate::shutdown::drain_clear();
     }
 
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn the_second_consecutive_failing_round_stops_with_the_windows_cumulative_facts() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let (tmp, conn) = temp_store("core").await;
 
         let rounds = window_rounds();
@@ -1273,13 +1270,12 @@ mod tests {
             !window_open(&conn),
             "the exhausted window is spent: it must not be left for a later round to re-file"
         );
-        crate::shutdown::drain_clear();
     }
 
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_completed_checkpoint_closes_the_window_and_the_next_failure_starts_a_new_one() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let (tmp, conn) = temp_store("core").await;
         let (retry_pauses, span) = (TEST_PAUSES, Duration::ZERO);
 
@@ -1351,7 +1347,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn a_window_that_outlives_its_span_stops_on_the_next_failing_round() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let (tmp, conn) = temp_store("core").await;
         let (retry_pauses, span) = (TEST_PAUSES, Duration::from_millis(100));
 
@@ -1386,7 +1382,6 @@ mod tests {
             crate::shutdown::is_draining(),
             "the window spans both floors once the span has really elapsed"
         );
-        crate::shutdown::drain_clear();
     }
 
     /// The gate's destructive state A — an empty main file with a non-empty journal — never reaches
@@ -1396,7 +1391,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(drain)] // serializes the process-global drain flag
     async fn empty_main_file_with_a_journal_is_refused_at_boot_and_never_reaches_a_round() {
-        crate::shutdown::drain_clear();
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
         let tmp = tempfile::TempDir::new().expect("temp dir");
         let db_path = crate::db::store_db_path(tmp.path(), "core");
         let wal = crate::db::wal_path(&db_path);

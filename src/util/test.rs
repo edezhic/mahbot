@@ -316,12 +316,12 @@ impl DrainGuard {
         guard
     }
 
-    /// Clears the drain and restores the exit trigger on drop without beginning a drain — for a
-    /// test whose code under test begins the drain itself.
+    /// Clears the drain now and again on drop without beginning one, restoring the exit trigger on
+    /// drop — for a test whose code under test begins the drain itself.
     pub(crate) fn clear_on_drop() -> Self {
-        Self {
-            trigger: crate::shutdown::exit_trigger(),
-        }
+        let trigger = crate::shutdown::exit_trigger();
+        crate::shutdown::drain_clear();
+        Self { trigger }
     }
 }
 
