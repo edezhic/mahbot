@@ -33,9 +33,10 @@ use super::widgets::{self, BubbleSide, align_bubble, selectable_text};
 /// Fraction of the transcript row width a chat bubble occupies (FillPortion 3 of a 3:1 row).
 const BUBBLE_BODY_RATIO: f32 = 0.75;
 
-/// Delay before a click-scheduled collapse applies: the widget's 300 ms double-click window plus a
+/// Delay before a click-scheduled collapse applies: the widget's double-click window plus a
 /// margin.
-const COLLAPSE_COMMIT_DELAY: Duration = Duration::from_millis(350);
+const COLLAPSE_COMMIT_DELAY: Duration =
+    widgets::DOUBLE_CLICK_WINDOW.saturating_add(Duration::from_millis(50));
 
 /// Max characters for the card title before an ellipsis.
 const CARD_TITLE_MAX_CHARS: usize = 32;
@@ -47,8 +48,7 @@ struct TranscriptCtx<'a> {
     entries: &'a [SessionEntry],
     entry_md: &'a [Option<ParsedBody>],
     /// Root folder of the conversation's workspace; a relative file marker resolves against it.
-    /// Owned for the `move` closure.
-    workspace_root: Option<PathBuf>,
+    workspace_root: Option<&'a Path>,
     expanded: &'a HashSet<(usize, usize)>,
     measure_cache: &'a RefCell<HashMap<(usize, usize), MessageMeasure>>,
     text_width: f32,
@@ -90,7 +90,8 @@ pub(crate) enum SessionsMessage {
 
     /// Truncate the selected session: remove the ledger from this index on.
     TruncateSession(usize),
-    /// A session truncate finished: the store removed `deleted` rows from index `from`.
+    /// A session truncate finished: the store removed `deleted` rows starting at the stored row
+    /// ledger entry `entry` was built from (at truncate time).
     SessionTruncated {
         key: String,
         entry: usize,
@@ -275,14 +276,16 @@ pub(crate) struct SessionsState {
     entries: Vec<SessionEntry>,
     entry_md: Vec<Option<ParsedBody>>,
     workspace_root: Option<PathBuf>,
-    /// For each entry, the index of the stored `sessions` row it was built from. `None` before the
-    /// first stored load and after any live merge — those indices are in-memory history positions.
+    /// For each entry, the index of the stored `sessions` row it was built from; pending unreadable
+    /// lines use `messages.len()`, one past the last stored row, so `truncate_from` there deletes
+    /// nothing. `None` before the first stored load and after any live merge — those indices are
+    /// in-memory history positions.
     entry_rows: Option<Vec<usize>>,
     selected_loading: bool,
     selected_error: Option<String>,
     /// Elements the user expanded, keyed by (entry index, element index within entry): 0 =
-    /// body/narration, 1 = thinking block, 2+j = result block of call `j`. Cleared on session
-    /// switch.
+    /// body/narration, 1 = thinking block, 2+j = tool block and result block of call `j`. Cleared
+    /// on session switch.
     expanded: HashSet<(usize, usize)>,
     /// Expanded elements whose click-scheduled collapse is waiting out the double-click window: the
     /// second click of a double-click cancels it. Cleared on session switch.
@@ -291,7 +294,7 @@ pub(crate) struct SessionsState {
     /// `RefCell`.
     measure_cache: RefCell<HashMap<(usize, usize), MessageMeasure>>,
     /// Cached session list display data, rebuilt whenever the row set changes.
-    cached_session_items: Option<Vec<CachedSessionItem>>,
+    cached_session_items: Vec<CachedSessionItem>,
     /// A read was asked for while one was in flight, so one more follows the settled one.
     refresh_pending: bool,
 
@@ -314,7 +317,7 @@ impl SessionsState {
             expanded: HashSet::new(),
             pending_collapses: HashSet::new(),
             measure_cache: RefCell::new(HashMap::new()),
-            cached_session_items: None,
+            cached_session_items: Vec::new(),
             refresh_pending: false,
             scrollable_id: Id::new("session_transcript_scroll"),
             auto_scroll_enabled: false,
@@ -509,7 +512,24 @@ impl SessionsState {
                 entry,
                 deleted,
             } => {
-                if deleted > 0 && self.selected_session.as_deref() == Some(key.as_str()) {
+                if deleted == 0 {
+                    return Task::none();
+                }
+                if let Some(session) = self
+                    .sessions
+                    .entries_mut()
+                    .iter_mut()
+                    .find(|s| s.agent_id == key)
+                {
+                    session.message_count = session.message_count.saturating_sub(deleted);
+                }
+                self.rebuild_session_cache();
+                // A live merge while the truncate was in flight cleared `entry_rows`: `entry` then
+                // indexes in-memory history, not stored rows, so the live transcript is left alone
+                // until the next merge or reselect.
+                if self.selected_session.as_deref() == Some(key.as_str())
+                    && self.entry_rows.is_some()
+                {
                     self.entries.truncate(entry);
                     self.entry_md.truncate(entry);
                     if let Some(rows) = self.entry_rows.as_mut() {
@@ -520,18 +540,8 @@ impl SessionsState {
                     self.measure_cache
                         .borrow_mut()
                         .retain(|(i, _), _| *i < entry);
-                    if let Some(session) = self
-                        .sessions
-                        .entries_mut()
-                        .iter_mut()
-                        .find(|s| s.agent_id == key)
-                    {
-                        session.message_count = session.message_count.saturating_sub(deleted);
-                    }
-                    self.rebuild_session_cache();
-                    return self.refresh();
                 }
-                Task::none()
+                self.refresh()
             }
             SessionsMessage::RuntimeChanged => self.on_runtime_changed(workspaces),
             SessionsMessage::Toast(_) | SessionsMessage::LinkClicked(_) => Task::none(),
@@ -582,7 +592,7 @@ impl SessionsState {
             &crate::agent::registry::AGENT_REGISTRY.list(),
             chrono::Local::now(),
         );
-        self.cached_session_items = if items.is_empty() { None } else { Some(items) };
+        self.cached_session_items = items;
     }
 
     fn on_runtime_changed(
@@ -680,9 +690,9 @@ impl SessionsState {
 
         if !self.sessions.loaded() {
             content = content.push(widgets::scroll_h_inset(widgets::loading_text()));
-        } else if let Some(cached) = self.cached_session_items.as_ref() {
+        } else if !self.cached_session_items.is_empty() {
             let mut session_list = Column::new().spacing(theme::SPACE_4);
-            for item in cached {
+            for item in &self.cached_session_items {
                 let is_selected = self.selected_session.as_deref() == Some(&item.agent_id);
 
                 let mut title_row = iced::widget::Row::new()
@@ -805,7 +815,7 @@ impl SessionsState {
 
             // Transcript on the right side, wrapped in `responsive` so the bubble width is
             // measured.
-            let workspace_root = self.workspace_root.clone();
+            let workspace_root = self.workspace_root.as_deref();
             let transcript: iced::Element<'_, SessionsMessage> = if self.selected_loading {
                 iced::widget::container(widgets::loading_text())
                     .width(Length::Fill)
@@ -837,7 +847,7 @@ impl SessionsState {
                     let ctx = TranscriptCtx {
                         entries,
                         entry_md,
-                        workspace_root: workspace_root.clone(),
+                        workspace_root,
                         expanded,
                         measure_cache,
                         text_width,
@@ -1039,33 +1049,6 @@ fn collapse_state(
     (is_expanded, wrapped_lines > MAX_PREVIEW_LINES, preview)
 }
 
-/// A plain-text collapsible element with the 3-line measured collapse rule. The measurement stays
-/// at [`theme::MARKDOWN_TEXT_SIZE`] — the err-toward-collapsing bias.
-fn plain_collapsible<'a>(
-    ctx: &TranscriptCtx<'a>,
-    key: (usize, usize),
-    content: &'a str,
-    color: iced::Color,
-) -> Element<'a, SessionsMessage> {
-    let (is_expanded, collapses, preview) = collapse_state(
-        ctx,
-        key,
-        content,
-        theme::MARKDOWN_TEXT_SIZE,
-        BodyText::Plain,
-    );
-    let el = collapsible_text_block(
-        collapses,
-        is_expanded,
-        preview,
-        color,
-        theme::TEXT_11,
-        theme::FONT_REGULAR,
-        selectable_text(content, color).size(theme::TEXT_11).into(),
-    );
-    click_toggle(key, collapses, el)
-}
-
 fn thinking_block<'a>(
     ctx: &TranscriptCtx<'a>,
     key: (usize, usize),
@@ -1118,7 +1101,7 @@ fn body_block<'a>(
     };
     // A body with no parsed form — promoted reasoning, an unparsed message — drawn as plain text.
     let body = if md.is_some() {
-        BodyText::Markdown(ctx.workspace_root.as_deref())
+        BodyText::Markdown(ctx.workspace_root)
     } else {
         BodyText::Plain
     };
@@ -1140,11 +1123,11 @@ fn body_block<'a>(
         } else {
             theme::markdown_settings()
         };
-        let workspace = ctx.workspace_root.clone();
+        let workspace = ctx.workspace_root;
         let link_message = move |url: String| match media_markers::file_link_target(&url) {
             Some(target) => SessionsMessage::RevealFile {
                 target: target.to_string(),
-                workspace: workspace.clone(),
+                workspace: workspace.map(Path::to_path_buf),
             },
             None => SessionsMessage::LinkClicked(url),
         };
@@ -1168,14 +1151,6 @@ fn body_block<'a>(
         expanded,
     );
     click_toggle(key, collapses, el)
-}
-
-fn result_block<'a>(
-    ctx: &TranscriptCtx<'a>,
-    key: (usize, usize),
-    result: &'a str,
-) -> Element<'a, SessionsMessage> {
-    plain_collapsible(ctx, key, result, theme::TEXT_SECONDARY)
 }
 
 fn render_tool_round<'a>(
@@ -1202,19 +1177,19 @@ fn render_tool_round<'a>(
 
     for (j, call) in calls.iter().enumerate() {
         let key = (i, 2 + j);
+        // Measured at `MARKDOWN_TEXT_SIZE` though rendered at `TEXT_11` — the err-toward-collapsing
+        // bias.
+        let result_state = call
+            .result
+            .as_deref()
+            .filter(|result| !result.is_empty())
+            .map(|result| {
+                collapse_state(ctx, key, result, theme::MARKDOWN_TEXT_SIZE, BodyText::Plain)
+            });
         // Only a result that actually collapses makes the tool block a click target.
-        let collapses = call.result.as_deref().is_some_and(|result| {
-            let (wrapped_lines, _) = element_measurement(
-                ctx.measure_cache,
-                key,
-                ctx.text_width,
-                false,
-                result,
-                theme::MARKDOWN_TEXT_SIZE,
-                BodyText::Plain,
-            );
-            wrapped_lines > MAX_PREVIEW_LINES
-        });
+        let collapses = result_state
+            .as_ref()
+            .is_some_and(|(_, collapses, _)| *collapses);
         // The tool block is wrapped in a click-to-toggle (not a button) so the whole block is the
         // target.
         let tool_block = container(session_view::tool_block(
@@ -1223,31 +1198,38 @@ fn render_tool_round<'a>(
         ))
         .width(Length::Fill)
         .padding([theme::PAD_2, theme::PAD_4]);
-        if collapses {
-            bubble_col = bubble_col.push(click_toggle(key, true, tool_block.into()));
-        } else {
-            bubble_col = bubble_col.push(tool_block);
-        }
+        bubble_col = bubble_col.push(click_toggle(key, collapses, tool_block.into()));
 
-        match call.result.as_deref() {
-            Some(result) if !result.is_empty() => {
-                bubble_col = bubble_col.push(result_block(ctx, key, result));
-            }
+        if let (Some(result), Some((is_expanded, collapses, preview))) =
+            (call.result.as_deref(), result_state)
+        {
+            let expanded = selectable_text(result, theme::TEXT_SECONDARY)
+                .size(theme::TEXT_11)
+                .into();
+            let el = collapsible_text_block(
+                collapses,
+                is_expanded,
+                preview,
+                theme::TEXT_SECONDARY,
+                theme::TEXT_11,
+                theme::FONT_REGULAR,
+                expanded,
+            );
+            bubble_col = bubble_col.push(click_toggle(key, collapses, el));
+        } else {
             // Empty or missing ToolResult record: the explicit placeholder.
-            _ => {
-                bubble_col = bubble_col.push(
-                    row![
-                        lucide::arrow_down_to_line::<iced::Theme, iced::Renderer>()
-                            .size(theme::TEXT_11)
-                            .color(theme::TEXT_MUTED),
-                        text("(no result)")
-                            .size(theme::TEXT_10)
-                            .color(theme::TEXT_SECONDARY),
-                    ]
-                    .spacing(theme::SPACE_4)
-                    .align_y(Alignment::Center),
-                );
-            }
+            bubble_col = bubble_col.push(
+                row![
+                    lucide::arrow_down_to_line::<iced::Theme, iced::Renderer>()
+                        .size(theme::TEXT_11)
+                        .color(theme::TEXT_MUTED),
+                    text("(no result)")
+                        .size(theme::TEXT_10)
+                        .color(theme::TEXT_SECONDARY),
+                ]
+                .spacing(theme::SPACE_4)
+                .align_y(Alignment::Center),
+            );
         }
     }
 
@@ -1392,6 +1374,80 @@ mod tests {
         assert!(
             collapsed,
             "the long content must collapse, so the preview path ran"
+        );
+    }
+
+    fn session_meta(agent_id: &str, message_count: usize) -> SessionMetadata {
+        SessionMetadata {
+            agent_id: agent_id.to_string(),
+            last_activity: chrono::Utc::now(),
+            message_count,
+            token_length: None,
+            role: None,
+            user_name: None,
+            workspace_name: None,
+            custom_role: None,
+            custom_identifier: None,
+            launch_stopped: false,
+        }
+    }
+
+    fn selected_state(entry_rows: Option<Vec<usize>>) -> SessionsState {
+        let mut state = SessionsState::new();
+        state.sessions.settle(Ok(vec![session_meta("agent-a", 3)]));
+        state.selected_session = Some("agent-a".to_string());
+        state.entries = vec![
+            msg(ChatRole::User, Some("one")),
+            msg(ChatRole::Assistant, Some("two")),
+            msg(ChatRole::User, Some("three")),
+        ];
+        state.entry_md = vec![None, None, None];
+        state.entry_rows = entry_rows;
+        state.expanded.insert((2, 0));
+        state.rebuild_session_cache();
+        state
+    }
+
+    #[test]
+    fn a_truncate_with_stored_rows_cuts_the_ledger_at_the_entry() {
+        let mut state = selected_state(Some(vec![0, 1, 2]));
+        let _ = state.update(
+            SessionsMessage::SessionTruncated {
+                key: "agent-a".to_string(),
+                entry: 1,
+                deleted: 2,
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(state.entries.len(), 1);
+        assert_eq!(state.entry_md.len(), 1);
+        assert_eq!(state.entry_rows.as_deref(), Some(&[0][..]));
+        assert!(state.expanded.is_empty());
+        assert_eq!(state.sessions.entries()[0].message_count, 1);
+        assert_eq!(
+            state.cached_session_items[0].msg_count_label.as_deref(),
+            Some("1 msgs")
+        );
+    }
+
+    #[test]
+    fn a_truncate_after_a_live_merge_leaves_the_live_transcript_alone() {
+        let mut state = selected_state(None);
+        let _ = state.update(
+            SessionsMessage::SessionTruncated {
+                key: "agent-a".to_string(),
+                entry: 1,
+                deleted: 2,
+            },
+            &HashMap::new(),
+        );
+        assert_eq!(state.entries.len(), 3);
+        assert_eq!(state.entry_md.len(), 3);
+        assert!(state.expanded.contains(&(2, 0)));
+        assert_eq!(state.sessions.entries()[0].message_count, 1);
+        assert_eq!(
+            state.cached_session_items[0].msg_count_label.as_deref(),
+            Some("1 msgs")
         );
     }
 }
