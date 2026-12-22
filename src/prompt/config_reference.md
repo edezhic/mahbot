@@ -83,9 +83,8 @@ to every account; the other four require it.
 - `provider_order:<model>` — a media model's provider priority override, comma-separated; empty
   means the product's own pin. Valid only for a media model (a built-in media pin, a model in the
   shipped media catalogue snapshot, or the configured image/video model); a chat model is refused
-  as not a setting.
-  Under a custom chat endpoint `get` notes the order is inert for chat; a media order keeps applying
-  because media always talks to OpenRouter.
+  as not a setting. Media always talks to OpenRouter, so the order applies under a custom chat
+  endpoint too.
 - `manager_provider_order:<model>`, `worker_provider_order:<model>` — a model slot's own provider
   priority for that model, comma-separated; empty (or a value with no provider slugs) clears the
   override. The manager-side roles (Manager, Assistant, Discovery, Engineer, Maintainer) use the
@@ -96,7 +95,8 @@ to every account; the other four require it.
   model → OpenRouter's default routing (no list). The default chat model has a per-slot built-in
   list; other DeepSeek-family models fall back to `deepseek`. A slot list applies only to the model
   it was set for: changing the slot's model keeps the old entry and resolves the new model through
-  the built-in routing until a list is set for that slot and model. `get` returns the stored
+  the built-in routing until a list is set for that slot and model. Under a custom chat endpoint
+  `get` notes the list is inert for chat. `get` returns the stored
   slot-specific value (empty means no override); provider availability stays keyed by model, so
   with slots sharing a model an outage seen by one slot affects the other.
 - `web_search_provider` — `deepseek`, `exa`, `auto` (or `automatic`), or empty for automatic. `get`

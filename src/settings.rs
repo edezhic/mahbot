@@ -314,20 +314,19 @@ const ROUTING_INERT: &str = " (inert for chat — a custom chat endpoint uses no
 /// A media model's provider priority as the product uses it: the saved override, else its
 /// built-in pin.
 fn effective_media_order(config: &ConfigData, model: &str) -> String {
-    media_order_answer(config, model, config.media_order(model).unwrap_or_default())
+    media_order_answer(model, config.media_order(model).unwrap_or_default())
 }
 
 /// The order a media routing row prints once `value` is stored; `""` clears the row, so the
 /// product's own pin answers instead.
-fn media_order_answer(config: &ConfigData, model: &str, value: &str) -> String {
-    let order = match crate::config::trimmed_or_none(value) {
+fn media_order_answer(model: &str, value: &str) -> String {
+    match crate::config::trimmed_or_none(value) {
         Some(value) => value,
         None => match crate::config::default_media_routing(model) {
             Some(order) => format!("{order} (the product's own order)"),
             None => NO_BUILT_IN_ORDER.to_string(),
         },
-    };
-    with_routing_inert(config, order)
+    }
 }
 
 fn with_routing_inert(config: &ConfigData, order: String) -> String {
@@ -626,16 +625,12 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
         let clearing = crate::config::settled_order(value).is_none();
         match target {
             OrderTarget::Media => {
-                // The answer is measured before the write, with the inert sentence a custom chat
-                // endpoint appends.
+                // The answer is measured before the write, without the chat-only inert suffix
+                // (media sends its provider pin regardless of the chat endpoint).
                 let planned = routing_answer(
                     name,
                     clearing,
-                    &media_order_answer(
-                        &CONFIG.snapshot(),
-                        model,
-                        if clearing { "" } else { value },
-                    ),
+                    &media_order_answer(model, if clearing { "" } else { value }),
                 );
                 ensure_answer_fits(name, planned.len())?;
                 let stored = crate::config::persist_settled_routing_order(model, value).await?;
@@ -1219,6 +1214,40 @@ mod tests {
                 .any(|line| line.starts_with("provider_order:")),
             "the shared chat list is gone from the summary: {listing}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn inert_suffix_is_chat_only() {
+        crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        assert!(CONFIG.set_string_field("provider_endpoint", "http://127.0.0.1:9/v1"));
+
+        let model = "settings/inert-model";
+        let slot = format!("manager_provider_order:{model}");
+        assert!(
+            get(&slot)
+                .await
+                .expect("read slot")
+                .ends_with(super::ROUTING_INERT),
+            "a chat slot order notes the inert suffix under a custom endpoint"
+        );
+
+        let media = crate::config::DEFAULT_IMAGE_GEN_MODEL;
+        let media_key = format!("provider_order:{media}");
+        let answer = get(&media_key).await.expect("read media");
+        assert!(
+            !answer.contains("inert"),
+            "media always sends its provider pin, so no inert suffix: {answer}"
+        );
+        assert!(
+            !set(&media_key, "custom/host")
+                .await
+                .expect("set media")
+                .contains("inert"),
+            "the write read-back carries no inert suffix either"
+        );
+        set(&media_key, "").await.expect("clear media");
     }
 
     #[tokio::test]

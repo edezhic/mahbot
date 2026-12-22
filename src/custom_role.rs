@@ -164,7 +164,7 @@ pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
             db::params![name],
         )
         .await?;
-    // The existence check above already proved the record.
+    // Guards the race where another delete won between the check above and this DELETE.
     anyhow::ensure!(deleted > 0, "no custom role named '{name}'");
     // Past the record: nothing below aborts, so the owner is always told.
     let removed = match crate::automations::delete_automations_for_role(name).await {

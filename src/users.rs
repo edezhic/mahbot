@@ -1,6 +1,7 @@
 //! Per-account identity, workspace preference and channel bindings, in two tables of the
-//! consolidated database (`core.db`): `users` (`name`, `selected_workspace`, `granted_tools`) and
-//! `user_channels` (a channel+identifier bound to an account, with its `reply_target`).
+//! consolidated database (`core.db`): `users` (`name`, `selected_workspace`, `granted_tools`,
+//! `memory_inventory_day`) and `user_channels` (a channel+identifier bound to an account, with its
+//! `reply_target`).
 //!
 //! Identity is independent of any channel: changing a Telegram `@username` changes nothing.
 //!
@@ -69,8 +70,9 @@ pub enum AddUserOutcome {
 }
 
 impl UserStore {
-    /// Auto-create the admin account on a fresh database: idempotent, and the ONLY path that may
-    /// create the reserved name ([`refuse_admin_name`]).
+    /// Auto-create the admin account on a fresh database: idempotent, and the product's seeding
+    /// path for the reserved name. [`UserStore::add_user`] itself exempts that name from the
+    /// collision check, so callers must refuse it first through [`refuse_admin_name`].
     pub(crate) async fn ensure_admin_user(&self) -> Result<()> {
         if !self.user_exists(ADMIN_USER_NAME).await? {
             self.add_user(ADMIN_USER_NAME).await?;
@@ -587,8 +589,8 @@ pub(crate) fn is_admin_name(name: &str) -> bool {
     name == ADMIN_USER_NAME
 }
 
-/// Refuse the reserved admin name on a user-facing path: only [`UserStore::ensure_admin_user`] may
-/// create it, and the name IS the admin marker.
+/// Refuse the reserved admin name on a user-facing path: the admin is created by the product's
+/// seeding path ([`UserStore::ensure_admin_user`]), and the name IS the admin marker.
 pub(crate) fn refuse_admin_name(name: &str) -> Result<()> {
     if is_admin_name(name) {
         anyhow::bail!(
@@ -817,8 +819,8 @@ pub async fn managed_workspaces() -> Result<Vec<Workspace>> {
         .collect())
 }
 
-/// [`resolve_selected_workspace_name`] plus the workspace; `None` (a failed read) yields the
-/// personal one.
+/// [`resolve_selected_workspace_name`] plus the workspace: a failed read yields
+/// `Ok(Some(personal))`, and `Ok(None)` only when the stored selection does not resolve.
 async fn get_workspace(user_name: &str) -> Result<Option<Workspace>> {
     match resolve_selected_workspace_name(user_name).await {
         Some(ws_name) => resolve_workspace(&ws_name).await,
