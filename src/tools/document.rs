@@ -2275,20 +2275,7 @@ fn validate_docx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
         "add_image" => {
             edit_string_non_empty(object, "after", at)?;
             edit_string_non_empty(object, "image", at)?;
-            require_span_number(
-                object,
-                "width",
-                &RULES.dimension_points,
-                "a picture's width in points",
-                at,
-            )?;
-            require_span_number(
-                object,
-                "height",
-                &RULES.dimension_points,
-                "a picture's height in points",
-                at,
-            )?;
+            require_picture_size(object, at)?;
         }
         "add_table" => {
             edit_string_non_empty(object, "after", at)?;
@@ -2340,6 +2327,17 @@ fn require_span_number(
         ),
         None => Ok(()),
     }
+}
+
+/// An `add_image` edit's placed size: both sides in points within the picture span.
+fn require_picture_size(object: &serde_json::Map<String, Value>, at: &str) -> Result<()> {
+    for (key, what) in [
+        ("width", "a picture's width in points"),
+        ("height", "a picture's height in points"),
+    ] {
+        require_span_number(object, key, &RULES.dimension_points, what, at)?;
+    }
+    Ok(())
 }
 
 fn require_stated_number(
@@ -2870,20 +2868,7 @@ fn validate_xlsx_edit(
         "add_image" => {
             require_cell(object, at)?;
             edit_string_non_empty(object, "image", at)?;
-            require_span_number(
-                object,
-                "width",
-                &RULES.dimension_points,
-                "a picture's width in points",
-                at,
-            )?;
-            require_span_number(
-                object,
-                "height",
-                &RULES.dimension_points,
-                "a picture's height in points",
-                at,
-            )?;
+            require_picture_size(object, at)?;
         }
         _ => unreachable!("the op was checked against the family's vocabulary"),
     }
@@ -5041,6 +5026,39 @@ mod tests {
                 { "op": "add_slide" },
             ])
         );
+    }
+    /// `add_image`'s placed size is bounded on both sides, refused alike by docx and xlsx, width
+    /// before height.
+    #[test]
+    fn add_image_size_must_fit_the_picture_span() {
+        let edits = |family: Family, width: f64, height: f64| {
+            let edit = match family {
+                Family::Docx => json!({
+                    "op": "add_image", "after": "x", "image": "a.png",
+                    "width": width, "height": height,
+                }),
+                Family::Xlsx => json!({
+                    "op": "add_image", "sheet": "S", "cell": "A1", "image": "a.png",
+                    "width": width, "height": height,
+                }),
+                other => panic!("no add_image fixture for {}", other.as_str()),
+            };
+            validate_edits(family, &json!({ "edits": [edit] }))
+        };
+        for family in [Family::Docx, Family::Xlsx] {
+            edits(family, 100.0, 100.0).expect("a size within the span is accepted");
+        }
+        for (width, height, key, what) in [
+            (0.0, 100.0, "width", "a picture's width in points"),
+            (100.0, 20_001.0, "height", "a picture's height in points"),
+            (0.0, 0.0, "width", "a picture's width in points"),
+        ] {
+            let docx = edits(Family::Docx, width, height).unwrap_err().to_string();
+            let xlsx = edits(Family::Xlsx, width, height).unwrap_err().to_string();
+            assert_eq!(docx, xlsx, "both families refuse alike");
+            assert!(docx.contains(&format!("edits[0].{key}")), "got: {docx}");
+            assert!(docx.contains(what), "got: {docx}");
+        }
     }
     /// `metadata` is the PDF actions' own: the top-level properties do not advertise it, and only
     /// the entries that take it declare it.
