@@ -105,13 +105,13 @@ fn test_markdown_to_telegram_html() {
 #[test]
 fn a_hostile_line_never_unbalances_another_line() {
     let lines = [
-        "🔨 `mahbot-1` Fix * unclosed italic",
+        "🔨 `mahbot-1` Fix * unclosed italic (+2/-1)",
         "🔨 `mahbot-2` Use `git status` and *pair* ok",
         "🔨 `mahbot-3` <script>alert(1)</script> & tags",
         "🔨 `mahbot-4` Bold **crash** inside title",
         "🔨 `mahbot-5` [link](https://example.com/x?y=1&z=2)",
         "🔨 `mahbot-6` backtick ` unclosed",
-        "🔨 `mahbot-7` Normal ticket",
+        "🔨 `mahbot-7` Normal ticket (+12/-3)",
     ];
     let html = markdown_to_telegram_html(&lines.join("\n"));
 
@@ -122,6 +122,10 @@ fn a_hostile_line_never_unbalances_another_line() {
             "id formatting lost: {line:?}"
         );
     }
+    assert!(
+        html.contains("(+2/-1)") && html.contains("(+12/-3)"),
+        "diff stat suffix lost: {html}"
+    );
     // No unbalanced tags anywhere — an unclosed marker in a title must be escaped, not emitted as a
     // dangling tag (that would degrade the whole listing to plain text via Telegram's HTML parse
     // failure fallback).

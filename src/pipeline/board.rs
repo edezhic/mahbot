@@ -3,8 +3,9 @@
 use crate::db::{self, IntoParams, TxGuard, Value};
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
+use futures_util::future::join_all;
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
 use tracing::{debug, info, warn};
@@ -1764,23 +1765,111 @@ fn phase_emoji(phase: TicketPhase) -> &'static str {
     }
 }
 
-/// One `/board` line: the phase emoji, monospace ticket id, title. No `•`/`*` bullet — a leading
-/// `*` would pair with one in a title and swallow the id into italics.
+/// Whether a ticket's `/board` line carries its workspace's uncommitted working-tree diff stat.
+fn is_wip_phase(phase: TicketPhase) -> bool {
+    matches!(
+        phase,
+        TicketPhase::InDevelopment | TicketPhase::Verification | TicketPhase::InSanitation
+    )
+}
+
+/// The recorded commit stats of a Done ticket, or `None` when the ticket has no recorded commit or
+/// line counts.
+fn done_commit_stats(ticket: &Ticket) -> Option<(i64, i64)> {
+    match (
+        ticket.commit_hash.as_ref(),
+        ticket.lines_added,
+        ticket.lines_removed,
+    ) {
+        (Some(_), Some(added), Some(removed)) => Some((added, removed)),
+        _ => None,
+    }
+}
+
+/// The diff stat shown after a ticket's title: a Done ticket's recorded commit counts, or a WIP
+/// ticket's workspace working-tree counts.
+fn board_diff_stat(ticket: &Ticket, wip_stats: &HashMap<String, (i64, i64)>) -> Option<(i64, i64)> {
+    if ticket.phase == TicketPhase::Done {
+        done_commit_stats(ticket)
+    } else if is_wip_phase(ticket.phase) {
+        wip_stats.get(&ticket.workspace_name).copied()
+    } else {
+        None
+    }
+}
+
+/// The uncommitted working-tree diff stat for every workspace that holds a WIP ticket, computed at
+/// most once per workspace. A workspace that cannot be looked up or read is absent, so its tickets
+/// get no suffix.
+pub(crate) async fn wip_workspace_stats(tickets: &[&Ticket]) -> HashMap<String, (i64, i64)> {
+    let names: HashSet<&str> = tickets
+        .iter()
+        .filter(|ticket| is_wip_phase(ticket.phase))
+        .map(|ticket| ticket.workspace_name.as_str())
+        .collect();
+    if names.is_empty() {
+        return HashMap::new();
+    }
+    let workspaces = match crate::workspace::store().list().await {
+        Ok(workspaces) => workspaces,
+        Err(e) => {
+            warn!(error = %e, "Failed to load workspaces for /board diff stats");
+            return HashMap::new();
+        }
+    };
+    let snapshots = join_all(
+        workspaces
+            .into_iter()
+            .filter(|ws| names.contains(ws.name.as_str()))
+            .map(|ws| async move {
+                let path = std::path::Path::new(&ws.path);
+                match crate::git::commands::run_git_worktree_snapshot(path).await {
+                    Ok(snapshot) => Some((ws.name, (snapshot.stats.added, snapshot.stats.removed))),
+                    Err(e) => {
+                        warn!(
+                            workspace = %ws.name,
+                            error = %e,
+                            "Failed to read working-tree diff stats for /board"
+                        );
+                        None
+                    }
+                }
+            }),
+    )
+    .await;
+    snapshots.into_iter().flatten().collect()
+}
+
+/// One `/board` line: the phase emoji, monospace ticket id, title, and an optional diff stat suffix
+/// ` (+added/-removed)`. No `•`/`*` bullet — a leading `*` would pair with one in a title and
+/// swallow the id into italics.
 #[must_use]
-pub(crate) fn format_board_line(phase: TicketPhase, id: &str, title: &str) -> String {
-    format!("{} `{}` {}", phase_emoji(phase), id, title)
+pub(crate) fn format_board_line(
+    phase: TicketPhase,
+    id: &str,
+    title: &str,
+    diff_stat: Option<(i64, i64)>,
+) -> String {
+    let mut line = format!("{} `{}` {}", phase_emoji(phase), id, title);
+    if let Some((added, removed)) = diff_stat {
+        let _ = write!(line, " (+{added}/-{removed})");
+    }
+    line
 }
 
 /// The complete `/board` reply: an all-workspaces header, then one [`format_board_line`] per
-/// ticket.
+/// ticket. `wip_stats` maps each workspace name to its uncommitted working-tree diff stat.
 #[must_use]
-pub(crate) fn board_listing_text(tickets: &[&Ticket]) -> String {
+pub(crate) fn board_listing_text(
+    tickets: &[&Ticket],
+    wip_stats: &HashMap<String, (i64, i64)>,
+) -> String {
     if tickets.is_empty() {
         return "All workspaces — no tickets".to_string();
     }
     let listing = tickets
         .iter()
-        .map(|t| format_board_line(t.phase, &t.id, &t.title))
+        .map(|t| format_board_line(t.phase, &t.id, &t.title, board_diff_stat(t, wip_stats)))
         .collect::<Vec<_>>()
         .join("\n");
     let noun = if tickets.len() == 1 {
@@ -1815,13 +1904,117 @@ pub(crate) fn archive_reply(result: Result<u64>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::test::TicketFixture;
 
     /// The `/board` line format is pinned: the channel's HTML conversion relies on it.
     #[test]
     fn board_line_is_pinned() {
         assert_eq!(
-            format_board_line(TicketPhase::InDevelopment, "mahbot-123", "Title"),
+            format_board_line(TicketPhase::InDevelopment, "mahbot-123", "Title", None),
             "🔨 `mahbot-123` Title"
         );
+        assert_eq!(
+            format_board_line(
+                TicketPhase::InDevelopment,
+                "mahbot-123",
+                "Title",
+                Some((12, 3))
+            ),
+            "🔨 `mahbot-123` Title (+12/-3)"
+        );
+        assert_eq!(
+            format_board_line(TicketPhase::Done, "mahbot-1234", "Some title", Some((0, 0))),
+            "✅ `mahbot-1234` Some title (+0/-0)"
+        );
+    }
+
+    /// Done tickets show their recorded commit stats; WIP tickets show their workspace's
+    /// working-tree stats; every other ticket keeps its bare line.
+    #[test]
+    fn board_listing_appends_diff_stats_only_to_done_and_wip_tickets() {
+        let mut done = TicketFixture::new("mahbot-1", TicketPhase::Done)
+            .title("Done")
+            .build();
+        done.commit_hash = Some("abc123".into());
+        done.lines_added = Some(12);
+        done.lines_removed = Some(3);
+
+        let mut done_without_counts = TicketFixture::new("mahbot-2", TicketPhase::Done)
+            .title("No counts")
+            .build();
+        done_without_counts.commit_hash = Some("abc123".into());
+
+        let wip = TicketFixture::new("mahbot-3", TicketPhase::InDevelopment)
+            .title("Developing")
+            .workspace("wip_ws")
+            .build();
+        let clean = TicketFixture::new("mahbot-4", TicketPhase::InSanitation)
+            .title("Clean")
+            .workspace("clean_ws")
+            .build();
+        let unreadable = TicketFixture::new("mahbot-5", TicketPhase::Verification)
+            .title("Unreadable")
+            .workspace("gone_ws")
+            .build();
+        let queued = TicketFixture::new("mahbot-6", TicketPhase::Queued)
+            .title("Queued")
+            .workspace("wip_ws")
+            .build();
+
+        let tickets = [
+            &done,
+            &done_without_counts,
+            &wip,
+            &clean,
+            &unreadable,
+            &queued,
+        ];
+        let wip_stats = HashMap::from([
+            ("wip_ws".to_string(), (7, 2)),
+            ("clean_ws".to_string(), (0, 0)),
+        ]);
+
+        assert_eq!(
+            board_listing_text(&tickets, &wip_stats),
+            "All workspaces — 6 tickets\n\
+             ✅ `mahbot-1` Done (+12/-3)\n\
+             ✅ `mahbot-2` No counts\n\
+             🔨 `mahbot-3` Developing (+7/-2)\n\
+             🧹 `mahbot-4` Clean (+0/-0)\n\
+             🎯 `mahbot-5` Unreadable\n\
+             ⏳ `mahbot-6` Queued"
+        );
+    }
+
+    /// WIP stats are read once from each workspace's working tree, including untracked files; a
+    /// workspace that is not a readable repository simply has no entry.
+    #[tokio::test]
+    async fn wip_workspace_stats_reads_the_working_tree() {
+        let _guard = crate::util::test::STORE_LOCK.lock().await;
+        crate::util::test::init_test_stores().await;
+        let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
+        let ws = crate::util::test::create_test_workspace(
+            repo_path.to_str().unwrap(),
+            "board_wip_stats_ws",
+        )
+        .await;
+        std::fs::write(
+            repo_path.join("test.txt"),
+            b"line1\nline2\nchanged\nline4\n",
+        )
+        .unwrap();
+        std::fs::write(repo_path.join("new.txt"), b"a\nb\n").unwrap();
+
+        let wip = TicketFixture::new("mahbot-wip", TicketPhase::InDevelopment)
+            .workspace(&ws.name)
+            .build();
+        let unreadable = TicketFixture::new("mahbot-gone", TicketPhase::Verification)
+            .workspace("board_missing_ws")
+            .build();
+        let stats = wip_workspace_stats(&[&wip, &unreadable]).await;
+
+        assert_eq!(stats.get(&ws.name), Some(&(4, 1)));
+        assert!(!stats.contains_key("board_missing_ws"));
+        drop(repo_dir);
     }
 }

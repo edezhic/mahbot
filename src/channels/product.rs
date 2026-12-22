@@ -263,7 +263,8 @@ impl Operations for ProductOperations {
         {
             Ok(tickets) => {
                 let ordered = crate::pipeline::board::BoardStore::board_display_order(&tickets);
-                crate::pipeline::board::board_listing_text(&ordered)
+                let wip_stats = crate::pipeline::board::wip_workspace_stats(&ordered).await;
+                crate::pipeline::board::board_listing_text(&ordered, &wip_stats)
             }
             Err(e) => format!("Failed to load the board: {e}"),
         }
