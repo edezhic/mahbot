@@ -20,7 +20,7 @@
 //! disagreement would be a search whose output came from somewhere the agent did not look.
 //!
 //! Refused, with [`refusal_message`] rendering the tool error rather than a partial result: a
-//! redirection the runner cannot apply ([`redirects_supported`]); an own-image member [`build`]
+//! redirection the runner cannot apply ([`parse_redirects`]); an own-image member [`build`]
 //! cannot run as one plain call ([`own_image_reference`]); a fold whose shell state a later fold
 //! would have observed; a `cd` the tracking cannot follow ([`tracked_cd`], [`keyword_cd`]) — a
 //! following step would run in the wrong directory.
@@ -55,8 +55,8 @@ use super::{
 #[derive(Debug)]
 pub(super) struct Plan {
     pub(super) steps: Vec<Step>,
-    /// This service's own image: the program every [`Run::Own`] step runs, and the path
-    /// [`own_image_plan`] compares words against.
+    /// This service's own image: the program every [`Run::Own`] step runs — [`spawn_group`]
+    /// spawns it for a foreground plan, and the background runner for a direct one.
     pub(super) exe: PathBuf,
 }
 
@@ -241,7 +241,7 @@ pub(super) fn build(
             }
         };
         flush_fold(&mut steps, &mut fold);
-        redirects_supported(&redirects).map_err(Refusal::Shape)?;
+        parse_redirects(&redirects).map_err(Refusal::Shape)?;
         tracked.clone_from(&cwd);
         steps.push(Step {
             run: Run::Own { args, redirects },
@@ -363,14 +363,6 @@ fn state_verb(text: &str) -> Option<String> {
     None
 }
 
-/// The closed set of redirect spellings the runner can apply: `>`/`1>` and `>>`/`1>>` (stdout),
-/// `2>`/`2>>` (stderr), `<` (stdin), the merge `2>&1`, and `nul`/`NUL` as the null device.
-/// Everything else is a named refusal, never an approximation, and the reason names the spelling
-/// since the agent can change it and the runner cannot.
-fn redirects_supported(redirects: &[String]) -> Result<(), String> {
-    parse_redirects(redirects).map(|_| ())
-}
-
 #[derive(Debug)]
 enum Redirect {
     Stdin(String),
@@ -380,7 +372,10 @@ enum Redirect {
 }
 
 /// Parse a member's verbatim redirect spellings; `Err` is the agent-facing refusal for one outside
-/// the closed set.
+/// the closed set: `>`/`1>` and `>>`/`1>>` (stdout), `2>`/`2>>` (stderr), `<` (stdin), the merge
+/// `2>&1`, and `nul`/`NUL` as the null device. Everything else is a named refusal, never an
+/// approximation, and the reason names the spelling since the agent can change it and the runner
+/// cannot.
 fn parse_redirects(redirects: &[String]) -> Result<Vec<Redirect>, String> {
     let mut parsed = Vec::new();
     let mut words = redirects.iter();
@@ -1122,15 +1117,6 @@ struct CaptureBudgets {
     stderr: CaptureBudget,
 }
 
-impl CaptureBudgets {
-    fn new() -> Self {
-        Self {
-            stdout: CaptureBudget::new(SHELL_PIPE_READ_CAP),
-            stderr: CaptureBudget::new(SHELL_PIPE_READ_CAP),
-        }
-    }
-}
-
 /// Run a plan: every group in order, each member spawned with the containment the single-child
 /// runner gives its one child, its output captured into the run's streams, and the run's bounds —
 /// one deadline, one memory cadence, one capture budget per stream, one output drain — applied to
@@ -1149,7 +1135,10 @@ pub(super) async fn run(
     // them or ended the tree itself.
     let mut kill_guard = KillOnDrop::new(tree.clone());
     let cancel = tokio_util::sync::CancellationToken::new();
-    let budgets = CaptureBudgets::new();
+    let budgets = CaptureBudgets {
+        stdout: CaptureBudget::new(SHELL_PIPE_READ_CAP),
+        stderr: CaptureBudget::new(SHELL_PIPE_READ_CAP),
+    };
     let mut readers = Readers::default();
     let mut watchdog = Watchdog::new(Some(timeout));
     // cmd's errorlevel: the last executed group's status gates the next, and a skipped group leaves
@@ -1499,15 +1488,12 @@ async fn wait_group(
             }
         }
     };
-    match end {
-        GroupEnd::Reaped => {
-            for (member, status) in members.iter_mut().zip(statuses) {
-                member.status = status;
-            }
-            GroupEnd::Reaped
+    if matches!(end, GroupEnd::Reaped) {
+        for (member, status) in members.iter_mut().zip(statuses) {
+            member.status = status;
         }
-        other => other,
     }
+    end
 }
 
 /// End the group the run was waiting for: each member is signalled (the fallback where containment
