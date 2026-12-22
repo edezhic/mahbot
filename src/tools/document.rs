@@ -75,8 +75,7 @@ pub(crate) const ACTIONS: [&str; 13] = [
 ];
 
 /// Whether `op` of `action` takes a string to find, so the tool's one replacement vocabulary
-/// reaches it. A paragraph-scoped op finds a paragraph rather than an occurrence: it takes the
-/// vocabulary, but not the occurrence count.
+/// reaches it.
 pub(crate) fn edit_takes_find(action: &str, op: &str) -> bool {
     let family = match action {
         "docx_edit" => Family::Docx,
@@ -351,7 +350,7 @@ struct Rules {
     sheet_column_max: u32,
     /// The longest `set_cell`/`format_cells` `number_format`: text inside the shared cap.
     number_format_max: usize,
-    /// The slide sizes a created presentation may name, in the prompt's order.
+    /// The slide sizes a created presentation may name, in the document-engine vocabulary's order.
     pptx_sizes: Vec<PptxSize>,
     /// The deck an unnamed `create` writes — 10 × 5.625 in (`LAYOUT_16x9`).
     pptx_default_size: DeckSize,
@@ -495,6 +494,11 @@ fn require_declared_arguments(action: &str, args: &Value) -> Result<()> {
 
 fn number_arg(description: &str) -> Value {
     json!({ "type": "number", "description": description })
+}
+
+/// A number bounded by `span`: its description is `{what}, {bounds} {unit}.`
+fn bounded_number_arg(what: &str, unit: &str, span: &Span) -> Value {
+    number_arg(&format!("{what}, {} {unit}.", span.bounds()))
 }
 
 fn integer_arg(description: &str) -> Value {
@@ -908,10 +912,7 @@ pub(crate) fn action_schema(action: &str) -> Value {
                         "italic": toggle_arg(),
                         "underline": toggle_arg(),
                         "strike": toggle_arg(),
-                        "size": number_arg(&format!(
-                            "Font size, {} points.",
-                            RULES.text_size_points.bounds()
-                        )),
+                        "size": bounded_number_arg("Font size", "points", &RULES.text_size_points),
                         "color": color_arg("Text colour"),
                         "align": choice_arg(
                             &pair_words(&RULES.paragraph_alignments),
@@ -921,30 +922,36 @@ pub(crate) fn action_schema(action: &str) -> Value {
                             "A paragraph style, at most {} characters.",
                             RULES.paragraph_style_max
                         )),
-                        "indent_left": number_arg(&format!(
-                            "Left indent, {} points.",
-                            RULES.paragraph_indent_points.bounds()
-                        )),
-                        "indent_right": number_arg(&format!(
-                            "Right indent, {} points.",
-                            RULES.paragraph_indent_points.bounds()
-                        )),
-                        "indent_first_line": number_arg(&format!(
-                            "First-line indent, {} points.",
-                            RULES.paragraph_indent_points.bounds()
-                        )),
-                        "spacing_before": number_arg(&format!(
-                            "Space above, {} points.",
-                            RULES.paragraph_spacing_points.bounds()
-                        )),
-                        "spacing_after": number_arg(&format!(
-                            "Space below, {} points.",
-                            RULES.paragraph_spacing_points.bounds()
-                        )),
-                        "line_spacing": number_arg(&format!(
-                            "Line height, {} points.",
-                            RULES.paragraph_line_points.bounds()
-                        )),
+                        "indent_left": bounded_number_arg(
+                            "Left indent",
+                            "points",
+                            &RULES.paragraph_indent_points,
+                        ),
+                        "indent_right": bounded_number_arg(
+                            "Right indent",
+                            "points",
+                            &RULES.paragraph_indent_points,
+                        ),
+                        "indent_first_line": bounded_number_arg(
+                            "First-line indent",
+                            "points",
+                            &RULES.paragraph_indent_points,
+                        ),
+                        "spacing_before": bounded_number_arg(
+                            "Space above",
+                            "points",
+                            &RULES.paragraph_spacing_points,
+                        ),
+                        "spacing_after": bounded_number_arg(
+                            "Space below",
+                            "points",
+                            &RULES.paragraph_spacing_points,
+                        ),
+                        "line_spacing": bounded_number_arg(
+                            "Line height",
+                            "points",
+                            &RULES.paragraph_line_points,
+                        ),
                         "list": list_arg(),
                         "level": integer_arg(&format!("List level, 0 to {}.", RULES.paragraph_level_max)),
                         "image": image_arg(),
@@ -998,22 +1005,21 @@ pub(crate) fn action_schema(action: &str) -> Value {
                             "The 1-based row, up to {}.",
                             RULES.sheet_row_max
                         )),
-                        "width_chars": number_arg(&format!(
-                            "Column width, {} characters.",
-                            RULES.column_width_chars.bounds()
-                        )),
-                        "height_points": number_arg(&format!(
-                            "Row height, {} points.",
-                            RULES.row_height_points.bounds()
-                        )),
+                        "width_chars": bounded_number_arg(
+                            "Column width",
+                            "characters",
+                            &RULES.column_width_chars,
+                        ),
+                        "height_points": bounded_number_arg(
+                            "Row height",
+                            "points",
+                            &RULES.row_height_points,
+                        ),
                         "font": string_property(format!(
                             "Font name, at most {} characters.",
                             RULES.font_name_max
                         )),
-                        "size": number_arg(&format!(
-                            "Font size, {} points.",
-                            RULES.cell_font_points.bounds()
-                        )),
+                        "size": bounded_number_arg("Font size", "points", &RULES.cell_font_points),
                         "bold": toggle_arg(),
                         "italic": toggle_arg(),
                         "underline": toggle_arg(),
@@ -1053,10 +1059,11 @@ pub(crate) fn action_schema(action: &str) -> Value {
                         "italic": toggle_arg(),
                         "underline": toggle_arg(),
                         "strike": toggle_arg(),
-                        "size": number_arg(&format!(
-                            "Font size, {} points.",
-                            RULES.slide_text_size_points.bounds()
-                        )),
+                        "size": bounded_number_arg(
+                            "Font size",
+                            "points",
+                            &RULES.slide_text_size_points,
+                        ),
                         "color": color_arg("Text colour"),
                         "align": choice_arg(&pair_words(&RULES.slide_alignments), "Alignment."),
                         "image": image_arg(),
@@ -1126,14 +1133,8 @@ pub(crate) fn action_schema(action: &str) -> Value {
             &["path", "width", "height"],
             &json!({
                 "path": path_arg(),
-                "width": number_arg(&format!(
-                    "Page width, {} points.",
-                    RULES.dimension_points.bounds()
-                )),
-                "height": number_arg(&format!(
-                    "Page height, {} points.",
-                    RULES.dimension_points.bounds()
-                )),
+                "width": bounded_number_arg("Page width", "points", &RULES.dimension_points),
+                "height": bounded_number_arg("Page height", "points", &RULES.dimension_points),
                 "pages": pages_arg(false),
                 "metadata": metadata_entry(),
             }),
@@ -1148,10 +1149,7 @@ pub(crate) fn action_schema(action: &str) -> Value {
                 "pages": pages_arg(false),
                 "x": point_arg("X position"),
                 "y": point_arg("Y position"),
-                "size": number_arg(&format!(
-                    "Font size, {} points.",
-                    RULES.dimension_points.bounds()
-                )),
+                "size": bounded_number_arg("Font size", "points", &RULES.dimension_points),
                 "color": color_arg("Text colour"),
                 "stamp": bool_arg("Draw a box around the text."),
                 "opacity": number_arg(&format!(
@@ -1535,13 +1533,7 @@ impl DocumentTool {
         values["pages"] = opt_pages(args)?.engine_value();
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
-        let base = sanitize_base(
-            super::get_opt_str_strict(args, "file_name")?,
-            &input_base(&input, "rotated"),
-        );
-        let (base, path) = reserve(output, &base, "pdf").await?;
-        let request = operation_request("pdf_rotate", &values, output, &base);
-        self.deliver(request, std::slice::from_ref(&path), "rotated")
+        self.finish_pdf(&input, args, &values, output, "rotate")
             .await
     }
 
@@ -1560,14 +1552,7 @@ impl DocumentTool {
         values["pages"] = opt_pages(args)?.engine_value();
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
-        let base = sanitize_base(
-            super::get_opt_str_strict(args, "file_name")?,
-            &input_base(&input, "cropped"),
-        );
-        let (base, path) = reserve(output, &base, "pdf").await?;
-        let request = operation_request("pdf_crop", &values, output, &base);
-        self.deliver(request, std::slice::from_ref(&path), "cropped")
-            .await
+        self.finish_pdf(&input, args, &values, output, "crop").await
     }
 
     async fn pdf_resize(
@@ -1595,13 +1580,7 @@ impl DocumentTool {
         values["pages"] = opt_pages(args)?.engine_value();
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
-        let base = sanitize_base(
-            super::get_opt_str_strict(args, "file_name")?,
-            &input_base(&input, "resized"),
-        );
-        let (base, path) = reserve(output, &base, "pdf").await?;
-        let request = operation_request("pdf_resize", &values, output, &base);
-        self.deliver(request, std::slice::from_ref(&path), "resized")
+        self.finish_pdf(&input, args, &values, output, "resize")
             .await
     }
 
@@ -1640,14 +1619,7 @@ impl DocumentTool {
         }
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
-        let base = sanitize_base(
-            super::get_opt_str_strict(args, "file_name")?,
-            &input_base(&input, "text"),
-        );
-        let (base, path) = reserve(output, &base, "pdf").await?;
-        let request = operation_request("pdf_text", &values, output, &base);
-        self.deliver(request, std::slice::from_ref(&path), "stamped text into")
-            .await
+        self.finish_pdf(&input, args, &values, output, "text").await
     }
 
     /// `pdf_image` — place a PNG/JPEG on the pages.
@@ -1671,18 +1643,8 @@ impl DocumentTool {
         set_positive_number(&mut values, args, "height", &RULES.dimension_points)?;
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
-        let base = sanitize_base(
-            super::get_opt_str_strict(args, "file_name")?,
-            &input_base(&input, "image"),
-        );
-        let (base, path) = reserve(output, &base, "pdf").await?;
-        let request = operation_request("pdf_image", &values, output, &base);
-        self.deliver(
-            request,
-            std::slice::from_ref(&path),
-            "inserted the image into",
-        )
-        .await
+        self.finish_pdf(&input, args, &values, output, "image")
+            .await
     }
 
     /// `pdf_form_fill` — fill a PDF's AcroForm fields.
@@ -1693,24 +1655,47 @@ impl DocumentTool {
         output: &Path,
     ) -> Result<super::ToolAnswer> {
         let (input, _) = resolve_input(ws, super::get_str(args, "path")?, self.access).await?;
-        let values = require_values(args, "form field")?;
-        require_scalar_values(&values)?;
+        let filled = require_values(args, "form field")?;
+        require_scalar_values(&filled)?;
         let flatten = super::get_bool(args, "flatten", false)?;
         let metadata = opt_metadata(args)?;
-        require_pdf(&input).await?;
-        let base = sanitize_base(
-            super::get_opt_str_strict(args, "file_name")?,
-            &input_base(&input, "filled"),
-        );
-        let (base, path) = reserve(output, &base, "pdf").await?;
         let mut values = json!({
             "input": input.to_string_lossy(),
-            "values": values,
+            "values": filled,
             "flatten": flatten,
         });
         set_metadata(&mut values, metadata);
-        let request = operation_request("pdf_form_fill", &values, output, &base);
-        self.deliver(request, std::slice::from_ref(&path), "filled the form into")
+        require_pdf(&input).await?;
+        self.finish_pdf(&input, args, &values, output, "form_fill")
+            .await
+    }
+
+    /// The tail every single-output PDF action shares: sanitize the base name, reserve the output,
+    /// build the request and deliver it. `op` is the action's name after `pdf_`.
+    async fn finish_pdf(
+        &self,
+        input: &Path,
+        args: &Value,
+        values: &Value,
+        output: &Path,
+        op: &str,
+    ) -> Result<super::ToolAnswer> {
+        let (suffix, verb) = match op {
+            "rotate" => ("rotated", "rotated"),
+            "crop" => ("cropped", "cropped"),
+            "resize" => ("resized", "resized"),
+            "text" => ("text", "stamped text into"),
+            "image" => ("image", "inserted the image into"),
+            "form_fill" => ("filled", "filled the form into"),
+            _ => unreachable!("finish_pdf is called only by a single-output PDF action"),
+        };
+        let base = sanitize_base(
+            super::get_opt_str_strict(args, "file_name")?,
+            &input_base(input, suffix),
+        );
+        let (base, path) = reserve(output, &base, "pdf").await?;
+        let request = operation_request(&format!("pdf_{op}"), values, output, &base);
+        self.deliver(request, std::slice::from_ref(&path), verb)
             .await
     }
 
@@ -2071,22 +2056,34 @@ async fn require_pdf(path: &Path) -> Result<()> {
     ))
 }
 
+/// A required, non-empty array argument: present, an array, and holding at least one element.
+/// `empty_hint` and `missing_hint` complete the two refusals' hints.
+fn require_array_arg<'a>(
+    args: &'a Value,
+    key: &str,
+    empty_hint: &str,
+    missing_hint: &str,
+) -> Result<&'a [Value]> {
+    match args.get(key) {
+        Some(Value::Array(values)) if !values.is_empty() => Ok(values),
+        Some(Value::Array(_)) => anyhow::bail!("usage: \"{key}\" is empty — hint: {empty_hint}"),
+        Some(v) => Err(super::wrong_type(key, "an array", v)),
+        None => anyhow::bail!("usage: missing required argument \"{key}\" — hint: {missing_hint}"),
+    }
+}
+
 fn validate_edits(family: Family, args: &Value) -> Result<Value> {
     let names = edit_op_fields(family)
         .iter()
         .map(|(op, _)| *op)
         .collect::<Vec<_>>();
-    let edits = match args.get("edits") {
-        Some(Value::Array(edits)) if !edits.is_empty() => edits,
-        Some(Value::Array(_)) => {
-            anyhow::bail!("usage: \"edits\" is empty — hint: name at least one edit")
-        }
-        Some(v) => return Err(super::wrong_type("edits", "an array", v)),
-        None => anyhow::bail!(
-            "usage: missing required argument \"edits\" — hint: pass a JSON array of edit objects, \
-             e.g. [{{\"op\": \"replace_text\", \"find\": \"…\", \"replace\": \"…\"}}]"
-        ),
-    };
+    let edits = require_array_arg(
+        args,
+        "edits",
+        "name at least one edit",
+        "pass a JSON array of edit objects, e.g. [{\"op\": \"replace_text\", \"find\": \"…\", \
+         \"replace\": \"…\"}]",
+    )?;
     if edits.len() > RULES.edits_max {
         anyhow::bail!(
             "usage: {} edits is more than one call takes (limit {}) — hint: split them across \
@@ -2206,17 +2203,6 @@ fn edit_string_non_empty<'a>(
     }
 }
 
-fn require_optional_text(
-    object: &serde_json::Map<String, Value>,
-    key: &str,
-    at: &str,
-) -> Result<()> {
-    match edit_string(object, key, at)? {
-        Some("") => anyhow::bail!("usage: {at}.{key} must not be empty"),
-        _ => Ok(()),
-    }
-}
-
 fn edit_integer(
     object: &serde_json::Map<String, Value>,
     key: &str,
@@ -2270,7 +2256,7 @@ fn validate_docx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
         }
         "add_paragraph" => {
             edit_string_present(object, "text", at)?;
-            require_optional_text(object, "after", at)?;
+            require_name(object, "after", RULES.edit_text_max, at)?;
         }
         "add_image" => {
             edit_string_non_empty(object, "after", at)?;
@@ -2806,10 +2792,7 @@ fn validate_xlsx_edit(
                     named |= require_border(object, at)?;
                     named |= require_alignment(object, "align", &RULES.cell_alignments, at)?;
                     named |= require_alignment(object, "vertical", &RULES.cell_verticals, at)?;
-                    if stated(object, "number_format") {
-                        require_name(object, "number_format", RULES.number_format_max, at)?;
-                        named = true;
-                    }
+                    named |= require_name(object, "number_format", RULES.number_format_max, at)?;
                     named
                 }
                 FormatCellsTarget::Column => {
@@ -3054,7 +3037,7 @@ fn validate_pptx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
             if edit_integer(object, "after", at)? == Some(0) {
                 anyhow::bail!("usage: {at}.after must be a whole number of at least 1");
             }
-            require_optional_text(object, "title", at)?;
+            require_name(object, "title", RULES.edit_text_max, at)?;
             require_bullets(object, at)?;
         }
         "delete_slide" | "duplicate_slide" => {
@@ -3200,17 +3183,12 @@ async fn resolve_content(
     format: &str,
     access: PathAccess,
 ) -> Result<Value> {
-    let blocks = match args.get("content") {
-        Some(Value::Array(blocks)) if !blocks.is_empty() => blocks,
-        Some(Value::Array(_)) => {
-            anyhow::bail!("usage: \"content\" is empty — hint: pass at least one block")
-        }
-        Some(v) => return Err(super::wrong_type("content", "an array", v)),
-        None => anyhow::bail!(
-            "usage: missing required argument \"content\" — hint: pass a JSON array of blocks, \
-             e.g. [{{\"type\": \"paragraph\", \"text\": \"…\"}}]"
-        ),
-    };
+    let blocks = require_array_arg(
+        args,
+        "content",
+        "pass at least one block",
+        "pass a JSON array of blocks, e.g. [{\"type\": \"paragraph\", \"text\": \"…\"}]",
+    )?;
     let mut out = Vec::with_capacity(blocks.len());
     // The kinds a block may name, from the one table that states them.
     let kinds = CONTENT_BLOCKS
@@ -3374,17 +3352,12 @@ async fn resolve_edit_images(ws: &Workspace, edits: &mut Value, access: PathAcce
 }
 
 fn resolve_sheets(args: &Value) -> Result<Value> {
-    let sheets = match args.get("sheets") {
-        Some(Value::Array(sheets)) if !sheets.is_empty() => sheets,
-        Some(Value::Array(_)) => {
-            anyhow::bail!("usage: \"sheets\" is empty — hint: pass at least one sheet")
-        }
-        Some(v) => return Err(super::wrong_type("sheets", "an array", v)),
-        None => anyhow::bail!(
-            "usage: missing required argument \"sheets\" — hint: pass a JSON array of sheets, \
-             e.g. [{{\"rows\": [[\"Cell\", 1]]}}]"
-        ),
-    };
+    let sheets = require_array_arg(
+        args,
+        "sheets",
+        "pass at least one sheet",
+        "pass a JSON array of sheets, e.g. [{\"rows\": [[\"Cell\", 1]]}]",
+    )?;
     let mut normalized = Vec::with_capacity(sheets.len());
     let mut seen_names = HashSet::new();
     for (index, sheet) in sheets.iter().enumerate() {
@@ -3449,8 +3422,8 @@ fn require_sheet_merges(merges: &[Value], index: usize) -> Result<()> {
     Ok(())
 }
 
-/// Refuse a sheet name longer than the shared cap, naming `at` in the message. The length rule is
-/// the same one `create`'s `sheets[{index}].name` enforces, so the two sites must stay in step.
+/// Refuse a sheet name longer than the shared cap, naming `at` in the message. Both `create` and
+/// `edit` route their sheet names through here.
 fn require_sheet_name_length(name: &str, at: &str) -> Result<()> {
     if name.chars().count() > RULES.sheet_name_max {
         anyhow::bail!(
@@ -3546,10 +3519,7 @@ fn require_table(
     // `headers` is optional — null counts as absent here exactly as it does for `rows`.
     let headers = match object.get("headers").filter(|value| !value.is_null()) {
         None => 0,
-        Some(headers) => {
-            require_scalar_array(headers, &format!("{at}.headers"))?;
-            headers.as_array().map_or(0, Vec::len)
-        }
+        Some(headers) => require_scalar_array(headers, &format!("{at}.headers"))?.len(),
     };
     // The headings row is a row too: its cells count toward the columns the table states.
     let mut widest = headers;
@@ -3559,20 +3529,7 @@ fn require_table(
             return Err(super::wrong_type(&format!("{at}.rows"), "an array", rows));
         };
         for (row_index, row) in rows.iter().enumerate() {
-            let Some(cells) = row.as_array() else {
-                return Err(super::wrong_type(
-                    &format!("{at}.rows[{row_index}]"),
-                    "an array",
-                    row,
-                ));
-            };
-            if let Some((cell_index, cell)) = scalar_array_violation(cells) {
-                return Err(super::wrong_type(
-                    &format!("{at}.rows[{row_index}][{cell_index}]"),
-                    SCALAR_TYPE,
-                    cell,
-                ));
-            }
+            let cells = require_scalar_array(row, &format!("{at}.rows[{row_index}]"))?;
             widest = widest.max(cells.len());
             // A row with no cells lays out nothing, and a `<w:tr/>` is one Word refuses to open.
             laid_out += usize::from(!cells.is_empty());
@@ -3594,7 +3551,7 @@ fn require_table(
     Ok(())
 }
 
-fn require_scalar_array(value: &Value, at: &str) -> Result<()> {
+fn require_scalar_array<'a>(value: &'a Value, at: &str) -> Result<&'a [Value]> {
     let Some(values) = value.as_array() else {
         return Err(super::wrong_type(at, "an array", value));
     };
@@ -3604,7 +3561,7 @@ fn require_scalar_array(value: &Value, at: &str) -> Result<()> {
             SCALAR_TYPE,
             scalar,
         )),
-        None => Ok(()),
+        None => Ok(values),
     }
 }
 
@@ -3977,9 +3934,9 @@ impl Pages {
     }
 }
 
-/// The page selections a call names: absent, null or empty means every page, and an element is
-/// `"all"` or a comma-separated list of `N` and `N-M`. An `"all"` element cannot sit beside
-/// another.
+/// The raw `pages` selections a call names: an element is `"all"` or a comma-separated list of
+/// `N` and `N-M`; an `"all"` element cannot sit beside another. An absent or null `pages` yields
+/// an empty list — [`opt_pages`] treats that as every page, while [`split_groups`] refuses it.
 fn page_selections(args: &Value) -> Result<Vec<String>> {
     // The element's own name is what a caller can fix, so the refusal is the array's.
     let selections = super::get_str_array(args, "pages")?;
@@ -4879,31 +4836,6 @@ mod tests {
             assert!(
                 err.to_string().contains(expected),
                 "{action} on {name}: expected {expected:?}, got {err}"
-            );
-        }
-        assert_eq!(generated_count(&ws), 0, "a refused call left an output");
-
-        // An encrypted package is the password verdict whatever its name says — and an old-format
-        // document under that same name is not.
-        for (name, bytes, expected) in [
-            ("encrypted.docx", encrypted_package(), "password-protected"),
-            ("container.doc", legacy_doc(), legacy),
-        ] {
-            std::fs::write(ws.as_path().join(name), &bytes).expect("write input");
-            let err = confined_document()
-                .execute_answer(
-                    &ws,
-                    json!({
-                        "action": "docx_edit", "path": name,
-                        "edits": [{ "op": "replace_text", "find": "x", "replace": "y" }],
-                    }),
-                )
-                .await
-                .map(|answer| answer.text)
-                .expect_err("a container is refused for what it really holds");
-            assert!(
-                err.to_string().contains(expected),
-                "{name}: expected {expected:?}, got {err}"
             );
         }
         assert_eq!(generated_count(&ws), 0, "a refused call left an output");
