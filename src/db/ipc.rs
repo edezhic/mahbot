@@ -10,9 +10,10 @@
 //! window ([`crate::window_requests`]).
 //!
 //! A frame that carries a `call` is an operation; a diagnostic query names a physical store
-//! (`core` or `logs`), and an unknown store is refused as before. The call channel is
-//! same-user-only like the diagnostic one, and FAIL-CLOSED: if the socket could not be restricted
-//! to the instance's own user, queries keep working and operations are refused.
+//! (`core` or `logs`; `raise` asks for a window raise and queries nothing), and an unknown store is
+//! refused as before. The call channel is same-user-only like the diagnostic one, and FAIL-CLOSED:
+//! if the socket could not be restricted to the instance's own user, queries keep working and
+//! operations are refused.
 //!
 //! Neither side gives up on an accepted operation: the instance answers every call it took (holding
 //! a flight guard the graceful drain waits for) and the client reads that answer unbounded; only
@@ -107,11 +108,6 @@ where
     Ok(v.unwrap_or(f64::NAN))
 }
 
-/// Decode a blob, empty if malformed.
-fn decode_blob(b: &str) -> Vec<u8> {
-    crate::util::base64_decode(b).unwrap_or_default()
-}
-
 impl WireValue {
     pub(crate) fn from_turso(v: &Value) -> Self {
         match v {
@@ -129,7 +125,7 @@ impl WireValue {
             WireValue::Integer(i) => Value::Integer(*i),
             WireValue::Real(f) => Value::Real(*f),
             WireValue::Text(s) => Value::Text(s.clone()),
-            WireValue::Blob(b) => Value::Blob(decode_blob(b)),
+            WireValue::Blob(b) => Value::Blob(crate::util::base64_decode(b).unwrap_or_default()),
         }
     }
 
@@ -142,7 +138,7 @@ impl WireValue {
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct IpcRequest {
-    pub store: String, // "core" or "logs" (physical store names); empty on an operation frame
+    pub store: String, // "core"/"logs" (physical stores), "raise" (window raise), or empty on a call frame
     pub sql: String,
     #[serde(default)]
     pub params: Vec<WireValue>,
@@ -191,54 +187,43 @@ pub(crate) struct CallReply {
 }
 
 impl CallReply {
-    pub(crate) fn done(answer: impl Into<String>) -> Self {
+    fn with(outcome: CallOutcome, answer: impl Into<String>) -> Self {
         Self {
-            outcome: CallOutcome::Done,
+            outcome,
             answer: answer.into(),
         }
+    }
+
+    pub(crate) fn done(answer: impl Into<String>) -> Self {
+        Self::with(CallOutcome::Done, answer)
     }
 
     /// Carried out in part.
     pub(crate) fn partial(answer: impl Into<String>) -> Self {
-        Self {
-            outcome: CallOutcome::Partial,
-            answer: answer.into(),
-        }
+        Self::with(CallOutcome::Partial, answer)
     }
 
     pub(crate) fn refused(answer: impl Into<String>) -> Self {
-        Self {
-            outcome: CallOutcome::Refused,
-            answer: answer.into(),
-        }
+        Self::with(CallOutcome::Refused, answer)
     }
 
     /// Taken on and did not go through.
     pub(crate) fn failed(answer: impl Into<String>) -> Self {
-        Self {
-            outcome: CallOutcome::Failed,
-            answer: answer.into(),
-        }
+        Self::with(CallOutcome::Failed, answer)
     }
 
     /// Not taken; nothing ran, a retry is safe.
     pub(crate) fn not_accepted(answer: impl Into<String>) -> Self {
-        Self {
-            outcome: CallOutcome::NotAccepted,
-            answer: answer.into(),
-        }
+        Self::with(CallOutcome::NotAccepted, answer)
     }
 
     /// Cannot be taken right now, nothing ran; its sentence says whether a later attempt may help.
     pub(crate) fn unavailable(answer: impl Into<String>) -> Self {
-        Self {
-            outcome: CallOutcome::Unavailable,
-            answer: answer.into(),
-        }
+        Self::with(CallOutcome::Unavailable, answer)
     }
 }
 
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct QueryResponse {
     pub columns: Vec<String>,
     pub rows: Vec<Vec<WireValue>>,
@@ -291,19 +276,8 @@ fn response_from_rows(rows: ReadonlyRows) -> QueryResponse {
 
 fn response_error(msg: &str) -> QueryResponse {
     QueryResponse {
-        columns: Vec::new(),
-        rows: Vec::new(),
         error: Some(msg.to_string()),
-        truncated: false,
-    }
-}
-
-fn response_ok() -> QueryResponse {
-    QueryResponse {
-        columns: Vec::new(),
-        rows: Vec::new(),
-        error: None,
-        truncated: false,
+        ..Default::default()
     }
 }
 
@@ -360,7 +334,7 @@ async fn handle_connection(
             response_error(&service_line())
         } else {
             match crate::window_requests::raise().await {
-                Ok(()) => response_ok(),
+                Ok(()) => QueryResponse::default(),
                 Err(reason) => response_error(&raise_line(&reason)),
             }
         };

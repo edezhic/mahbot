@@ -44,10 +44,7 @@ pub async fn run_debug() -> Result<()> {
 }
 
 fn resolve_home(home_override: Option<PathBuf>) -> Result<PathBuf> {
-    match home_override {
-        Some(home) => Ok(home),
-        None => crate::config::default_config_dir(),
-    }
+    home_override.map_or_else(crate::config::default_config_dir, Ok)
 }
 
 /// Write `text` to stdout, mapping a closed pipe (EPIPE) to an ordinary error.
@@ -217,10 +214,7 @@ fn list_families(root: &Path) -> Result<Vec<FamilyInfo>> {
     for name in &names {
         if let Some(meta) = parse_family_name(name) {
             bases.insert(name.clone(), meta);
-        }
-    }
-    for name in &names {
-        if let Some(base) = name.strip_suffix("-wal")
+        } else if let Some(base) = name.strip_suffix("-wal")
             && !bases.contains_key(base)
             && let Some(meta) = parse_family_name(base)
         {
@@ -381,9 +375,8 @@ async fn run_debug_with_args(args: Vec<String>, home_override: Option<PathBuf>) 
     }
 
     if args[2] != "--db" {
-        eprintln!("Error: expected --db flag, got '{}'", args[2]);
         print_usage();
-        bail!("expected --db flag");
+        bail!("expected --db flag, got '{}'", args[2]);
     }
 
     let db_name = &args[3];
@@ -617,7 +610,8 @@ pub(crate) fn connect_readonly(
     Ok(conn)
 }
 
-/// Execute `sql` and return all output; a failure leaves stdout untouched (no partial header).
+/// Execute `sql` and return all output, buffered so a mid-query failure never leaks a partial
+/// result; a failure leaves stdout untouched (no partial header).
 fn connect_execute(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
@@ -626,7 +620,8 @@ fn connect_execute(
     db_path: &Path,
 ) -> Result<String> {
     let conn = connect_readonly(db, db_path)?;
-    execute_query_readonly(read, io, &conn, sql, db_path)
+    let (columns, rows, has_more) = table_readonly(read, io, &conn, sql, db_path)?;
+    Ok(render_pipe_table(&columns, rows, has_more))
 }
 
 fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Result<()> {
@@ -639,19 +634,6 @@ fn open_and_query_readonly(read: Read<'_>, file_path: &Path, sql: &str) -> Resul
 /// Open a store read-only and run `runner` against it — the one open+limit stack every direct read
 /// shares; the watchdog covers the READ alone.
 fn open_and_run_readonly<T>(
-    read: Read<'_>,
-    file_path: &Path,
-    runner: impl FnOnce(
-        Read<'_>,
-        &std::sync::Arc<dyn turso::core::IO>,
-        &std::sync::Arc<turso::core::Database>,
-        &Path,
-    ) -> Result<T>,
-) -> Result<T> {
-    open_and_read(read, file_path, runner)
-}
-
-fn open_and_read<T>(
     read: Read<'_>,
     file_path: &Path,
     runner: impl FnOnce(
@@ -678,19 +660,6 @@ fn open_and_dump_readonly(read: Read<'_>, file_path: &Path, label: &str) -> Resu
         dump_schema(read, io, db, path, label)
     })?;
     write_stdout(&dump)
-}
-
-/// Execute a read-only query and return the results as pipe-delimited text, buffered so a mid-query
-/// failure never leaks a partial result.
-fn execute_query_readonly(
-    read: Read<'_>,
-    io: &std::sync::Arc<dyn turso::core::IO>,
-    conn: &std::sync::Arc<turso::core::Connection>,
-    sql: &str,
-    db_path: &Path,
-) -> Result<String> {
-    let (columns, rows, has_more) = table_readonly(read, io, conn, sql, db_path)?;
-    Ok(render_pipe_table(&columns, rows, has_more))
 }
 
 /// One statement's answer: column names, rows, and whether the row cap cut the set.
@@ -725,9 +694,9 @@ const USER_TABLES_SQL: &str = "SELECT name, sql FROM sqlite_master \
      ORDER BY name";
 
 /// Build the schema-dump text for one store: a block format (DDL contains newlines and pipes),
-/// tables ordered by name. Internal catalog artifacts (`sqlite_%`, `__turso_internal_%`) are
-/// excluded, and the dump reflects the live stored schema (`sqlite_master`), not source-code
-/// constants, which drift over time.
+/// tables ordered by name. Internal catalog artifacts (`sqlite_%`, `__turso_internal_%`, plus the
+/// exact names `turso_cdc` and `turso_cdc_version`) are excluded, and the dump reflects the live
+/// stored schema (`sqlite_master`), not source-code constants, which drift over time.
 fn dump_schema(
     read: Read<'_>,
     io: &std::sync::Arc<dyn turso::core::IO>,
