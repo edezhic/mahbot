@@ -164,14 +164,11 @@ impl DiffParser {
             return;
         };
 
-        let line_kind = if line.starts_with('+') {
-            DiffLineKind::Added
-        } else if line.starts_with('-') {
-            DiffLineKind::Removed
-        } else if line.starts_with(' ') {
-            DiffLineKind::Context
-        } else {
-            return;
+        let line_kind = match line.as_bytes().first() {
+            Some(b'+') => DiffLineKind::Added,
+            Some(b'-') => DiffLineKind::Removed,
+            Some(b' ') => DiffLineKind::Context,
+            _ => return,
         };
 
         let content = line[1..].trim_end_matches('\r');
@@ -349,13 +346,9 @@ fn parse_hunk_header(header: &str) -> (usize, usize) {
             break;
         }
 
-        if part.starts_with('-')
-            && let Some(n) = parse_range_token(part, '-')
-        {
+        if let Some(n) = parse_range_token(part, '-') {
             old_start = n;
-        } else if part.starts_with('+')
-            && let Some(n) = parse_range_token(part, '+')
-        {
+        } else if let Some(n) = parse_range_token(part, '+') {
             new_start = n;
         }
     }

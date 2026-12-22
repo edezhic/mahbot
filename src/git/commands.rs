@@ -161,11 +161,7 @@ pub async fn run_git_show(
     file_path: &str,
     commit_ref: Option<&str>,
 ) -> Option<String> {
-    let show_arg = if let Some(hash) = commit_ref {
-        format!("{hash}:{file_path}")
-    } else {
-        format!("HEAD:{file_path}")
-    };
+    let show_arg = format!("{}:{file_path}", commit_ref.unwrap_or("HEAD"));
     run_git_command(repo_path, &["show", &show_arg]).await.ok()
 }
 
@@ -257,8 +253,8 @@ async fn run_git_output_env(
         cmd.env(name, value);
     }
     cmd.args(args).current_dir(repo_path);
-    // Tokio's `output()` inherits stdin (std's nulls it) and no git command here reads stdin;
-    // `hash-object --stdin` needs EOF, not a terminal, so it can never wait on us.
+    // Tokio's `output()` inherits stdin (std's nulls it); the null stdin keeps any command that
+    // reads it (`hash-object --stdin`) from waiting on interactive input, giving it immediate EOF.
     cmd.stdin(Stdio::null());
     cmd.output()
         .await
@@ -368,7 +364,7 @@ pub async fn run_git_commit(repo_path: &Path, message: &str) -> anyhow::Result<C
         .await
         .context("Failed to commit changes")?;
 
-    // The full 40-char SHA from `rev-parse`, not an abbreviation.
+    // The full object id from `rev-parse`, not an abbreviation.
     let hash = match run_git_head(repo_path).await {
         Ok(hash) => hash,
         Err(e) => {
@@ -386,11 +382,11 @@ pub async fn run_git_commit(repo_path: &Path, message: &str) -> anyhow::Result<C
 
     // Line stats from `--numstat`, trying HEAD~1..HEAD first.
     let (lines_added, lines_removed) =
-        if let Ok(stats) = parse_numstat(repo_path, &["HEAD~1..HEAD"]).await {
+        if let Ok(stats) = numstat_totals(repo_path, &["HEAD~1..HEAD"]).await {
             stats
         } else if let Ok(base) = run_git_empty_tree(repo_path).await {
             // HEAD~1 does not exist (first commit) — diff against this repository's empty tree.
-            parse_numstat(repo_path, &[&base, "HEAD"])
+            numstat_totals(repo_path, &[&base, "HEAD"])
                 .await
                 .unwrap_or((0, 0))
         } else {
@@ -427,44 +423,32 @@ pub struct NumstatEntry {
     pub path: String,
 }
 
-/// Parse `git diff --numstat` / `git show --numstat` output; malformed lines are skipped.
+/// Parse `git diff --numstat` / `git show --numstat` output; lines without three tab-separated
+/// fields are skipped, and non-numeric counts become 0.
 #[must_use]
 pub fn parse_numstat_lines(stdout: &str) -> Vec<NumstatEntry> {
-    let mut result = Vec::new();
-    for line in stdout.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        let parts: Vec<&str> = line.splitn(3, '\t').collect();
-        if parts.len() != 3 {
-            continue;
-        }
-
-        let additions_str = parts[0];
-        let deletions_str = parts[1];
-        let path = parts[2].to_string();
-
-        // Binary files print "-\t-\t<path>": if either field is "-", treat both as None. Git always
-        // prints both, but the mixed case is handled conservatively.
-        if additions_str == "-" || deletions_str == "-" {
-            result.push(NumstatEntry {
-                additions: None,
-                deletions: None,
-                path,
-            });
-            continue;
-        }
-
-        let additions: i64 = additions_str.parse().unwrap_or(0);
-        let deletions: i64 = deletions_str.parse().unwrap_or(0);
-        result.push(NumstatEntry {
-            additions: Some(additions),
-            deletions: Some(deletions),
-            path,
-        });
-    }
-    result
+    stdout
+        .lines()
+        .filter_map(|line| {
+            let (additions, rest) = line.trim().split_once('\t')?;
+            let (deletions, path) = rest.split_once('\t')?;
+            // Binary files print "-\t-\t<path>": if either field is "-", treat both as None. Git
+            // always prints both, but the mixed case is handled conservatively.
+            let (additions, deletions) = if additions == "-" || deletions == "-" {
+                (None, None)
+            } else {
+                (
+                    Some(additions.parse().unwrap_or(0)),
+                    Some(deletions.parse().unwrap_or(0)),
+                )
+            };
+            Some(NumstatEntry {
+                additions,
+                deletions,
+                path: path.to_string(),
+            })
+        })
+        .collect()
 }
 
 /// Run `git diff --numstat <range...>` and return the per-file entries.
@@ -479,23 +463,12 @@ async fn run_git_diff_numstat(
 }
 
 /// Run `git diff --numstat <range...>` and sum the line stats across all files.
-async fn parse_numstat(repo_path: &Path, range: &[&str]) -> anyhow::Result<(i64, i64)> {
+async fn numstat_totals(repo_path: &Path, range: &[&str]) -> anyhow::Result<(i64, i64)> {
     let entries = run_git_diff_numstat(repo_path, range).await?;
-
-    let mut lines_added: i64 = 0;
-    let mut lines_removed: i64 = 0;
-
-    for entry in entries {
-        // Binary files are None — they contribute 0 lines.
-        if let Some(added) = entry.additions {
-            lines_added += added;
-        }
-        if let Some(removed) = entry.deletions {
-            lines_removed += removed;
-        }
-    }
-
-    Ok((lines_added, lines_removed))
+    Ok((
+        entries.iter().filter_map(|entry| entry.additions).sum(),
+        entries.iter().filter_map(|entry| entry.deletions).sum(),
+    ))
 }
 
 pub async fn git_is_installed() -> bool {
@@ -1256,22 +1229,20 @@ pub async fn run_git_worktree_snapshot(repo_path: &Path) -> anyhow::Result<GitWo
     let (untracked_changes, omitted) = classify_untracked_changes(&repo_root, &untracked).await;
     changes.extend(untracked_changes);
 
-    let mut stats = DiffStats {
-        added: 0,
-        removed: 0,
-        huge_binary_file_count: 0,
+    let stats = DiffStats {
+        added: changes.iter().map(|change| change.added).sum(),
+        removed: changes.iter().map(|change| change.removed).sum(),
+        huge_binary_file_count: changes
+            .iter()
+            .filter(|change| {
+                matches!(
+                    change.untracked,
+                    Some(UntrackedKind::Binary | UntrackedKind::TooLarge(_))
+                )
+            })
+            .count(),
         omitted_file_count: omitted,
     };
-    for change in &changes {
-        stats.added += change.added;
-        stats.removed += change.removed;
-        if matches!(
-            change.untracked,
-            Some(UntrackedKind::Binary | UntrackedKind::TooLarge(_))
-        ) {
-            stats.huge_binary_file_count += 1;
-        }
-    }
 
     Ok(GitWorktreeSnapshot {
         stats,
@@ -1326,35 +1297,26 @@ pub async fn run_git_sync(repo_path: &Path) -> Result<GitSyncReport, GitFailure>
             let record_upstream = lane.remotes.upstream.is_none();
             let plain =
                 !record_upstream && lane.remotes.push.as_deref() == Some(target.remote.as_str());
-            let failure =
-                |e: GitNetworkFailure| e.into_failure(GitStep::Push, Some(&target.remote));
-            let report = if plain {
-                run_git_network(repo_path, &["push"], SYNC_TIMEOUT)
-                    .await
-                    .map_err(failure)?
-                    .report()
-            } else {
-                let mut args = vec!["push"];
+            let mut args = vec!["push"];
+            if !plain {
                 if record_upstream {
                     args.push("--set-upstream");
                 }
                 args.push(target.remote.as_str());
                 args.push(lane.branch.as_str());
-                run_git_network(repo_path, &args, SYNC_TIMEOUT)
-                    .await
-                    .map_err(failure)?
-                    .report()
-            };
+            }
+            let report = run_git_network(repo_path, &args, SYNC_TIMEOUT)
+                .await
+                .map_err(|e| e.into_failure(GitStep::Push, Some(&target.remote)))?
+                .report();
             (None, Some(report))
         }
     };
     Ok(GitSyncReport {
-        output: update
-            .into_iter()
-            .chain(push)
-            .filter(|part| !part.is_empty())
-            .collect::<Vec<_>>()
-            .join("\n"),
+        output: report(
+            update.as_deref().unwrap_or_default(),
+            push.as_deref().unwrap_or_default(),
+        ),
         not_pushed,
     })
 }
@@ -1496,75 +1458,59 @@ fn parse_new_files_from_porcelain(porcelain: &str) -> Vec<String> {
 #[must_use]
 fn parse_untracked_from_porcelain(porcelain: &str) -> Vec<String> {
     parse_porcelain_paths(porcelain, |record| {
-        record.index == '?' && record.worktree == '?'
+        record.index == '?' && record.worktree == '?' && !record.path.ends_with('/')
     })
-    .into_iter()
-    .filter(|path| !path.ends_with('/'))
-    .collect()
 }
 
 /// Parse `git status --porcelain` output into a map of file path → `GitFileStatus`.
 ///
 /// Either column `M` means Modified; staged-new (`A`) and untracked (`??`) map to Added. A rename
 /// keys its destination as Modified; a copy, an unsplittable rename and a deleted entry are
-/// skipped. Keys are repo-root-relative, with a trailing slash stripped to match a tree row.
+/// skipped. Keys are repo-root-relative, with a trailing slash stripped from non-rename paths to
+/// match a tree row.
 #[must_use]
 pub(crate) fn parse_git_status_porcelain(output: &str) -> HashMap<String, GitFileStatus> {
     let mut map: HashMap<String, GitFileStatus> = HashMap::new();
 
     for line in output.lines() {
-        let trimmed = line.trim_end();
-        if trimmed.len() < 2 {
+        let Some(record) = parse_porcelain_record(line.trim_end()) else {
             continue;
-        }
-
-        let chars: Vec<char> = trimmed.chars().take(2).collect();
-        if chars.len() < 2 {
-            continue;
-        }
-
-        let ix = chars[0];
-        let wt = chars[1];
+        };
 
         // Skip deleted files — they don't appear in the working tree.
-        if ix == 'D' || wt == 'D' {
+        if record.index == 'D' || record.worktree == 'D' {
             continue;
         }
 
         // "R old_path -> new_path": git quotes each side separately, so the split cannot assume a
         // shared style.
-        if ix == 'R' || wt == 'R' {
-            let Some(new_path) = split_rename_paths(trimmed[2..].trim_start()) else {
-                continue;
-            };
-            map.insert(new_path, GitFileStatus::Modified);
+        if record.index == 'R' || record.worktree == 'R' {
+            map.insert(record.path, GitFileStatus::Modified);
             continue;
         }
 
         // Copies are skipped: the classification below knows only M and A.
-        if ix == 'C' || wt == 'C' {
+        if record.index == 'C' || record.worktree == 'C' {
             continue;
         }
 
-        // Extract path: strip first 2 chars (status columns) and leading space.
-        let path = trimmed[2..].trim_start();
-        if path.is_empty() {
-            continue;
-        }
-
-        let status = if ix == 'M' || wt == 'M' {
+        let status = if record.index == 'M' || record.worktree == 'M' {
             GitFileStatus::Modified
-        } else if ix == 'A' || wt == 'A' || (ix == '?' && wt == '?') {
+        } else if record.index == 'A'
+            || record.worktree == 'A'
+            || (record.index == '?' && record.worktree == '?')
+        {
             GitFileStatus::Added
         } else {
             continue;
         };
 
-        let Some(path) = unquote_c_style(path) else {
-            continue;
-        };
         // Git appends '/' for untracked directories (`?? new_dir/`); a tree full_path has none.
-        let path = path.strip_suffix('/').unwrap_or(&path).to_string();
+        let path = record
+            .path
+            .strip_suffix('/')
+            .unwrap_or(&record.path)
+            .to_string();
 
         // Staged + unstaged lines for one file keep the most interesting status: Modified > Added.
         let entry = map.entry(path).or_insert(status);
@@ -2209,6 +2155,90 @@ mod tests {
             map.get("new -> name.txt"),
             Some(&GitFileStatus::Modified),
             "got {map:?}"
+        );
+    }
+
+    #[test]
+    fn parse_git_status_porcelain_pins_columns_renames_and_merge() {
+        let cases: &[(&str, &[(&str, GitFileStatus)])] = &[
+            (
+                " M worktree.rs\nM  index.rs\nA  staged.rs\n?? untracked.rs\n",
+                &[
+                    ("worktree.rs", GitFileStatus::Modified),
+                    ("index.rs", GitFileStatus::Modified),
+                    ("staged.rs", GitFileStatus::Added),
+                    ("untracked.rs", GitFileStatus::Added),
+                ],
+            ),
+            // Deleted and copied entries are skipped, as is an unsplittable rename.
+            (
+                " D gone.rs\nD  gone2.rs\nC  old.rs -> copy.rs\nR  broken.rs\n",
+                &[],
+            ),
+            (
+                "R  old.rs -> \"new -> name.rs\"\n",
+                &[("new -> name.rs", GitFileStatus::Modified)],
+            ),
+            // Untracked directories lose the trailing slash; rename destinations keep their path.
+            (
+                "?? new_dir/\nR  a -> dir/\n",
+                &[
+                    ("new_dir", GitFileStatus::Added),
+                    ("dir/", GitFileStatus::Modified),
+                ],
+            ),
+            // Modified wins over Added regardless of line order.
+            (
+                "A  file.rs\n M file.rs\n",
+                &[("file.rs", GitFileStatus::Modified)],
+            ),
+            (
+                " M file.rs\nA  file.rs\n",
+                &[("file.rs", GitFileStatus::Modified)],
+            ),
+            // A leading space after the separator belongs to the path; malformed lines skip.
+            (
+                "??  leading.rs\nMbroken.rs\n",
+                &[(" leading.rs", GitFileStatus::Added)],
+            ),
+        ];
+        for (i, (input, expected)) in cases.iter().enumerate() {
+            let expected: HashMap<String, GitFileStatus> = expected
+                .iter()
+                .map(|(path, status)| ((*path).to_string(), *status))
+                .collect();
+            assert_eq!(
+                parse_git_status_porcelain(input),
+                expected,
+                "case {i}: {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn parse_numstat_lines_skips_short_lines_and_defaults_non_numeric_counts() {
+        let entries = parse_numstat_lines(
+            "12\t3\tsrc/main.rs\n-\t-\tassets/logo.png\nbad line\n7\tx\tweird.rs\n\n",
+        );
+        assert_eq!(
+            entries,
+            vec![
+                NumstatEntry {
+                    additions: Some(12),
+                    deletions: Some(3),
+                    path: "src/main.rs".to_string(),
+                },
+                NumstatEntry {
+                    additions: None,
+                    deletions: None,
+                    path: "assets/logo.png".to_string(),
+                },
+                NumstatEntry {
+                    additions: Some(7),
+                    deletions: Some(0),
+                    path: "weird.rs".to_string(),
+                },
+            ]
         );
     }
 

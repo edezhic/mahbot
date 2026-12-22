@@ -79,8 +79,8 @@ const MAX_SHORT_REASON_BYTES: usize = 160;
 /// Prefixes that are never the cause: hints, continuation lines, `To …`.
 const CAUSE_SKIP_PREFIXES: &[&str] = &["hint:", "note:", "...", "to ", "from "];
 
-/// One line cut to [`MAX_SHORT_REASON_BYTES`], keeping both ends: git's cause can sit at either end
-/// of a long line.
+/// One line cut to about [`MAX_SHORT_REASON_BYTES`], keeping both ends: git's cause can sit at
+/// either end of a long line.
 fn cut_line(line: &str) -> String {
     if line.len() <= MAX_SHORT_REASON_BYTES {
         return line.to_string();
@@ -121,9 +121,7 @@ impl GitFailure {
                 &redact(reason.trim()),
                 MAX_REASON_BYTES,
                 "git output",
-            )
-            .trim()
-            .to_string(),
+            ),
         }
     }
 
@@ -173,10 +171,16 @@ impl GitFailure {
     }
 
     fn sentence(&self, text: &str) -> String {
-        format!(
-            "Sync could not {}: {text}",
-            self.action().unwrap_or_else(|| "run".to_string())
-        )
+        let action = match self.step {
+            GitStep::Probe => format!(
+                "ask {} what it carries",
+                self.remote.as_deref().unwrap_or("the remote")
+            ),
+            GitStep::Pull => "pull".to_string(),
+            GitStep::Push => "push".to_string(),
+            GitStep::Sync => "run".to_string(),
+        };
+        format!("Sync could not {action}: {text}")
     }
 
     /// The claim followed by `text`; a missing part is left out.
@@ -191,7 +195,6 @@ impl GitFailure {
 
     /// The first line that is not a header, a hint or trailing advice; the last is the fallback.
     fn cause_line(&self) -> Option<&str> {
-        let mut first = None;
         let mut last = None;
         for line in self
             .reason
@@ -199,15 +202,15 @@ impl GitFailure {
             .map(str::trim)
             .filter(|line| !line.is_empty())
         {
-            let skipped = CAUSE_SKIP_PREFIXES
+            if !CAUSE_SKIP_PREFIXES
                 .iter()
-                .any(|prefix| starts_with_ignore_case(line, prefix));
-            if first.is_none() && !skipped {
-                first = Some(line);
+                .any(|prefix| starts_with_ignore_case(line, prefix))
+            {
+                return Some(line);
             }
             last = Some(line);
         }
-        first.or(last)
+        last
     }
 
     /// Dedupe key: the step and the cause, measurements folded out. The step is in the key, so a
@@ -223,19 +226,6 @@ impl GitFailure {
             self.step.label(),
             ELAPSED.replace_all(&self.reason, "after ? ms")
         )
-    }
-
-    /// What could not be done; `None` for the whole sync.
-    fn action(&self) -> Option<String> {
-        match self.step {
-            GitStep::Probe => Some(format!(
-                "ask {} what it carries",
-                self.remote.as_deref().unwrap_or("the remote")
-            )),
-            GitStep::Pull => Some("pull".to_string()),
-            GitStep::Push => Some("push".to_string()),
-            GitStep::Sync => None,
-        }
     }
 }
 
