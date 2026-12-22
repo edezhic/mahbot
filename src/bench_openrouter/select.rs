@@ -173,10 +173,10 @@ fn classify_endpoint(
     input: &SelectionInput,
     min_context: i64,
     allowlist: Option<&[String]>,
-) -> (bool, Option<ExclusionReason>) {
+) -> Option<ExclusionReason> {
     let endpoint = &input.endpoint;
     let in_allowlist = allowlist.is_none_or(|wl| wl.iter().any(|t| t == &endpoint.tag));
-    let reason = if !in_allowlist {
+    if !in_allowlist {
         Some(ExclusionReason::NotInAllowlist)
     } else if is_free_variant(&endpoint.tag) {
         Some(ExclusionReason::FreeVariant)
@@ -192,8 +192,7 @@ fn classify_endpoint(
             }
             Some(_) => None,
         }
-    };
-    (reason.is_none(), reason)
+    }
 }
 
 /// One [`SelectionDecision`] per input, in parallel. An empty `--providers` arrives as `None`
@@ -314,7 +313,7 @@ fn base_decisions(
     input
         .iter()
         .map(|i| {
-            let (_, reason) = classify_endpoint(i, min_context, allowlist);
+            let reason = classify_endpoint(i, min_context, allowlist);
             SelectionDecision {
                 selected: false,
                 reason,

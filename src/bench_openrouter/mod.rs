@@ -1000,17 +1000,7 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
     );
     let summary_md = report::build_summary_md(&meta, &report_json);
     let providers_json = report::providers_snapshot_json(&snapshot, &privacy, &zdr);
-    let manifest = report::build_manifest(
-        &std::env::args().collect::<Vec<_>>(),
-        opts,
-        &meta.key_source,
-        &meta.started_at,
-        &meta.finished_at,
-        meta.duration_secs,
-        meta.exit_code,
-        meta.aborted,
-        meta.abort_reason.as_deref(),
-    );
+    let manifest = report::build_manifest(&std::env::args().collect::<Vec<_>>(), opts, &meta);
     let paths = report::ArtifactPaths {
         run_dir: run_dir.clone(),
         report: run_dir.join("report.json"),
@@ -1071,7 +1061,8 @@ pub(crate) fn total_tokens_estimate(prefix_chars: usize, rounds: usize) -> f64 {
     (prefix_chars as f64 / CHARS_PER_TOKEN) * rounds as f64 + HISTORY_GROWTH_TOKENS
 }
 
-/// Canonical dry-run plan JSON; keys are sorted because serde_json's `Map` is a `BTreeMap`.
+/// Canonical dry-run plan JSON; `preserve_order` makes serde_json's `Map` insertion-ordered, and
+/// the `json!` literals below fix the key order deterministically.
 #[must_use]
 pub(crate) fn build_plan(data: &PlanData<'_>) -> serde_json::Value {
     let opts = data.opts;

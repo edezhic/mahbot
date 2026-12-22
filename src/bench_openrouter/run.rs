@@ -458,14 +458,6 @@ fn raw_cached(u: &RawUsage) -> Option<u64> {
 }
 
 #[must_use]
-fn cached_tokens_of(envelope: Option<&RawEnvelope>) -> u64 {
-    envelope
-        .and_then(|e| e.usage.as_ref())
-        .and_then(raw_cached)
-        .unwrap_or(0)
-}
-
-#[must_use]
 fn usage_from(envelope: Option<&RawEnvelope>) -> RoundUsage {
     let Some(u) = envelope.and_then(|e| e.usage.as_ref()) else {
         return RoundUsage::default();
@@ -771,17 +763,14 @@ pub(crate) async fn run_provider(
     }
 
     let outcome_w2 = send_round(client, key, &w_body).await;
-    let w2_cached = cached_tokens_of(outcome_w2.envelope.as_ref());
+    let w2_usage = usage_from(outcome_w2.envelope.as_ref());
+    let w2_cached = w2_usage.cached_tokens.unwrap_or(0);
     let w2_is_response_cache = outcome_w2.response_cache_hit;
     // A response-cache hit is not a genuine measurement (OpenRouter answered from its own cache),
     // so its cached tokens are stale: exclude it from the base-cache anchor and the zero-cache
     // predicate. (prompt_tokens stays trustworthy.)
     let base_cached = if w2_is_response_cache { 0 } else { w2_cached };
-    let w2_prompt_tokens = outcome_w2
-        .envelope
-        .as_ref()
-        .and_then(|e| e.usage.as_ref())
-        .and_then(|u| u.prompt_tokens);
+    let w2_prompt_tokens = w2_usage.prompt_tokens;
     // The zero-cache predicate uses W2 + ladder rounds only (W1 is cross-run contaminated).
     let mut cached_observations: Vec<u64> = if w2_is_response_cache {
         Vec::new()
@@ -792,8 +781,8 @@ pub(crate) async fn run_provider(
     // Warmup spend counts against the budget: the cap covers ALL billed usage. The record — and the
     // cap abort it can trigger — happens BEFORE the W2 gate, so a run past its cap cancels the
     // other providers' ladder sleeps.
-    let w_cost = usage_from(outcome_w1.envelope.as_ref()).cost.unwrap_or(0.0)
-        + usage_from(outcome_w2.envelope.as_ref()).cost.unwrap_or(0.0);
+    let w_cost =
+        usage_from(outcome_w1.envelope.as_ref()).cost.unwrap_or(0.0) + w2_usage.cost.unwrap_or(0.0);
     let (over_guard, over_cap) = context.budget.record(&tag, w_cost);
     if over_cap {
         context.abort(AbortCause::SpendCap, context.budget.cap_exceeded_reason());

@@ -7,8 +7,8 @@
 //!
 //! `<output-dir>` defaults to `~/.mahbot/benchmarks/<model-slug>/`, so parallel runs of different
 //! models take separate folders and locks; every artifact is mirrored into
-//! `<output-dir>/bench-openrouter/latest/`. The `build_*` functions are pure — [`write_artifacts`]
-//! and [`acquire_run_lock`] are the only I/O boundaries.
+//! `<output-dir>/bench-openrouter/latest/`. The `build_*` functions do no I/O — [`build_manifest`]
+//! reads process env vars; [`write_artifacts`] and [`acquire_run_lock`] are the I/O boundaries.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -107,18 +107,10 @@ pub(crate) fn write_artifacts(
 /// The run manifest: `args` scrubbed (`--api-key` becomes `"***"`, any `sk-or-` arg replaced),
 /// `env` recording the three key entries.
 #[must_use]
-// The 9-arg signature is the spec'd manifest surface; bundling would obscure its fixed keys.
-#[expect(clippy::too_many_arguments)]
 pub(crate) fn build_manifest(
     args: &[String],
     opts: &BenchOptions,
-    key_source: &str,
-    started_at: &str,
-    finished_at: &str,
-    duration_secs: f64,
-    exit_code: i32,
-    aborted: bool,
-    abort_reason: Option<&str>,
+    meta: &RunMeta,
 ) -> serde_json::Value {
     let mut scrubbed: Vec<String> = Vec::with_capacity(args.len());
     let mut i = 0;
@@ -162,14 +154,14 @@ pub(crate) fn build_manifest(
     json!({
         "tool": "bench-openrouter",
         "version": env!("CARGO_PKG_VERSION"),
-        "started_at": started_at,
-        "finished_at": finished_at,
-        "duration_secs": duration_secs,
+        "started_at": meta.started_at,
+        "finished_at": meta.finished_at,
+        "duration_secs": meta.duration_secs,
         "args": scrubbed,
         "env": env,
         "config": {
             "model": opts.model,
-            "key_source": key_source,
+            "key_source": meta.key_source,
             "cap_usd": opts.cap_usd,
             "ladder_secs": opts.ladder_secs,
             "providers_allowlist": opts.providers.clone(),
@@ -177,9 +169,9 @@ pub(crate) fn build_manifest(
             "output_dir": opts.output_dir.display().to_string(),
         },
         "outcome": {
-            "exit_code": exit_code,
-            "aborted": aborted,
-            "abort_reason": abort_reason,
+            "exit_code": meta.exit_code,
+            "aborted": meta.aborted,
+            "abort_reason": meta.abort_reason,
         },
     })
 }
@@ -613,7 +605,7 @@ mod tests {
             std::env::remove_var("MAHBOT_BENCH_API_KEY");
             std::env::remove_var("OPENROUTER_API_KEY");
         }
-        let manifest = build_manifest(&args, &opts, "flag", "s", "f", 1.0, 0, false, None);
+        let manifest = build_manifest(&args, &opts, &meta());
         let s = manifest.to_string();
         assert!(!s.contains("sk-or-"), "manifest leaked a key: {s}");
         assert!(s.contains("\"***\""), "expected redaction markers in {s}");

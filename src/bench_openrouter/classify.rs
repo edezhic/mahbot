@@ -60,10 +60,11 @@ const fn holds(class: CacheClassification) -> bool {
 /// Collapse the per-round classifications into one TTL bucket string. `classifications[i]` is
 /// ladder round `i`, `nominal_gaps_secs[i]` its nominal gap; warmup rounds are never passed in.
 ///
-/// Empty input or an all-Invalid ladder → `"not measured"`; all NotSupported → `"does not cache"`.
-/// An Invalid round is skipped — neither a Drop nor a hold — and a Partial counts as held. The
-/// first Drop at `k` is `"immediate drop"` at a 0.0 gap, otherwise `(gap[j], gap[k]]` back to the
-/// nearest hold, or `≤{gap[k]}`; no Drop → `≥{gap[j]}` for the LAST round that established a hold.
+/// The caller guarantees non-empty `classifications` with at least one usable (non-`Invalid`)
+/// round and not all `NotSupported` — see [`cache_hold_result`]. An Invalid round is skipped —
+/// neither a Drop nor a hold — and a Partial counts as held. The first Drop at `k` is
+/// `"immediate drop"` at a 0.0 gap, otherwise `(gap[j], gap[k]]` back to the nearest hold, or
+/// `≤{gap[k]}`; no Drop → `≥{gap[j]}` for the LAST round that established a hold.
 #[must_use]
 fn ttl_bucket(classifications: &[CacheClassification], nominal_gaps_secs: &[f64]) -> String {
     let ladder: Vec<(CacheClassification, f64)> = classifications
@@ -71,27 +72,6 @@ fn ttl_bucket(classifications: &[CacheClassification], nominal_gaps_secs: &[f64]
         .zip(nominal_gaps_secs)
         .map(|(c, g)| (*c, *g))
         .collect();
-
-    if ladder.is_empty() {
-        return "not measured".to_string();
-    }
-
-    // Every usable round NotSupported → the provider never produces cache; an all-Invalid ladder
-    // measured nothing.
-    let usable: Vec<CacheClassification> = ladder
-        .iter()
-        .map(|(c, _)| *c)
-        .filter(|c| *c != CacheClassification::Invalid)
-        .collect();
-    if usable.is_empty() {
-        return "not measured".to_string();
-    }
-    if usable
-        .iter()
-        .all(|c| *c == CacheClassification::NotSupported)
-    {
-        return "does not cache".to_string();
-    }
 
     // First Drop in the ladder.
     if let Some(k) = ladder
@@ -119,7 +99,7 @@ fn ttl_bucket(classifications: &[CacheClassification], nominal_gaps_secs: &[f64]
             return format_bucket(ladder[j].1, f64::INFINITY);
         }
     }
-    // Unreachable given the guards, but fail closed.
+    // Unreachable given the caller's preconditions, but fail closed.
     "not measured".to_string()
 }
 
