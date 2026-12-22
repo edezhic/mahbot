@@ -7,7 +7,8 @@
 //! Three request shapes share it, all length-prefixed JSON (`[u32 LE payload_len][payload]`): a
 //! diagnostic query (`IpcRequest` with no `call` → `QueryResponse`), a command-line operation (the
 //! frame carries `call` → `CallReply`), and a second launch asking the running copy to raise its
-//! window ([`crate::window_requests`]).
+//! window — or, when the running copy has no window and the launch is itself windowed, to shut
+//! down so the launch can take over as the windowed instance ([`crate::window_requests`]).
 //!
 //! A frame that carries a `call` is an operation; a diagnostic query names a physical store
 //! (`core` or `logs`; `raise` asks for a window raise and queries nothing), and an unknown store is
@@ -145,6 +146,11 @@ pub(crate) struct IpcRequest {
     /// Operation shape only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallRequest>,
+    /// Raise shape only: a launch that is itself windowed asks a windowless running copy to shut
+    /// down gracefully so this launch can take over as the windowed instance. Absent on a legacy
+    /// request, which only ever asks for a raise.
+    #[serde(default)]
+    pub takeover: bool,
 }
 
 /// A second launch's value: not a store, nothing queried — it asks this copy to raise its window
@@ -231,6 +237,10 @@ pub(crate) struct QueryResponse {
     pub error: Option<String>,
     #[serde(default)]
     pub truncated: bool,
+    /// Raise shape only: the running copy has no window and is shutting down so the requesting
+    /// launch can take over as the windowed instance.
+    #[serde(default)]
+    pub takeover: bool,
 }
 
 async fn write_frame<S>(stream: &mut S, payload: &[u8]) -> std::io::Result<()>
@@ -271,6 +281,7 @@ fn response_from_rows(rows: ReadonlyRows) -> QueryResponse {
             .collect(),
         error: None,
         truncated: rows.truncated,
+        takeover: false,
     }
 }
 
@@ -324,14 +335,29 @@ async fn handle_connection(
         }
     };
 
-    // A second launch asks this copy to raise its window; not served during a drain or exit.
+    // A second launch asks this copy to raise its window; a windowed one asks a copy without a
+    // window to shut down so it can take over. Not served during a drain or exit.
     if req.store == RAISE_STORE {
         let resp = if !serve_calls {
             response_error(&raise_line(UNRESTRICTED_CHANNEL))
         } else if crate::shutdown::aborting() {
-            response_error(&raise_line(crate::window_requests::SHUTTING_DOWN))
+            response_error(&raise_line(shutting_down_reason()))
         } else if !crate::window_requests::windowed() {
-            response_error(&service_line())
+            if req.takeover && crate::shutdown::begin_takeover() {
+                let accepted = QueryResponse {
+                    takeover: true,
+                    ..Default::default()
+                };
+                write_json_frame(&mut stream, &accepted).await?;
+                return Ok(());
+            }
+            // A plain raise gets the no-window line; a takeover that lost the claim to a concurrent
+            // launch is told the instance is already draining to restart.
+            if req.takeover {
+                response_error(&raise_line(shutting_down_reason()))
+            } else {
+                response_error(&service_line())
+            }
         } else {
             match crate::window_requests::raise().await {
                 Ok(()) => QueryResponse::default(),
@@ -733,21 +759,50 @@ fn read_frame_sync(stream: &mut impl std::io::Read) -> std::io::Result<Vec<u8>> 
     Ok(payload)
 }
 
-/// Ask the running instance to bring its window forward — the one request a second launch makes.
-/// `Ok` means it came forward; `Err` is the complete one-line sentence the launch prints.
-///
-/// A single short attempt, no retry: an instance booting, wedged, shutting down or ignorant of the
-/// request reports only silence, and a launch must not wait on it.
-pub fn raise_window(storage_root: &Path) -> Result<(), String> {
-    /// Bound on the whole exchange; it outlasts the instance's own wait for its interface.
-    const WAIT: Duration =
-        crate::window_requests::ANSWER_WAIT.saturating_add(Duration::from_secs(2));
+/// What a second launch's ask to the running copy came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RaiseOutcome {
+    /// The running copy's window came forward; this launch is done.
+    Raised,
+    /// The running copy has no window and is shutting down gracefully: this launch takes over as
+    /// the windowed instance once the lock is released.
+    Takeover,
+}
 
-    raise_window_within(storage_root, WAIT)
+/// Ask the running instance to bring its window forward — the one request a second launch makes.
+/// `Ok(RaiseOutcome::Takeover)` means the running copy has no window, was asked to shut down and
+/// will release the lock for this launch to take over; `Err` is the complete one-line sentence the
+/// launch prints.
+///
+/// `takeover` is the launching process's own window mode: a windowed launch may take over from a
+/// windowless copy, while a headless one only ever asks for a raise. Only a takeover retries an
+/// unreachable channel — an instance still booting has not bound it yet — within
+/// [`ipc_bound_timeout`]; a plain raise makes one short attempt, since a launch must not wait on
+/// an instance that is booting, wedged, shutting down or ignorant of the request.
+pub fn raise_window(storage_root: &Path, takeover: bool) -> Result<RaiseOutcome, String> {
+    /// Bound on the exchange once connected; it outlasts the instance's own wait for its interface.
+    const ANSWER_SLACK: Duration = Duration::from_secs(2);
+
+    let wait = channel_wait(takeover) + crate::window_requests::ANSWER_WAIT + ANSWER_SLACK;
+    raise_window_within(storage_root, takeover, wait)
+}
+
+/// How long the launch retries an unreachable channel: a takeover waits for an instance still
+/// binding its channel, while a plain raise tries once.
+fn channel_wait(takeover: bool) -> Duration {
+    if takeover {
+        ipc_bound_timeout()
+    } else {
+        Duration::ZERO
+    }
 }
 
 /// [`raise_window`] with the bound named, so a test need not sit out the real one.
-fn raise_window_within(storage_root: &Path, wait: Duration) -> Result<(), String> {
+fn raise_window_within(
+    storage_root: &Path,
+    takeover: bool,
+    wait: Duration,
+) -> Result<RaiseOutcome, String> {
     // On a thread of its own: a Windows pipe carries no I/O timeout, and a wedged instance must not
     // hang the launch.
     let (sent, answer) = std::sync::mpsc::channel();
@@ -755,7 +810,7 @@ fn raise_window_within(storage_root: &Path, wait: Duration) -> Result<(), String
     let spawned = std::thread::Builder::new()
         .name("launch-raise".to_string())
         .spawn(move || {
-            let _ = sent.send(ask_raise(&root));
+            let _ = sent.send(ask_raise(&root, takeover));
         });
     if spawned.is_err() {
         return Err(raise_line(crate::window_requests::NO_ANSWER));
@@ -770,18 +825,34 @@ fn raise_line(reason: &str) -> String {
     format!("MahBot is already running, but its window could not be brought forward: {reason}.")
 }
 
-/// The launch's line for a copy with no window — a service. It still leaves through the refusal
+/// The launch's line for a running copy with no window. It still leaves through the refusal
 /// channel (`not-raised:`, exit 1).
 fn service_line() -> String {
-    format!(
-        "MahBot is already running as a service — {}.",
-        crate::window_requests::NO_WINDOW
-    )
+    "MahBot is already running without a window.".to_string()
 }
 
-fn ask_raise(storage_root: &Path) -> Result<(), String> {
-    let Ok(mut stream) = connect_sync(storage_root) else {
-        return Err(raise_line(crate::window_requests::NO_ANSWER));
+/// Why a running copy that is draining cannot raise its window: a takeover in progress says so.
+fn shutting_down_reason() -> &'static str {
+    if crate::shutdown::exit_trigger() == Some(crate::shutdown::TAKEOVER_TRIGGER) {
+        crate::window_requests::RESTARTING
+    } else {
+        crate::window_requests::SHUTTING_DOWN
+    }
+}
+
+fn ask_raise(storage_root: &Path, takeover: bool) -> Result<RaiseOutcome, String> {
+    let deadline = std::time::Instant::now() + channel_wait(takeover);
+    let mut attempt = 0usize;
+    let mut stream = loop {
+        match connect_sync(storage_root) {
+            Ok(stream) => break stream,
+            Err(_) if std::time::Instant::now() < deadline => {
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                std::thread::sleep(retry_backoff(attempt).min(remaining));
+                attempt += 1;
+            }
+            Err(_) => return Err(raise_line(crate::window_requests::NO_ANSWER)),
+        }
     };
     #[cfg(windows)]
     grant_foreground(&stream);
@@ -790,6 +861,7 @@ fn ask_raise(storage_root: &Path) -> Result<(), String> {
         sql: String::new(),
         params: Vec::new(),
         call: None,
+        takeover,
     };
     let Ok(payload) = exchange_sync(&mut stream, &request) else {
         return Err(raise_line(crate::window_requests::NO_ANSWER));
@@ -798,7 +870,11 @@ fn ask_raise(storage_root: &Path) -> Result<(), String> {
         return Err(raise_line(crate::window_requests::NO_ANSWER));
     };
     // The instance's answer is the whole sentence.
-    response.error.map_or(Ok(()), Err)
+    match response.error {
+        Some(sentence) => Err(sentence),
+        None if response.takeover => Ok(RaiseOutcome::Takeover),
+        None => Ok(RaiseOutcome::Raised),
+    }
 }
 
 /// Hand the running instance the foreground right, and only it. Windows refuses a foreground change
@@ -880,6 +956,7 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest) -> CallAttempt {
         sql: String::new(),
         params: Vec::new(),
         call: Some(call.clone()),
+        takeover: false,
     };
     let payload = match serde_json::to_vec(&req) {
         Ok(payload) => payload,
@@ -987,6 +1064,7 @@ mod tests {
             sql: "SELECT COUNT(*) FROM logs".to_string(),
             params: Vec::new(),
             call: None,
+            takeover: false,
         };
         let budget = crate::db::read_limit::Budget::start();
         let read = crate::db::read_limit::Read::over_channel("logs", &budget);
@@ -1004,6 +1082,7 @@ mod tests {
             sql: "CREATE TABLE nope (id INTEGER)".to_string(),
             params: Vec::new(),
             call: None,
+            takeover: false,
         };
         let write_resp = crate::db::ipc::ipc_query_with_wait(&root, &write_req, read)
             .await
@@ -1020,6 +1099,7 @@ mod tests {
             sql: "PRAGMA wal_checkpoint(TRUNCATE)".to_string(),
             params: Vec::new(),
             call: None,
+            takeover: false,
         };
         let checkpoint_resp = crate::db::ipc::ipc_query_with_wait(&root, &checkpoint_req, read)
             .await
@@ -1125,6 +1205,7 @@ mod tests {
             sql: "SELECT COUNT(*) FROM logs".to_string(),
             params: Vec::new(),
             call: None,
+            takeover: false,
         };
         let err = crate::db::ipc::ipc_query_with_wait(dir.path(), &req, read)
             .await
@@ -1164,6 +1245,7 @@ mod tests {
             sql: "SELECT COUNT(*) FROM logs".to_string(),
             params: Vec::new(),
             call: None,
+            takeover: false,
         };
         let err = crate::db::ipc::ipc_query_with_wait(dir.path(), &req, read)
             .await
@@ -1241,21 +1323,15 @@ mod tests {
         let _ = listener.await;
     }
 
-    /// A launch that finds a service is told exactly that: no window to raise, neither a raise nor
-    /// a failure. `drain`: no drain under way. `window_requests`: no test installed the window
-    /// layer.
-    #[serial_test::serial(drain, window_requests)]
-    // The launch's own blocking client, on its own thread.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_launch_that_finds_a_service_is_told_there_is_no_window() {
+    /// Spawn a listener with no window layer installed (a windowless instance) and wait until its
+    /// channel answers — the one probe both platforms share.
+    async fn windowless_listener() -> (tempfile::TempDir, tokio::task::JoinHandle<()>) {
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
         let root = dir.path().to_path_buf();
         let listener_root = root.clone();
         let listener = tokio::spawn(async move {
             crate::db::ipc::run_ipc_listener(&listener_root, std::sync::Arc::new(store)).await;
         });
-        // The launch makes one attempt, so the server must be there first; connecting is the one
-        // probe both platforms share.
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while connect_sync(&root).is_err() {
             assert!(
@@ -1264,20 +1340,71 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+        (dir, listener)
+    }
 
-        let mut stream = connect_sync(&root).expect("the listener must be reachable");
+    /// A launch that finds a windowless instance is told exactly that — not that it is a service.
+    /// A headless launch only asks for a raise, so the instance stays up. `drain`: no drain under
+    /// way. `window_requests`: no test installed the window layer.
+    #[serial_test::serial(drain, window_requests)]
+    // The launch's own blocking client, on its own thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_launch_that_finds_a_windowless_instance_is_told_there_is_no_window() {
+        let (dir, listener) = windowless_listener().await;
+        let root = dir.path();
+
+        let sentence = raise_window_within(root, false, Duration::from_secs(5))
+            .expect_err("a windowless instance has no window to raise");
+        assert!(
+            sentence.contains("without a window") && !sentence.contains("as a service"),
+            "the launch is told what it found: {sentence}"
+        );
+        assert!(
+            !crate::shutdown::is_draining(),
+            "a raise alone must not shut the running instance down"
+        );
+
+        listener.abort();
+        let _ = listener.await;
+    }
+
+    /// A windowed launch asks a windowless instance to shut down gracefully and takes over; a
+    /// second launch during that drain is told it is restarting into a windowed instance.
+    #[serial_test::serial(drain, window_requests)]
+    // The launch's own blocking client, on its own thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_windowed_launch_takes_over_a_windowless_instance() {
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
+        let (dir, listener) = windowless_listener().await;
+        let root = dir.path();
+
+        assert_eq!(
+            raise_window_within(root, true, Duration::from_secs(5)),
+            Ok(RaiseOutcome::Takeover),
+            "a windowed launch takes over from a windowless instance"
+        );
+        assert!(crate::shutdown::is_draining(), "the old instance drains");
+        assert_eq!(
+            crate::shutdown::exit_trigger(),
+            Some(crate::shutdown::TAKEOVER_TRIGGER)
+        );
+
+        let mut stream = connect_sync(root).expect("the listener is still reachable");
         let request = IpcRequest {
             store: RAISE_STORE.to_string(),
             sql: String::new(),
             params: Vec::new(),
             call: None,
+            takeover: true,
         };
         let payload = exchange_sync(&mut stream, &request).expect("the listener must answer");
         let response: QueryResponse = serde_json::from_slice(&payload).expect("a query answer");
-        let sentence = response.error.expect("a service has no window to raise");
+        let sentence = response
+            .error
+            .expect("a draining instance takes no second takeover");
         assert!(
-            sentence.contains("as a service") && sentence.contains("no window"),
-            "the launch is told what it found: {sentence}"
+            sentence.contains("shutting down to restart into a windowed instance"),
+            "the second launch is told what is happening: {sentence}"
         );
 
         listener.abort();

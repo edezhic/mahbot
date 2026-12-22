@@ -949,7 +949,8 @@ fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), S
         &format!(
             "{called} is the product's own binary, and not one of its read-only forms ({allowed}). \
              Its other command lines start the product, change it or drive it: a launch that \
-             finds one already running brings its window forward, its `config`/`workspace` \
+             finds one already running brings its window forward or restarts a windowless \
+             instance into a windowed one, its `config`/`workspace` \
              families' writing operations carry the owner's own configuration and workspace \
              authority, its `agents` family dispatches work and drives the agents it reaches, and \
              its {producing} families run the assistant's own tools for them, making files with \

@@ -28,6 +28,10 @@ pub(crate) const NO_ANSWER: &str = "nothing answered";
 
 pub(crate) const SHUTTING_DOWN: &str = "it is shutting down";
 
+/// The running copy is shutting down because a windowed launch asked to take over: the second
+/// launch is told what is really happening rather than that the window could not be raised.
+pub(crate) const RESTARTING: &str = "it is shutting down to restart into a windowed instance";
+
 /// How long a launch waits for the dashboard's answer: the request queues behind a booting
 /// dashboard, and a launch must not sit at the prompt.
 pub(crate) const ANSWER_WAIT: Duration = Duration::from_secs(3);

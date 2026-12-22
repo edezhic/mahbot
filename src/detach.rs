@@ -10,8 +10,8 @@
 //! open. Its outcome follows once the service is up; a boot that fails sends its reason and the
 //! launcher exits non-zero, and a child that dies closes the pipe. A start longer than
 //! [`READY_TIMEOUT`] says "starting", never "running" — the bound is a boot's own length, since a
-//! first start has stores to create and migrations to run. A launch not from a terminal is never
-//! detached.
+//! first start has stores to create and migrations to run; a takeover wait stretches it to the
+//! lock wait's own. A launch not from a terminal is never detached.
 //!
 //! A second launch the instance lock turned away says its one line the same way: `raised`, or
 //! `not-raised: …`; a failed launch says `failed: …`. A launch that never detached says it on the
@@ -56,6 +56,14 @@ pub fn report_started() {
 /// login start's answer alone; a second launch asks the running copy to raise its window.
 pub fn report_already_running() {
     send(ALREADY_RUNNING);
+}
+
+/// Tell the waiting launcher the service is waiting for a windowless instance to release the lock
+/// so it can start as the windowed one; the launcher's readiness bound stretches to that wait's
+/// own, so its outcome still reaches the terminal.
+pub fn report_takeover() {
+    #[cfg(unix)]
+    let _ = send_keep(TAKEOVER);
 }
 
 pub fn report_raised() {
@@ -163,6 +171,11 @@ pub fn take_ready_fd() -> Option<i32> {
 #[cfg(unix)]
 const READY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// The non-terminal word a service sends while it waits for a windowless instance to release the
+/// lock: the launcher stretches its bound to that wait's own.
+#[cfg(unix)]
+const TAKEOVER: &str = "takeover";
+
 #[cfg(unix)]
 static READY: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
 
@@ -228,7 +241,7 @@ fn relaunch(root: &Path) -> anyhow::Result<()> {
         .id();
     // The writing end lives in the service now; this copy would keep the launcher from its end.
     drop(writer);
-    announce(read_ready(reader), root, pid)
+    announce(read_ready(reader, root), root, pid)
 }
 
 #[cfg(unix)]
@@ -253,11 +266,12 @@ fn ready_pipe() -> anyhow::Result<(std::fs::File, std::fs::File)> {
     Ok((reader, writer))
 }
 
-/// The service's words within [`READY_TIMEOUT`]: the non-terminal `started` (setting the flag),
-/// then the first terminal word, the pipe's end, or the bound.
+/// The service's words within [`READY_TIMEOUT`]: the non-terminal `started` (setting the flag) and
+/// `takeover` (stretching the bound to the lock wait's own), then the first terminal word, the
+/// pipe's end, or the bound.
 #[cfg(unix)]
-fn read_ready(mut reader: std::fs::File) -> Ready {
-    let deadline = std::time::Instant::now() + READY_TIMEOUT;
+fn read_ready(mut reader: std::fs::File, root: &Path) -> Ready {
+    let mut deadline = std::time::Instant::now() + READY_TIMEOUT;
     let mut buffer = [0_u8; 1024];
     let mut pending = String::new();
     let mut started = false;
@@ -305,6 +319,21 @@ fn read_ready(mut reader: std::fs::File) -> Ready {
                     pending.drain(..=newline);
                     if word == STARTED {
                         started = true;
+                    } else if word == TAKEOVER {
+                        // The service is waiting for a windowless instance to release the lock:
+                        // wait as long as that can take, so its outcome still reaches this
+                        // terminal.
+                        let extended = std::time::Instant::now()
+                            + crate::self_update::TAKEOVER_LOCK_WAIT
+                            + READY_TIMEOUT;
+                        if extended > deadline {
+                            deadline = extended;
+                        }
+                        print_stdout(&format!(
+                            "MahBot is restarting the running instance into a windowed one — its \
+                             record is {}",
+                            crate::trace::path(root).display()
+                        ));
                     } else if is_terminal(&word) {
                         return Ready {
                             started,

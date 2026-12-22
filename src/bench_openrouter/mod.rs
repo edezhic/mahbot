@@ -370,6 +370,7 @@ fn read_config_kv_inner(
                 sql: "SELECT value FROM config_kv WHERE key = ?1".to_string(),
                 params: vec![crate::db::ipc::WireValue::Text(key.to_string())],
                 call: None,
+                takeover: false,
             };
             let resp = crate::db::ipc::ipc_query_sync(storage_root, &req, read)?;
             if let Some(err) = &resp.error {

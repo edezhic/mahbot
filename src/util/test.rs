@@ -300,23 +300,35 @@ pub(crate) fn install_test_retry_policy(policy: crate::retry::RetryPolicy) -> Re
     RetryPolicyGuard { previous }
 }
 
-/// Ends the drain it began on drop, panic included.
+/// Ends the drain it began on drop, panic included, and puts the exit trigger back.
 ///
 /// Hand-bracketing `drain_begin`/`drain_clear` leaves the process draining when an assertion
 /// between them panics, and every later test waiting for a routed envelope waits for ever.
 #[must_use]
-pub(crate) struct DrainGuard;
+pub(crate) struct DrainGuard {
+    trigger: Option<&'static str>,
+}
 
 impl DrainGuard {
     pub(crate) fn begin() -> Self {
+        let guard = Self::clear_on_drop();
         crate::shutdown::drain_begin();
-        Self
+        guard
+    }
+
+    /// Clears the drain and restores the exit trigger on drop without beginning a drain — for a
+    /// test whose code under test begins the drain itself.
+    pub(crate) fn clear_on_drop() -> Self {
+        Self {
+            trigger: crate::shutdown::exit_trigger(),
+        }
     }
 }
 
 impl Drop for DrainGuard {
     fn drop(&mut self) {
         crate::shutdown::drain_clear();
+        crate::shutdown::restore_exit_trigger(self.trigger);
     }
 }
 

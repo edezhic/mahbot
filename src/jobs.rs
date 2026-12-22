@@ -45,6 +45,10 @@ impl AgentKind {
 /// (`shutdown::macos_quit`).
 pub(crate) const DRAIN_CAP_SECS: u64 = 10 * 60;
 
+/// Allowance after the drain cap for the closing steps (browser release, joins, checkpoint): the
+/// quit-armed exit bound and a takeover launch's wait for the lock both outlast the drain by this.
+pub(crate) const CLOSING_ALLOWANCE_SECS: u64 = 300;
+
 /// Stale-purge cutoff (hours), ticket-phase rows only — recoverable from `tickets.phase`. Non-phase
 /// jobs and pending envelopes are never time-purged (at-least-once).
 pub const PURGE_CUTOFF_HOURS: i64 = 8;

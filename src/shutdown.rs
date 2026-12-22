@@ -53,10 +53,19 @@ fn drain_receiver() -> tokio::sync::watch::Receiver<bool> {
     drain_sender().subscribe()
 }
 
-/// Mark the daemon as draining (graceful-shutdown window). Idempotent.
-pub fn drain_begin() {
+/// Serializes a drain's start against a takeover's claim, so two simultaneous windowed launches
+/// cannot both be told they are taking over.
+static DRAIN_START: Mutex<()> = Mutex::new(());
+
+fn begin_drain_locked() {
     drain_sender().send_replace(true);
     info!("Draining: in-flight work completes before exit");
+}
+
+/// Mark the daemon as draining (graceful-shutdown window). Idempotent.
+pub fn drain_begin() {
+    let _start = DRAIN_START.lock().unwrap_poison();
+    begin_drain_locked();
 }
 
 #[must_use]
@@ -230,6 +239,12 @@ pub(crate) fn record_exit_trigger(label: &'static str) {
 #[must_use]
 pub fn exit_trigger() -> Option<&'static str> {
     *EXIT_TRIGGER.lock().unwrap_poison()
+}
+
+/// Put the exit trigger back as a test found it; production only ever records one.
+#[cfg(test)]
+pub(crate) fn restore_exit_trigger(trigger: Option<&'static str>) {
+    *EXIT_TRIGGER.lock().unwrap_poison() = trigger;
 }
 
 /// `None` for a notification this daemon must not act on. The platform asks twice:
@@ -680,6 +695,23 @@ pub(crate) const MACOS_QUIT_TRIGGER: &str = "macOS quit";
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 pub(crate) const TRAY_QUIT_TRIGGER: &str = "tray quit";
 
+/// A second windowed launch asked a windowless instance to shut down so it can take over: the
+/// same graceful drain as a quit, named for the record.
+pub(crate) const TAKEOVER_TRIGGER: &str = "restart into a windowed instance";
+
+/// Begin the graceful shutdown a second windowed launch asked for, atomically claiming it: `false`
+/// when a drain or exit is already under way (including one another launch claimed), so only one
+/// of two simultaneous launches is told it takes over.
+pub fn begin_takeover() -> bool {
+    let _start = DRAIN_START.lock().unwrap_poison();
+    if aborting() {
+        return false;
+    }
+    record_exit_trigger(TAKEOVER_TRIGGER);
+    begin_drain_locked();
+    true
+}
+
 /// The quit channel, and on macOS the interception of the platform's own asks. Called before the
 /// interface starts, with the window decision made. Every platform has the channel for the
 /// dashboard's subscription, but only macOS sends on it; the receiving half is stored first, so an
@@ -780,7 +812,8 @@ mod macos_quit {
 
     /// The last-resort bound on a quit's exit: the drain cap plus an allowance for the closing
     /// steps.
-    const EXIT_BOUND: Duration = Duration::from_secs(crate::jobs::DRAIN_CAP_SECS + 300);
+    const EXIT_BOUND: Duration =
+        Duration::from_secs(crate::jobs::DRAIN_CAP_SECS + crate::jobs::CLOSING_ALLOWANCE_SECS);
 
     /// On a thread of its own, never joined: a failure is reported and never fatal.
     pub(super) fn install(tx: tokio::sync::mpsc::UnboundedSender<()>) {
@@ -992,6 +1025,25 @@ mod tests {
         assert_eq!(session_end_label(false, false, false), None);
         // `ENDSESSION_CLOSEAPP`: the platform closing this application alone for an update.
         assert_eq!(session_end_label(true, true, false), None);
+    }
+
+    /// A takeover is claimed once: a second launch during the drain it began cannot claim it too.
+    #[serial_test::serial(drain)]
+    #[test]
+    fn only_one_launch_claims_a_takeover() {
+        let _drain = crate::util::test::DrainGuard::clear_on_drop();
+        assert!(begin_takeover(), "the first launch claims the takeover");
+        assert!(is_draining());
+        assert_eq!(exit_trigger(), Some(TAKEOVER_TRIGGER));
+        assert!(!begin_takeover(), "a second launch cannot claim it too");
+    }
+
+    /// A takeover never competes with a drain already under way (a quit, an update).
+    #[serial_test::serial(drain)]
+    #[test]
+    fn a_takeover_is_refused_while_another_drain_is_under_way() {
+        let _drain = crate::util::test::DrainGuard::begin();
+        assert!(!begin_takeover(), "an ordinary drain is not taken over");
     }
 
     #[test]

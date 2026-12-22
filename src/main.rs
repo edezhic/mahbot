@@ -969,7 +969,9 @@ fn main() -> Result<()> {
     // and re-acquire it.
     //
     // A second launch starts no second service and no second window: it asks the running copy to
-    // bring its window forward and says how that went. An update hand-off is not a second launch.
+    // bring its window forward and says how that went — or, when the running copy has no window
+    // and this launch is itself windowed, asks it to shut down and takes over as the windowed
+    // instance. An update hand-off is not a second launch.
     if let Err(refusal) = mahbot::self_update::acquire_lock(&storage_root) {
         // A login start is not a second launch: the system asked and one is up, so exit 0 quietly.
         if login_start && mahbot::self_update::is_instance_refusal(&refusal) {
@@ -980,10 +982,27 @@ fn main() -> Result<()> {
         // it went; one that could not be is the launch's whole outcome.
         if !mahbot::self_update::is_handoff() && mahbot::self_update::is_instance_refusal(&refusal)
         {
-            return match mahbot::db::ipc::raise_window(&storage_root) {
-                Ok(()) => {
+            match mahbot::db::ipc::raise_window(&storage_root, !window_mode.is_headless()) {
+                Ok(mahbot::db::ipc::RaiseOutcome::Raised) => {
                     mahbot::detach::report_raised();
-                    Ok(())
+                    return Ok(());
+                }
+                Ok(mahbot::db::ipc::RaiseOutcome::Takeover) => {
+                    // The running copy has no window and is shutting down gracefully; wait for it
+                    // to release the lock, then boot as the windowed instance this launch is. A
+                    // waiting terminal launcher is told the wait may be long.
+                    mahbot::detach::report_takeover();
+                    if let Err(e) = mahbot::self_update::acquire_lock_after_takeover(&storage_root)
+                    {
+                        let sentence = format!("{e:#}");
+                        let _ = mahbot::boot::record_launch_failure(
+                            &storage_root,
+                            "self_update::acquire_lock_after_takeover",
+                            e,
+                        );
+                        mahbot::detach::report_not_raised(&sentence);
+                        std::process::exit(1);
+                    }
                 }
                 Err(sentence) => {
                     // The lock turned this launch away and nothing answered: that refusal is the
@@ -996,17 +1015,18 @@ fn main() -> Result<()> {
                     mahbot::detach::report_not_raised(&sentence);
                     std::process::exit(1);
                 }
-            };
+            }
+        } else {
+            let refusal = mahbot::boot::record_launch_failure(
+                &storage_root,
+                "self_update::acquire_lock",
+                refusal,
+            );
+            // This refusal is the launch's whole answer, said on the waiting terminal; the filed
+            // block is the durable half.
+            mahbot::detach::report_failure(&format!("{refusal:#}"));
+            return Err(refusal);
         }
-        let refusal = mahbot::boot::record_launch_failure(
-            &storage_root,
-            "self_update::acquire_lock",
-            refusal,
-        );
-        // This refusal is the launch's whole answer, said on the waiting terminal; the filed block
-        // is the durable half.
-        mahbot::detach::report_failure(&format!("{refusal:#}"));
-        return Err(refusal);
     }
 
     // The service owns the root from here; the record says how this launch started.

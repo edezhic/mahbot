@@ -469,6 +469,7 @@ async fn ipc_query_readonly(
         sql: sql.to_string(),
         params: Vec::new(),
         call: None,
+        takeover: false,
     };
     let resp = ipc::ipc_query_with_wait(root, &req, read).await?;
     if let Some(err) = &resp.error {

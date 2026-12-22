@@ -65,6 +65,11 @@ const HANDOFF_LOCK_WAIT: Duration = Duration::from_secs(10);
 
 const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(100);
 
+/// How long a takeover launch waits for the old instance to release the lock: the product's own
+/// drain cap plus the closing allowance, so the wait outlasts any graceful shutdown and still ends.
+pub(crate) const TAKEOVER_LOCK_WAIT: Duration =
+    Duration::from_secs(crate::jobs::DRAIN_CAP_SECS + crate::jobs::CLOSING_ALLOWANCE_SECS);
+
 /// Acquire the whole-file lock on `mahbot.lock` in `storage_root`, refusing if another instance
 /// holds it; the guard lives in `INSTANCE_LOCK` for the process lifetime (`util::lock` owns that).
 ///
@@ -94,6 +99,24 @@ pub fn acquire_lock(storage_root: &Path) -> Result<()> {
         None => return Err(second_instance_refusal(&lock_path)),
     };
 
+    hold_lock(file, lock_path);
+    Ok(())
+}
+
+/// Take the instance lock after a windowless instance agreed to shut down for this launch
+/// ([`crate::db::ipc::RaiseOutcome::Takeover`]): the old instance exits as on a quit, so the lock
+/// is waited for like the update hand-off's, bounded by [`TAKEOVER_LOCK_WAIT`]. Panics if the lock
+/// was already taken by this process.
+pub fn acquire_lock_after_takeover(storage_root: &Path) -> Result<()> {
+    let lock_path = crate::util::lock::lock_file_path(storage_root);
+    let file = wait_for_lock(&lock_path, TAKEOVER_LOCK_WAIT)?
+        .ok_or_else(|| anyhow!(takeover_timeout_line()))?;
+    hold_lock(file, lock_path);
+    Ok(())
+}
+
+/// Hold the taken lock for the process lifetime, so the update flow can release and re-acquire it.
+fn hold_lock(file: File, lock_path: PathBuf) {
     info!(path = %lock_path.display(), "Acquired instance lock");
 
     let guard = FlockGuard {
@@ -102,20 +125,36 @@ pub fn acquire_lock(storage_root: &Path) -> Result<()> {
     };
     INSTANCE_LOCK
         .set(Mutex::new(guard))
-        .expect("acquire_lock called more than once");
-    Ok(())
+        .expect("the instance lock is already held by this process");
+}
+
+/// Poll for the lock until it is free, `wait` passes, or the lock cannot be opened.
+fn wait_for_lock(lock_path: &Path, wait: Duration) -> Result<Option<File>> {
+    let deadline = std::time::Instant::now() + wait;
+    loop {
+        if let Some(file) = try_acquire_lock(lock_path)? {
+            return Ok(Some(file));
+        }
+        if std::time::Instant::now() >= deadline {
+            return Ok(None);
+        }
+        std::thread::sleep(HANDOFF_POLL_INTERVAL);
+    }
 }
 
 /// Poll for the previous instance's release until [`HANDOFF_LOCK_WAIT`] expires, then refuse.
 fn wait_for_handoff(lock_path: &Path) -> Result<File> {
-    let deadline = std::time::Instant::now() + HANDOFF_LOCK_WAIT;
-    while std::time::Instant::now() < deadline {
-        std::thread::sleep(HANDOFF_POLL_INTERVAL);
-        if let Some(file) = try_acquire_lock(lock_path)? {
-            return Ok(file);
-        }
-    }
-    Err(second_instance_refusal(lock_path))
+    wait_for_lock(lock_path, HANDOFF_LOCK_WAIT)?.ok_or_else(|| second_instance_refusal(lock_path))
+}
+
+/// The launch's sentence when the old instance never released the lock within
+/// [`TAKEOVER_LOCK_WAIT`].
+fn takeover_timeout_line() -> String {
+    format!(
+        "MahBot is already running without a window and did not stop within {} minutes to \
+         restart into a windowed instance — it may need to be ended manually.",
+        TAKEOVER_LOCK_WAIT.as_secs() / 60
+    )
 }
 
 /// Whether this launch is the updater's replacement ([`HANDOFF_ENV`]) — this launch's alone.
@@ -2013,6 +2052,48 @@ mod tests {
         );
 
         // The outgoing handle is closed only now: the wait's own handle holds the lock.
+        drop(releaser.join().unwrap());
+        assert!(
+            location_is_held(&path),
+            "the lock taken by the wait must survive the outgoing handle's close"
+        );
+        drop(taken);
+    }
+
+    /// A takeover wait takes the lock when the old instance releases it in time, and gives up after
+    /// its bound with a sentence naming that the instance did not stop.
+    #[test]
+    fn a_takeover_wait_outlasts_the_release_and_gives_up_after_its_bound() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = lock_file_path(dir.path());
+        let holder = open_lock_file(&path).unwrap();
+        assert!(
+            try_flock(&holder).unwrap(),
+            "the old instance must hold the location"
+        );
+
+        assert!(
+            wait_for_lock(&path, Duration::ZERO).unwrap().is_none(),
+            "a held lock is not taken before the bound"
+        );
+        let sentence = takeover_timeout_line();
+        assert!(
+            sentence.contains("did not stop") && sentence.contains("ended manually"),
+            "the timeout sentence says the instance did not stop: {sentence}"
+        );
+
+        let releaser = std::thread::spawn(move || {
+            std::thread::sleep(HANDOFF_POLL_INTERVAL * 2);
+            holder.unlock().expect("release the location");
+            holder
+        });
+        let taken = wait_for_lock(&path, Duration::from_secs(5))
+            .expect("the wait must not error")
+            .expect("the wait takes the released location");
+        assert!(
+            location_is_held(&path),
+            "the wait must leave the location held"
+        );
         drop(releaser.join().unwrap());
         assert!(
             location_is_held(&path),
