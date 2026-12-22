@@ -4663,7 +4663,6 @@ mod tests {
     #[tokio::test]
     async fn an_unpause_settles_an_answered_stage_worker_launch_without_rerunning_it() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let (ws, stage_id, branch, _) = seed_stage_worker_launch(&suffix, "task").await;
@@ -5166,7 +5165,6 @@ mod tests {
     #[tokio::test]
     async fn a_pending_envelope_for_a_paused_subdirectory_is_kept() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let dir = tempfile::TempDir::new().unwrap();
@@ -5228,7 +5226,6 @@ mod tests {
     #[tokio::test]
     async fn a_resume_delivers_only_its_own_workspaces_kept_messages() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let mut names = Vec::new();
         let mut inboxes = Vec::new();
@@ -5300,7 +5297,6 @@ mod tests {
     #[tokio::test]
     async fn an_unpause_delivers_its_path_recorded_subdirectory_envelope() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let dir = tempfile::TempDir::new().unwrap();
@@ -7231,7 +7227,6 @@ mod tests {
     #[tokio::test]
     async fn an_answered_chain_step_advances_on_boot_replay() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let ChainStepSeed {
             ws,
@@ -7331,7 +7326,6 @@ mod tests {
     #[tokio::test]
     async fn a_sleep_ended_chain_step_fails_the_chain_on_boot_replay() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let ChainStepSeed {
             ws,
@@ -7413,7 +7407,6 @@ mod tests {
     #[tokio::test]
     async fn a_chain_settled_before_delivery_redelivers_its_final_answer() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let ChainStepSeed {
             ws,
@@ -7485,7 +7478,6 @@ mod tests {
     #[tokio::test]
     async fn the_boot_replay_completes_a_finished_plain_worker_branchs_report() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -7556,7 +7548,6 @@ mod tests {
     #[tokio::test]
     async fn the_boot_replay_delivers_a_failed_custom_roles_notice_from_its_kept_launch() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -7633,7 +7624,6 @@ mod tests {
     #[tokio::test]
     async fn a_replayed_launch_does_not_deliver_a_suppressed_or_empty_answer() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -7737,7 +7727,6 @@ mod tests {
     #[tokio::test]
     async fn a_sleep_ended_launch_is_consumed_on_replay() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -7817,7 +7806,6 @@ mod tests {
     async fn a_note_only_turn_delivers_its_answer_and_unpause_redrives_it() {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let user = format!("note_only_{suffix}");
@@ -7939,7 +7927,6 @@ mod tests {
     #[tokio::test]
     async fn a_stopped_chain_step_is_consumed_on_replay() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let ChainStepSeed {
             ws,
@@ -7990,7 +7977,6 @@ mod tests {
     #[tokio::test]
     async fn a_queued_assistant_message_survives_a_restart() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let user = format!("restart_probe_{}", crate::generate_suffix());
         let workspace = crate::users::personal_workspace_name(&user);
@@ -8042,7 +8028,6 @@ mod tests {
     #[tokio::test]
     async fn a_note_to_a_running_agent_survives_a_restart() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         // A folder outside the managed workspaces: a note to a branch inside one needs its pipeline.
@@ -8095,7 +8080,6 @@ mod tests {
     async fn a_batched_turn_delivers_its_answer_once_and_a_note_never_owns_it() {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let user = format!("batch_probe_{suffix}");
@@ -8184,7 +8168,6 @@ mod tests {
     async fn a_reclaimed_owner_does_not_block_a_mid_turn_notes_final_answer() {
         crate::util::test::init_management_test_stores().await;
         let _ = crate::channels::CHANNEL_REGISTRY.set(crate::channels::ChannelRegistry::default());
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let user = format!("reclaimed_owner_{suffix}");
@@ -8270,7 +8253,6 @@ mod tests {
     #[tokio::test]
     async fn a_pending_mid_turn_note_attaches_to_its_interrupted_launch_turn() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -8358,7 +8340,6 @@ mod tests {
     #[tokio::test]
     async fn a_mid_turn_note_never_queues_a_worker_report() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -8445,7 +8426,6 @@ mod tests {
     #[tokio::test]
     async fn a_recovered_note_only_worker_turn_reports_under_its_deterministic_record() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -8533,7 +8513,6 @@ mod tests {
     #[tokio::test]
     async fn an_unpause_re_routes_an_unanswered_branch_launch() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -8874,7 +8853,6 @@ mod tests {
     #[tokio::test]
     async fn a_recovered_extract_launch_delivers_and_stores_the_json_answer() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let ws = crate::util::test::workspace_at(
@@ -8968,7 +8946,6 @@ mod tests {
     #[tokio::test]
     async fn a_suppressed_extract_launch_stores_the_transformed_answer_on_recovery() {
         crate::util::test::init_management_test_stores().await;
-        let _ = crate::agent::message_router::init_global();
         let conn = &crate::session::store().conn;
         let suffix = crate::generate_suffix();
         let branch =

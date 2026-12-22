@@ -3939,7 +3939,6 @@ mod tests {
     async fn an_assistant_notice_is_persisted_before_it_is_routed() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         let admin = admin_assistant_id();
         let mut rx = register_agent(&admin);
         deliver_assistant_notice(
@@ -4087,7 +4086,6 @@ mod tests {
     async fn a_frozen_chain_step_ends_its_chain_quietly() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -4196,7 +4194,6 @@ mod tests {
     async fn a_turn_dispatched_after_a_freeze_delivers_the_paused_notice() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -4282,7 +4279,6 @@ mod tests {
     async fn a_paused_workspace_refuses_a_worker_turn_and_admits_the_manager() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
@@ -6161,7 +6157,6 @@ mod tests {
         const SPY: &str = "__test_real_envelopes_spy";
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         let registry = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let (spy, sent) = crate::util::test::SpyChannel::new(SPY);
@@ -6447,7 +6442,6 @@ mod tests {
     async fn a_user_message_joins_a_running_custom_role_branch_mid_turn() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         let _ = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
@@ -6546,7 +6540,6 @@ mod tests {
     async fn a_manager_turn_absorbs_a_real_ticket_notify_mid_turn() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         let _ = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let _policy_guard =
@@ -6659,7 +6652,6 @@ mod tests {
     async fn a_contract_launch_stays_its_own_turn_and_absorbs_nothing() {
         let _store = crate::util::test::STORE_LOCK.lock().await;
         crate::util::test::init_management_test_stores().await;
-        let _ = init_global();
         let _ = crate::channels::CHANNEL_REGISTRY
             .get_or_init(crate::channels::ChannelRegistry::default);
         let suffix = crate::generate_suffix();
