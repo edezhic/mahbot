@@ -216,6 +216,28 @@ pub(crate) struct Operation {
     pub(crate) flags: &'static [Flag],
 }
 
+/// A table operation with its tool's own action value.
+const fn operation(
+    action: &'static str,
+    purpose: &'static str,
+    flags: &'static [Flag],
+) -> Operation {
+    Operation {
+        action: Some(action),
+        purpose,
+        flags,
+    }
+}
+
+/// A table operation that IS its whole tool (the picture and video tools take no action).
+const fn tool_operation(purpose: &'static str, flags: &'static [Flag]) -> Operation {
+    Operation {
+        action: None,
+        purpose,
+        flags,
+    }
+}
+
 /// The sub-command word of one operation, derived so it can never be spelled a way its tool or
 /// action is not (`fill_template` → `fill-template`, `image_gen` in `image` → `gen`).
 fn operation_word(family: &Family, operation: &Operation) -> String {
@@ -291,6 +313,11 @@ pub(crate) struct Flag {
     pub(crate) purpose: &'static str,
 }
 
+/// A table flag with its tool argument, value kind and help.
+const fn flag(arg: &'static str, kind: FlagKind, purpose: &'static str) -> Flag {
+    Flag { arg, kind, purpose }
+}
+
 /// How a flag carries its value — the shape of the tool argument it fills. `./@…` is the literal
 /// text beginning with `@`, and — for the kinds that say so ([`Self::has_file_form`]) — `@<file>`
 /// IS what that file holds. A kind whose value names a path also RESOLVES it (see [`caller_path`]):
@@ -358,199 +385,199 @@ impl FlagKind {
 /// refuses it by its own rule, which must not spell it two ways.
 pub(crate) const READ_WORD: &str = "read";
 
-const PROFILE_READ: Operation = Operation {
-    action: Some("profile"),
-    purpose: "Read a workspace's profile: who staffs development, the reviewer and the tester, \
-              what confirmation puts in force and the project's checks",
-    flags: &[Flag {
-        arg: "workspace",
-        kind: FlagKind::Value,
-        purpose: "The managed workspace whose profile is read",
-    }],
-};
+const PROFILE_READ: Operation = operation(
+    "profile",
+    "Read a workspace's profile: who staffs development, the reviewer and the tester, \
+     what confirmation puts in force and the project's checks",
+    &[flag(
+        "workspace",
+        FlagKind::Value,
+        "The managed workspace whose profile is read",
+    )],
+);
 
-const PROFILE_CONFIRM: Operation = Operation {
-    action: Some("confirm_profile"),
-    purpose: "Accept a workspace's profile — the pipeline runs from the next stage round",
-    flags: &[Flag {
-        arg: "workspace",
-        kind: FlagKind::Value,
-        purpose: "The managed workspace whose profile is confirmed",
-    }],
-};
+const PROFILE_CONFIRM: Operation = operation(
+    "confirm_profile",
+    "Accept a workspace's profile — the pipeline runs from the next stage round",
+    &[flag(
+        "workspace",
+        FlagKind::Value,
+        "The managed workspace whose profile is confirmed",
+    )],
+);
 
-const PROFILE_SET: Operation = Operation {
-    action: Some("set_profile"),
-    purpose: "Change part of a workspace's profile; an unedited field keeps following the \
-              default",
-    flags: &[
-        Flag {
-            arg: "workspace",
-            kind: FlagKind::Value,
-            purpose: "The managed workspace whose profile changes",
-        },
-        Flag {
-            arg: "stage",
-            kind: FlagKind::Value,
-            purpose: "The stage whose staffing changes: in_development, reviewer or tester",
-        },
-        Flag {
-            arg: "role",
-            kind: FlagKind::Value,
-            purpose: "Who staffs the stage — `builtin` for the shipped role, `none` to drop the \
-                      reviewer, or one of your custom roles by name",
-        },
-        Flag {
-            arg: "criteria",
-            kind: FlagKind::Value,
-            purpose: "The criteria the reviewer or tester judges by — replaces the shipped list; \
-                      empty restores it",
-        },
+const PROFILE_SET: Operation = operation(
+    "set_profile",
+    "Change part of a workspace's profile; an unedited field keeps following the \
+     default",
+    &[
+        flag(
+            "workspace",
+            FlagKind::Value,
+            "The managed workspace whose profile changes",
+        ),
+        flag(
+            "stage",
+            FlagKind::Value,
+            "The stage whose staffing changes: in_development, reviewer or tester",
+        ),
+        flag(
+            "role",
+            FlagKind::Value,
+            "Who staffs the stage — `builtin` for the shipped role, `none` to drop the \
+             reviewer, or one of your custom roles by name",
+        ),
+        flag(
+            "criteria",
+            FlagKind::Value,
+            "The criteria the reviewer or tester judges by — replaces the shipped list; \
+             empty restores it",
+        ),
     ],
-};
+);
 
-const PROFILE_RESET: Operation = Operation {
-    action: Some("reset_profile"),
-    purpose: "Return every profile field to the shipped default, keeping the confirmation",
-    flags: &[Flag {
-        arg: "workspace",
-        kind: FlagKind::Value,
-        purpose: "The managed workspace whose profile is reset",
-    }],
-};
+const PROFILE_RESET: Operation = operation(
+    "reset_profile",
+    "Return every profile field to the shipped default, keeping the confirmation",
+    &[flag(
+        "workspace",
+        FlagKind::Value,
+        "The managed workspace whose profile is reset",
+    )],
+);
 
 /// A dispatch's work: the same argument the old `send` family carried.
-const AGENTS_MESSAGE_FLAG: Flag = Flag {
-    arg: "message",
-    kind: FlagKind::Value,
-    purpose: "The work to hand over; make it self-contained — the addressee cannot \
-              see your conversation (required)",
-};
+const AGENTS_MESSAGE_FLAG: Flag = flag(
+    "message",
+    FlagKind::Value,
+    "The work to hand over; make it self-contained — the addressee cannot \
+     see your conversation (required)",
+);
 
-const AGENTS_ADDRESSEE_FLAG: Flag = Flag {
-    arg: "addressee",
-    kind: FlagKind::Value,
-    purpose: crate::tools::send::ADDRESSEE_FLAG_HELP,
-};
+const AGENTS_ADDRESSEE_FLAG: Flag = flag(
+    "addressee",
+    FlagKind::Value,
+    crate::tools::send::ADDRESSEE_FLAG_HELP,
+);
 
-const AGENTS_PLACE_FLAG: Flag = Flag {
-    arg: "place",
-    kind: FlagKind::Value,
-    purpose: "The folder the addressee works in: for 'manager', the managed \
-              workspace to message, by its managed name or its own folder; for \
-              'role', a folder path, or 'personal:<user>'; a worker or a worker \
-              branch works in a directory outside the managed workspaces (one \
-              inside is refused), and a managed workspace is entered from outside \
-              its pipeline only through its Manager — a pipeline stage's own \
-              dispatch may use its own managed workspace. A step that names no \
-              'place' works in the folder the nearest earlier step named — with \
-              none named anywhere before it, in your own workspace — and a folder \
-              named here is the one the chain's later steps work in when they name \
-              none",
-};
+const AGENTS_PLACE_FLAG: Flag = flag(
+    "place",
+    FlagKind::Value,
+    "The folder the addressee works in: for 'manager', the managed \
+     workspace to message, by its managed name or its own folder; for \
+     'role', a folder path, or 'personal:<user>'; a worker or a worker \
+     branch works in a directory outside the managed workspaces (one \
+     inside is refused), and a managed workspace is entered from outside \
+     its pipeline only through its Manager — a pipeline stage's own \
+     dispatch may use its own managed workspace. A step that names no \
+     'place' works in the folder the nearest earlier step named — with \
+     none named anywhere before it, in your own workspace — and a folder \
+     named here is the one the chain's later steps work in when they name \
+     none",
+);
 
-const AGENTS_BRANCH_FLAG: Flag = Flag {
-    arg: "branch",
-    kind: FlagKind::Value,
-    purpose: "The branch to continue or create — a worker branch's, or a custom \
-              role's own named branch (ASCII letters, digits, '_' and '-', at most \
-              32 chars)",
-};
+const AGENTS_BRANCH_FLAG: Flag = flag(
+    "branch",
+    FlagKind::Value,
+    "The branch to continue or create — a worker branch's, or a custom \
+     role's own named branch (ASCII letters, digits, '_' and '-', at most \
+     32 chars)",
+);
 
-const AGENTS_NAME_FLAG: Flag = Flag {
-    arg: "name",
-    kind: FlagKind::Value,
-    purpose: "The name the chosen address takes: for 'role', the custom role to \
-              start (it must exist); for 'guest', the account name of the guest whose \
-              own assistant receives the message",
-};
+const AGENTS_NAME_FLAG: Flag = flag(
+    "name",
+    FlagKind::Value,
+    "The name the chosen address takes: for 'role', the custom role to \
+     start (it must exist); for 'guest', the account name of the guest whose \
+     own assistant receives the message",
+);
 
-const AGENTS_FOR_FLAG: Flag = Flag {
-    arg: "for",
-    kind: FlagKind::Value,
-    purpose: "Where this step's answer goes next, so one call runs a whole chain: a \
-              JSON object with an 'addressee' ('worker', 'worker_branch' or 'role'), \
-              that address's own 'place', 'branch' or 'name', and its own 'for' for \
-              the step after it — at most ten steps including this call. A step that \
-              names no 'place' works in the folder the nearest earlier step named. \
-              Only the final answer arrives; requires an explicit '--addressee'",
-};
+const AGENTS_FOR_FLAG: Flag = flag(
+    "for",
+    FlagKind::Value,
+    "Where this step's answer goes next, so one call runs a whole chain: a \
+     JSON object with an 'addressee' ('worker', 'worker_branch' or 'role'), \
+     that address's own 'place', 'branch' or 'name', and its own 'for' for \
+     the step after it — at most ten steps including this call. A step that \
+     names no 'place' works in the folder the nearest earlier step named. \
+     Only the final answer arrives; requires an explicit '--addressee'",
+);
 
-const AGENTS_EXTRACT_FLAG: Flag = Flag {
-    arg: "extract",
-    kind: FlagKind::Value,
-    purpose: "The JSON schema the answer must come back as, inline or as @file: the \
-              answer then arrives as that JSON document instead of prose, and when \
-              it cannot be produced the whole answer is forwarded unchanged. \
-              Available for 'worker', 'worker_branch', 'manager' and 'role' only; \
-              requires an explicit '--addressee'",
-};
+const AGENTS_EXTRACT_FLAG: Flag = flag(
+    "extract",
+    FlagKind::Value,
+    "The JSON schema the answer must come back as, inline or as @file: the \
+     answer then arrives as that JSON document instead of prose, and when \
+     it cannot be produced the whole answer is forwarded unchanged. \
+     Available for 'worker', 'worker_branch', 'manager' and 'role' only; \
+     requires an explicit '--addressee'",
+);
 
-const AGENTS_DELIVER_FLAG: Flag = Flag {
-    arg: crate::tools::send::DELIVER_ARG,
-    kind: FlagKind::Present,
-    purpose: "Deliver the result to its addressee; on by default — write \
-              '--deliver=false' to suppress it: nothing is delivered, no notice and no \
-              failure, and the answer is readable only with 'mahbot agents result \
-              --job-id <id>'. Refused for 'assistant' and 'guest', where the message is the \
-              work itself",
-};
+const AGENTS_DELIVER_FLAG: Flag = flag(
+    crate::tools::send::DELIVER_ARG,
+    FlagKind::Present,
+    "Deliver the result to its addressee; on by default — write \
+     '--deliver=false' to suppress it: nothing is delivered, no notice and no \
+     failure, and the answer is readable only with 'mahbot agents result \
+     --job-id <id>'. Refused for 'assistant' and 'guest', where the message is the \
+     work itself",
+);
 
 /// The note a `message` puts into an agent that already exists.
-const AGENTS_NOTE_FLAG: Flag = Flag {
-    arg: "message",
-    kind: FlagKind::Value,
-    purpose: "The note to put into the agent at its next round boundary, or as a new turn when \
-              idle; make it self-contained — the agent cannot see your conversation (required)",
-};
+const AGENTS_NOTE_FLAG: Flag = flag(
+    "message",
+    FlagKind::Value,
+    "The note to put into the agent at its next round boundary, or as a new turn when \
+     idle; make it self-contained — the agent cannot see your conversation (required)",
+);
 
-const AGENTS_AGENT_FLAG: Flag = Flag {
-    arg: "agent",
-    kind: FlagKind::Value,
-    purpose: "The branch name or the agent id, as 'mahbot agents list' shows it",
-};
+const AGENTS_AGENT_FLAG: Flag = flag(
+    "agent",
+    FlagKind::Value,
+    "The branch name or the agent id, as 'mahbot agents list' shows it",
+);
 
-const AGENTS_ROLE_NAME_FLAG: Flag = Flag {
-    arg: "name",
-    kind: FlagKind::Value,
-    purpose: "The custom role to start, when the note names no live agent — it must exist",
-};
+const AGENTS_ROLE_NAME_FLAG: Flag = flag(
+    "name",
+    FlagKind::Value,
+    "The custom role to start, when the note names no live agent — it must exist",
+);
 
-const AGENTS_QUESTION_FLAG: Flag = Flag {
-    arg: "message",
-    kind: FlagKind::Value,
-    purpose: "The question for the analysts (required)",
-};
+const AGENTS_QUESTION_FLAG: Flag = flag(
+    "message",
+    FlagKind::Value,
+    "The question for the analysts (required)",
+);
 
-const AGENTS_DEPTH_FLAG: Flag = Flag {
-    arg: "depth",
-    kind: FlagKind::Value,
-    purpose: "'quick' for one round or 'deep' for a multi-round research",
-};
+const AGENTS_DEPTH_FLAG: Flag = flag(
+    "depth",
+    FlagKind::Value,
+    "'quick' for one round or 'deep' for a multi-round research",
+);
 
-const AGENTS_RESEARCH_PLACE_FLAG: Flag = Flag {
-    arg: "place",
-    kind: FlagKind::Value,
-    purpose: "The folder a 'quick' round runs in: a managed workspace name \
-              or an absolute path — a managed workspace is entered from \
-              outside its pipeline only through its Manager, while a pipeline \
-              stage's own quick round may use its own managed workspace; a \
-              'deep' round refuses 'place'. Omit it for your own workspace",
-};
+const AGENTS_RESEARCH_PLACE_FLAG: Flag = flag(
+    "place",
+    FlagKind::Value,
+    "The folder a 'quick' round runs in: a managed workspace name \
+     or an absolute path — a managed workspace is entered from \
+     outside its pipeline only through its Manager, while a pipeline \
+     stage's own quick round may use its own managed workspace; a \
+     'deep' round refuses 'place'. Omit it for your own workspace",
+);
 
-const AGENTS_JOB_ID_FLAG: Flag = Flag {
-    arg: "job_id",
-    kind: FlagKind::Value,
-    purpose: "The job id a dispatch's acknowledgement printed",
-};
+const AGENTS_JOB_ID_FLAG: Flag = flag(
+    "job_id",
+    FlagKind::Value,
+    "The job id a dispatch's acknowledgement printed",
+);
 
 /// The operation every family that publishes a reference uses — `config` has no reference document
 /// yet still publishes it, and `mcp` lists it last.
-const REFERENCE_OPERATION: Operation = Operation {
-    action: Some("reference"),
-    purpose: "Print every action and field of this surface",
-    flags: &[],
-};
+const REFERENCE_OPERATION: Operation = operation(
+    "reference",
+    "Print every action and field of this surface",
+    &[],
+);
 
 /// The command lines this file fronts: the admin Assistant's own toolset — the tool each family
 /// names, and nothing else the owner holds. Words are derived from here, so no surface keeps a
@@ -561,261 +588,241 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "config",
         reference: None,
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
-                  media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
-                  and set it all up in one command",
+         media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
+         and set it all up in one command",
         surface: Surface::Operations(&[
             REFERENCE_OPERATION,
-            Operation {
-                action: Some("about"),
-                purpose: "Print the product's own README — what this system is, for a machine you \
-                          are new to",
-                flags: &[],
-            },
-            Operation {
-                action: Some("get"),
-                purpose: "Read one setting's effective value, whole",
-                flags: &[Flag {
-                    arg: "setting",
-                    kind: FlagKind::Value,
-                    purpose: "The setting's name — `reference` lists every one; a credential \
-                              answers only that it is set, with a hint",
-                }],
-            },
-            Operation {
-                action: Some("list"),
-                purpose: "Summarise every setting's effective value — a long value is clipped; \
-                          credentials left out",
-                flags: &[],
-            },
-            Operation {
-                action: Some("set"),
-                purpose: "Change one setting; the new value is in use at once, with no restart",
-                flags: &[
-                    Flag {
-                        arg: "setting",
-                        kind: FlagKind::Value,
-                        purpose: "The setting to change — `reference` lists every one",
-                    },
-                    Flag {
-                        arg: "value",
-                        kind: FlagKind::Value,
-                        purpose: "Its new value; write `@file` to read a credential from a file",
-                    },
+            operation(
+                "about",
+                "Print the product's own README — what this system is, for a machine you \
+                 are new to",
+                &[],
+            ),
+            operation(
+                "get",
+                "Read one setting's effective value, whole",
+                &[flag(
+                    "setting",
+                    FlagKind::Value,
+                    "The setting's name — `reference` lists every one; a credential \
+                     answers only that it is set, with a hint",
+                )],
+            ),
+            operation(
+                "list",
+                "Summarise every setting's effective value — a long value is clipped; \
+                 credentials left out",
+                &[],
+            ),
+            operation(
+                "set",
+                "Change one setting; the new value is in use at once, with no restart",
+                &[
+                    flag(
+                        "setting",
+                        FlagKind::Value,
+                        "The setting to change — `reference` lists every one",
+                    ),
+                    flag(
+                        "value",
+                        FlagKind::Value,
+                        "Its new value; write `@file` to read a credential from a file",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some(crate::setup::ACTION),
-                purpose: "Set the whole product up in one run — the model provider, the Telegram \
-                          bot and which account is the owner — changing only what is given",
-                flags: &[
-                    Flag {
-                        arg: "provider_key",
-                        kind: FlagKind::Value,
-                        purpose: "The OpenRouter API key; write `@file` to read it from a file",
-                    },
-                    Flag {
-                        arg: "provider_endpoint",
-                        kind: FlagKind::Value,
-                        purpose: "A custom OpenAI-compatible endpoint URL (an optional key goes \
-                                  with --provider-endpoint-key)",
-                    },
-                    Flag {
-                        arg: "provider_endpoint_key",
-                        kind: FlagKind::Value,
-                        purpose: "The custom endpoint's own key; write `@file` to read it from a \
-                                  file",
-                    },
-                    Flag {
-                        arg: "clear_provider_endpoint",
-                        kind: FlagKind::Present,
-                        purpose: "Go back to OpenRouter's own endpoint; the custom key goes with \
-                                  it",
-                    },
-                    Flag {
-                        arg: "telegram_token",
-                        kind: FlagKind::Value,
-                        purpose: "The Telegram bot token from BotFather; write `@file` to read it \
-                                  from a file",
-                    },
-                    Flag {
-                        arg: "owner",
-                        kind: FlagKind::Value,
-                        purpose: "The owner's Telegram @username or numeric id — write './@name' \
-                                  for the '@' spelling, which otherwise names a file",
-                    },
-                    Flag {
-                        arg: "unbind_owner",
-                        kind: FlagKind::Present,
-                        purpose: "Remove the owner's Telegram binding",
-                    },
+            ),
+            operation(
+                crate::setup::ACTION,
+                "Set the whole product up in one run — the model provider, the Telegram \
+                 bot and which account is the owner — changing only what is given",
+                &[
+                    flag(
+                        "provider_key",
+                        FlagKind::Value,
+                        "The OpenRouter API key; write `@file` to read it from a file",
+                    ),
+                    flag(
+                        "provider_endpoint",
+                        FlagKind::Value,
+                        "A custom OpenAI-compatible endpoint URL (an optional key goes \
+                         with --provider-endpoint-key)",
+                    ),
+                    flag(
+                        "provider_endpoint_key",
+                        FlagKind::Value,
+                        "The custom endpoint's own key; write `@file` to read it from a \
+                         file",
+                    ),
+                    flag(
+                        "clear_provider_endpoint",
+                        FlagKind::Present,
+                        "Go back to OpenRouter's own endpoint; the custom key goes with \
+                         it",
+                    ),
+                    flag(
+                        "telegram_token",
+                        FlagKind::Value,
+                        "The Telegram bot token from BotFather; write `@file` to read it \
+                         from a file",
+                    ),
+                    flag(
+                        "owner",
+                        FlagKind::Value,
+                        "The owner's Telegram @username or numeric id — write './@name' \
+                         for the '@' spelling, which otherwise names a file",
+                    ),
+                    flag(
+                        "unbind_owner",
+                        FlagKind::Present,
+                        "Remove the owner's Telegram binding",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("setup_telegram_bot"),
-                purpose: "Save the Telegram bot token from BotFather",
-                flags: &[Flag {
-                    arg: "token",
-                    kind: FlagKind::Value,
-                    purpose: "The bot token BotFather gave you",
-                }],
-            },
-            Operation {
-                action: Some("bind_telegram"),
-                purpose: "Bind a Telegram account — your own, or a guest named with --user",
-                flags: &[
-                    Flag {
-                        arg: "handle",
-                        kind: FlagKind::Value,
-                        purpose: "Their Telegram username or numeric id — write './@name' for the \
-                                  '@' spelling, which otherwise names a file",
-                    },
+            ),
+            operation(
+                "setup_telegram_bot",
+                "Save the Telegram bot token from BotFather",
+                &[flag(
+                    "token",
+                    FlagKind::Value,
+                    "The bot token BotFather gave you",
+                )],
+            ),
+            operation(
+                "bind_telegram",
+                "Bind a Telegram account — your own, or a guest named with --user",
+                &[
+                    flag(
+                        "handle",
+                        FlagKind::Value,
+                        "Their Telegram username or numeric id — write './@name' for the \
+                         '@' spelling, which otherwise names a file",
+                    ),
                     USER_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("unbind_telegram"),
-                purpose: "Remove an account's Telegram binding",
-                flags: &[USER_FLAG],
-            },
-            Operation {
-                action: Some("add_user"),
-                purpose: "Create a guest account and, when a Telegram account is named, bind it",
-                flags: &[
-                    Flag {
-                        arg: "name",
-                        kind: FlagKind::Value,
-                        purpose: "The new user's display name, which is also their personal \
-                                  workspace folder",
-                    },
-                    Flag {
-                        arg: "telegram",
-                        kind: FlagKind::Value,
-                        purpose: "Their Telegram username or their numeric id — omit it to create \
-                                  an account with no binding yet; write './@name' for the '@' \
-                                  spelling, which otherwise names a file",
-                    },
+            ),
+            operation(
+                "unbind_telegram",
+                "Remove an account's Telegram binding",
+                &[USER_FLAG],
+            ),
+            operation(
+                "add_user",
+                "Create a guest account and, when a Telegram account is named, bind it",
+                &[
+                    flag(
+                        "name",
+                        FlagKind::Value,
+                        "The new user's display name, which is also their personal \
+                         workspace folder",
+                    ),
+                    flag(
+                        "telegram",
+                        FlagKind::Value,
+                        "Their Telegram username or their numeric id — omit it to create \
+                         an account with no binding yet; write './@name' for the '@' \
+                         spelling, which otherwise names a file",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("delete_user"),
-                purpose: "Delete a guest account",
-                flags: &[USER_FLAG],
-            },
-            Operation {
-                action: Some("list_users"),
-                purpose: "List the accounts and their Telegram bindings",
-                flags: &[],
-            },
-            Operation {
-                action: Some("setup_web_search"),
-                purpose: "Choose the web-search provider and store its API key",
-                flags: &[
-                    Flag {
-                        arg: "provider",
-                        kind: FlagKind::Value,
-                        purpose: "'deepseek' or 'exa'",
-                    },
-                    Flag {
-                        arg: "key",
-                        kind: FlagKind::Value,
-                        purpose: "The API key for the chosen provider",
-                    },
+            ),
+            operation("delete_user", "Delete a guest account", &[USER_FLAG]),
+            operation(
+                "list_users",
+                "List the accounts and their Telegram bindings",
+                &[],
+            ),
+            operation(
+                "setup_web_search",
+                "Choose the web-search provider and store its API key",
+                &[
+                    flag("provider", FlagKind::Value, "'deepseek' or 'exa'"),
+                    flag(
+                        "key",
+                        FlagKind::Value,
+                        "The API key for the chosen provider",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("grant_tool"),
-                purpose: "Give a user a tool: `agents`, `image_gen`, `video_gen`, or a script in \
-                          your `shared` folder",
-                flags: &[USER_FLAG, GRANT_TOOL_FLAG],
-            },
-            Operation {
-                action: Some("revoke_tool"),
-                purpose: "Take a granted tool back from a user",
-                flags: &[USER_FLAG, GRANT_TOOL_FLAG],
-            },
-            Operation {
-                action: Some("list_grants"),
-                purpose: "List the tools granted to a user, or to every user",
-                flags: &[Flag {
-                    arg: "user",
-                    kind: FlagKind::Value,
-                    purpose: "The user's name; omit it to list every user's grants",
-                }],
-            },
-            Operation {
-                action: Some("create_custom_role"),
-                purpose: "Create a custom role from a prompt",
-                flags: &[
-                    Flag {
-                        arg: "name",
-                        kind: FlagKind::Value,
-                        purpose: "The role's name — ASCII letters, digits, '_' and '-' only, and \
-                                  not a built-in agent namespace",
-                    },
-                    Flag {
-                        arg: "prompt",
-                        kind: FlagKind::Value,
-                        purpose: "The whole definition of the role: everything it is told besides \
-                                  the folder it works in",
-                    },
-                    Flag {
-                        arg: "tools",
-                        kind: FlagKind::List,
-                        purpose: "A tool name, optionally `name:kind1,kind2` for one with kinds, \
-                                  or `custom:<script>` for one of your `shared` folder's scripts; \
-                                  repeat once per tool (omit for none)",
-                    },
-                    Flag {
-                        arg: "behavior",
-                        kind: FlagKind::Value,
-                        purpose: "'continuous' (one shared branch of the role) or 'one_off' (runs \
-                                  once and reports back)",
-                    },
+            ),
+            operation(
+                "grant_tool",
+                "Give a user a tool: `agents`, `image_gen`, `video_gen`, or a script in \
+                 your `shared` folder",
+                &[USER_FLAG, GRANT_TOOL_FLAG],
+            ),
+            operation(
+                "revoke_tool",
+                "Take a granted tool back from a user",
+                &[USER_FLAG, GRANT_TOOL_FLAG],
+            ),
+            operation(
+                "list_grants",
+                "List the tools granted to a user, or to every user",
+                &[flag(
+                    "user",
+                    FlagKind::Value,
+                    "The user's name; omit it to list every user's grants",
+                )],
+            ),
+            operation(
+                "create_custom_role",
+                "Create a custom role from a prompt",
+                &[
+                    flag(
+                        "name",
+                        FlagKind::Value,
+                        "The role's name — ASCII letters, digits, '_' and '-' only, and \
+                         not a built-in agent namespace",
+                    ),
+                    flag(
+                        "prompt",
+                        FlagKind::Value,
+                        "The whole definition of the role: everything it is told besides \
+                         the folder it works in",
+                    ),
+                    flag(
+                        "tools",
+                        FlagKind::List,
+                        "A tool name, optionally `name:kind1,kind2` for one with kinds, \
+                         or `custom:<script>` for one of your `shared` folder's scripts; \
+                         repeat once per tool (omit for none)",
+                    ),
+                    flag(
+                        "behavior",
+                        FlagKind::Value,
+                        "'continuous' (one shared branch of the role) or 'one_off' (runs \
+                         once and reports back)",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("update_custom_role"),
-                purpose: "Change a custom role's prompt, tools or behaviour",
-                flags: &[
-                    Flag {
-                        arg: "name",
-                        kind: FlagKind::Value,
-                        purpose: "The custom role to change",
-                    },
-                    Flag {
-                        arg: "prompt",
-                        kind: FlagKind::Value,
-                        purpose: "The role's new definition (omit to leave it as it is)",
-                    },
-                    Flag {
-                        arg: "tools",
-                        kind: FlagKind::List,
-                        purpose: "The role's new tool subset — `name`, `name:kind1,kind2` or \
-                                  `custom:<script>` entries; repeat once per tool (omit to leave \
-                                  it as it is)",
-                    },
-                    Flag {
-                        arg: "behavior",
-                        kind: FlagKind::Value,
-                        purpose: "The role's new behaviour: 'continuous' or 'one_off' (omit to \
-                                  leave it as it is)",
-                    },
+            ),
+            operation(
+                "update_custom_role",
+                "Change a custom role's prompt, tools or behaviour",
+                &[
+                    flag("name", FlagKind::Value, "The custom role to change"),
+                    flag(
+                        "prompt",
+                        FlagKind::Value,
+                        "The role's new definition (omit to leave it as it is)",
+                    ),
+                    flag(
+                        "tools",
+                        FlagKind::List,
+                        "The role's new tool subset — `name`, `name:kind1,kind2` or \
+                         `custom:<script>` entries; repeat once per tool (omit to leave \
+                         it as it is)",
+                    ),
+                    flag(
+                        "behavior",
+                        FlagKind::Value,
+                        "The role's new behaviour: 'continuous' or 'one_off' (omit to \
+                         leave it as it is)",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("list_custom_roles"),
-                purpose: "List the custom roles",
-                flags: &[],
-            },
-            Operation {
-                action: Some("delete_custom_role"),
-                purpose: "Delete a custom role",
-                flags: &[Flag {
-                    arg: "name",
-                    kind: FlagKind::Value,
-                    purpose: "The custom role to delete",
-                }],
-            },
+            ),
+            operation("list_custom_roles", "List the custom roles", &[]),
+            operation(
+                "delete_custom_role",
+                "Delete a custom role",
+                &[flag("name", FlagKind::Value, "The custom role to delete")],
+            ),
         ]),
     },
     Family {
@@ -823,234 +830,234 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "workspace",
         reference: Some("workspace_reference.md"),
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
-                  its commands, its profile, the active project and its maintenance — \
-                  plus their tickets and board",
+         its commands, its profile, the active project and its maintenance — \
+         plus their tickets and board",
         surface: Surface::Operations(&[
             REFERENCE_OPERATION,
-            Operation {
-                action: Some("list"),
-                purpose: "List the managed workspaces",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "One managed workspace; omit it to list every one",
-                }],
-            },
-            Operation {
-                action: Some("show"),
-                purpose: "Show one managed workspace: its path, status and commands",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace to show",
-                }],
-            },
-            Operation {
-                action: Some("add"),
-                purpose: "Add a software project directory as a managed workspace",
-                flags: &[
-                    Flag {
-                        arg: "name",
-                        kind: FlagKind::Value,
-                        purpose: "The new workspace's short unique name, used in ticket ids and \
-                                  the GUI",
-                    },
-                    Flag {
-                        arg: "path",
-                        kind: FlagKind::Directory,
-                        purpose: "Path to the project directory to add",
-                    },
+            operation(
+                "list",
+                "List the managed workspaces",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "One managed workspace; omit it to list every one",
+                )],
+            ),
+            operation(
+                "show",
+                "Show one managed workspace: its path, status and commands",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace to show",
+                )],
+            ),
+            operation(
+                "add",
+                "Add a software project directory as a managed workspace",
+                &[
+                    flag(
+                        "name",
+                        FlagKind::Value,
+                        "The new workspace's short unique name, used in ticket ids and \
+                         the GUI",
+                    ),
+                    flag(
+                        "path",
+                        FlagKind::Directory,
+                        "Path to the project directory to add",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("delete"),
-                purpose: "Stop managing a workspace — its folder, repository and tickets stay on \
-                          disk",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace to delete",
-                }],
-            },
+            ),
+            operation(
+                "delete",
+                "Stop managing a workspace — its folder, repository and tickets stay on \
+                 disk",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace to delete",
+                )],
+            ),
             // `pause` (and `resume`) act on ONE workspace or the whole fleet, told apart by
             // ABSENCE: with no `--workspace` the args carry no `workspace` key at all, and that
             // absence IS the fleet-wide form. Never invent one and never send a `null`.
-            Operation {
-                action: Some("pause"),
-                purpose: "Freeze one managed workspace, or every one when none is named",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace to freeze; omit it to freeze EVERY \
-                              managed workspace (the fleet-wide pause — every workspace is \
-                              written, whatever its status)",
-                }],
-            },
-            Operation {
-                action: Some("resume"),
-                purpose: "Resume one managed workspace, or every one when none is named",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace to resume; omit it to resume EVERY managed \
-                              workspace (the fleet-wide resume — every workspace is written, \
-                              whatever its status, and each one's kept messages are answered and \
-                              its stopped rounds re-driven)",
-                }],
-            },
-            Operation {
-                action: Some("maintenance"),
-                purpose: "Turn a workspace's background maintainer on or off",
-                flags: &[
-                    Flag {
-                        arg: "workspace",
-                        kind: FlagKind::Value,
-                        purpose: "The managed workspace whose maintainer is set",
-                    },
-                    Flag {
-                        arg: "maintenance",
-                        kind: FlagKind::Present,
-                        purpose: "Run the maintainer; write `--maintenance=false` to stop it",
-                    },
+            operation(
+                "pause",
+                "Freeze one managed workspace, or every one when none is named",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace to freeze; omit it to freeze EVERY \
+                     managed workspace (the fleet-wide pause — every workspace is \
+                     written, whatever its status)",
+                )],
+            ),
+            operation(
+                "resume",
+                "Resume one managed workspace, or every one when none is named",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace to resume; omit it to resume EVERY managed \
+                     workspace (the fleet-wide resume — every workspace is written, \
+                     whatever its status, and each one's kept messages are answered and \
+                     its stopped rounds re-driven)",
+                )],
+            ),
+            operation(
+                "maintenance",
+                "Turn a workspace's background maintainer on or off",
+                &[
+                    flag(
+                        "workspace",
+                        FlagKind::Value,
+                        "The managed workspace whose maintainer is set",
+                    ),
+                    flag(
+                        "maintenance",
+                        FlagKind::Present,
+                        "Run the maintainer; write `--maintenance=false` to stop it",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("rediscover"),
-                purpose: "Re-analyse a workspace's project layout — discovery starts again beside \
-                          the pipeline, which keeps running",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace to re-analyse",
-                }],
-            },
-            Operation {
-                action: Some("rediscover_diagnostics"),
-                purpose: "Re-detect a workspace's diagnostics commands from its project files, \
-                          touching nothing else",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace whose commands are re-detected",
-                }],
-            },
-            Operation {
-                action: Some("set_diagnostics"),
-                purpose: "Write a workspace's diagnostics commands by hand",
-                flags: &[
-                    Flag {
-                        arg: "workspace",
-                        kind: FlagKind::Value,
-                        purpose: "The managed workspace whose commands are written",
-                    },
-                    Flag {
-                        arg: "format",
-                        kind: FlagKind::Value,
-                        purpose: "The format command; omit it to keep the stored one, write \
-                                  '--format=' to clear it",
-                    },
-                    Flag {
-                        arg: "format_check",
-                        kind: FlagKind::Value,
-                        purpose: "The format-check command; omit it to keep the stored one, write \
-                                  '--format-check=' to clear it",
-                    },
-                    Flag {
-                        arg: "lint",
-                        kind: FlagKind::Value,
-                        purpose: "The lint command; omit it to keep the stored one, write \
-                                  '--lint=' to clear it",
-                    },
-                    Flag {
-                        arg: "lint_fix",
-                        kind: FlagKind::Value,
-                        purpose: "The lint-fix command; omit it to keep the stored one, write \
-                                  '--lint-fix=' to clear it",
-                    },
-                    Flag {
-                        arg: "type_check",
-                        kind: FlagKind::Value,
-                        purpose: "The type-check command; omit it to keep the stored one, write \
-                                  '--type-check=' to clear it",
-                    },
-                    Flag {
-                        arg: "build",
-                        kind: FlagKind::Value,
-                        purpose: "The build command; omit it to keep the stored one, write \
-                                  '--build=' to clear it",
-                    },
-                    Flag {
-                        arg: "unit_test",
-                        kind: FlagKind::Value,
-                        purpose: "The unit-test command; omit it to keep the stored one, write \
-                                  '--unit-test=' to clear it",
-                    },
+            ),
+            operation(
+                "rediscover",
+                "Re-analyse a workspace's project layout — discovery starts again beside \
+                 the pipeline, which keeps running",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace to re-analyse",
+                )],
+            ),
+            operation(
+                "rediscover_diagnostics",
+                "Re-detect a workspace's diagnostics commands from its project files, \
+                 touching nothing else",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace whose commands are re-detected",
+                )],
+            ),
+            operation(
+                "set_diagnostics",
+                "Write a workspace's diagnostics commands by hand",
+                &[
+                    flag(
+                        "workspace",
+                        FlagKind::Value,
+                        "The managed workspace whose commands are written",
+                    ),
+                    flag(
+                        "format",
+                        FlagKind::Value,
+                        "The format command; omit it to keep the stored one, write \
+                         '--format=' to clear it",
+                    ),
+                    flag(
+                        "format_check",
+                        FlagKind::Value,
+                        "The format-check command; omit it to keep the stored one, write \
+                         '--format-check=' to clear it",
+                    ),
+                    flag(
+                        "lint",
+                        FlagKind::Value,
+                        "The lint command; omit it to keep the stored one, write \
+                         '--lint=' to clear it",
+                    ),
+                    flag(
+                        "lint_fix",
+                        FlagKind::Value,
+                        "The lint-fix command; omit it to keep the stored one, write \
+                         '--lint-fix=' to clear it",
+                    ),
+                    flag(
+                        "type_check",
+                        FlagKind::Value,
+                        "The type-check command; omit it to keep the stored one, write \
+                         '--type-check=' to clear it",
+                    ),
+                    flag(
+                        "build",
+                        FlagKind::Value,
+                        "The build command; omit it to keep the stored one, write \
+                         '--build=' to clear it",
+                    ),
+                    flag(
+                        "unit_test",
+                        FlagKind::Value,
+                        "The unit-test command; omit it to keep the stored one, write \
+                         '--unit-test=' to clear it",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("use"),
-                purpose: "Make a workspace the active project",
-                flags: &[Flag {
-                    arg: "workspace",
-                    kind: FlagKind::Value,
-                    purpose: "The managed workspace to make active",
-                }],
-            },
+            ),
+            operation(
+                "use",
+                "Make a workspace the active project",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace to make active",
+                )],
+            ),
             PROFILE_READ,
             PROFILE_CONFIRM,
             PROFILE_SET,
             PROFILE_RESET,
-            Operation {
-                action: Some("board"),
-                purpose: "List the tickets of one workspace, or of every one, by phase",
-                flags: &[
-                    Flag {
-                        arg: "workspace",
-                        kind: FlagKind::Value,
-                        purpose: "One managed workspace; omit it to cover every one",
-                    },
-                    Flag {
-                        arg: "phase",
-                        kind: FlagKind::Value,
-                        purpose: "Narrow the listing to one ticket phase (e.g. 'queued', \
-                                  'in_development', 'done'); omit it for every non-archived ticket",
-                    },
+            operation(
+                "board",
+                "List the tickets of one workspace, or of every one, by phase",
+                &[
+                    flag(
+                        "workspace",
+                        FlagKind::Value,
+                        "One managed workspace; omit it to cover every one",
+                    ),
+                    flag(
+                        "phase",
+                        FlagKind::Value,
+                        "Narrow the listing to one ticket phase (e.g. 'queued', \
+                         'in_development', 'done'); omit it for every non-archived ticket",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("ticket"),
-                purpose: "Show one ticket",
-                flags: &[
-                    Flag {
-                        arg: "ticket_id",
-                        kind: FlagKind::Value,
-                        purpose: "The ticket's full id — '<workspace>-<number>', which already \
-                                  carries its workspace (a bare number is refused)",
-                    },
-                    Flag {
-                        arg: "full",
-                        kind: FlagKind::Present,
-                        purpose: "The ticket whole and unclipped — omitted, the tool's own \
-                                  default is the clipped form",
-                    },
+            ),
+            operation(
+                "ticket",
+                "Show one ticket",
+                &[
+                    flag(
+                        "ticket_id",
+                        FlagKind::Value,
+                        "The ticket's full id — '<workspace>-<number>', which already \
+                         carries its workspace (a bare number is refused)",
+                    ),
+                    flag(
+                        "full",
+                        FlagKind::Present,
+                        "The ticket whole and unclipped — omitted, the tool's own \
+                         default is the clipped form",
+                    ),
                 ],
-            },
-            Operation {
-                action: Some("comment"),
-                purpose: "Leave a clarification note on a ticket",
-                flags: &[
-                    Flag {
-                        arg: "ticket_id",
-                        kind: FlagKind::Value,
-                        purpose: "The ticket's full id — '<workspace>-<number>'",
-                    },
-                    Flag {
-                        arg: "content",
-                        kind: FlagKind::Value,
-                        purpose: "The clarification note to leave on the ticket",
-                    },
+            ),
+            operation(
+                "comment",
+                "Leave a clarification note on a ticket",
+                &[
+                    flag(
+                        "ticket_id",
+                        FlagKind::Value,
+                        "The ticket's full id — '<workspace>-<number>'",
+                    ),
+                    flag(
+                        "content",
+                        FlagKind::Value,
+                        "The clarification note to leave on the ticket",
+                    ),
                 ],
-            },
+            ),
         ]),
     },
     Family {
@@ -1058,20 +1065,20 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "agents",
         reference: None,
         purpose: "Hand work to any agent — dispatch a message, put a note into a running one, \
-                  start a research round, list the active ones, stop one, or read a dispatch's \
-                  result. A dispatch finishes at once: its answer is injected into your \
-                  assistant's conversation at its next round boundary if its turn is still \
-                  running, or starts a new turn afterwards, and its acknowledgement prints the \
-                  branch name and the job id 'mahbot agents result --job-id <id>' reads",
+         start a research round, list the active ones, stop one, or read a dispatch's \
+         result. A dispatch finishes at once: its answer is injected into your \
+         assistant's conversation at its next round boundary if its turn is still \
+         running, or starts a new turn afterwards, and its acknowledgement prints the \
+         branch name and the job id 'mahbot agents result --job-id <id>' reads",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some("dispatch"),
-                purpose: "Hand one message to an agent and finish — the answer is injected into \
-                          your assistant's conversation at its next round boundary if its turn is \
-                          still running, or starts a new turn afterwards, and the acknowledgement \
-                          prints the branch name and the job id 'mahbot agents result --job-id \
-                          <id>' reads",
-                flags: &[
+            operation(
+                "dispatch",
+                "Hand one message to an agent and finish — the answer is injected into \
+                 your assistant's conversation at its next round boundary if its turn is \
+                 still running, or starts a new turn afterwards, and the acknowledgement \
+                 prints the branch name and the job id 'mahbot agents result --job-id \
+                 <id>' reads",
+                &[
                     AGENTS_MESSAGE_FLAG,
                     AGENTS_ADDRESSEE_FLAG,
                     AGENTS_PLACE_FLAG,
@@ -1081,39 +1088,39 @@ pub(crate) const FAMILIES: &[Family] = &[
                     AGENTS_EXTRACT_FLAG,
                     AGENTS_DELIVER_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("message"),
-                purpose: "Put a note into an agent at its next round boundary, or as a new turn \
-                          when idle; a branch that is not running starts with the note as its \
-                          first step",
-                flags: &[AGENTS_NOTE_FLAG, AGENTS_AGENT_FLAG, AGENTS_ROLE_NAME_FLAG],
-            },
-            Operation {
-                action: Some("research"),
-                purpose: "Run a research round over a question and report the findings",
-                flags: &[
+            ),
+            operation(
+                "message",
+                "Put a note into an agent at its next round boundary, or as a new turn \
+                 when idle; a branch that is not running starts with the note as its \
+                 first step",
+                &[AGENTS_NOTE_FLAG, AGENTS_AGENT_FLAG, AGENTS_ROLE_NAME_FLAG],
+            ),
+            operation(
+                "research",
+                "Run a research round over a question and report the findings",
+                &[
                     AGENTS_QUESTION_FLAG,
                     AGENTS_DEPTH_FLAG,
                     AGENTS_RESEARCH_PLACE_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("list"),
-                purpose: "List every active agent and dispatched job with its latest action",
-                flags: &[],
-            },
-            Operation {
-                action: Some("stop"),
-                purpose: "Stop a branch, a research round or a dispatched job at its next round \
-                          boundary; a job id also drops the report it has not delivered",
-                flags: &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
-            },
-            Operation {
-                action: Some("result"),
-                purpose: "Read a branch's or a job's state and answer, without waiting",
-                flags: &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
-            },
+            ),
+            operation(
+                "list",
+                "List every active agent and dispatched job with its latest action",
+                &[],
+            ),
+            operation(
+                "stop",
+                "Stop a branch, a research round or a dispatched job at its next round \
+                 boundary; a job id also drops the report it has not delivered",
+                &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
+            ),
+            operation(
+                "result",
+                "Read a branch's or a job's state and answer, without waiting",
+                &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
+            ),
         ]),
     },
     Family {
@@ -1121,13 +1128,13 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "edit",
         reference: None,
         purpose: "Write with the running product's edit tool — plain text, and documents: create, \
-                  replace, fill a template, edit an Office file, and every PDF operation",
+         replace, fill a template, edit an Office file, and every PDF operation",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some("create"),
-                purpose: "Write a new file: a text file, or docx/pptx/pdf blocks or xlsx sheets — \
-                          the path's own extension says which",
-                flags: &[
+            operation(
+                "create",
+                "Write a new file: a text file, or docx/pptx/pdf blocks or xlsx sheets — \
+                 the path's own extension says which",
+                &[
                     EDIT_CREATE_PATH_FLAG,
                     DOCUMENT_CONTENT_FLAG,
                     DOCUMENT_SHEETS_FLAG,
@@ -1137,32 +1144,32 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_METADATA_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("replace"),
-                purpose: "Edit a text file in place, replacing a string that matches exactly once \
-                          unless --multiple is given",
-                flags: &[
+            ),
+            operation(
+                "replace",
+                "Edit a text file in place, replacing a string that matches exactly once \
+                 unless --multiple is given",
+                &[
                     DOCUMENT_PATH_FLAG,
                     REPLACE_OLD_FLAG,
                     REPLACE_NEW_FLAG,
                     REPLACE_MULTIPLE_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("fill_template"),
-                purpose: "Fill a copy of your own .docx/.pptx/.xlsx sample's placeholders",
-                flags: &[
+            ),
+            operation(
+                "fill_template",
+                "Fill a copy of your own .docx/.pptx/.xlsx sample's placeholders",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_VALUES_FLAG,
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("docx_edit"),
-                purpose: "Edit a .docx/.docm",
-                flags: &[
+            ),
+            operation(
+                "docx_edit",
+                "Edit a .docx/.docm",
+                &[
                     DOCUMENT_PATH_FLAG,
                     IMAGE_EDITS_FLAG,
                     REPLACE_OLD_FLAG,
@@ -1171,21 +1178,21 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("xlsx_edit"),
-                purpose: "Edit an .xlsx/.xlsm",
-                flags: &[
+            ),
+            operation(
+                "xlsx_edit",
+                "Edit an .xlsx/.xlsm",
+                &[
                     DOCUMENT_PATH_FLAG,
                     IMAGE_EDITS_FLAG,
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pptx_edit"),
-                purpose: "Edit a .pptx/.pptm",
-                flags: &[
+            ),
+            operation(
+                "pptx_edit",
+                "Edit a .pptx/.pptm",
+                &[
                     DOCUMENT_PATH_FLAG,
                     IMAGE_EDITS_FLAG,
                     REPLACE_OLD_FLAG,
@@ -1195,32 +1202,32 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_merge"),
-                purpose: "Merge PDFs into one new file",
-                flags: &[
+            ),
+            operation(
+                "pdf_merge",
+                "Merge PDFs into one new file",
+                &[
                     DOCUMENT_PATHS_FLAG,
                     DOCUMENT_METADATA_FLAG,
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_split"),
-                purpose: "Split a PDF, one produced file per page entry",
-                flags: &[
+            ),
+            operation(
+                "pdf_split",
+                "Split a PDF, one produced file per page entry",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_PAGES_FLAG,
                     DOCUMENT_METADATA_FLAG,
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_rotate"),
-                purpose: "Add a rotation to a PDF's pages",
-                flags: &[
+            ),
+            operation(
+                "pdf_rotate",
+                "Add a rotation to a PDF's pages",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_DEGREES_FLAG,
                     DOCUMENT_PAGES_FLAG,
@@ -1228,11 +1235,11 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_crop"),
-                purpose: "Crop a PDF page's visible area",
-                flags: &[
+            ),
+            operation(
+                "pdf_crop",
+                "Crop a PDF page's visible area",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_AREA_FLAG,
                     DOCUMENT_PAGES_FLAG,
@@ -1240,11 +1247,11 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_resize"),
-                purpose: "Resize a PDF page, scaling its content to fit",
-                flags: &[
+            ),
+            operation(
+                "pdf_resize",
+                "Resize a PDF page, scaling its content to fit",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_WIDTH_FLAG,
                     DOCUMENT_HEIGHT_FLAG,
@@ -1253,11 +1260,11 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_text"),
-                purpose: "Draw text on a PDF's pages, as page content rather than an annotation",
-                flags: &[
+            ),
+            operation(
+                "pdf_text",
+                "Draw text on a PDF's pages, as page content rather than an annotation",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_TEXT_FLAG,
                     DOCUMENT_PAGES_FLAG,
@@ -1272,12 +1279,12 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_image"),
-                purpose: "Place a PNG or JPEG on a PDF's pages, as page content rather than an \
-                          annotation",
-                flags: &[
+            ),
+            operation(
+                "pdf_image",
+                "Place a PNG or JPEG on a PDF's pages, as page content rather than an \
+                 annotation",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_IMAGE_FLAG,
                     DOCUMENT_PAGES_FLAG,
@@ -1289,11 +1296,11 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("pdf_form_fill"),
-                purpose: "Fill a PDF's form fields into a copy",
-                flags: &[
+            ),
+            operation(
+                "pdf_form_fill",
+                "Fill a PDF's form fields into a copy",
+                &[
                     DOCUMENT_PATH_FLAG,
                     DOCUMENT_VALUES_FLAG,
                     DOCUMENT_FLATTEN_FLAG,
@@ -1301,7 +1308,7 @@ pub(crate) const FAMILIES: &[Family] = &[
                     DOCUMENT_FILE_NAME_FLAG,
                     OUTPUT_DIR_FLAG,
                 ],
-            },
+            ),
         ]),
     },
     Family {
@@ -1309,8 +1316,8 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "read",
         reference: None,
         purpose: "Read a file, a folder or an http(s) address with the running product's own \
-                  reader — its text, its pictures, or both, written into a folder of their own — \
-                  and draw a document's page as a picture",
+         reader — its text, its pictures, or both, written into a folder of their own — \
+         and draw a document's page as a picture",
         surface: Surface::Standalone(&[
             READ_PATH_FLAG,
             READ_OFFSET_FLAG,
@@ -1328,28 +1335,26 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "image_gen",
         reference: None,
         purpose: "Produce a picture with the running product's own picture tool",
-        surface: Surface::Operations(&[Operation {
-            action: None,
-            purpose: "Produce a picture from a description, or from reference pictures",
-            flags: &[
+        surface: Surface::Operations(&[tool_operation(
+            "Produce a picture from a description, or from reference pictures",
+            &[
                 IMAGE_PROMPT_FLAG,
                 IMAGE_IMAGES_FLAG,
                 IMAGE_ASPECT_RATIO_FLAG,
                 IMAGE_SIZE_FLAG,
                 OUTPUT_DIR_FLAG,
             ],
-        }]),
+        )]),
     },
     Family {
         word: "video",
         tool: "video_gen",
         reference: None,
         purpose: "Produce a clip from a description, or from a reference — a clip to edit, a \
-                  picture to start from, or its first and last frames",
-        surface: Surface::Operations(&[Operation {
-            action: None,
-            purpose: "Produce a new clip, or edit a clip the caller references",
-            flags: &[
+         picture to start from, or its first and last frames",
+        surface: Surface::Operations(&[tool_operation(
+            "Produce a new clip, or edit a clip the caller references",
+            &[
                 VIDEO_PROMPT_FLAG,
                 VIDEO_URL_FLAG,
                 VIDEO_IMAGES_FLAG,
@@ -1363,37 +1368,37 @@ pub(crate) const FAMILIES: &[Family] = &[
                 VIDEO_LAST_FRAME_FLAG,
                 OUTPUT_DIR_FLAG,
             ],
-        }]),
+        )]),
     },
     Family {
         word: "photocraft",
         tool: "photocraft",
         reference: Some("reference/photocraft.md"),
         purpose: "Edit images deterministically with the running product's PhotoCraft engine — \
-                  layered editing with styles, masks and groups, adjustments, filters, geometry, \
-                  crop, perspective and content-aware work, type, paths, selections and timeline \
-                  operations, wide format conversion, export options, folder batches and recorded \
-                  actions",
+         layered editing with styles, masks and groups, adjustments, filters, geometry, \
+         crop, perspective and content-aware work, type, paths, selections and timeline \
+         operations, wide format conversion, export options, folder batches and recorded \
+         actions",
         surface: Surface::Operations(&[
             REFERENCE_OPERATION,
-            Operation {
-                action: Some("commands"),
-                purpose: "List the engine's full command registry a chain can name, optionally \
-                          narrowed by --filter",
-                flags: &[PHOTOCRAFT_FILTER_FLAG],
-            },
-            Operation {
-                action: Some("inspect"),
-                purpose: "Report a document's size, colour mode, depth, layers and the format its \
-                          name gives; --detail adds text runs, anti-aliasing and full layer effects",
-                flags: &[PHOTOCRAFT_INPUT_FLAG, PHOTOCRAFT_DETAIL_FLAG],
-            },
-            Operation {
-                action: Some("run"),
-                purpose: "Run a chain of engine commands over one document — or over a new canvas \
-                          named by --canvas — with export options and PDF import options, into a \
-                          new file",
-                flags: &[
+            operation(
+                "commands",
+                "List the engine's full command registry a chain can name, optionally \
+                 narrowed by --filter",
+                &[PHOTOCRAFT_FILTER_FLAG],
+            ),
+            operation(
+                "inspect",
+                "Report a document's size, colour mode, depth, layers and the format its \
+                 name gives; --detail adds text runs, anti-aliasing and full layer effects",
+                &[PHOTOCRAFT_INPUT_FLAG, PHOTOCRAFT_DETAIL_FLAG],
+            ),
+            operation(
+                "run",
+                "Run a chain of engine commands over one document — or over a new canvas \
+                 named by --canvas — with export options and PDF import options, into a \
+                 new file",
+                &[
                     PHOTOCRAFT_INPUT_FLAG,
                     PHOTOCRAFT_CANVAS_FLAG,
                     PHOTOCRAFT_OUTPUT_FLAG,
@@ -1417,13 +1422,13 @@ pub(crate) const FAMILIES: &[Family] = &[
                     PHOTOCRAFT_PDF_DPI_FLAG,
                     PHOTOCRAFT_PDF_PAGES_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("batch"),
-                purpose: "Apply a chain, format conversion or recorded actions file to every \
-                          document in a folder, with export options, recursion, naming, \
-                          stop-on-error and an error log, writing into --output",
-                flags: &[
+            ),
+            operation(
+                "batch",
+                "Apply a chain, format conversion or recorded actions file to every \
+                 document in a folder, with export options, recursion, naming, \
+                 stop-on-error and an error log, writing into --output",
+                &[
                     PHOTOCRAFT_INPUT_FLAG,
                     PHOTOCRAFT_OUTPUT_FLAG,
                     PHOTOCRAFT_CHAIN_FLAG,
@@ -1450,7 +1455,7 @@ pub(crate) const FAMILIES: &[Family] = &[
                     PHOTOCRAFT_STOP_ON_ERROR_FLAG,
                     PHOTOCRAFT_ERROR_LOG_FLAG,
                 ],
-            },
+            ),
         ]),
     },
     Family {
@@ -1458,31 +1463,31 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: crate::tools::McpTool::NAME,
         reference: Some("mcp_reference.md"),
         purpose: "Add, connect and grant MCP servers — remote over HTTP or local through bun or \
-                  uvx — inspect what they offer, and call one of their tools",
+         uvx — inspect what they offer, and call one of their tools",
         surface: Surface::Operations(&[
-            Operation {
-                action: Some("call"),
-                purpose: "Call one tool of a connection and print its answer as it is — a tool that \
-                          answers with a failure is a refusal, and a non-text part says where it \
-                          was put",
-                flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ARGUMENTS_FLAG],
-            },
-            Operation {
-                action: Some("describe"),
-                purpose: "Show one tool's description and the arguments it takes — their names, \
-                          their types and which are required — starting the connection on first \
-                          use; without `--tool` the whole catalogue is printed",
-                flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG],
-            },
-            Operation {
-                action: Some("list"),
-                purpose: "List every connection with its state and tool count",
-                flags: &[],
-            },
-            Operation {
-                action: Some("add"),
-                purpose: "Add a connection: a URL, or a command run on this machine",
-                flags: &[
+            operation(
+                "call",
+                "Call one tool of a connection and print its answer as it is — a tool that \
+                 answers with a failure is a refusal, and a non-text part says where it \
+                 was put",
+                &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ARGUMENTS_FLAG],
+            ),
+            operation(
+                "describe",
+                "Show one tool's description and the arguments it takes — their names, \
+                 their types and which are required — starting the connection on first \
+                 use; without `--tool` the whole catalogue is printed",
+                &[MCP_SERVER_FLAG, MCP_TOOL_FLAG],
+            ),
+            operation(
+                "list",
+                "List every connection with its state and tool count",
+                &[],
+            ),
+            operation(
+                "add",
+                "Add a connection: a URL, or a command run on this machine",
+                &[
                     MCP_SERVER_FLAG,
                     MCP_TARGET_FLAG,
                     MCP_ARG_FLAG,
@@ -1491,12 +1496,12 @@ pub(crate) const FAMILIES: &[Family] = &[
                     MCP_CLIENT_ID_FLAG,
                     MCP_CLIENT_SECRET_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("update"),
-                purpose: "Change a connection's target, arguments, environment or credentials, \
-                          keeping its per-tool switches and grants",
-                flags: &[
+            ),
+            operation(
+                "update",
+                "Change a connection's target, arguments, environment or credentials, \
+                 keeping its per-tool switches and grants",
+                &[
                     MCP_SERVER_FLAG,
                     MCP_TARGET_FLAG,
                     MCP_ARG_FLAG,
@@ -1505,736 +1510,681 @@ pub(crate) const FAMILIES: &[Family] = &[
                     MCP_CLIENT_ID_FLAG,
                     MCP_CLIENT_SECRET_FLAG,
                 ],
-            },
-            Operation {
-                action: Some("remove"),
-                purpose: "Remove a connection, its credentials and every grant of it",
-                flags: &[MCP_SERVER_FLAG],
-            },
-            Operation {
-                action: Some("enable"),
-                purpose: "Enable a disabled connection",
-                flags: &[MCP_SERVER_FLAG],
-            },
-            Operation {
-                action: Some("disable"),
-                purpose: "Disable a connection without removing it",
-                flags: &[MCP_SERVER_FLAG],
-            },
-            Operation {
-                action: Some("tools"),
-                purpose: "List a connection's tools — starting it on first use — or switch one off \
-                          or on; omit `--tool` to list every tool",
-                flags: &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ON_FLAG, MCP_OFF_FLAG],
-            },
-            Operation {
-                action: Some("status"),
-                purpose: "One connection in detail — state, address or command, protocol, tools, \
-                          credentials and last error",
-                flags: &[MCP_SERVER_FLAG],
-            },
-            Operation {
-                action: Some("login"),
-                purpose: "Start an OAuth sign-in; prints the address to open and returns at once. A \
-                          connection that already works keeps working",
-                flags: &[MCP_SERVER_FLAG],
-            },
-            Operation {
-                action: Some("logout"),
-                purpose: "Drop a remote connection's credentials and stop a running sign-in; the \
-                          next call reconnects. A connection holding none is left alone",
-                flags: &[MCP_SERVER_FLAG],
-            },
-            Operation {
-                action: Some("search"),
-                purpose: "Search the official MCP registry; a server that offers the current \
-                          transport or a package also gets a ready-to-run `add` line",
-                flags: &[MCP_QUERY_FLAG],
-            },
-            Operation {
-                action: Some("grant"),
-                purpose: "Grant a connection to another account's assistant or to a custom role",
-                flags: &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
-            },
-            Operation {
-                action: Some("revoke"),
-                purpose: "Take a granted connection back",
-                flags: &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
-            },
+            ),
+            operation(
+                "remove",
+                "Remove a connection, its credentials and every grant of it",
+                &[MCP_SERVER_FLAG],
+            ),
+            operation("enable", "Enable a disabled connection", &[MCP_SERVER_FLAG]),
+            operation(
+                "disable",
+                "Disable a connection without removing it",
+                &[MCP_SERVER_FLAG],
+            ),
+            operation(
+                "tools",
+                "List a connection's tools — starting it on first use — or switch one off \
+                 or on; omit `--tool` to list every tool",
+                &[MCP_SERVER_FLAG, MCP_TOOL_FLAG, MCP_ON_FLAG, MCP_OFF_FLAG],
+            ),
+            operation(
+                "status",
+                "One connection in detail — state, address or command, protocol, tools, \
+                 credentials and last error",
+                &[MCP_SERVER_FLAG],
+            ),
+            operation(
+                "login",
+                "Start an OAuth sign-in; prints the address to open and returns at once. A \
+                 connection that already works keeps working",
+                &[MCP_SERVER_FLAG],
+            ),
+            operation(
+                "logout",
+                "Drop a remote connection's credentials and stop a running sign-in; the \
+                 next call reconnects. A connection holding none is left alone",
+                &[MCP_SERVER_FLAG],
+            ),
+            operation(
+                "search",
+                "Search the official MCP registry; a server that offers the current \
+                 transport or a package also gets a ready-to-run `add` line",
+                &[MCP_QUERY_FLAG],
+            ),
+            operation(
+                "grant",
+                "Grant a connection to another account's assistant or to a custom role",
+                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
+            ),
+            operation(
+                "revoke",
+                "Take a granted connection back",
+                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
+            ),
             REFERENCE_OPERATION,
         ]),
     },
 ];
 
-const MCP_SERVER_FLAG: Flag = Flag {
-    arg: "server",
-    kind: FlagKind::Value,
-    purpose: "The connection's name: 1–64 ASCII letters, digits, '-', '_' or '.', not starting \
-              with '.'",
-};
+const MCP_SERVER_FLAG: Flag = flag(
+    "server",
+    FlagKind::Value,
+    "The connection's name: 1–64 ASCII letters, digits, '-', '_' or '.', not starting \
+     with '.'",
+);
 
-const MCP_TARGET_FLAG: Flag = Flag {
-    arg: "target",
-    kind: FlagKind::Text,
-    purpose: "A remote server's http(s) URL, or a local command (an npm package runs through the \
-              product's bun; Python servers use uvx)",
-};
+const MCP_TARGET_FLAG: Flag = flag(
+    "target",
+    FlagKind::Text,
+    "A remote server's http(s) URL, or a local command (an npm package runs through the \
+     product's bun; Python servers use uvx)",
+);
 
-const MCP_ARG_FLAG: Flag = Flag {
-    arg: "arg",
-    kind: FlagKind::List,
-    purpose: "One argument of a local command; repeat once per argument",
-};
+const MCP_ARG_FLAG: Flag = flag(
+    "arg",
+    FlagKind::List,
+    "One argument of a local command; repeat once per argument",
+);
 
-const MCP_ENV_FLAG: Flag = Flag {
-    arg: "env",
-    kind: FlagKind::List,
-    purpose: "One environment entry of a local command as KEY=VALUE; repeat once per entry — the \
-              value is a credential and is never printed",
-};
+const MCP_ENV_FLAG: Flag = flag(
+    "env",
+    FlagKind::List,
+    "One environment entry of a local command as KEY=VALUE; repeat once per entry — the \
+     value is a credential and is never printed",
+);
 
-const MCP_TOKEN_FLAG: Flag = Flag {
-    arg: "token",
-    kind: FlagKind::Value,
-    purpose: "A static bearer token for a remote server; write `@file` to read it from a file",
-};
+const MCP_TOKEN_FLAG: Flag = flag(
+    "token",
+    FlagKind::Value,
+    "A static bearer token for a remote server; write `@file` to read it from a file",
+);
 
-const MCP_CLIENT_ID_FLAG: Flag = Flag {
-    arg: "client_id",
-    kind: FlagKind::Value,
-    purpose: "A pre-registered OAuth client id",
-};
+const MCP_CLIENT_ID_FLAG: Flag = flag(
+    "client_id",
+    FlagKind::Value,
+    "A pre-registered OAuth client id",
+);
 
-const MCP_CLIENT_SECRET_FLAG: Flag = Flag {
-    arg: "client_secret",
-    kind: FlagKind::Value,
-    purpose: "The pre-registered client's secret; write `@file` to read it from a file",
-};
+const MCP_CLIENT_SECRET_FLAG: Flag = flag(
+    "client_secret",
+    FlagKind::Value,
+    "The pre-registered client's secret; write `@file` to read it from a file",
+);
 
-const MCP_TOOL_FLAG: Flag = Flag {
-    arg: "tool",
-    kind: FlagKind::Value,
-    purpose: "The tool to call, describe or switch, as `mahbot mcp tools` lists it",
-};
+const MCP_TOOL_FLAG: Flag = flag(
+    "tool",
+    FlagKind::Value,
+    "The tool to call, describe or switch, as `mahbot mcp tools` lists it",
+);
 
-const MCP_ARGUMENTS_FLAG: Flag = Flag {
-    arg: "arguments",
-    kind: FlagKind::Structured(&[]),
-    purpose: "The tool's arguments as one JSON object, or `@file` naming a file that holds it; \
-              `{}` for a tool that takes none",
-};
+const MCP_ARGUMENTS_FLAG: Flag = flag(
+    "arguments",
+    FlagKind::Structured(&[]),
+    "The tool's arguments as one JSON object, or `@file` naming a file that holds it; \
+     `{}` for a tool that takes none",
+);
 
-const MCP_ON_FLAG: Flag = Flag {
-    arg: "on",
-    kind: FlagKind::Present,
-    purpose: "Switch the named tool on",
-};
+const MCP_ON_FLAG: Flag = flag("on", FlagKind::Present, "Switch the named tool on");
 
-const MCP_OFF_FLAG: Flag = Flag {
-    arg: "off",
-    kind: FlagKind::Present,
-    purpose: "Switch the named tool off",
-};
+const MCP_OFF_FLAG: Flag = flag("off", FlagKind::Present, "Switch the named tool off");
 
-const MCP_QUERY_FLAG: Flag = Flag {
-    arg: "query",
-    kind: FlagKind::Value,
-    purpose: "The words to search the MCP registry for",
-};
+const MCP_QUERY_FLAG: Flag = flag(
+    "query",
+    FlagKind::Value,
+    "The words to search the MCP registry for",
+);
 
-const MCP_USER_FLAG: Flag = Flag {
-    arg: "user",
-    kind: FlagKind::Value,
-    purpose: "The account whose assistant receives the connection",
-};
+const MCP_USER_FLAG: Flag = flag(
+    "user",
+    FlagKind::Value,
+    "The account whose assistant receives the connection",
+);
 
-const MCP_ROLE_FLAG: Flag = Flag {
-    arg: "role",
-    kind: FlagKind::Value,
-    purpose: "The custom role that receives the connection",
-};
+const MCP_ROLE_FLAG: Flag = flag(
+    "role",
+    FlagKind::Value,
+    "The custom role that receives the connection",
+);
 
-const READ_PATH_FLAG: Flag = Flag {
-    arg: "path",
-    kind: FlagKind::AddressOrPath,
-    purpose: "The file, folder or http(s) address to read — resolved where this command runs, and \
-              read with the owner's own authority",
-};
+const READ_PATH_FLAG: Flag = flag(
+    "path",
+    FlagKind::AddressOrPath,
+    "The file, folder or http(s) address to read — resolved where this command runs, and \
+     read with the owner's own authority",
+);
 
-const READ_OFFSET_FLAG: Flag = Flag {
-    arg: "offset",
-    kind: FlagKind::Number,
-    purpose: "Where the reading starts, counted from 1 (a second from 0): the line (text, source, \
-              markdown, an address's text), page (PDF), sheet (Excel), slide (PowerPoint) or \
-              second (audio, video); 0 or left out is the beginning",
-};
+const READ_OFFSET_FLAG: Flag = flag(
+    "offset",
+    FlagKind::Number,
+    "Where the reading starts, counted from 1 (a second from 0): the line (text, source, \
+     markdown, an address's text), page (PDF), sheet (Excel), slide (PowerPoint) or \
+     second (audio, video); 0 or left out is the beginning",
+);
 
-const READ_LIMIT_FLAG: Flag = Flag {
-    arg: "limit",
-    kind: FlagKind::Number,
-    purpose: "How many of the same unit to read — lines, pages, sheets, slides or seconds; left \
-              out reads to the end",
-};
+const READ_LIMIT_FLAG: Flag = flag(
+    "limit",
+    FlagKind::Number,
+    "How many of the same unit to read — lines, pages, sheets, slides or seconds; left \
+     out reads to the end",
+);
 
-const READ_AS_FLAG: Flag = Flag {
-    arg: "as",
-    kind: FlagKind::Value,
-    purpose: "What to return: `words`, `pictures` or `both`; left out is each kind's own answer. \
-              A conversation takes at most 6 pictures from one read and says how many it left \
-              out; the folder this command writes has no such limit",
-};
+const READ_AS_FLAG: Flag = flag(
+    "as",
+    FlagKind::Value,
+    "What to return: `words`, `pictures` or `both`; left out is each kind's own answer. \
+     A conversation takes at most 6 pictures from one read and says how many it left \
+     out; the folder this command writes has no such limit",
+);
 
-const READ_PAGE_FLAG: Flag = Flag {
-    arg: "page",
-    kind: FlagKind::Number,
-    purpose: "Draw this page of a document or a PDF and return it as a picture; a deck's slides \
-              are its pages",
-};
+const READ_PAGE_FLAG: Flag = flag(
+    "page",
+    FlagKind::Number,
+    "Draw this page of a document or a PDF and return it as a picture; a deck's slides \
+     are its pages",
+);
 
-const READ_FORMAT_FLAG: Flag = Flag {
-    arg: "format",
-    kind: FlagKind::Value,
-    purpose: "The format a produced picture is written in: `png`, `jpeg` or `webp`; left out is \
-              png",
-};
+const READ_FORMAT_FLAG: Flag = flag(
+    "format",
+    FlagKind::Value,
+    "The format a produced picture is written in: `png`, `jpeg` or `webp`; left out is \
+     png",
+);
 
-const READ_SIZE_FLAG: Flag = Flag {
-    arg: "size",
-    kind: FlagKind::Value,
-    purpose: "Resize a produced picture to `<width>x<height>`",
-};
+const READ_SIZE_FLAG: Flag = flag(
+    "size",
+    FlagKind::Value,
+    "Resize a produced picture to `<width>x<height>`",
+);
 
-const OUTPUT_DIR_FLAG: Flag = Flag {
-    arg: "output_dir",
-    kind: FlagKind::Destination,
-    purpose: "The directory the operation writes into — the produced file(s), or the one folder \
-              they are all in; it must already exist, and it is the directory this command is run \
-              in when it is left out. An operation whose own flag names the output takes it from \
-              there instead",
-};
+const OUTPUT_DIR_FLAG: Flag = flag(
+    "output_dir",
+    FlagKind::Destination,
+    "The directory the operation writes into — the produced file(s), or the one folder \
+     they are all in; it must already exist, and it is the directory this command is run \
+     in when it is left out. An operation whose own flag names the output takes it from \
+     there instead",
+);
 
-const DOCUMENT_SLIDE_FLAG: Flag = Flag {
-    arg: "slide",
-    kind: FlagKind::Number,
-    purpose: "The slide a replacement outside the edits array is on, counted from 1",
-};
+const DOCUMENT_SLIDE_FLAG: Flag = flag(
+    "slide",
+    FlagKind::Number,
+    "The slide a replacement outside the edits array is on, counted from 1",
+);
 
-const DOCUMENT_FILE_NAME_FLAG: Flag = Flag {
-    arg: "file_name",
-    kind: FlagKind::Value,
-    purpose: "The base name of what is produced, without an extension where one is appended; a \
-              free name is used, so nothing already there is overwritten",
-};
+const DOCUMENT_FILE_NAME_FLAG: Flag = flag(
+    "file_name",
+    FlagKind::Value,
+    "The base name of what is produced, without an extension where one is appended; a \
+     free name is used, so nothing already there is overwritten",
+);
 
-const DOCUMENT_SLIDE_SIZE_FLAG: Flag = Flag {
-    arg: "size",
-    kind: FlagKind::Value,
-    purpose: "A pptx slide size: widescreen, standard or portrait; unnamed is the tool's own default deck",
-};
+const DOCUMENT_SLIDE_SIZE_FLAG: Flag = flag(
+    "size",
+    FlagKind::Value,
+    "A pptx slide size: widescreen, standard or portrait; unnamed is the tool's own default deck",
+);
 
-const DOCUMENT_CONTENT_FLAG: Flag = Flag {
-    arg: "content",
-    kind: FlagKind::Structured(&["image"]),
-    purpose: "The blocks to lay down, as a JSON array — one object per block, with the \
-              'text'/'table'/'image'/'...' kind it names beside its own fields — or, for a text \
-              file, its whole content as one string",
-};
+const DOCUMENT_CONTENT_FLAG: Flag = flag(
+    "content",
+    FlagKind::Structured(&["image"]),
+    "The blocks to lay down, as a JSON array — one object per block, with the \
+     'text'/'table'/'image'/'...' kind it names beside its own fields — or, for a text \
+     file, its whole content as one string",
+);
 
-const DOCUMENT_HEADER_FLAG: Flag = Flag {
-    arg: "header",
-    kind: FlagKind::Value,
-    purpose: "A created .docx's running header, one paragraph per line; {page} is the page \
-              number and {pages} the document's page count",
-};
+const DOCUMENT_HEADER_FLAG: Flag = flag(
+    "header",
+    FlagKind::Value,
+    "A created .docx's running header, one paragraph per line; {page} is the page \
+     number and {pages} the document's page count",
+);
 
-const DOCUMENT_FOOTER_FLAG: Flag = Flag {
-    arg: "footer",
-    kind: FlagKind::Value,
-    purpose: "A created .docx's running footer, one paragraph per line; {page} is the page \
-              number and {pages} the document's page count",
-};
+const DOCUMENT_FOOTER_FLAG: Flag = flag(
+    "footer",
+    FlagKind::Value,
+    "A created .docx's running footer, one paragraph per line; {page} is the page \
+     number and {pages} the document's page count",
+);
 
-const DOCUMENT_SHEETS_FLAG: Flag = Flag {
-    arg: "sheets",
-    kind: FlagKind::Structured(&[]),
-    purpose: "The worksheets to write, as a JSON array — one object per sheet with its 'name', \
-              its 'rows' and its own fields",
-};
+const DOCUMENT_SHEETS_FLAG: Flag = flag(
+    "sheets",
+    FlagKind::Structured(&[]),
+    "The worksheets to write, as a JSON array — one object per sheet with its 'name', \
+     its 'rows' and its own fields",
+);
 
-const DOCUMENT_METADATA_FLAG: Flag = Flag {
-    arg: "metadata",
-    kind: FlagKind::Structured(&[]),
-    purpose: "A PDF's own description, as a JSON object keyed {{pdf_metadata_fields}}; a named \
-              field is set (a date is {{pdf_date_format}}), an empty string clears one, a field \
-              you do not name is left as the file has it, and an existing modified date advances \
-              to the write",
-};
+const DOCUMENT_METADATA_FLAG: Flag = flag(
+    "metadata",
+    FlagKind::Structured(&[]),
+    "A PDF's own description, as a JSON object keyed {{pdf_metadata_fields}}; a named \
+     field is set (a date is {{pdf_date_format}}), an empty string clears one, a field \
+     you do not name is left as the file has it, and an existing modified date advances \
+     to the write",
+);
 
-const DOCUMENT_PATH_FLAG: Flag = Flag {
-    arg: "path",
-    kind: FlagKind::Path,
-    purpose: "The input file to work on",
-};
+const DOCUMENT_PATH_FLAG: Flag = flag("path", FlagKind::Path, "The input file to work on");
 
 /// `create`'s target: the tool produces the file, so this is what it writes rather than what it
 /// reads — it need not exist yet, and `Path`'s readability check would refuse every new file.
-const EDIT_CREATE_PATH_FLAG: Flag = Flag {
-    arg: "path",
-    kind: FlagKind::UncheckedPath,
-    purpose: "The file to write — a text file, or the document to produce, named by its extension: \
-              it need not exist yet, and nothing already there is overwritten",
-};
+const EDIT_CREATE_PATH_FLAG: Flag = flag(
+    "path",
+    FlagKind::UncheckedPath,
+    "The file to write — a text file, or the document to produce, named by its extension: \
+     it need not exist yet, and nothing already there is overwritten",
+);
 
-const REPLACE_OLD_FLAG: Flag = Flag {
-    arg: "old_string",
-    kind: FlagKind::Value,
-    purpose: "The text to find; it must match exactly once unless --multiple is given",
-};
+const REPLACE_OLD_FLAG: Flag = flag(
+    "old_string",
+    FlagKind::Value,
+    "The text to find; it must match exactly once unless --multiple is given",
+);
 
-const REPLACE_NEW_FLAG: Flag = Flag {
-    arg: "new_string",
-    kind: FlagKind::Value,
-    purpose: "The replacement text; empty deletes",
-};
+const REPLACE_NEW_FLAG: Flag = flag(
+    "new_string",
+    FlagKind::Value,
+    "The replacement text; empty deletes",
+);
 
-const REPLACE_MULTIPLE_FLAG: Flag = Flag {
-    arg: "multiple",
-    kind: FlagKind::Present,
-    purpose: "Replace every occurrence; omitted, a text that does not match exactly once is \
-              refused instead",
-};
+const REPLACE_MULTIPLE_FLAG: Flag = flag(
+    "multiple",
+    FlagKind::Present,
+    "Replace every occurrence; omitted, a text that does not match exactly once is \
+     refused instead",
+);
 
-const DOCUMENT_PATHS_FLAG: Flag = Flag {
-    arg: "paths",
-    kind: FlagKind::PathList,
-    purpose: "One input PDF, in the order it must be merged; repeat once per file, or name a \
-              file holding them as a JSON array with '@<file>'",
-};
+const DOCUMENT_PATHS_FLAG: Flag = flag(
+    "paths",
+    FlagKind::PathList,
+    "One input PDF, in the order it must be merged; repeat once per file, or name a \
+     file holding them as a JSON array with '@<file>'",
+);
 
-const DOCUMENT_PAGES_FLAG: Flag = Flag {
-    arg: "pages",
-    kind: FlagKind::List,
-    purpose: "One page entry: \"all\", a page, a range, or a comma list like \"1-3,5\" (\"all\" \
-              stands alone); repeat once per entry, or name a file holding them as a JSON array \
-              with '@<file>'; left out, every page",
-};
+const DOCUMENT_PAGES_FLAG: Flag = flag(
+    "pages",
+    FlagKind::List,
+    "One page entry: \"all\", a page, a range, or a comma list like \"1-3,5\" (\"all\" \
+     stands alone); repeat once per entry, or name a file holding them as a JSON array \
+     with '@<file>'; left out, every page",
+);
 
 /// The edit tool's `edits`: its `add_image` names a reference file, resolved where it runs.
-const IMAGE_EDITS_FLAG: Flag = Flag {
-    arg: "edits",
-    kind: FlagKind::Structured(&["image"]),
-    purpose: EDITS_PURPOSE,
-};
+const IMAGE_EDITS_FLAG: Flag = flag("edits", FlagKind::Structured(&["image"]), EDITS_PURPOSE);
 
 const EDITS_PURPOSE: &str = "The edits to apply, as a JSON array — one object per edit, naming the \
-                              operation it is ('format_text', 'set_cell', 'add_slide', …) beside \
-                              its own fields";
+ operation it is ('format_text', 'set_cell', 'add_slide', …) beside \
+ its own fields";
 
-const DOCUMENT_VALUES_FLAG: Flag = Flag {
-    arg: "values",
-    kind: FlagKind::Structured(&[]),
-    purpose: "The values to write, as a JSON object keyed by placeholder name (or form field \
-              name)",
-};
+const DOCUMENT_VALUES_FLAG: Flag = flag(
+    "values",
+    FlagKind::Structured(&[]),
+    "The values to write, as a JSON object keyed by placeholder name (or form field \
+     name)",
+);
 
-const DOCUMENT_DEGREES_FLAG: Flag = Flag {
-    arg: "degrees",
-    kind: FlagKind::Number,
-    purpose: "The rotation to add, in degrees (a multiple of the tool's own step)",
-};
+const DOCUMENT_DEGREES_FLAG: Flag = flag(
+    "degrees",
+    FlagKind::Number,
+    "The rotation to add, in degrees (a multiple of the tool's own step)",
+);
 
-const DOCUMENT_AREA_FLAG: Flag = Flag {
-    arg: "area",
-    kind: FlagKind::Structured(&[]),
-    purpose: "The area to keep, as a JSON object of x, y, width and height — fractions of the \
-              page's visible area, from the displayed top-left",
-};
+const DOCUMENT_AREA_FLAG: Flag = flag(
+    "area",
+    FlagKind::Structured(&[]),
+    "The area to keep, as a JSON object of x, y, width and height — fractions of the \
+     page's visible area, from the displayed top-left",
+);
 
-const DOCUMENT_TEXT_FLAG: Flag = Flag {
-    arg: "text",
-    kind: FlagKind::Value,
-    purpose: "The text to draw",
-};
+const DOCUMENT_TEXT_FLAG: Flag = flag("text", FlagKind::Value, "The text to draw");
 
-const DOCUMENT_IMAGE_FLAG: Flag = Flag {
-    arg: "image",
-    kind: FlagKind::Path,
-    purpose: "The PNG or JPEG to place",
-};
+const DOCUMENT_IMAGE_FLAG: Flag = flag("image", FlagKind::Path, "The PNG or JPEG to place");
 
-const DOCUMENT_X_FLAG: Flag = Flag {
-    arg: "x",
-    kind: FlagKind::Number,
-    purpose: "Across the page, in points",
-};
+const DOCUMENT_X_FLAG: Flag = flag("x", FlagKind::Number, "Across the page, in points");
 
-const DOCUMENT_Y_FLAG: Flag = Flag {
-    arg: "y",
-    kind: FlagKind::Number,
-    purpose: "Down the page, in points",
-};
+const DOCUMENT_Y_FLAG: Flag = flag("y", FlagKind::Number, "Down the page, in points");
 
-const DOCUMENT_SIZE_FLAG: Flag = Flag {
-    arg: "size",
-    kind: FlagKind::Number,
-    purpose: "The font size, in points",
-};
+const DOCUMENT_SIZE_FLAG: Flag = flag("size", FlagKind::Number, "The font size, in points");
 
-const DOCUMENT_COLOR_FLAG: Flag = Flag {
-    arg: "color",
-    kind: FlagKind::Value,
-    purpose: "The text colour, as hex digits",
-};
+const DOCUMENT_COLOR_FLAG: Flag = flag("color", FlagKind::Value, "The text colour, as hex digits");
 
-const DOCUMENT_STAMP_FLAG: Flag = Flag {
-    arg: "stamp",
-    kind: FlagKind::Present,
-    purpose: "Draw a box around the text",
-};
+const DOCUMENT_STAMP_FLAG: Flag = flag("stamp", FlagKind::Present, "Draw a box around the text");
 
-const DOCUMENT_OPACITY_FLAG: Flag = Flag {
-    arg: "opacity",
-    kind: FlagKind::Number,
-    purpose: "Opacity from just above zero to one; unnamed is fully opaque",
-};
+const DOCUMENT_OPACITY_FLAG: Flag = flag(
+    "opacity",
+    FlagKind::Number,
+    "Opacity from just above zero to one; unnamed is fully opaque",
+);
 
-const DOCUMENT_ROTATE_FLAG: Flag = Flag {
-    arg: "rotate",
-    kind: FlagKind::Number,
-    purpose: "The text's own rotation, in degrees",
-};
+const DOCUMENT_ROTATE_FLAG: Flag = flag(
+    "rotate",
+    FlagKind::Number,
+    "The text's own rotation, in degrees",
+);
 
-const DOCUMENT_WIDTH_FLAG: Flag = Flag {
-    arg: "width",
-    kind: FlagKind::Number,
-    purpose: "The width, in points: a picture's placed width, or the page width a resize makes",
-};
+const DOCUMENT_WIDTH_FLAG: Flag = flag(
+    "width",
+    FlagKind::Number,
+    "The width, in points: a picture's placed width, or the page width a resize makes",
+);
 
-const DOCUMENT_HEIGHT_FLAG: Flag = Flag {
-    arg: "height",
-    kind: FlagKind::Number,
-    purpose: "The height, in points: a picture's placed height, or the page height a resize makes",
-};
+const DOCUMENT_HEIGHT_FLAG: Flag = flag(
+    "height",
+    FlagKind::Number,
+    "The height, in points: a picture's placed height, or the page height a resize makes",
+);
 
-const DOCUMENT_FLATTEN_FLAG: Flag = Flag {
-    arg: "flatten",
-    kind: FlagKind::Present,
-    purpose: "Bake the fields into the page content and remove them",
-};
+const DOCUMENT_FLATTEN_FLAG: Flag = flag(
+    "flatten",
+    FlagKind::Present,
+    "Bake the fields into the page content and remove them",
+);
 
-const IMAGE_PROMPT_FLAG: Flag = Flag {
-    arg: "prompt",
-    kind: FlagKind::Value,
-    purpose: "The text description of the picture to produce (required)",
-};
+const IMAGE_PROMPT_FLAG: Flag = flag(
+    "prompt",
+    FlagKind::Value,
+    "The text description of the picture to produce (required)",
+);
 
 /// The one generation's reference pictures: given any, it is picture-to-picture.
-const IMAGE_IMAGES_FLAG: Flag = Flag {
-    arg: "images",
-    kind: FlagKind::PathList,
-    purpose: "One reference picture, by path; repeat once per picture, or name a file holding \
-              them as a JSON array with '@<file>' — given any, the request is \
-              picture-to-picture rather than text-to-picture",
-};
+const IMAGE_IMAGES_FLAG: Flag = flag(
+    "images",
+    FlagKind::PathList,
+    "One reference picture, by path; repeat once per picture, or name a file holding \
+     them as a JSON array with '@<file>' — given any, the request is \
+     picture-to-picture rather than text-to-picture",
+);
 
-const IMAGE_ASPECT_RATIO_FLAG: Flag = Flag {
-    arg: "aspect_ratio",
-    kind: FlagKind::Value,
-    purpose: "The aspect ratio, like '16:9', '1:1' or '4:3'",
-};
+const IMAGE_ASPECT_RATIO_FLAG: Flag = flag(
+    "aspect_ratio",
+    FlagKind::Value,
+    "The aspect ratio, like '16:9', '1:1' or '4:3'",
+);
 
-const IMAGE_SIZE_FLAG: Flag = Flag {
-    arg: "size",
-    kind: FlagKind::Value,
-    purpose: "The picture's size — a tier like '1K'/'2K' or explicit pixels like '1024x1024'; \
-              a model that cannot express the value is not sent the request",
-};
+const IMAGE_SIZE_FLAG: Flag = flag(
+    "size",
+    FlagKind::Value,
+    "The picture's size — a tier like '1K'/'2K' or explicit pixels like '1024x1024'; \
+     a model that cannot express the value is not sent the request",
+);
 
-const VIDEO_PROMPT_FLAG: Flag = Flag {
-    arg: "prompt",
-    kind: FlagKind::Value,
-    purpose: "The text description of the clip to produce, or of the edit to apply (required)",
-};
+const VIDEO_PROMPT_FLAG: Flag = flag(
+    "prompt",
+    FlagKind::Value,
+    "The text description of the clip to produce, or of the edit to apply (required)",
+);
 
-const VIDEO_IMAGES_FLAG: Flag = Flag {
-    arg: "images",
-    kind: FlagKind::PathList,
-    purpose: "The path of ONE local picture to start a new clip from — or, with a clip to edit, \
-              of a picture guiding the edit: repeat once per picture, up to nine, or name a file \
-              holding them as a JSON array with '@<file>'. A new clip's start picture is a local \
-              file only; an edit's guiding pictures may also be public https URLs",
-};
+const VIDEO_IMAGES_FLAG: Flag = flag(
+    "images",
+    FlagKind::PathList,
+    "The path of ONE local picture to start a new clip from — or, with a clip to edit, \
+     of a picture guiding the edit: repeat once per picture, up to nine, or name a file \
+     holding them as a JSON array with '@<file>'. A new clip's start picture is a local \
+     file only; an edit's guiding pictures may also be public https URLs",
+);
 
-const VIDEO_DURATION_FLAG: Flag = Flag {
-    arg: "duration",
-    kind: FlagKind::Number,
-    purpose: "The clip's length in seconds — a new clip's, or an edit's; the values the \
-              active video model takes are the ones it takes",
-};
+const VIDEO_DURATION_FLAG: Flag = flag(
+    "duration",
+    FlagKind::Number,
+    "The clip's length in seconds — a new clip's, or an edit's; the values the \
+     active video model takes are the ones it takes",
+);
 
-const VIDEO_RESOLUTION_FLAG: Flag = Flag {
-    arg: "resolution",
-    kind: FlagKind::Value,
-    purpose: "A new clip's resolution, as the model states it — refused with a clip to edit or \
-              frame anchors",
-};
+const VIDEO_RESOLUTION_FLAG: Flag = flag(
+    "resolution",
+    FlagKind::Value,
+    "A new clip's resolution, as the model states it — refused with a clip to edit or \
+     frame anchors",
+);
 
-const VIDEO_ASPECT_RATIO_FLAG: Flag = Flag {
-    arg: "aspect_ratio",
-    kind: FlagKind::Value,
-    purpose: "A new clip's aspect ratio, as the model states it — refused with a clip to edit \
-              or frame anchors",
-};
+const VIDEO_ASPECT_RATIO_FLAG: Flag = flag(
+    "aspect_ratio",
+    FlagKind::Value,
+    "A new clip's aspect ratio, as the model states it — refused with a clip to edit \
+     or frame anchors",
+);
 
-const VIDEO_SIZE_FLAG: Flag = Flag {
-    arg: "size",
-    kind: FlagKind::Value,
-    purpose: "A new clip's exact size, as WxH (like '1280x720') — refused with a clip to edit \
-              or frame anchors",
-};
+const VIDEO_SIZE_FLAG: Flag = flag(
+    "size",
+    FlagKind::Value,
+    "A new clip's exact size, as WxH (like '1280x720') — refused with a clip to edit \
+     or frame anchors",
+);
 
-const VIDEO_GENERATE_AUDIO_FLAG: Flag = Flag {
-    arg: "generate_audio",
-    kind: FlagKind::Present,
-    purpose: "Ask a new clip for an audio track, where the model offers one — omitted, the \
-              model's own default applies and `=false` asks for a silent clip; refused with a \
-              clip to edit or frame anchors",
-};
+const VIDEO_GENERATE_AUDIO_FLAG: Flag = flag(
+    "generate_audio",
+    FlagKind::Present,
+    "Ask a new clip for an audio track, where the model offers one — omitted, the \
+     model's own default applies and `=false` asks for a silent clip; refused with a \
+     clip to edit or frame anchors",
+);
 
-const VIDEO_SEED_FLAG: Flag = Flag {
-    arg: "seed",
-    kind: FlagKind::Number,
-    purpose: "A new clip's seed for a repeatable generation — refused with a clip to edit or \
-              frame anchors",
-};
+const VIDEO_SEED_FLAG: Flag = flag(
+    "seed",
+    FlagKind::Number,
+    "A new clip's seed for a repeatable generation — refused with a clip to edit or \
+     frame anchors",
+);
 
-const VIDEO_URL_FLAG: Flag = Flag {
-    arg: "video_url",
-    kind: FlagKind::Path,
-    purpose: "The clip to edit: a local path or a public https URL — given it the call edits \
-              that clip; omitted, a new clip is generated; mutually exclusive with the first \
-              and last frames",
-};
+const VIDEO_URL_FLAG: Flag = flag(
+    "video_url",
+    FlagKind::Path,
+    "The clip to edit: a local path or a public https URL — given it the call edits \
+     that clip; omitted, a new clip is generated; mutually exclusive with the first \
+     and last frames",
+);
 
-const VIDEO_FIRST_FRAME_FLAG: Flag = Flag {
-    arg: "first_frame",
-    kind: FlagKind::Path,
-    purpose: "The picture to use as the exact first frame, by local path or public https URL — \
-              the frame-anchor form, which excludes a clip and reference pictures",
-};
+const VIDEO_FIRST_FRAME_FLAG: Flag = flag(
+    "first_frame",
+    FlagKind::Path,
+    "The picture to use as the exact first frame, by local path or public https URL — \
+     the frame-anchor form, which excludes a clip and reference pictures",
+);
 
-const VIDEO_LAST_FRAME_FLAG: Flag = Flag {
-    arg: "last_frame",
-    kind: FlagKind::Path,
-    purpose: "The picture to use as the exact last frame, by local path or public https URL — \
-              the frame-anchor form, which excludes a clip and reference pictures",
-};
+const VIDEO_LAST_FRAME_FLAG: Flag = flag(
+    "last_frame",
+    FlagKind::Path,
+    "The picture to use as the exact last frame, by local path or public https URL — \
+     the frame-anchor form, which excludes a clip and reference pictures",
+);
 
-const PHOTOCRAFT_INPUT_FLAG: Flag = Flag {
-    arg: "input",
-    kind: FlagKind::UncheckedPath,
-    purpose: "The document to work on, or with a batch the folder to process",
-};
+const PHOTOCRAFT_INPUT_FLAG: Flag = flag(
+    "input",
+    FlagKind::UncheckedPath,
+    "The document to work on, or with a batch the folder to process",
+);
 
-const PHOTOCRAFT_OUTPUT_FLAG: Flag = Flag {
-    arg: "output",
-    kind: FlagKind::Output,
-    purpose: "The file to write, which must not already exist, or with a batch the folder to \
-              write into (new or empty); missing parent folders are created",
-};
+const PHOTOCRAFT_OUTPUT_FLAG: Flag = flag(
+    "output",
+    FlagKind::Output,
+    "The file to write, which must not already exist, or with a batch the folder to \
+     write into (new or empty); missing parent folders are created",
+);
 
-const PHOTOCRAFT_CHAIN_FLAG: Flag = Flag {
-    arg: "chain",
-    kind: FlagKind::Structured(&[]),
-    purpose: "The commands to run, as a JSON array — one object per step with its 'command' id \
-              ('filter.sharpen.smartSharpen', 'layer.newAdjustmentLayer.curves') and its \
-              'params'; the 'commands' operation lists the registry, and '@<file>' reads the \
-              array from a file",
-};
+const PHOTOCRAFT_CHAIN_FLAG: Flag = flag(
+    "chain",
+    FlagKind::Structured(&[]),
+    "The commands to run, as a JSON array — one object per step with its 'command' id \
+     ('filter.sharpen.smartSharpen', 'layer.newAdjustmentLayer.curves') and its \
+     'params'; the 'commands' operation lists the registry, and '@<file>' reads the \
+     array from a file",
+);
 
-const PHOTOCRAFT_CANVAS_FLAG: Flag = Flag {
-    arg: "canvas",
-    kind: FlagKind::Structured(&[]),
-    purpose: "Start from a new document with these JSON parameters instead of opening --input, like \
-              '{\"width\": 800, \"height\": 600}'; a fresh output for one is PNG",
-};
+const PHOTOCRAFT_CANVAS_FLAG: Flag = flag(
+    "canvas",
+    FlagKind::Structured(&[]),
+    "Start from a new document with these JSON parameters instead of opening --input, like \
+     '{\"width\": 800, \"height\": 600}'; a fresh output for one is PNG",
+);
 
-const PHOTOCRAFT_FILTER_FLAG: Flag = Flag {
-    arg: "filter",
-    kind: FlagKind::Value,
-    purpose: "Text to narrow the command registry by; a narrowed answer adds each match's parameter \
-              documentation",
-};
+const PHOTOCRAFT_FILTER_FLAG: Flag = flag(
+    "filter",
+    FlagKind::Value,
+    "Text to narrow the command registry by; a narrowed answer adds each match's parameter \
+     documentation",
+);
 
-const PHOTOCRAFT_FORMAT_FLAG: Flag = Flag {
-    arg: "format",
-    kind: FlagKind::Value,
-    purpose: "The output format extension: names a fresh output's extension, and with --output \
-              must match its extension; with a batch and no --chain or --actions it is what a \
-              conversion writes",
-};
+const PHOTOCRAFT_FORMAT_FLAG: Flag = flag(
+    "format",
+    FlagKind::Value,
+    "The output format extension: names a fresh output's extension, and with --output \
+     must match its extension; with a batch and no --chain or --actions it is what a \
+     conversion writes",
+);
 
-const PHOTOCRAFT_QUALITY_FLAG: Flag = Flag {
-    arg: "quality",
-    kind: FlagKind::Number,
-    purpose: "JPEG or WebP encoder quality, 1 to 100",
-};
+const PHOTOCRAFT_QUALITY_FLAG: Flag = flag(
+    "quality",
+    FlagKind::Number,
+    "JPEG or WebP encoder quality, 1 to 100",
+);
 
-const PHOTOCRAFT_TIFF_LAYERS_FLAG: Flag = Flag {
-    arg: "tiff_layers",
-    kind: FlagKind::Present,
-    purpose: "Keep layers in TIFF output — a `format` of tif or tiff keeps them anyway",
-};
+const PHOTOCRAFT_TIFF_LAYERS_FLAG: Flag = flag(
+    "tiff_layers",
+    FlagKind::Present,
+    "Keep layers in TIFF output — a `format` of tif or tiff keeps them anyway",
+);
 
-const PHOTOCRAFT_DETAIL_FLAG: Flag = Flag {
-    arg: "detail",
-    kind: FlagKind::Present,
-    purpose: "Also list every text run and paragraph run, anti-aliasing and full layer-effect \
-              settings",
-};
+const PHOTOCRAFT_DETAIL_FLAG: Flag = flag(
+    "detail",
+    FlagKind::Present,
+    "Also list every text run and paragraph run, anti-aliasing and full layer-effect \
+     settings",
+);
 
-const PHOTOCRAFT_METADATA_FLAG: Flag = Flag {
-    arg: "metadata",
-    kind: FlagKind::Value,
-    purpose: "Flat export metadata: all keeps XMP, text and EXIF; none omits XMP and text; scrub \
-              also omits EXIF",
-};
+const PHOTOCRAFT_METADATA_FLAG: Flag = flag(
+    "metadata",
+    FlagKind::Value,
+    "Flat export metadata: all keeps XMP, text and EXIF; none omits XMP and text; scrub \
+     also omits EXIF",
+);
 
-const PHOTOCRAFT_TIFF_COMPRESSION_FLAG: Flag = Flag {
-    arg: "tiff_compression",
-    kind: FlagKind::Value,
-    purpose: "TIFF compression: none, lzw or zip",
-};
+const PHOTOCRAFT_TIFF_COMPRESSION_FLAG: Flag = flag(
+    "tiff_compression",
+    FlagKind::Value,
+    "TIFF compression: none, lzw or zip",
+);
 
-const PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG: Flag = Flag {
-    arg: "tiff_transparency",
-    kind: FlagKind::Value,
-    purpose: "TIFF Save Transparency: on keeps transparency, off composites over white",
-};
+const PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG: Flag = flag(
+    "tiff_transparency",
+    FlagKind::Value,
+    "TIFF Save Transparency: on keeps transparency, off composites over white",
+);
 
-const PHOTOCRAFT_TIFF_PYRAMID_FLAG: Flag = Flag {
-    arg: "tiff_pyramid",
-    kind: FlagKind::Present,
-    purpose: "Also write a TIFF image pyramid",
-};
+const PHOTOCRAFT_TIFF_PYRAMID_FLAG: Flag = flag(
+    "tiff_pyramid",
+    FlagKind::Present,
+    "Also write a TIFF image pyramid",
+);
 
-const PHOTOCRAFT_TGA_BITS_FLAG: Flag = Flag {
-    arg: "tga_bits",
-    kind: FlagKind::Number,
-    purpose: "TGA bits per pixel: 24 or 32",
-};
+const PHOTOCRAFT_TGA_BITS_FLAG: Flag =
+    flag("tga_bits", FlagKind::Number, "TGA bits per pixel: 24 or 32");
 
-const PHOTOCRAFT_DPX_BITS_FLAG: Flag = Flag {
-    arg: "dpx_bits",
-    kind: FlagKind::Number,
-    purpose: "DPX bits per sample: 8, 10, 12 or 16",
-};
+const PHOTOCRAFT_DPX_BITS_FLAG: Flag = flag(
+    "dpx_bits",
+    FlagKind::Number,
+    "DPX bits per sample: 8, 10, 12 or 16",
+);
 
-const PHOTOCRAFT_DDS_COMPRESSION_FLAG: Flag = Flag {
-    arg: "dds_compression",
-    kind: FlagKind::Value,
-    purpose: "DDS texture compression: none, bc1, bc2 or bc3",
-};
+const PHOTOCRAFT_DDS_COMPRESSION_FLAG: Flag = flag(
+    "dds_compression",
+    FlagKind::Value,
+    "DDS texture compression: none, bc1, bc2 or bc3",
+);
 
-const PHOTOCRAFT_DDS_MIPMAPS_FLAG: Flag = Flag {
-    arg: "dds_mipmaps",
-    kind: FlagKind::Present,
-    purpose: "Also write a DDS texture's full mip chain",
-};
+const PHOTOCRAFT_DDS_MIPMAPS_FLAG: Flag = flag(
+    "dds_mipmaps",
+    FlagKind::Present,
+    "Also write a DDS texture's full mip chain",
+);
 
-const PHOTOCRAFT_JPEG_FORMAT_FLAG: Flag = Flag {
-    arg: "jpeg_format",
-    kind: FlagKind::Value,
-    purpose: "A JPEG's scans: baseline, optimized or progressive",
-};
+const PHOTOCRAFT_JPEG_FORMAT_FLAG: Flag = flag(
+    "jpeg_format",
+    FlagKind::Value,
+    "A JPEG's scans: baseline, optimized or progressive",
+);
 
-const PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG: Flag = Flag {
-    arg: "pcraft_full_composite",
-    kind: FlagKind::Present,
-    purpose: "Request the flattened canvas-size composite in .pcraft output",
-};
+const PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG: Flag = flag(
+    "pcraft_full_composite",
+    FlagKind::Present,
+    "Request the flattened canvas-size composite in .pcraft output",
+);
 
-const PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG: Flag = Flag {
-    arg: "no_maximize_compatibility",
-    kind: FlagKind::Present,
-    purpose: "Write a layered PSD/PSB without the merged image (Maximize Compatibility off)",
-};
+const PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG: Flag = flag(
+    "no_maximize_compatibility",
+    FlagKind::Present,
+    "Write a layered PSD/PSB without the merged image (Maximize Compatibility off)",
+);
 
-const PHOTOCRAFT_GPU_FLAG: Flag = Flag {
-    arg: "gpu",
-    kind: FlagKind::Present,
-    purpose: "Prefer GPU rendering, falling back to CPU; --gpu=false forces CPU",
-};
+const PHOTOCRAFT_GPU_FLAG: Flag = flag(
+    "gpu",
+    FlagKind::Present,
+    "Prefer GPU rendering, falling back to CPU; --gpu=false forces CPU",
+);
 
-const PHOTOCRAFT_PDF_DPI_FLAG: Flag = Flag {
-    arg: "pdf_dpi",
-    kind: FlagKind::Number,
-    purpose: "PDF import resolution in DPI (default 300)",
-};
+const PHOTOCRAFT_PDF_DPI_FLAG: Flag = flag(
+    "pdf_dpi",
+    FlagKind::Number,
+    "PDF import resolution in DPI (default 300)",
+);
 
-const PHOTOCRAFT_PDF_PAGES_FLAG: Flag = Flag {
-    arg: "pdf_pages",
-    kind: FlagKind::Value,
-    purpose: "PDF pages to import, 1-based: '3' or '2-7' (default all)",
-};
+const PHOTOCRAFT_PDF_PAGES_FLAG: Flag = flag(
+    "pdf_pages",
+    FlagKind::Value,
+    "PDF pages to import, 1-based: '3' or '2-7' (default all)",
+);
 
-const PHOTOCRAFT_ACTIONS_FLAG: Flag = Flag {
-    arg: "actions",
-    kind: FlagKind::Path,
-    purpose: "An existing actions file to play: a .atn, actions.json or droplet",
-};
+const PHOTOCRAFT_ACTIONS_FLAG: Flag = flag(
+    "actions",
+    FlagKind::Path,
+    "An existing actions file to play: a .atn, actions.json or droplet",
+);
 
-const PHOTOCRAFT_ACTION_NAME_FLAG: Flag = Flag {
-    arg: "action_name",
-    kind: FlagKind::Value,
-    purpose: "With --actions: which named action of the set to play",
-};
+const PHOTOCRAFT_ACTION_NAME_FLAG: Flag = flag(
+    "action_name",
+    FlagKind::Value,
+    "With --actions: which named action of the set to play",
+);
 
-const PHOTOCRAFT_RECURSIVE_FLAG: Flag = Flag {
-    arg: "recursive",
-    kind: FlagKind::Present,
-    purpose: "Include images in subfolders; every result goes straight into --output, so a later \
-              file of the same name replaces an earlier one",
-};
+const PHOTOCRAFT_RECURSIVE_FLAG: Flag = flag(
+    "recursive",
+    FlagKind::Present,
+    "Include images in subfolders; every result goes straight into --output, so a later \
+     file of the same name replaces an earlier one",
+);
 
-const PHOTOCRAFT_NAMING_FLAG: Flag = Flag {
-    arg: "naming",
-    kind: FlagKind::Value,
-    purpose: "Name each result with tokens such as {name}, {serial}, {date} and {ext}",
-};
+const PHOTOCRAFT_NAMING_FLAG: Flag = flag(
+    "naming",
+    FlagKind::Value,
+    "Name each result with tokens such as {name}, {serial}, {date} and {ext}",
+);
 
-const PHOTOCRAFT_START_SERIAL_FLAG: Flag = Flag {
-    arg: "start_serial",
-    kind: FlagKind::Number,
-    purpose: "First serial number used by --naming (1-4294967295)",
-};
+const PHOTOCRAFT_START_SERIAL_FLAG: Flag = flag(
+    "start_serial",
+    FlagKind::Number,
+    "First serial number used by --naming (1-4294967295)",
+);
 
-const PHOTOCRAFT_STOP_ON_ERROR_FLAG: Flag = Flag {
-    arg: "stop_on_error",
-    kind: FlagKind::Present,
-    purpose: "Stop after the first failed input",
-};
+const PHOTOCRAFT_STOP_ON_ERROR_FLAG: Flag = flag(
+    "stop_on_error",
+    FlagKind::Present,
+    "Stop after the first failed input",
+);
 
-const PHOTOCRAFT_ERROR_LOG_FLAG: Flag = Flag {
-    arg: "error_log",
-    kind: FlagKind::UncheckedPath,
-    purpose: "Write failed inputs and reasons to this text file; missing parent folders are created",
-};
+const PHOTOCRAFT_ERROR_LOG_FLAG: Flag = flag(
+    "error_log",
+    FlagKind::UncheckedPath,
+    "Write failed inputs and reasons to this text file; missing parent folders are created",
+);
 
 /// The `user` argument of the account actions, shared by the five that take it so they cannot
 /// describe it differently.
-const USER_FLAG: Flag = Flag {
-    arg: "user",
-    kind: FlagKind::Value,
-    purpose: "The user's name",
-};
+const USER_FLAG: Flag = flag("user", FlagKind::Value, "The user's name");
 
-const GRANT_TOOL_FLAG: Flag = Flag {
-    arg: "tool",
-    kind: FlagKind::Value,
-    purpose: "The tool's name — `agents`, `image_gen`, `video_gen`, or a script in the 'shared' \
-              folder of your personal workspace",
-};
+const GRANT_TOOL_FLAG: Flag = flag(
+    "tool",
+    FlagKind::Value,
+    "The tool's name — `agents`, `image_gen`, `video_gen`, or a script in the 'shared' \
+     folder of your personal workspace",
+);
 
 /// One of the command lines this module fronts. Opaque on purpose: the gate and the dispatch cannot
 /// disagree.
@@ -3782,7 +3732,7 @@ mod tests {
         repeated
     }
 
-    fn operation(family_word: &str, operation_word: &str) -> &'static Operation {
+    fn operation_of(family_word: &str, operation_word: &str) -> &'static Operation {
         let family = family_of(family_word);
         match family.surface {
             Surface::Operations(operations) => operations
@@ -3803,7 +3753,7 @@ mod tests {
     }
 
     fn parse(family_word: &str, operation_word: &str, tokens: &[&str]) -> Result<Tail, String> {
-        let operation = operation(family_word, operation_word);
+        let operation = operation_of(family_word, operation_word);
         parse_flags(
             operation.action,
             operation_word,
@@ -4247,7 +4197,7 @@ mod tests {
     async fn each_reference_operation_prints_its_own_surface() {
         let reference = |word: &str| -> String {
             let family = family_of(word);
-            static_text(family, operation(word, REFERENCE))
+            static_text(family, operation_of(word, REFERENCE))
                 .unwrap_or_else(|| panic!("'mahbot {word} reference' must be answered here"))
                 .text()
         };
