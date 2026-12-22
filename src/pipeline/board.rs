@@ -90,6 +90,10 @@ crate::columns! {
     }
 }
 
+/// Phases holding exclusive pipeline occupancy per workspace — one ticket at a time through
+/// development, verification and sanitation. [`TicketPhase::Analysis`] is deliberately excluded
+/// because analysis rounds run in parallel with the development pipeline; [`TicketPhase::Failed`]
+/// is excluded too and parks claims through its own predicate in [`claim_candidate_where`].
 const PIPELINE_OCCUPIED_PHASES: &[TicketPhase] = &[
     TicketPhase::InDevelopment,
     TicketPhase::Verification,
@@ -1484,9 +1488,11 @@ impl BoardStore {
     }
 
     /// The maintainer's pre-development ticket count (Analysis + Planning + Queued) for one
-    /// workspace in a single snapshot — the ticket-creation throttle reading. Archived tickets
-    /// are excluded (the GUI can archive in any phase, and archived work must not throttle);
-    /// callers treat `Err` as fail-open.
+    /// workspace in a single snapshot — the ticket-creation throttle reading. `is_archived = 0`
+    /// is a defensive guard: archived rows must not throttle, and while no current path archives
+    /// a pre-dev ticket (a superseded one is cancelled before being archived, and
+    /// [`Self::set_archived`] itself does not enforce a terminal phase), archived work is still
+    /// excluded. Callers treat `Err` as fail-open.
     pub(crate) async fn count_pre_dev_tickets(&self, workspace_name: &str) -> Result<i64> {
         self.conn
             .query_row(
