@@ -18,13 +18,7 @@ const MAX_DEPTH: usize = 16;
 /// The message's article in reading order; `None` when empty.
 pub(crate) fn article_text(message: &Value) -> Option<String> {
     let blocks = message.get("rich_message")?.get("blocks")?.as_array()?;
-    let text = flatten_blocks(blocks, 0);
-    let text = text.trim();
-    if text.is_empty() {
-        None
-    } else {
-        Some(text.to_string())
-    }
+    none_if_empty(flatten_blocks(blocks, 0).trim())
 }
 
 /// A block list in array order, a blank line between blocks.
@@ -299,8 +293,7 @@ fn table_row(row: &Value) -> String {
 }
 
 fn table_cell(cell: &Value) -> String {
-    cell.get("text")
-        .map_or_else(String::new, |text| flatten_text(text).trim().to_string())
+    cell.get("text").and_then(plain).unwrap_or_default()
 }
 
 #[cfg(test)]

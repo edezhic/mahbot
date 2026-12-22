@@ -199,23 +199,15 @@ impl OpenGroup {
         let baseline = self
             .held_until
             .map_or(self.last_at, |ended| ended.max(self.last_at));
-        let extended = self.extended();
-        let windowed = baseline
-            + if extended {
-                windows.extended
-            } else {
-                windows.quiet
-            };
+        let (wait, release) = if self.extended() {
+            (windows.extended, Release::Extended)
+        } else {
+            (windows.quiet, Release::Quiet)
+        };
+        let windowed = baseline + wait;
         let ceiling = self.first_at + windows.ceiling;
         if self.held_until.is_some() || windowed <= ceiling {
-            (
-                windowed,
-                if extended {
-                    Release::Extended
-                } else {
-                    Release::Quiet
-                },
-            )
+            (windowed, release)
         } else {
             (ceiling, Release::Ceiling)
         }

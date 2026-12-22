@@ -889,15 +889,12 @@ fn local_attachment_name(
 /// <reason>]` note. The kind word never precedes a colon, so it is no media marker.
 #[must_use]
 fn attachment_rejection_content(
-    display_name: Option<&str>,
+    display_name: &str,
     outcome: &str,
     reason: &str,
     caption: Option<&str>,
 ) -> String {
-    let note = match display_name {
-        Some(name) => format!("[File {name}: {outcome} — {reason}]"),
-        None => format!("[File {outcome} — {reason}]"),
-    };
+    let note = format!("[File {display_name}: {outcome} — {reason}]");
     match caption.filter(|c| !c.is_empty()) {
         Some(caption) => format!("{caption}\n\n{note}"),
         None => note,
@@ -1004,7 +1001,7 @@ fn resolve_file_target(
 
     let roots: Vec<PathBuf> = file_roots
         .iter()
-        .map(|root| std::fs::canonicalize(root).unwrap_or_else(|_| root.clone()))
+        .map(|root| canonical_or_self(root))
         .collect();
 
     // Containment precedes the directory and size checks: a path outside the workspace must not
@@ -1174,7 +1171,7 @@ fn parse_attachment_markers(
                 MarkerOutcome::Literal => caps.get_match().as_str().to_string(),
                 MarkerOutcome::Attach { target, repair } => {
                     repairs.extend(repair);
-                    if !already_attached(&attachments, &target) {
+                    if !already_attached(&attachments, Path::new(&target)) {
                         attachments.push(TelegramAttachment {
                             kind: TelegramAttachmentKind::from(marker_kind),
                             target,
@@ -1193,10 +1190,7 @@ fn parse_attachment_markers(
     let mut recorded: HashSet<PathBuf> = HashSet::new();
     for repair in repairs {
         let key = canonical_or_self(&repair.repaired);
-        let delivered = attachments
-            .iter()
-            .any(|attachment| canonical_or_self(Path::new(&attachment.target)) == key);
-        if delivered && recorded.insert(key) {
+        if already_attached(&attachments, &repair.repaired) && recorded.insert(key) {
             record_marker_repair(operations, &repair.written, &repair.repaired, file_roots);
         }
     }
@@ -1207,8 +1201,8 @@ fn parse_attachment_markers(
 /// Whether this message already delivers `target`, compared on the file: `[FILE:…]` carries a
 /// canonical path while the media kinds carry the resolved one, so their texts would look like two
 /// files.
-fn already_attached(attachments: &[TelegramAttachment], target: &str) -> bool {
-    let key = canonical_or_self(Path::new(target));
+fn already_attached(attachments: &[TelegramAttachment], target: &Path) -> bool {
+    let key = canonical_or_self(target);
     attachments
         .iter()
         .any(|attachment| canonical_or_self(Path::new(&attachment.target)) == key)
@@ -2540,7 +2534,7 @@ impl TelegramChannel {
             local_attachment_name(attachment, &ctx.chat_id, ctx.message_id, remote_ext);
         let notice = format!("Could not process the file \"{display_name}\": {reason}.");
         let content = attachment_rejection_content(
-            Some(&display_name),
+            &display_name,
             outcome,
             reason,
             attachment.caption.as_deref(),
@@ -2654,35 +2648,8 @@ impl TelegramChannel {
     ) -> anyhow::Result<()> {
         // Convert Markdown to Telegram HTML once, then split.
         let html = to_telegram_html(message);
-        let chunks = split_message_for_telegram(&html);
-
-        for (index, chunk) in chunks.iter().enumerate() {
-            let text = wrap_chunk(chunk, index, chunks.len());
-
-            if let Err((html_status, html_err)) = self
-                .send_single_message(chat_id, thread_id, &text, Some("HTML"))
-                .await
-            {
-                tracing::info!(
-                    status = ?html_status,
-                    "Telegram sendMessage with HTML parse_mode failed; retrying without parse_mode"
-                );
-                let clean_text = strip_html_tags(&text);
-                self.send_single_message(chat_id, thread_id, &clean_text, None)
-                    .await
-                    .map_err(|(plain_status, plain_err)| {
-                        anyhow::anyhow!(
-                            "Telegram sendMessage failed (html {html_status}: {html_err}; plain {plain_status}: {plain_err})"
-                        )
-                    })?;
-            }
-
-            if index < chunks.len() - 1 {
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        }
-
-        Ok(())
+        self.send_chunks(&html, chat_id, thread_id, Some("HTML"))
+            .await
     }
 
     /// Send text verbatim: split to Telegram's limit and posted with no parse mode, so nothing in
@@ -2693,14 +2660,43 @@ impl TelegramChannel {
         chat_id: &str,
         thread_id: Option<&str>,
     ) -> anyhow::Result<()> {
+        self.send_chunks(message, chat_id, thread_id, None).await
+    }
+
+    /// Split to Telegram's limit and send each chunk, spaced apart; with `parse_mode`, a chunk
+    /// Telegram rejects is retried as plain text with its tags stripped.
+    async fn send_chunks(
+        &self,
+        message: &str,
+        chat_id: &str,
+        thread_id: Option<&str>,
+        parse_mode: Option<&str>,
+    ) -> anyhow::Result<()> {
         let chunks = split_message_for_telegram(message);
         for (index, chunk) in chunks.iter().enumerate() {
             let text = wrap_chunk(chunk, index, chunks.len());
-            self.send_single_message(chat_id, thread_id, &text, None)
+            if let Err((status, err)) = self
+                .send_single_message(chat_id, thread_id, &text, parse_mode)
                 .await
-                .map_err(|(status, err)| {
-                    anyhow::anyhow!("Telegram sendMessage failed ({status}: {err})")
-                })?;
+            {
+                let Some(mode) = parse_mode else {
+                    return Err(anyhow::anyhow!(
+                        "Telegram sendMessage failed ({status}: {err})"
+                    ));
+                };
+                tracing::info!(
+                    status = ?status,
+                    "Telegram sendMessage with {mode} parse_mode failed; retrying without parse_mode"
+                );
+                let clean_text = strip_html_tags(&text);
+                self.send_single_message(chat_id, thread_id, &clean_text, None)
+                    .await
+                    .map_err(|(plain_status, plain_err)| {
+                        anyhow::anyhow!(
+                            "Telegram sendMessage failed (html {status}: {err}; plain {plain_status}: {plain_err})"
+                        )
+                    })?;
+            }
             if index < chunks.len() - 1 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
@@ -3757,14 +3753,6 @@ impl Channel for TelegramChannel {
                 self.limits(),
             )
         });
-
-        if attachments.is_empty() && refusals.is_empty() {
-            return self
-                .send_text_chunks(content, chat_id, thread_id)
-                .await
-                .map(|()| SendOutcome::default())
-                .map_err(SendFailure::new);
-        }
 
         // A refused marker leaves nothing in the delivered body — the conversation that wrote it is
         // told instead — so the owner gets no broken attachment.
