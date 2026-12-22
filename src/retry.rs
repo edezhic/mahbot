@@ -19,7 +19,8 @@
 //! Five policies, snapshotted once at operation start ([`RetryPolicy`]): default
 //! ([`RetryPolicy::current`], 13 attempts over a 5/10/20/40/60/60… s ladder), synthesis (3 total
 //! attempts, 30–45 s), comment (3, default backoff — a long retry would stall the pipeline),
-//! continuation (3, no sleep) and extract (3, 1–5 s). All share ±25% jitter on the SLEEP ONLY,
+//! continuation (3 appended-only re-requests, no sleep) and extract (3, 1–5 s). All share ±25%
+//! jitter on the SLEEP ONLY,
 //! Retry-After clamped to [5000 ms, 60000 ms], shutdown-abortability, and no wall-clock cap — the
 //! one exception is the answer transformation, which bounds its whole operation with
 //! [`crate::extract::DEADLINE`] instead of a policy.
@@ -113,8 +114,9 @@ impl RetryPolicy {
         .apply_test_override()
     }
 
-    /// The continuation policy. No inter-attempt sleep: the appended-only tail keeps the prefix
-    /// byte-stable.
+    /// The continuation policy, consumed by
+    /// [`crate::agent::continuation::continue_reasoning_only_stop`]. No inter-attempt sleep: the
+    /// appended-only tail keeps the prefix byte-stable.
     #[must_use]
     pub(crate) fn continuation() -> Self {
         Self {

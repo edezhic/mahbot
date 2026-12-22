@@ -130,7 +130,7 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     reply(outcome)
 }
 
-/// Serve `ask`: one model request on the worker slot, accounted in `llm_requests`, not
+/// Serve `ask`: one model conversation on the worker slot, accounted in `llm_requests`, not
 /// `tool_calls`.
 async fn execute_ask(call: &CallRequest) -> CallReply {
     let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);

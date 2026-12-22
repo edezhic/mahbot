@@ -1,7 +1,8 @@
 //! One agent's turn: from a routed job to a finalized session through every tool round in between,
 //! plus the role/toolset metadata a turn is built from (`run_agent`, `run_default_agent`).
 //! Submodules own what a running agent reads and publishes (`role`, `registry`, `message_router`,
-//! `skills`, `extraction`, `maintainer`) — not the conversation store of [`crate::session`].
+//! `skills`, `extraction`, `maintainer`) and the shared reasoning-only continuation
+//! (`continuation`) — not the conversation store of [`crate::session`].
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -18,6 +19,7 @@ use crate::tools::{ImagePayload, ToolExecutionOutcome, find_tool, format_tool_fa
 use crate::util::UnwrapPoison;
 use crate::{Agent, ChatMessage, ChatRequest, ChatResponse, Tool, ToolCall};
 
+pub(crate) mod continuation;
 mod dispatch_wait;
 pub(crate) mod extraction;
 pub(crate) mod live_state;
@@ -1636,136 +1638,17 @@ impl Agent {
             .await
     }
 
-    /// Bounded continuation recovery for the reasoning-only-stop class (empty content, no parsed
-    /// tool calls): re-request with the thinking attached as the assistant's reasoning plus a
-    /// continuation prompt. **Appended-only** — a transport failure NEVER grows the tail (the next
-    /// attempt re-sends the PREVIOUS request byte-identically), so the prefix stays cache-stable,
-    /// and the tail lives only in the re-request list.
-    ///
-    /// Bounded by [`crate::retry::RetryPolicy::continuation`], checked against
-    /// [`crate::shutdown::aborting`] and the cancel token between attempts. Exhaustion returns a
-    /// [`crate::retry::RetryExhausted`] with `last_raw: None` and a class from the last failure
-    /// ([`crate::retry::FailureClass::NoResponse`], or `Shutdown` when the global abort fired) —
-    /// the thinking text is never embedded.
+    /// Recover a reasoning-only stop through the shared bounded continuation
+    /// ([`continuation::continue_reasoning_only_stop`]), which keeps the tail appended-only and
+    /// cache-stable.
     async fn recover_reasoning_only_stop(
         &mut self,
         base: Vec<ChatMessage>,
         first: ChatResponse,
         purpose: &'static str,
     ) -> Result<ChatResponse, crate::retry::RetryExhausted> {
-        let policy = crate::retry::RetryPolicy::continuation();
-        let operation_started = Instant::now();
-        let nudge = crate::prompt::load_prompt("resume_unfinished_turn.md")
-            .trim()
-            .to_string();
-        let mut failures: Vec<crate::retry::RetryFailureRecord> = Vec::new();
-        let mut last_request: Option<ChatRequest> = None;
-        let mut operation: Option<crate::stats::LlmOperationCtx> = None;
-
-        // Seed the tail with the FIRST in-class response's reasoning + the continuation nudge. Each
-        // LATER in-class response appends its own pair, so a transport failure never duplicates the
-        // thinking.
-        let mut tail: Vec<ChatMessage> = vec![
-            ChatMessage::assistant(
-                assistant_replay_payload(None, &[], first.reasoning.as_ref()).to_string(),
-            ),
-            ChatMessage::user(nudge.clone()),
-        ];
-        // True when a new pair was appended since the last request was built: otherwise the
-        // previous one is re-sent verbatim (a retryable transport error must not pick up a
-        // concurrent config hot-reload).
-        let mut tail_grew = true;
-
-        for attempt in 1..=policy.max_attempts {
-            let attempt_started = Instant::now();
-            if crate::shutdown::aborting() {
-                failures.push(crate::retry::RetryFailureRecord::new_simple(
-                    crate::retry::FailureClass::Shutdown,
-                    &anyhow::anyhow!("global shutdown or drain during continuation recovery"),
-                    None,
-                ));
-                break;
-            }
-            if self.is_cancelled() {
-                break;
-            }
-
-            let request = if tail_grew {
-                tail_grew = false;
-                let mut messages = base.clone();
-                messages.extend(tail.iter().cloned());
-                let built = self.build_chat_request(messages, purpose);
-                if operation.is_none() {
-                    operation = crate::stats::LlmOperationCtx::from_request(&built);
-                }
-                last_request = Some(built.clone());
-                built
-            } else {
-                last_request
-                    .clone()
-                    .expect("the first iteration always builds a request")
-            };
-
-            match crate::providers::chat_scoped(request.clone()).await {
-                // Still thinking with no answer — record the attempt, append the NEW reasoning as
-                // the next tail pair, and continue.
-                Ok(resp) if is_reasoning_only_stop(&resp) => {
-                    let rec = crate::retry::RetryFailureRecord::with_metadata(
-                        crate::retry::FailureClass::NoResponse,
-                        &anyhow::anyhow!(
-                            "model returned only reasoning with no answer \
-                             (continuation attempt {attempt})"
-                        ),
-                        resp.finish_reason.clone(),
-                        None,
-                    );
-                    record_continuation_failure(operation.as_ref(), attempt, &rec, attempt_started);
-                    failures.push(rec);
-                    tail.push(ChatMessage::assistant(
-                        assistant_replay_payload(None, &[], resp.reasoning.as_ref()).to_string(),
-                    ));
-                    tail.push(ChatMessage::user(nudge.clone()));
-                    tail_grew = true;
-                }
-                Ok(resp) => {
-                    crate::stats::record_llm_success(&request, operation_started, attempt, &resp);
-                    return Ok(resp);
-                }
-                // Provider failure — break on non-retryable (a payload-rejecting 400 must not burn
-                // the budget).
-                Err(err) => {
-                    record_continuation_failure(
-                        operation.as_ref(),
-                        attempt,
-                        &err.record,
-                        attempt_started,
-                    );
-                    failures.push(err.record);
-                    if !err.class.is_retryable() {
-                        break;
-                    }
-                    // A provider that has been down for the whole window: this attempt and every
-                    // rebuild below continue on the next available one.
-                    if let Some(request) = last_request.as_mut() {
-                        crate::retry::switch_provider(
-                            err.class,
-                            &mut self.provider,
-                            request,
-                            operation.as_mut(),
-                        );
-                    }
-                }
-            }
-        }
-
-        let final_class = failures
-            .last()
-            .map_or(crate::retry::FailureClass::NoResponse, |r| r.class);
-        let exhausted = crate::retry::RetryExhausted::with_last_raw(failures, final_class, None);
-        match last_request {
-            Some(request) => crate::retry::fail_exhausted(&request, operation_started, exhausted),
-            None => Err(exhausted),
-        }
+        let mut host = continuation::AgentContinuation::new(self, base, purpose);
+        continuation::continue_reasoning_only_stop(&mut host, first).await
     }
 
     const AGENT_REASONING_RECOVERY: ReasoningOnlyStopRecovery = ReasoningOnlyStopRecovery {
@@ -2477,18 +2360,6 @@ struct PreparedAssistantTurn {
 #[must_use]
 pub(crate) fn is_reasoning_only_stop(response: &ChatResponse) -> bool {
     response.tool_calls.is_empty() && response.text.as_deref().is_none_or(|t| t.trim().is_empty())
-}
-
-/// Persist one continuation-attempt failure row when the operation is metadata-tracked (fail-open).
-fn record_continuation_failure(
-    operation: Option<&crate::stats::LlmOperationCtx>,
-    attempt: u32,
-    rec: &crate::retry::RetryFailureRecord,
-    attempt_started: Instant,
-) {
-    if let Some(op) = operation {
-        crate::stats::record_llm_attempt_failure(op, attempt, rec, Some(attempt_started));
-    }
 }
 
 /// Context for a failed LLM step: the run-local round counter plus session depth — a resumed

@@ -3,8 +3,8 @@
 //! The caller supplies the turns — a role and either literal text or a file the product's reader
 //! reads, sent in the order given — and the answer comes back: no session, no agent, no tool, no
 //! transcript, just one call through the retry ladder ([`crate::retry::agent_chat`]) on the worker
-//! model slot, with the bounded continuation when a reply carries only reasoning. An optional
-//! schema turns the answer into JSON by the separate extraction call a handover makes
+//! model slot, with the shared bounded continuation when a reply carries only reasoning. An
+//! optional schema turns the answer into JSON by the separate extraction call a handover makes
 //! ([`crate::extract`]), and a failed extraction is a failure here rather than a forward of the
 //! prose. This is the INSTANCE side for the `ask` front end ([`crate::cli::run_ask`]): not a tool,
 //! so the command line is the only way in.
@@ -125,28 +125,28 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
         Err(reason) => return Ok(Answer::Failed(reason)),
     };
     let answer = response.text_or_empty().to_string();
+    // A cut answer is never presented as complete: with a schema it is a failure.
+    let cut = response.finish_reason.as_deref() == Some("length");
+    if cut {
+        return Ok(if extract.is_some() {
+            Answer::Failed(
+                "the model stopped at its output limit, so the answer is cut and cannot be turned \
+                 into JSON matching the schema"
+                    .to_string(),
+            )
+        } else {
+            Answer::Cut(answer)
+        });
+    }
+    // Defensive guard after the shared continuation: a non-cut empty answer is still a failure.
     if answer.trim().is_empty() {
         return Ok(Answer::Failed(
             "the model returned no text — an empty answer is a failure".to_string(),
         ));
     }
-    // A cut answer is never presented as complete: with a schema it is a failure.
-    let cut = response.finish_reason.as_deref() == Some("length");
-
     let Some(extract) = extract else {
-        return Ok(if cut {
-            Answer::Cut(answer)
-        } else {
-            Answer::Done(answer)
-        });
+        return Ok(Answer::Done(answer));
     };
-    if cut {
-        return Ok(Answer::Failed(
-            "the model stopped at its output limit, so the answer is cut and cannot be turned \
-             into JSON matching the schema"
-                .to_string(),
-        ));
-    }
     let step = crate::extract::StepContext {
         role: Role::Worker,
         usage_role: Some(crate::cli::CHANNEL),
@@ -165,38 +165,53 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
     }
 }
 
-/// The answer: the call, and — for a reasoning-only reply — the bounded continuation the agent loop
-/// makes.
+/// The answer: the initial call, and — for a reasoning-only reply — the shared bounded
+/// continuation the agent loop also uses.
 async fn answer_of(
     request: &mut crate::ChatRequest,
     selection: &mut crate::providers::selection::ProviderSelection,
 ) -> Result<crate::ChatResponse, String> {
-    let mut response = chat(request, selection, &crate::retry::RetryPolicy::current()).await?;
+    let response = chat(request, selection, &crate::retry::RetryPolicy::current()).await?;
     if !crate::agent::is_reasoning_only_stop(&response) {
         return Ok(response);
     }
-    // The agent loop's own continuation: the thinking turn replayed as empty content, plus the
-    // nudge.
-    let nudge = crate::prompt::load_prompt("resume_unfinished_turn.md")
-        .trim()
-        .to_string();
-    let policy = crate::retry::RetryPolicy::continuation();
-    for _ in 1..=policy.max_attempts {
-        request.messages.push(ChatMessage::assistant(
-            crate::providers::reasoning::assistant_replay_payload(
-                None,
-                &[],
-                response.reasoning.as_ref(),
-            )
-            .to_string(),
-        ));
-        request.messages.push(ChatMessage::user(nudge.clone()));
-        response = chat(request, selection, &policy).await?;
-        if !crate::agent::is_reasoning_only_stop(&response) {
-            break;
-        }
+    let mut host = AskContinuation {
+        request: &*request,
+        selection,
+    };
+    crate::agent::continuation::continue_reasoning_only_stop(&mut host, response)
+        .await
+        .map_err(|exhausted| match exhausted.final_class {
+            crate::retry::FailureClass::NoResponse => format!(
+                "the model kept producing no text after the continuation attempts: {}",
+                exhausted.detail
+            ),
+            crate::retry::FailureClass::Shutdown => format!(
+                "the model request was interrupted by shutdown: {}",
+                exhausted.detail
+            ),
+            _ => format!("the model request did not go through: {}", exhausted.detail),
+        })
+}
+
+/// Ask's view of the continuation: the base request with the tail appended and the selection's
+/// current provider pinned.
+struct AskContinuation<'a> {
+    request: &'a crate::ChatRequest,
+    selection: &'a mut crate::providers::selection::ProviderSelection,
+}
+
+impl crate::agent::continuation::ContinuationHost for AskContinuation<'_> {
+    fn build_request(&mut self, tail: &[ChatMessage]) -> crate::ChatRequest {
+        let mut request = self.request.clone();
+        request.messages.extend(tail.iter().cloned());
+        self.selection.pin(&mut request);
+        request
     }
-    Ok(response)
+
+    fn selection(&mut self) -> &mut crate::providers::selection::ProviderSelection {
+        self.selection
+    }
 }
 
 /// One call through the retry ladder; the selection's current provider is pinned onto the request
@@ -435,6 +450,83 @@ mod tests {
             "the thinking turn is replayed into the continuation: {}",
             sent[1]
         );
+    }
+
+    /// Reasoning-only exhaustion is a clear failure, not the generic empty-answer path.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn reasoning_only_exhaustion_fails_clearly() {
+        let _policy =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok_reasoning_only("thinking 0", Some("stop"))
+                .ok_reasoning_only("thinking 1", Some("stop"))
+                .ok_reasoning_only("thinking 2", Some("stop"))
+                .ok_reasoning_only("thinking 3", Some("stop")),
+        );
+        let _guard = crate::util::test::install_fake_provider(fake.clone());
+        let reply = run(&admin_ws(), &args(vec![turn("user", "hi")]))
+            .await
+            .expect("the call runs");
+        let (kind, reason) = shape(&reply);
+        assert_eq!(kind, "failed");
+        assert!(reason.contains("kept producing no text"), "{reason}");
+        assert_eq!(
+            fake.request_messages.lock().unwrap().len(),
+            4,
+            "the initial call plus three continuation attempts"
+        );
+    }
+
+    /// Continuation makes at most three provider calls even when transport errors interleave with
+    /// reasoning-only replies.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn continuation_is_bounded_to_three_provider_calls() {
+        let _policy =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok_reasoning_only("thinking 0", Some("stop"))
+                .err(crate::retry::FailureClass::Transport, "connection reset")
+                .err(crate::retry::FailureClass::Transport, "connection reset")
+                .ok_reasoning_only("thinking 1", Some("stop"))
+                .ok("must not be reached"),
+        );
+        let _guard = crate::util::test::install_fake_provider(fake.clone());
+        let reply = run(&admin_ws(), &args(vec![turn("user", "hi")]))
+            .await
+            .expect("the call runs");
+        let (kind, _) = shape(&reply);
+        assert_eq!(kind, "failed");
+        assert_eq!(
+            fake.request_messages.lock().unwrap().len(),
+            4,
+            "one initial call plus at most three continuation attempts"
+        );
+    }
+
+    /// A global drain stops continuation before the first continuation call.
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_drain_stops_continuation_before_any_call() {
+        let _policy =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok_reasoning_only("thinking it over", Some("stop"))
+                .ok("must not be reached"),
+        );
+        let _guard = crate::util::test::install_fake_provider(fake.clone());
+        let _drain = crate::util::test::DrainGuard::begin();
+        let reply = run(&admin_ws(), &args(vec![turn("user", "hi")]))
+            .await
+            .expect("the call runs");
+        let (kind, reason) = shape(&reply);
+        assert_eq!(kind, "failed");
+        assert!(reason.contains("shutdown"), "{reason}");
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 1);
     }
 
     /// A turn's `@` is read by the product's own reader.

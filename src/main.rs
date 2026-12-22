@@ -871,8 +871,8 @@ fn main() -> Result<()> {
             std::process::exit(rt.block_on(mahbot::run_chrome_cli(&command_line_args())));
         }
 
-        // One model request from the command line, carried out inside the running product. Its own
-        // front end, and it never opens a store.
+        // One model conversation from the command line, carried out inside the running product.
+        // Its own front end, and it never opens a store.
         EntryPoint::Ask => {
             let rt = command_line_runtime()?;
             std::process::exit(rt.block_on(mahbot::cli::run_ask(&command_line_args())));

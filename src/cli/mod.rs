@@ -3324,9 +3324,10 @@ fn ask_help() -> String {
     out.push_str(
         "\nUsage: mahbot ask --turn <role>:<content> [--turn <role>:<content> ...] \
          [--extract <schema>]\n\n\
-         One model request, with no session, no agent, no tools and no saved transcript. The \
-         answer is printed on standard output. The turns are sent in the order given, and that \
-         order IS the conversation.\n",
+         One conversation sent to the model — retried on failure and continued when a reply \
+         carries only reasoning — with no session, no agent, no tools and no saved transcript. \
+         The answer is printed on standard output. The turns are sent in the order given, and \
+         that order IS the conversation.\n",
     );
     out.push_str(
         "\nFlags:\n  \
