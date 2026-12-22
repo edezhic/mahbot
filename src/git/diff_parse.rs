@@ -130,22 +130,14 @@ impl DiffParser {
         }
     }
 
-    /// `rename from`: set `Renamed`; a malformed line leaves it `Modified`.
-    fn handle_rename_from(&mut self, line: &str) {
+    /// `rename from`: set `Renamed`; a malformed C-style escape leaves it `Modified`.
+    fn handle_rename_from(&mut self, raw: &str) {
         let Some(f) = self.current_file.as_mut() else {
-            return;
-        };
-
-        let Some(raw) = line.strip_prefix("rename from ") else {
-            warn!(
-                line = %line,
-                "rename from: unexpected format, dropping rename info"
-            );
             return;
         };
         let Some(old_path) = unquote_c_style(raw) else {
             warn!(
-                line = %line,
+                raw = %raw,
                 "rename from: malformed C-style escape, dropping rename info"
             );
             return;
@@ -168,7 +160,6 @@ impl DiffParser {
 
     /// Classify as Added/Removed/Context and track line numbers.
     fn handle_diff_content_line(&mut self, line: &str) {
-        // No active hunk: this line falls outside any diff hunk — skip.
         let Some(hunk) = self.current_hunk.as_mut() else {
             return;
         };
@@ -233,8 +224,8 @@ impl DiffParser {
                     f.status = DiffFileStatus::Deleted;
                 }
             }
-        } else if line.starts_with("rename from ") {
-            self.handle_rename_from(line);
+        } else if let Some(raw) = line.strip_prefix("rename from ") {
+            self.handle_rename_from(raw);
         } else if line.starts_with("Binary files ") {
             if let Some(ref mut f) = self.current_file {
                 f.content = DiffContent::Binary;

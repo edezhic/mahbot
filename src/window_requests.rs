@@ -73,6 +73,7 @@ pub fn close() {
 }
 
 /// Hand a request to the subscription; `false` when nothing is subscribed.
+#[cfg(any(target_os = "macos", target_os = "windows"))]
 fn send(request: WindowRequest) -> bool {
     HUB.lock()
         .unwrap_poison()
@@ -114,9 +115,9 @@ pub(crate) async fn raise() -> Result<(), String> {
             return Err(NO_WINDOW.to_string());
         };
         hub.answer = Some(answer);
-    }
-    if !send(WindowRequest::Show) {
-        return Err(NO_ANSWER.to_string());
+        if hub.sender.send(WindowRequest::Show).is_err() {
+            return Err(NO_ANSWER.to_string());
+        }
     }
     match tokio::time::timeout(ANSWER_WAIT, waiting).await {
         Ok(Ok(result)) => result,
@@ -167,11 +168,10 @@ mod tests {
     #[serial_test::serial(window_requests)]
     #[tokio::test]
     async fn an_ended_interface_has_no_window_to_raise() {
-        let (installed, _requests) = Installed::new();
+        let (_installed, _requests) = Installed::new();
         assert!(windowed(), "the hub is installed");
         close();
         assert!(!windowed(), "the interface has ended");
         assert_eq!(raise().await, Err(NO_WINDOW.to_string()));
-        drop(installed);
     }
 }

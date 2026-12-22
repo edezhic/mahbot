@@ -394,12 +394,20 @@ pub fn user_message_agent_id(user_name: &str, role: Role, workspace_name: &str) 
 /// Whether the durable envelope `id` was already accepted for `agent_id`: either a pending job row
 /// or a landed session message names it. Read failures are logged and treated as not known.
 pub async fn envelope_known(agent_id: &str, id: &str) -> bool {
+    envelope_known_since(agent_id, id, None).await
+}
+
+/// [`envelope_known`] restricted to rows created at or after `since` when given. Read failures are
+/// logged and treated as not known.
+async fn envelope_known_since(agent_id: &str, id: &str, since: Option<&str>) -> bool {
     let known = crate::session::store()
         .conn
         .query_optional(
-            "SELECT EXISTS(SELECT 1 FROM pending_jobs WHERE id = ?1) \
-             OR EXISTS(SELECT 1 FROM sessions WHERE agent_id = ?2 AND pending_job_id = ?1)",
-            db::params![id, agent_id],
+            "SELECT EXISTS(SELECT 1 FROM pending_jobs WHERE id = ?1 \
+             AND (?3 IS NULL OR created_at >= ?3)) \
+             OR EXISTS(SELECT 1 FROM sessions WHERE agent_id = ?2 AND pending_job_id = ?1 \
+             AND (?3 IS NULL OR created_at >= ?3))",
+            db::params![id, agent_id, since],
             |row| row.get::<i64>(0),
         )
         .await;
@@ -411,6 +419,7 @@ pub async fn envelope_known(agent_id: &str, id: &str) -> bool {
                 %err,
                 agent_id,
                 id,
+                since,
                 "Message router: could not check whether an envelope is already accepted"
             );
             false
@@ -3103,30 +3112,12 @@ async fn report_known(target: &str, record: &str) -> bool {
 /// record's id) is already queued or landed for the chain run that opened at `opened_at`. A row
 /// older than the chain belongs to a previous run of the same deterministic chain identity.
 pub(crate) async fn chain_notice_known(step_record: &str, opened_at: &str) -> bool {
-    let report = crate::jobs::report_id(step_record);
-    let admin = admin_assistant_id();
-    let known = crate::session::store()
-        .conn
-        .query_optional(
-            "SELECT EXISTS(SELECT 1 FROM pending_jobs WHERE id = ?1 AND created_at >= ?3) \
-             OR EXISTS(SELECT 1 FROM sessions WHERE agent_id = ?2 AND pending_job_id = ?1 \
-                       AND created_at >= ?3)",
-            db::params![report, admin, opened_at],
-            |row| row.get::<i64>(0),
-        )
-        .await;
-    match known {
-        Ok(Some(value)) => value != 0,
-        Ok(None) => false,
-        Err(err) => {
-            warn!(
-                %err,
-                step = step_record,
-                "Message router: could not check whether a chain notice is already accepted"
-            );
-            false
-        }
-    }
+    envelope_known_since(
+        &admin_assistant_id(),
+        &crate::jobs::report_id(step_record),
+        Some(opened_at),
+    )
+    .await
 }
 
 /// Queue the report of a branch launch whose turn finalized before the process stopped: the

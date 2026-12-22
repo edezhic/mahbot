@@ -7,8 +7,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
 
-/// Most note paths the session-start listing renders before collapsing the rest into one line.
-pub(crate) const MAX_LISTED_NOTES: usize = 20;
+/// Most paths a listing renders (notes or a plans folder) before collapsing the rest into one line.
+const MAX_LISTED_NOTES: usize = 20;
 
 /// Notes above this many files make the nightly memory-inventory reminder due.
 pub(crate) const NOTES_TIDY_TRIGGER_FILES: usize = 10;
@@ -100,11 +100,6 @@ fn walk_under(base: &Path, folder: &Path) -> Vec<NoteFile> {
     files
 }
 
-/// Walk `folder` itself, rendering paths relative to it.
-fn walk(folder: &Path) -> Vec<NoteFile> {
-    walk_under(folder, folder)
-}
-
 pub(crate) fn count(root: &Path) -> usize {
     walk_under(root, &root.join(crate::users::NOTES_DIR)).len()
 }
@@ -129,11 +124,10 @@ fn render_listing(files: &[NoteFile]) -> Option<String> {
 
 /// Render `folder`'s files with paths relative to the folder itself.
 pub(crate) fn listing_folder(folder: &Path) -> Option<String> {
-    render_listing(&walk(folder))
+    render_listing(&walk_under(folder, folder))
 }
 
-/// Render the session-start `<personal-notes>` body: at most [`MAX_LISTED_NOTES`] lines
-/// `- {path} — {YYYY-MM-DD}` (local date), then one `…and N more` line when more exist.
+/// Render the session-start `<personal-notes>` body.
 pub(crate) fn listing(root: &Path) -> Option<String> {
     render_listing(&walk_under(root, &root.join(crate::users::NOTES_DIR)))
 }
