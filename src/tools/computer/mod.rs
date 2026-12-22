@@ -2693,19 +2693,9 @@ fn resolve_action_target(target: Option<&str>) -> anyhow::Result<TargetSpec> {
 
 /// [`resolve_action_target`] with the surface made concrete: the one window it addresses.
 async fn resolve_surface(target: Option<&str>) -> anyhow::Result<TargetSpec> {
-    let surface = resolve_in_place(target).await?;
-    if !matches!(surface, TargetSpec::Focused) {
-        return Ok(surface);
-    }
-    let win = backend().surface_window(&surface).await?;
-    Ok(TargetSpec::from_window(&win))
-}
-
-/// The surface an action that may go to the focus addresses, resolved exactly once.
-async fn resolve_in_place(target: Option<&str>) -> anyhow::Result<TargetSpec> {
     match resolve_action_target(target)? {
-        app @ TargetSpec::App { .. } => {
-            let win = backend().surface_window(&app).await?;
+        surface @ (TargetSpec::App { .. } | TargetSpec::Focused) => {
+            let win = backend().surface_window(&surface).await?;
             Ok(TargetSpec::from_window(&win))
         }
         other => Ok(other),
@@ -2874,14 +2864,11 @@ async fn guard_coordinate_action(surface: &TargetSpec, points: &[(f64, f64)]) ->
                 && let Some(change) = core::geometry_change(&look.obs.surface, &now)
             {
                 return Some(
-                    core::taxonomy_error(
-                        core::ERR_STALE_ELEMENT,
-                        format!(
-                            "the surface {change} since the observation taken {} — nothing was \
+                    core::stale_element(format!(
+                        "the surface {change} since the observation taken {} — nothing was \
                              sent; run observe to read its current state and refs",
-                            core::look_age(look.taken_at)
-                        ),
-                    )
+                        core::look_age(look.taken_at)
+                    ))
                     .to_string(),
                 );
             }
@@ -4490,7 +4477,7 @@ mod tests {
                 let counts = core::counts(&obs.root);
                 core::store_observation(target.clone(), &obs);
                 core::remember_look(&target, obs, counts);
-                let err = core::taxonomy_error(core::ERR_STALE_ELEMENT, "ref e1 changed");
+                let err = core::stale_element("ref e1 changed");
                 let report = refresh_stale_ref(Some(&id), "e1", err).await;
                 assert!(report.contains("could not be observed"), "{report}");
                 assert!(

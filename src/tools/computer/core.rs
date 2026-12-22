@@ -199,7 +199,7 @@ impl Budget {
     }
 
     fn error(&self) -> anyhow::Error {
-        taxonomy_error(ERR_DEGRADED, self.note())
+        degraded(self.note())
     }
 }
 
@@ -235,13 +235,10 @@ pub(crate) fn unanswered_next_step() -> &'static str {
 /// The failure for a surface that did not answer a read: the target is named with what was asked.
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 pub(crate) fn unanswered(surface: &str, what: &str) -> anyhow::Error {
-    taxonomy_error(
-        ERR_DEGRADED,
-        format!(
-            "{surface} did not answer {what} — it may be busy or hung; {}",
-            unanswered_next_step()
-        ),
-    )
+    degraded(format!(
+        "{surface} did not answer {what} — it may be busy or hung; {}",
+        unanswered_next_step()
+    ))
 }
 
 const INTERACTIVE_ROLES: &[&str] = &[
@@ -311,6 +308,29 @@ pub(crate) const ERR_OTHER_DESKTOP: &str = "other-desktop";
 #[must_use]
 pub(crate) fn taxonomy_error(kind: &str, msg: impl fmt::Display) -> anyhow::Error {
     anyhow!("{kind}: {msg}")
+}
+
+/// The call reached the backend but could not be completed: busy, hung, or a result the call
+/// cannot use.
+#[must_use]
+pub(crate) fn degraded(msg: impl fmt::Display) -> anyhow::Error {
+    taxonomy_error(ERR_DEGRADED, msg)
+}
+
+/// A target or element a call named did not match what the platform found.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows")),
+    expect(dead_code)
+)]
+#[must_use]
+pub(crate) fn not_matched(msg: impl fmt::Display) -> anyhow::Error {
+    taxonomy_error(ERR_NOT_MATCHED, msg)
+}
+
+/// An element ref no longer points at what the observation showed.
+#[must_use]
+pub(crate) fn stale_element(msg: impl fmt::Display) -> anyhow::Error {
+    taxonomy_error(ERR_STALE_ELEMENT, msg)
 }
 
 /// A capability this platform's backend does not implement.
@@ -451,13 +471,10 @@ pub(crate) fn app_absent(app_name: &str, absence: AppAbsence) -> anyhow::Error {
     expect(dead_code)
 )]
 pub(crate) fn minimized_window(title: &str) -> anyhow::Error {
-    taxonomy_error(
-        ERR_DEGRADED,
-        format!(
-            "{} is minimized — restore it first; a minimized window has no visible pixels",
-            window_description("", title)
-        ),
-    )
+    degraded(format!(
+        "{} is minimized — restore it first; a minimized window has no visible pixels",
+        window_description("", title)
+    ))
 }
 
 /// The `degraded` failure for pinned input whose surface could not be brought to the front: nothing
@@ -467,13 +484,10 @@ pub(crate) fn minimized_window(title: &str) -> anyhow::Error {
     expect(dead_code)
 )]
 pub(crate) fn not_brought_forward(surface: impl fmt::Display) -> anyhow::Error {
-    taxonomy_error(
-        ERR_DEGRADED,
-        format!(
-            "{surface} could not be brought to the front — the input would have gone to another \
+    degraded(format!(
+        "{surface} could not be brought to the front — the input would have gone to another \
              window, so nothing was sent; bring the window forward and repeat the action"
-        ),
-    )
+    ))
 }
 
 /// The refusal for a still or a point-aimed action whose window is on a desktop no display is
@@ -623,17 +637,14 @@ pub(crate) fn permission_denied(msg: impl fmt::Display) -> anyhow::Error {
 /// The `degraded` refusal for a capture over the call's [`CAPTURE_BUDGET_PIXELS`] allowance. TYPED
 /// so the Windows route classifier can tell a ceiling refusal from every other degraded cause.
 fn ceiling_refused(what: &str, width: u32, height: u32, held: u64) -> anyhow::Error {
-    anyhow::Error::new(CeilingRefusal(taxonomy_error(
-        ERR_DEGRADED,
-        format!(
-            "{what} needs {} MiB of RGBA ({width}x{height}) and this call already holds {} MiB \
+    anyhow::Error::new(CeilingRefusal(degraded(format!(
+        "{what} needs {} MiB of RGBA ({width}x{height}) and this call already holds {} MiB \
              of its {} MiB — a capture this large cannot be held whole; name a smaller surface \
              if one exists",
-            mib(u64::from(width) * u64::from(height)),
-            mib(held),
-            mib(CAPTURE_BUDGET_PIXELS),
-        ),
-    )))
+        mib(u64::from(width) * u64::from(height)),
+        mib(held),
+        mib(CAPTURE_BUDGET_PIXELS),
+    ))))
 }
 
 #[cfg_attr(not(any(target_os = "windows", test)), expect(dead_code))]
@@ -885,27 +896,21 @@ pub(crate) fn cap_label(text: &str) -> String {
 /// is an honest failure and a dimension [`Capture`] cannot express is refused here.
 pub(crate) fn capture_size(what: &str, width: usize, height: usize) -> anyhow::Result<(u32, u32)> {
     if width == 0 || height == 0 {
-        return Err(taxonomy_error(
-            ERR_DEGRADED,
-            format!(
-                "{what} has no capture area ({width}x{height} px) — it is minimized, off-screen \
+        return Err(degraded(format!(
+            "{what} has no capture area ({width}x{height} px) — it is minimized, off-screen \
                  or was closed; restore it and re-observe"
-            ),
-        ));
+        )));
     }
     match (u32::try_from(width), u32::try_from(height)) {
         (Ok(width), Ok(height)) => Ok((width, height)),
-        _ => Err(taxonomy_error(
-            ERR_DEGRADED,
-            format!(
-                "{what} measures {width}x{height} px, which is more than a capture can express — \
+        _ => Err(degraded(format!(
+            "{what} measures {width}x{height} px, which is more than a capture can express — \
                  name a smaller surface instead"
-            ),
-        )),
+        ))),
     }
 }
 
-/// Where a tree read hit a ceiling; [`render_tree`] states each one that was, in the header.
+/// Where a tree read hit a ceiling; [`render_tree_bounded`] states each one that was, in the header.
 #[derive(Debug, Default, Clone, Copy)]
 pub(crate) struct Truncation {
     pub nodes: Option<usize>,
@@ -1193,13 +1198,10 @@ fn reserved_bytes(
 ) -> anyhow::Result<Vec<u8>> {
     let mut buffer = Vec::new();
     buffer.try_reserve_exact(bytes).map_err(|e| {
-        taxonomy_error(
-            ERR_DEGRADED,
-            format!(
-                "{what} could not be allocated ({bytes} bytes, {width}x{height}: {e}) — the \
+        degraded(format!(
+            "{what} could not be allocated ({bytes} bytes, {width}x{height}: {e}) — the \
                  machine is out of memory; retry, or capture a smaller surface"
-            ),
-        )
+        ))
     })?;
     Ok(buffer)
 }
@@ -1801,10 +1803,9 @@ pub(crate) fn x11_pixels_to_rgba(
     budget: &CaptureBudget,
 ) -> Result<Capture, anyhow::Error> {
     if depth != 24 && depth != 32 {
-        return Err(taxonomy_error(
-            ERR_DEGRADED,
-            format!("unsupported X11 depth {depth} (need 24/32)"),
-        ));
+        return Err(degraded(format!(
+            "unsupported X11 depth {depth} (need 24/32)"
+        )));
     }
     let mut cap = Capture::alloc(budget, "a display tile", width, height)?;
     if data.len() < cap.rgba.len() {
@@ -1828,9 +1829,9 @@ pub(crate) fn x11_pixels_to_rgba(
 
 #[cfg_attr(not(target_os = "linux"), expect(dead_code))] // only the Linux backend calls this
 pub(crate) fn portal_uri_to_path(uri: &str) -> Result<PathBuf, anyhow::Error> {
-    let stripped = uri.strip_prefix("file://").ok_or_else(|| {
-        taxonomy_error(ERR_DEGRADED, format!("portal uri is not a file uri: {uri}"))
-    })?;
+    let stripped = uri
+        .strip_prefix("file://")
+        .ok_or_else(|| degraded(format!("portal uri is not a file uri: {uri}")))?;
     let path = if stripped.starts_with('/') {
         stripped
     } else {
@@ -1838,30 +1839,19 @@ pub(crate) fn portal_uri_to_path(uri: &str) -> Result<PathBuf, anyhow::Error> {
             Some(idx) => {
                 let (host, path) = stripped.split_at(idx);
                 if host != "localhost" {
-                    return Err(taxonomy_error(
-                        ERR_DEGRADED,
-                        "portal uri has unsupported host",
-                    ));
+                    return Err(degraded("portal uri has unsupported host"));
                 }
                 path
             }
             None => {
-                return Err(taxonomy_error(
-                    ERR_DEGRADED,
-                    "portal uri has unsupported host",
-                ));
+                return Err(degraded("portal uri has unsupported host"));
             }
         }
     };
     let bytes = path.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
-    let bad_escape = || {
-        taxonomy_error(
-            ERR_DEGRADED,
-            format!("bad percent-escape in portal uri: {uri}"),
-        )
-    };
+    let bad_escape = || degraded(format!("bad percent-escape in portal uri: {uri}"));
     while i < bytes.len() {
         if bytes[i] == b'%' {
             let hex = bytes.get(i + 1..i + 3).ok_or_else(bad_escape)?;
@@ -1874,12 +1864,8 @@ pub(crate) fn portal_uri_to_path(uri: &str) -> Result<PathBuf, anyhow::Error> {
             i += 1;
         }
     }
-    let s = String::from_utf8(out).map_err(|_| {
-        taxonomy_error(
-            ERR_DEGRADED,
-            format!("portal uri is not valid UTF-8: {uri}"),
-        )
-    })?;
+    let s = String::from_utf8(out)
+        .map_err(|_| degraded(format!("portal uri is not valid UTF-8: {uri}")))?;
     Ok(PathBuf::from(s))
 }
 
@@ -1895,8 +1881,7 @@ pub(crate) fn window_capture_rect(
     screen: &SurfaceGeometry,
 ) -> Result<(u32, u32, u32, u32), anyhow::Error> {
     if win.width <= 0.0 || win.height <= 0.0 {
-        return Err(taxonomy_error(
-            ERR_DEGRADED,
+        return Err(degraded(
             "the window has no visible area — it is minimized or off-screen; restore it and retry",
         ));
     }
@@ -1905,8 +1890,7 @@ pub(crate) fn window_capture_rect(
     let x1 = (win.x + win.width - screen.x).min(screen.width);
     let y1 = (win.y + win.height - screen.y).min(screen.height);
     if x1 <= x0 || y1 <= y0 {
-        return Err(taxonomy_error(
-            ERR_DEGRADED,
+        return Err(degraded(
             "the window lies entirely outside the captured screen — it is on another display or \
              minimized; screenshot with target: \"screen\" shows the desktop instead",
         ));
@@ -1919,7 +1903,7 @@ pub(crate) fn window_capture_rect(
     ))
 }
 
-// Three lifetimes. Element refs and the observation they were minted from belong to the turn.
+// Two lifetimes. Element refs and the observation they were minted from belong to the turn.
 // Application and window ids, the last observed surface and each surface's look belong to the
 // session: only [`end_session`] ends them early, and a call outside an agent run stores nothing
 // session-scoped.
@@ -1995,14 +1979,12 @@ pub(crate) fn resolve_ref(reference: &str) -> anyhow::Result<(Locator, TargetSpe
     let key = agent_key();
     let guard = LAST_OBSERVATION.lock().unwrap_poison();
     let cache = guard.get(&key).ok_or_else(|| {
-        taxonomy_error(
-            ERR_STALE_ELEMENT,
-            format!("ref {reference} is not resolvable — no observation cached; run observe first"),
-        )
+        stale_element(format!(
+            "ref {reference} is not resolvable — no observation cached; run observe first"
+        ))
     })?;
     let locator = cache.refs.get(reference).ok_or_else(|| {
-        taxonomy_error(
-            ERR_STALE_ELEMENT,
+        stale_element(
             format!("ref {reference} is not resolvable — the observed tree changed or expired; run observe again"),
         )
     })?;
@@ -2120,36 +2102,32 @@ pub(crate) fn set_last_surface(target: TargetSpec) {
     LAST_SURFACE.lock().unwrap_poison().insert(key, target);
 }
 
-/// Unpin the last surface when it names `target`: a window by its own record, an application by
-/// any of its windows — a surface confirmed gone must not stay the target of a target-less call.
-pub(crate) fn forget_last_surface(target: &TargetSpec) {
+fn forget_last_surface_where(gone: impl Fn(&TargetSpec) -> bool) {
     let Some(key) = crate::agent::current_agent_id() else {
         return;
     };
     let mut guard = LAST_SURFACE.lock().unwrap_poison();
-    let matches = guard.get(&key).is_some_and(|last| match target {
-        TargetSpec::Window { .. } => last == target,
-        TargetSpec::App { .. } => same_application(last, target),
-        TargetSpec::Focused | TargetSpec::Screen => false,
-    });
-    if matches {
+    if guard.get(&key).is_some_and(gone) {
         guard.remove(&key);
     }
 }
 
+/// Unpin the last surface when it names `target`: a window by its own record, an application by
+/// any of its windows — a surface confirmed gone must not stay the target of a target-less call.
+pub(crate) fn forget_last_surface(target: &TargetSpec) {
+    forget_last_surface_where(|last| match target {
+        TargetSpec::Window { .. } => last == target,
+        TargetSpec::App { .. } => same_application(last, target),
+        TargetSpec::Focused | TargetSpec::Screen => false,
+    });
+}
+
 /// Unpin the last surface when it names the application argument (a pid or a name).
 pub(crate) fn forget_last_surface_of_app_argument(arg: &str) {
-    let Some(key) = crate::agent::current_agent_id() else {
-        return;
-    };
-    let (name, pid) = app_argument(arg);
-    let mut guard = LAST_SURFACE.lock().unwrap_poison();
-    let matches = guard
-        .get(&key)
-        .is_some_and(|last| app_argument_matches(last, name, pid));
-    if matches {
-        guard.remove(&key);
-    }
+    forget_last_surface_where(|last| {
+        let (name, pid) = app_argument(arg);
+        app_argument_matches(last, name, pid)
+    });
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2247,27 +2225,25 @@ pub(crate) fn get_target(id: &str) -> Option<TargetSpec> {
         .map(|(_, surface)| surface.clone())
 }
 
-/// Drop the id a call confirmed gone, so the table follows only surfaces that still exist.
-pub(crate) fn forget_target(id: &str) {
+fn forget_target_where(gone: impl Fn(&str, &TargetSpec) -> bool) {
     let Some(key) = crate::agent::current_agent_id() else {
         return;
     };
     let mut guard = TARGETS.lock().unwrap_poison();
     if let Some(entries) = guard.get_mut(&key) {
-        entries.retain(|(stored, _)| stored != id);
+        entries.retain(|(id, surface)| !gone(id, surface));
     }
+}
+
+/// Drop the id a call confirmed gone, so the table follows only surfaces that still exist.
+pub(crate) fn forget_target(id: &str) {
+    forget_target_where(|stored, _| stored == id);
 }
 
 /// Drop every id that names `surface`, so a surface confirmed gone cannot survive under another
 /// id the session was given for it.
 pub(crate) fn forget_target_of(surface: &TargetSpec) {
-    let Some(key) = crate::agent::current_agent_id() else {
-        return;
-    };
-    let mut guard = TARGETS.lock().unwrap_poison();
-    if let Some(entries) = guard.get_mut(&key) {
-        entries.retain(|(_, stored)| stored != surface);
-    }
+    forget_target_where(|_, stored| stored == surface);
 }
 
 pub(crate) fn resolve_target(target: &str) -> anyhow::Result<TargetSpec> {
@@ -2817,8 +2793,8 @@ fn push_node_line(out: &mut String, node: &UiNode, depth: usize, reference: Opti
     }
     let mut cut = false;
     if let Some(value) = &node.value {
-        let shown = crate::util::truncate(value, RENDER_VALUE_CHARS);
-        cut = shown != *value;
+        let (shown, value_cut) = cap_text(value, RENDER_VALUE_CHARS);
+        cut = value_cut;
         let _ = write!(out, " value=\"{shown}\"");
     }
     if node.focused {
@@ -2982,15 +2958,12 @@ fn narrow_base(nodes: &[Placed<'_>], at: Option<&Locator>) -> anyhow::Result<(Ve
         .iter()
         .find(|placed| placed.path == locator.path && node_matches(placed.node, locator))
         .ok_or_else(|| {
-            taxonomy_error(
-                ERR_STALE_ELEMENT,
-                format!(
-                    "the element at {} is no longer {} — run observe again for refs that match \
+            stale_element(format!(
+                "the element at {} is no longer {} — run observe again for refs that match \
                      this surface",
-                    path_text(&locator.path),
-                    locator_describe(locator)
-                ),
-            )
+                path_text(&locator.path),
+                locator_describe(locator)
+            ))
         })?;
     Ok((found.path.clone(), found.depth))
 }
@@ -3183,8 +3156,7 @@ fn printed_nodes(root: &UiNode) -> Vec<PrintedNode<'_>> {
         .map(|placed| {
             let (value, value_cut) = match placed.node.value.as_deref() {
                 Some(value) => {
-                    let shown = crate::util::truncate(value, RENDER_VALUE_CHARS);
-                    let cut = shown != value;
+                    let (shown, cut) = cap_text(value, RENDER_VALUE_CHARS);
                     (Some(shown), cut)
                 }
                 None => (None, false),
@@ -3753,14 +3725,9 @@ pub(crate) enum LocatorMatch<'a> {
 /// is ambiguous, none is not-found.
 #[must_use]
 pub(crate) fn resolve_locator<'a>(root: &'a UiNode, locator: &Locator) -> LocatorMatch<'a> {
-    let mut node = root;
-    for idx in &locator.path {
-        let Some(child) = node.children.get(*idx) else {
-            return search_locator(root, locator);
-        };
-        node = child;
-    }
-    if node_matches(node, locator) {
+    if let Some(node) = node_at_path(root, &locator.path)
+        && node_matches(node, locator)
+    {
         return LocatorMatch::Path(node);
     }
     search_locator(root, locator)
@@ -3790,27 +3757,24 @@ pub(crate) fn resolve_locator_confirmed<'a>(
         )),
         LocatorMatch::NotFound => {
             let now = node_at_path(root, &locator.path);
-            Err(taxonomy_error(
-                ERR_STALE_ELEMENT,
-                match now {
-                    Some(node) => format!(
-                        "{} is no longer on this surface — {} sits where it was; nothing was sent, \
+            Err(stale_element(match now {
+                Some(node) => format!(
+                    "{} is no longer on this surface — {} sits where it was; nothing was sent, \
                          so run observe again and act on what it prints now",
-                        locator_describe(locator),
-                        locator_describe(&Locator {
-                            path: locator.path.clone(),
-                            role: node.role.clone(),
-                            name: node.name.clone(),
-                            frame: node.frame,
-                        })
-                    ),
-                    None => format!(
-                        "{} is no longer on this surface — nothing was sent; run observe again and \
+                    locator_describe(locator),
+                    locator_describe(&Locator {
+                        path: locator.path.clone(),
+                        role: node.role.clone(),
+                        name: node.name.clone(),
+                        frame: node.frame,
+                    })
+                ),
+                None => format!(
+                    "{} is no longer on this surface — nothing was sent; run observe again and \
                          act on what it prints now",
-                        locator_describe(locator)
-                    ),
-                },
-            ))
+                    locator_describe(locator)
+                ),
+            }))
         }
     }
 }
@@ -3899,16 +3863,13 @@ pub(crate) fn confirm_locator(
     if same_place((frame.0, frame.1), (x, y)) {
         return Ok(LocatorConfirmation::SamePlace);
     }
-    Err(taxonomy_error(
-        ERR_STALE_ELEMENT,
-        format!(
-            "{} is no longer where the observation showed it — it was at ({}, {}) and is now at \
+    Err(stale_element(format!(
+        "{} is no longer where the observation showed it — it was at ({}, {}) and is now at \
              ({x}, {y}); nothing was sent, so run observe again and act on what it prints now",
-            locator_describe(locator),
-            frame.0,
-            frame.1
-        ),
-    ))
+        locator_describe(locator),
+        frame.0,
+        frame.1
+    )))
 }
 
 #[cfg_attr(
@@ -4473,7 +4434,7 @@ mod tests {
             .charge("the screen composite", u32::MAX, u32::MAX)
             .unwrap_err();
         assert!(is_ceiling_refusal(&ceiling), "{ceiling}");
-        let other = taxonomy_error(ERR_DEGRADED, "a frame could not be allocated");
+        let other = degraded("a frame could not be allocated");
         assert!(!is_ceiling_refusal(&other));
     }
 

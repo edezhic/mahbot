@@ -779,8 +779,7 @@ fn no_frame_error(target: &str, causes: &[Cause]) -> anyhow::Error {
 
 fn edge(surface: &SurfaceGeometry) -> anyhow::Result<(u32, u32)> {
     if surface.width < 1.0 || surface.height < 1.0 {
-        return Err(core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
+        return Err(core::not_matched(
             "the target has no visible area — re-enumerate windows",
         ));
     }

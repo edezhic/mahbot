@@ -115,12 +115,8 @@ fn hold_key(key: &str, seconds: f64) -> anyhow::Result<core::Actuation> {
 pub(super) fn cursor_position() -> anyhow::Result<(f64, f64)> {
     let mut point = windows::Win32::Foundation::POINT::default();
     // SAFETY: `point` is a live local of the type the call fills.
-    unsafe { GetCursorPos(&raw mut point) }.map_err(|e| {
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!("failed to read the pointer position: {e}"),
-        )
-    })?;
+    unsafe { GetCursorPos(&raw mut point) }
+        .map_err(|e| core::degraded(format!("failed to read the pointer position: {e}")))?;
     Ok((f64::from(point.x), f64::from(point.y)))
 }
 
@@ -381,12 +377,8 @@ fn record_placement(placed: Option<&super::thread::PlacementMemo>, placement: co
 
 fn set_cursor(x: i32, y: i32) -> anyhow::Result<()> {
     // SAFETY: two integers in, no pointer or handle; a refusal is the returned error.
-    unsafe { SetCursorPos(x, y) }.map_err(|e| {
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!("failed to move the pointer to ({x}, {y}): {e}"),
-        )
-    })
+    unsafe { SetCursorPos(x, y) }
+        .map_err(|e| core::degraded(format!("failed to move the pointer to ({x}, {y}): {e}")))
 }
 
 fn round_i32(value: f64) -> i32 {
@@ -576,8 +568,7 @@ fn send(events: &[INPUT]) -> anyhow::Result<Impact> {
             // Everything delivered so far, earlier batches included.
             let delivered = index * INPUT_BATCH + sent as usize;
             if delivered == 0 {
-                return Err(core::taxonomy_error(
-                    core::ERR_DEGRADED,
+                return Err(core::degraded(
                     "Windows refused the input before any of it was delivered — the foreground \
                      window may belong to an elevated process, or the secure desktop is up; \
                      nothing was applied, so bring the window to the foreground and act again",

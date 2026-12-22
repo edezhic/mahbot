@@ -248,8 +248,7 @@ async fn job_reply(
         .is_err()
     {
         alive.store(false, Ordering::SeqCst);
-        return Err(JobFailure::Call(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        return Err(JobFailure::Call(core::degraded(
             "the computer-use thread stopped before it accepted the call — nothing was delivered; \
              retry",
         )));
@@ -303,33 +302,26 @@ pub(super) async fn submit<T: FromReply>(call: Call, timeout: Duration) -> anyho
     match job_reply(call, timeout, None).await {
         Ok(reply) => T::from_reply(reply),
         Err(JobFailure::Call(e)) => Err(e),
-        Err(JobFailure::Stopped) => Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        Err(JobFailure::Stopped) => Err(core::degraded(
             "the computer-use thread stopped while running the call — retry",
         )),
-        Err(JobFailure::Deadline { timeout, label }) => Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "{label} did not respond within {}s — the call was abandoned without a result; \
+        Err(JobFailure::Deadline { timeout, label }) => Err(core::degraded(format!(
+            "{label} did not respond within {}s — the call was abandoned without a result; \
                  retry{}",
-                timeout.as_secs(),
-                leaked_note()
-            ),
-        )),
+            timeout.as_secs(),
+            leaked_note()
+        ))),
         Err(JobFailure::NotStarted { timeout, label }) => Err(not_started(timeout, &label)),
     }
 }
 
 /// The failure of a job that never reached the thread.
 fn not_started(timeout: Duration, label: &str) -> anyhow::Error {
-    core::taxonomy_error(
-        core::ERR_DEGRADED,
-        format!(
-            "{label} did not start within {}s — the shared accessibility thread was busy with \
+    core::degraded(format!(
+        "{label} did not start within {}s — the shared accessibility thread was busy with \
              another call, so this one never started and nothing was delivered; retry",
-            timeout.as_secs()
-        ),
-    )
+        timeout.as_secs()
+    ))
 }
 
 /// Submit one actuating call; a deadline during it or a stopped thread answers
@@ -384,12 +376,7 @@ fn sender() -> anyhow::Result<(Sender<Job>, Arc<AtomicBool>)> {
     std::thread::Builder::new()
         .name("mahbot-computer".to_string())
         .spawn(move || run(&rx, &thread_alive))
-        .map_err(|e| {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!("failed to start the computer-use thread: {e}"),
-            )
-        })?;
+        .map_err(|e| core::degraded(format!("failed to start the computer-use thread: {e}")))?;
     *guard = Some(Worker {
         tx: tx.clone(),
         alive: Arc::clone(&alive),
@@ -450,8 +437,7 @@ fn run(rx: &Receiver<Job>, alive: &AtomicBool) {
 
 /// The answer for a job this thread will never run.
 fn unstarted() -> anyhow::Error {
-    core::taxonomy_error(
-        core::ERR_DEGRADED,
+    core::degraded(
         "the computer-use thread was retired before this call started — nothing was delivered; \
          retry",
     )
@@ -486,10 +472,9 @@ impl Ctx {
         // SAFETY: `sender` spawns a thread that runs this once, so the apartment is uninitialized
         // here; every COM object built below stays on this thread.
         unsafe { RoInitialize(RO_INIT_MULTITHREADED) }.map_err(|e| {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!("failed to initialize the computer-use apartment: {e}"),
-            )
+            core::degraded(format!(
+                "failed to initialize the computer-use apartment: {e}"
+            ))
         })?;
         window::ensure_dpi_aware();
         // SAFETY: the apartment was initialized above, and the client never leaves this thread.
@@ -500,12 +485,7 @@ impl Ctx {
                 CLSCTX_INPROC_SERVER,
             )
         }
-        .map_err(|e| {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!("UI Automation is unavailable: {e}"),
-            )
-        })?;
+        .map_err(|e| core::degraded(format!("UI Automation is unavailable: {e}")))?;
         // Bound every provider call at the client. `CUIAutomation8` always implements
         // `IUIAutomation2` on the product's Windows floor; a failure here only leaves the platform
         // defaults (2 s/20 s) in force.

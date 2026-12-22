@@ -112,8 +112,7 @@ const A11Y_REGISTRY: &str = "org.a11y.atspi.Registry";
 /// almost nothing in it; the next call re-establishes the link.
 fn ensure_link(conn: &zbus::Connection) -> Result<(), anyhow::Error> {
     if conn.is_closed() {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        return Err(core::degraded(
             "the accessibility connection was lost while the call ran, so what it did read is \
              incomplete — the next call reconnects; retry",
         ));
@@ -157,18 +156,15 @@ impl LinuxBackend {
             Ok(Err(e)) => {
                 // Nothing is cached on failure: a later success must take effect.
                 debug!(error = %e, "atspi connection failed");
-                Err(core::taxonomy_error(core::ERR_DEGRADED, CONN_DEGRADED_MSG))
+                Err(core::degraded(CONN_DEGRADED_MSG))
             }
             Err(_) => {
                 debug!("atspi connection attempt timed out");
-                Err(core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    format!(
-                        "{CONN_DEGRADED_MSG} (connecting did not answer within {}s — the next call \
+                Err(core::degraded(format!(
+                    "{CONN_DEGRADED_MSG} (connecting did not answer within {}s — the next call \
                          retries)",
-                        core::EXCHANGE_DEADLINE.as_secs()
-                    ),
-                ))
+                    core::EXCHANGE_DEADLINE.as_secs()
+                )))
             }
         }
     }
@@ -190,16 +186,13 @@ impl LinuxBackend {
                             width: f64::from(w),
                             height: f64::from(h),
                         }),
-                        None => Err(core::taxonomy_error(
-                            core::ERR_DEGRADED,
-                            if super::capture_known_available() {
-                                "no cached Wayland screen size — capture the screen first; \
+                        None => Err(core::degraded(if super::capture_known_available() {
+                            "no cached Wayland screen size — capture the screen first; \
                                  accessibility observe/act remain available"
-                            } else {
-                                "no cached Wayland screen size — accessibility observe/act remain \
+                        } else {
+                            "no cached Wayland screen size — accessibility observe/act remain \
                                  available"
-                            },
-                        )),
+                        })),
                     }
                 } else {
                     with_block_in_place(x11_screen_geometry)
@@ -432,14 +425,12 @@ fn bus_error(fault: BusFault, msg: &str, ctx: &str) -> anyhow::Error {
         BusFault::Denied => {
             core::taxonomy_error(core::ERR_PERMISSION_DENIED, format!("{ctx}: {msg}"))
         }
-        BusFault::Gone => core::taxonomy_error(
-            core::ERR_STALE_ELEMENT,
-            format!("{ctx}: {msg} — app or window closed; re-enumerate"),
-        ),
-        BusFault::Transient => core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!("{ctx}: {msg} — transient bus failure, retry"),
-        ),
+        BusFault::Gone => {
+            core::stale_element(format!("{ctx}: {msg} — app or window closed; re-enumerate"))
+        }
+        BusFault::Transient => {
+            core::degraded(format!("{ctx}: {msg} — transient bus failure, retry"))
+        }
         BusFault::Other => anyhow::anyhow!("{ctx}: {msg}"),
     }
 }
@@ -582,13 +573,10 @@ async fn app_window_handles(
         .await
         .map_err(|e| dbus_err(e, "read windows"))?;
     if claims_too_many_children(&accessible).await {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "{app_name} advertises more than {} children — its windows were not read",
-                core::MAX_CHILDREN
-            ),
-        ));
+        return Err(core::degraded(format!(
+            "{app_name} advertises more than {} children — its windows were not read",
+            core::MAX_CHILDREN
+        )));
     }
     // A stalled count read must not be followed by the list read it cannot afford.
     budget.check()?;
@@ -796,25 +784,21 @@ async fn resolve_focused_window(
         1 => return Ok(matches.remove(0)),
         0 => {}
         n => {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "{n} windows report active/focused state — enumerate apps/windows to pick a \
+            return Err(core::not_matched(format!(
+                "{n} windows report active/focused state — enumerate apps/windows to pick a \
                      surface"
-                ),
-            ));
+            )));
         }
     }
     // Nothing reported focus.
     budget.check()?;
     if let Some(slice) = skipped {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!("{}, and no window reports active/focused", slice.note()),
-        ));
+        return Err(core::degraded(format!(
+            "{}, and no window reports active/focused",
+            slice.note()
+        )));
     }
-    Err(core::taxonomy_error(
-        core::ERR_NOT_MATCHED,
+    Err(core::not_matched(
         "no focused window found (no window reports active/focused) — enumerate apps/windows first",
     ))
 }
@@ -900,14 +884,11 @@ async fn a11y_pixel_scale(
     budget: &core::Budget,
 ) -> Result<f64, anyhow::Error> {
     let Some((width, height)) = pixels else {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "the screen's pixel size is not known, so accessibility extents cannot be mapped \
+        return Err(core::degraded(format!(
+            "the screen's pixel size is not known, so accessibility extents cannot be mapped \
                  into it — {}",
-                a11y_unmapped_guidance()
-            ),
-        ));
+            a11y_unmapped_guidance()
+        )));
     };
     let Some(extents) = a11y_screen_extents(conn, budget).await? else {
         // Nothing was compared, so this is not a mismatch: the accessibility stack did not report
@@ -915,26 +896,20 @@ async fn a11y_pixel_scale(
         if !wayland() {
             return Ok(1.0);
         }
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "the accessibility stack did not report the screen's geometry, so its coordinates \
+        return Err(core::degraded(format!(
+            "the accessibility stack did not report the screen's geometry, so its coordinates \
                  cannot be mapped into the captured pixels — {}",
-                a11y_unmapped_guidance()
-            ),
-        ));
+            a11y_unmapped_guidance()
+        )));
     };
     match core::a11y_scale(&extents, (width, height)) {
         Some(scale) => Ok(scale),
         None if !wayland() => Ok(1.0),
-        None => Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "the accessibility extents could not be reconciled with the {width}x{height} \
+        None => Err(core::degraded(format!(
+            "the accessibility extents could not be reconciled with the {width}x{height} \
                  screen pixels, so nothing was mapped — {}",
-                a11y_unmapped_guidance()
-            ),
-        )),
+            a11y_unmapped_guidance()
+        ))),
     }
 }
 
@@ -1093,14 +1068,11 @@ async fn build_tree(
     else {
         // The root is the one node whose absence is not a detail: without it nothing was read at
         // all, and an empty tree would present that as a window with no content.
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "{} did not answer for its accessibility root, so nothing was read — {}",
-                budget.target(),
-                core::unanswered_next_step()
-            ),
-        ));
+        return Err(core::degraded(format!(
+            "{} did not answer for its accessibility root, so nothing was read — {}",
+            budget.target(),
+            core::unanswered_next_step()
+        )));
     };
     // A walk that lost the bus mid-way degrades per node, so what it kept would read as a thin
     // window; say the read is incomplete instead.
@@ -1553,10 +1525,10 @@ fn press_failed(
     what: &str,
     err: &enigo::InputError,
 ) -> anyhow::Error {
-    core::taxonomy_error(
-        core::ERR_DEGRADED,
-        with_held(format!("{what} ({err})"), release_note(session, mods)),
-    )
+    core::degraded(with_held(
+        format!("{what} ({err})"),
+        release_note(session, mods),
+    ))
 }
 
 fn scroll_params(direction: ScrollDirection, amount: u32) -> (i32, Axis) {
@@ -1951,14 +1923,11 @@ fn x11_monitor_rects(conn: &RustConnection, root: xproto::Window) -> Vec<(i32, i
 }
 
 fn x11_screen_geometry() -> Result<SurfaceGeometry, anyhow::Error> {
-    let (conn, screen) = x11rb::connect(None)
-        .map_err(|e| core::taxonomy_error(core::ERR_DEGRADED, format!("no X11 display: {e}")))?;
+    let (conn, screen) =
+        x11rb::connect(None).map_err(|e| core::degraded(format!("no X11 display: {e}")))?;
     let geo = surface_from_rects(&x11_monitor_rects(&conn, conn.setup().roots[screen].root));
     if geo.width <= 0.0 || geo.height <= 0.0 {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            "X11 capture failed: no monitor geometry",
-        ));
+        return Err(core::degraded("X11 capture failed: no monitor geometry"));
     }
     Ok(geo)
 }
@@ -1968,8 +1937,8 @@ fn x11_screen_geometry() -> Result<SurfaceGeometry, anyhow::Error> {
 /// union min, so screen→drawable is always `coord - union_min`; the composite and every tile are
 /// charged to the call's `budget`.
 fn x11_capture_screen(budget: &CaptureBudget) -> Result<(Capture, SurfaceGeometry), anyhow::Error> {
-    let (conn, screen) = x11rb::connect(None)
-        .map_err(|e| core::taxonomy_error(core::ERR_DEGRADED, format!("no X11 display: {e}")))?;
+    let (conn, screen) =
+        x11rb::connect(None).map_err(|e| core::degraded(format!("no X11 display: {e}")))?;
     let root = conn.setup().roots[screen].root;
     let lsb_first = conn.setup().image_byte_order == xproto::ImageOrder::LSB_FIRST;
     let cap_bytes = conn
@@ -1979,15 +1948,11 @@ fn x11_capture_screen(budget: &CaptureBudget) -> Result<(Capture, SurfaceGeometr
     let geo = surface_from_rects(&rects);
     let (w, h) = (geo.width.round() as u32, geo.height.round() as u32);
     if w == 0 || h == 0 {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            "X11 capture failed: empty virtual desktop",
-        ));
+        return Err(core::degraded("X11 capture failed: empty virtual desktop"));
     }
     // `GetImage` takes u16 dims and i16 offsets — the union must fit `i16::MAX`.
     if w > i16::MAX as u32 || h > i16::MAX as u32 {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        return Err(core::degraded(
             "X11 capture failed: virtual desktop too large for the X11 protocol",
         ));
     }
@@ -2018,10 +1983,7 @@ fn x11_capture_screen(budget: &CaptureBudget) -> Result<(Capture, SurfaceGeometr
             .ok()
             .and_then(|c| c.reply().ok());
             let Some(reply) = tile_reply else {
-                return Err(core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    "X11 capture failed",
-                ));
+                return Err(core::degraded("X11 capture failed"));
             };
             let tile = core::x11_pixels_to_rgba(
                 &reply.data,
@@ -2090,13 +2052,10 @@ async fn portal_available() -> bool {
 /// ([`PortalRequest`] closes it however the attempt ends).
 async fn portal_screenshot(budget: &CaptureBudget) -> Result<Capture, anyhow::Error> {
     let conn = zbus::Connection::session().await.map_err(|e| {
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "Screenshot portal missing (no session bus: {e}) — no manual setup needed; \
+        core::degraded(format!(
+            "Screenshot portal missing (no session bus: {e}) — no manual setup needed; \
                  accessibility observe/act remain available"
-            ),
-        )
+        ))
     })?;
     let token = format!(
         "mahbot_{}_{}",
@@ -2186,9 +2145,7 @@ async fn screenshot_request(
         .build();
     let mut stream = zbus::MessageStream::for_match_rule(rule, conn, None)
         .await
-        .map_err(|e| {
-            core::taxonomy_error(core::ERR_DEGRADED, format!("portal subscribe failed: {e}"))
-        })?;
+        .map_err(|e| core::degraded(format!("portal subscribe failed: {e}")))?;
     let mut options = HashMap::new();
     options.insert("handle_token", zbus::zvariant::Value::from(token));
     options.insert("modal", zbus::zvariant::Value::from(false));
@@ -2196,10 +2153,9 @@ async fn screenshot_request(
     let proxy = zbus::Proxy::new(conn, PORTAL_BUS, PORTAL_PATH, PORTAL_IFACE)
         .await
         .map_err(|e| {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!("Screenshot portal unavailable ({e}); accessibility observe/act remain available"),
-            )
+            core::degraded(format!(
+                "Screenshot portal unavailable ({e}); accessibility observe/act remain available"
+            ))
         })?;
     let (req_path,): (zbus::zvariant::OwnedObjectPath,) = tokio::time::timeout(
         Duration::from_secs(10),
@@ -2207,29 +2163,21 @@ async fn screenshot_request(
     )
     .await
     .map_err(|_| {
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
+        core::degraded(
             "Screenshot portal call timed out; accessibility observe/act remain available",
         )
     })?
     .map_err(|e| {
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "Screenshot portal call failed ({e}); accessibility observe/act remain available"
-            ),
-        )
+        core::degraded(format!(
+            "Screenshot portal call failed ({e}); accessibility observe/act remain available"
+        ))
     })?;
     let expected_path = req_path.as_str().to_owned();
     request.adopt(req_path);
     let wait = async {
         while let Some(msg) = stream.next().await {
-            let msg = msg.map_err(|e| {
-                core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    format!("portal response stream failed: {e}"),
-                )
-            })?;
+            let msg =
+                msg.map_err(|e| core::degraded(format!("portal response stream failed: {e}")))?;
             if msg
                 .header()
                 .path()
@@ -2237,25 +2185,20 @@ async fn screenshot_request(
             {
                 continue;
             }
-            let (code, results): (u32, HashMap<String, zbus::zvariant::OwnedValue>) =
-                msg.body().deserialize().map_err(|e| {
-                    core::taxonomy_error(
-                        core::ERR_DEGRADED,
-                        format!("portal response decode failed: {e}"),
-                    )
-                })?;
+            let (code, results): (u32, HashMap<String, zbus::zvariant::OwnedValue>) = msg
+                .body()
+                .deserialize()
+                .map_err(|e| core::degraded(format!("portal response decode failed: {e}")))?;
             return portal_response(code, results, budget).await;
         }
-        Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        Err(core::degraded(
             "portal closed the Screenshot response stream; accessibility observe/act remain available",
         ))
     };
     tokio::time::timeout(Duration::from_secs(15), wait)
         .await
         .map_err(|_| {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
+            core::degraded(
                 "Screenshot response timed out; accessibility observe/act remain available",
             )
         })?
@@ -2263,12 +2206,8 @@ async fn screenshot_request(
 
 /// The portal's image file, read through a bounded reader of at most [`PORTAL_FILE_MAX_BYTES`].
 async fn read_portal_file(path: &std::path::Path) -> Result<Vec<u8>, anyhow::Error> {
-    let unreadable = |e: std::io::Error| {
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!("portal screenshot unreadable: {e}"),
-        )
-    };
+    let unreadable =
+        |e: std::io::Error| core::degraded(format!("portal screenshot unreadable: {e}"));
     let file = tokio::fs::File::open(path).await.map_err(unreadable)?;
     let mut bytes = Vec::new();
     file.take(PORTAL_FILE_MAX_BYTES + 1)
@@ -2276,14 +2215,11 @@ async fn read_portal_file(path: &std::path::Path) -> Result<Vec<u8>, anyhow::Err
         .await
         .map_err(unreadable)?;
     if bytes.len() as u64 > PORTAL_FILE_MAX_BYTES {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "portal screenshot is larger than the {} MiB this tool reads — not read; \
+        return Err(core::degraded(format!(
+            "portal screenshot is larger than the {} MiB this tool reads — not read; \
                  accessibility observe/act remain available",
-                PORTAL_FILE_MAX_BYTES / (1024 * 1024),
-            ),
-        ));
+            PORTAL_FILE_MAX_BYTES / (1024 * 1024),
+        )));
     }
     Ok(bytes)
 }
@@ -2296,15 +2232,15 @@ async fn portal_response(
 ) -> Result<Capture, anyhow::Error> {
     match code {
         0 => {
-            let uri_value = results.get("uri").ok_or_else(|| {
-                core::taxonomy_error(core::ERR_DEGRADED, "portal Screenshot reply had no uri")
-            })?;
-            let uri = String::try_from(uri_value.try_clone().map_err(|e| {
-                core::taxonomy_error(core::ERR_DEGRADED, format!("portal uri unreadable: {e}"))
-            })?)
-            .map_err(|e| {
-                core::taxonomy_error(core::ERR_DEGRADED, format!("portal uri not a string: {e}"))
-            })?;
+            let uri_value = results
+                .get("uri")
+                .ok_or_else(|| core::degraded("portal Screenshot reply had no uri"))?;
+            let uri = String::try_from(
+                uri_value
+                    .try_clone()
+                    .map_err(|e| core::degraded(format!("portal uri unreadable: {e}")))?,
+            )
+            .map_err(|e| core::degraded(format!("portal uri not a string: {e}")))?;
             let path = core::portal_uri_to_path(&uri)?;
             let bytes = read_portal_file(&path).await?;
             // Two ceilings on the decode: the shared raster envelope, and what is left of this
@@ -2317,15 +2253,12 @@ async fn portal_response(
                 crate::channels::contract::media_target::decode_raster_image(&bytes, limits)
             })
             .map_err(|e| {
-                core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    format!(
-                        "portal screenshot undecodable: {e} (this tool decodes a portal image \
+                core::degraded(format!(
+                    "portal screenshot undecodable: {e} (this tool decodes a portal image \
                              at most {} px on a side within {} MiB)",
-                        crate::channels::contract::media_target::RASTER_DECODE_MAX_DIMENSION_PX,
-                        decode_cap / (1024 * 1024),
-                    ),
-                )
+                    crate::channels::contract::media_target::RASTER_DECODE_MAX_DIMENSION_PX,
+                    decode_cap / (1024 * 1024),
+                ))
             })?;
             let (w, h) = core::capture_size(
                 "the portal screenshot",
@@ -2337,17 +2270,13 @@ async fn portal_response(
             let claim = budget.charge("the portal screenshot", w, h)?;
             Ok(Capture::adopt(claim, w, h, img.into_rgba8().into_raw()))
         }
-        1 => Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        1 => Err(core::degraded(
             "screenshot dismissed or denied in the system dialog — screenshots are an opt-in \
              elevated permission, no auto-retry; accessibility observe/act remain available",
         )),
-        _ => Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "portal Screenshot failed (response {code}); accessibility observe/act remain available"
-            ),
-        )),
+        _ => Err(core::degraded(format!(
+            "portal Screenshot failed (response {code}); accessibility observe/act remain available"
+        ))),
     }
 }
 
@@ -2550,7 +2479,7 @@ fn parse_desktop_exec(exec: &str) -> Option<(String, Vec<String>)> {
 }
 
 fn x11_failure(context: &str, err: impl std::fmt::Display) -> anyhow::Error {
-    core::taxonomy_error(core::ERR_DEGRADED, format!("{context}: {err}"))
+    core::degraded(format!("{context}: {err}"))
 }
 
 fn x11_atom(conn: &RustConnection, name: &[u8]) -> Result<xproto::Atom, anyhow::Error> {
@@ -2774,8 +2703,8 @@ fn x11_window_manage(
     op: &WindowOp,
     target: &TargetSpec,
 ) -> Result<Impact, anyhow::Error> {
-    let (conn, screen) = x11rb::connect(None)
-        .map_err(|e| core::taxonomy_error(core::ERR_DEGRADED, format!("no X11 display: {e}")))?;
+    let (conn, screen) =
+        x11rb::connect(None).map_err(|e| core::degraded(format!("no X11 display: {e}")))?;
     let root = conn.setup().roots[screen].root;
     let atoms = EwmhAtoms::intern(&conn)?;
     let candidates: Vec<X11Window> = x11_top_level_windows(&conn, root, &atoms)
@@ -2790,18 +2719,15 @@ fn x11_window_manage(
             .take(8)
             .collect::<Vec<_>>()
             .join(", ");
-        return Err(core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            format!(
-                "no X11 window matched {} — X11 top-level windows: {}",
-                target.describe(),
-                if seen.is_empty() {
-                    "none".to_string()
-                } else {
-                    seen
-                }
-            ),
-        ));
+        return Err(core::not_matched(format!(
+            "no X11 window matched {} — X11 top-level windows: {}",
+            target.describe(),
+            if seen.is_empty() {
+                "none".to_string()
+            } else {
+                seen
+            }
+        )));
     };
     match op {
         WindowOp::Minimize => {
@@ -2857,10 +2783,9 @@ fn x11_window_manage(
         } => {
             let (x, y) = (*x, *y);
             if !x.is_finite() || !y.is_finite() {
-                return Err(core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    format!("window move position ({x}, {y}) is not a finite point"),
-                ));
+                return Err(core::degraded(format!(
+                    "window move position ({x}, {y}) is not a finite point"
+                )));
             }
             // EWMH _NET_MOVERESIZE_WINDOW: gravity in the low byte (StaticGravity = 10), flags in
             // bits 8-11 saying which of x, y, width and height are present.
@@ -2868,12 +2793,9 @@ fn x11_window_manage(
             let (mut w, mut h) = (0_u32, 0_u32);
             if let (Some(width), Some(height)) = (width, height) {
                 if !width.is_finite() || !height.is_finite() || *width <= 0.0 || *height <= 0.0 {
-                    return Err(core::taxonomy_error(
-                        core::ERR_DEGRADED,
-                        format!(
-                            "window move size ({width}, {height}) is not a finite positive size"
-                        ),
-                    ));
+                    return Err(core::degraded(format!(
+                        "window move size ({width}, {height}) is not a finite positive size"
+                    )));
                 }
                 flags |= 0x0C00;
                 w = width.round() as u32;
@@ -3115,23 +3037,17 @@ async fn walk_menu_path(
             } else {
                 format!("'{}'", path[..step].join(" > "))
             };
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "menu item '{wanted}' was not found under {under} in {surface} — available: {}",
-                    menu_available(&available)
-                ),
-            ));
+            return Err(core::not_matched(format!(
+                "menu item '{wanted}' was not found under {under} in {surface} — available: {}",
+                menu_available(&available)
+            )));
         };
         let is_final = step + 1 == path.len();
         if !is_final && !menu_item_has_submenu(&entry, conn, budget).await? {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "menu item '{wanted}' has no submenu — the path continues past a leaf item; \
+            return Err(core::not_matched(format!(
+                "menu item '{wanted}' has no submenu — the path continues past a leaf item; \
                      nothing was chosen"
-                ),
-            ));
+            )));
         }
         {
             let accessible = entry
@@ -3163,13 +3079,10 @@ async fn walk_menu_path(
             }
         }
         if !is_final && !wait_for_submenu_items(&entry.object_ref, conn, budget).await? {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "opening menu item '{wanted}' revealed no submenu — the path continues past \
+            return Err(core::not_matched(format!(
+                "opening menu item '{wanted}' revealed no submenu — the path continues past \
                      a leaf item"
-                ),
-            ));
+            )));
         }
         container = entry.object_ref;
     }
@@ -3343,10 +3256,9 @@ async fn clipboard_fallback(
     let Some(failure) = last_failure else {
         return Err(clipboard_missing_error(tools));
     };
-    Err(core::taxonomy_error(
-        core::ERR_DEGRADED,
-        format!("could not {verb} the clipboard — {failure}"),
-    ))
+    Err(core::degraded(format!(
+        "could not {verb} the clipboard — {failure}"
+    )))
 }
 
 async fn clipboard_read(tools: &[(&str, &[&str])]) -> anyhow::Result<String> {
@@ -3384,17 +3296,13 @@ impl Backend for LinuxBackend {
 
     fn capture_unavailable_error(&self) -> anyhow::Error {
         if wayland() {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
+            core::degraded(
                 "Wayland capture unavailable (Screenshot portal missing or denied) — no manual \
                  setup needed, screenshots are an opt-in elevated permission; accessibility \
                  observe/act remain available",
             )
         } else {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
-                "X11 capture init failed — accessibility observe/act remain available",
-            )
+            core::degraded("X11 capture init failed — accessibility observe/act remain available")
         }
     }
 
@@ -3560,8 +3468,7 @@ impl Backend for LinuxBackend {
         // place on the surface.
         let (matched, confirmed) = core::resolve_locator_confirmed(&root, locator)?;
         if handles.is_empty() {
-            return Err(core::taxonomy_error(
-                core::ERR_STALE_ELEMENT,
+            return Err(core::stale_element(
                 "element tree is empty — the window may have closed; re-observe",
             ));
         }
@@ -3597,23 +3504,17 @@ impl Backend for LinuxBackend {
         let (root, _handles, _truncation) = build_tree(&window.object_ref, &conn, &budget).await?;
         let (matched, _confirmed) = core::resolve_locator_confirmed(&root, locator)?;
         let Some(frame) = matched.frame else {
-            return Err(core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!(
-                    "the matched element on {} has no on-screen frame, so its centre could not be \
+            return Err(core::degraded(format!(
+                "the matched element on {} has no on-screen frame, so its centre could not be \
                      read — run observe again",
-                    budget.target()
-                ),
-            ));
+                budget.target()
+            )));
         };
         if window.surface.width <= 0.0 || window.surface.height <= 0.0 {
-            return Err(core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!(
-                    "{} has no measurable surface area, so its element positions could not be read",
-                    budget.target()
-                ),
-            ));
+            return Err(core::degraded(format!(
+                "{} has no measurable surface area, so its element positions could not be read",
+                budget.target()
+            )));
         }
         let (x, y, width, height) = frame;
         let center_x = x + width / 2.0;
@@ -3676,13 +3577,10 @@ impl Backend for LinuxBackend {
                     .collect::<Vec<_>>(),
                 Err(_) => Vec::new(),
             };
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "no menu bar was found in {label} — top-level items available: {}",
-                    menu_available(&available)
-                ),
-            ));
+            return Err(core::not_matched(format!(
+                "no menu bar was found in {label} — top-level items available: {}",
+                menu_available(&available)
+            )));
         };
         walk_menu_path(&menu_root, path, &conn, &budget, &label).await
     }
@@ -3721,10 +3619,10 @@ impl Backend for LinuxBackend {
             // Detach the launched application from this service's process group.
             command.process_group(0);
             let mut child = command.spawn().map_err(|e| {
-                core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    format!("could not launch '{}' ({program}): {e}", entry.name),
-                )
+                core::degraded(format!(
+                    "could not launch '{}' ({program}): {e}",
+                    entry.name
+                ))
             })?;
             let child_pid = child.id();
             // Reap the child when it exits so it does not linger as a zombie; the application
@@ -3765,17 +3663,14 @@ impl Backend for LinuxBackend {
             .map(String::as_str)
             .collect::<Vec<_>>()
             .join(", ");
-        Err(core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            format!(
-                "no desktop application named '{name}' was found — available desktop entries: {}",
-                if sample.is_empty() {
-                    "none".to_string()
-                } else {
-                    sample
-                }
-            ),
-        ))
+        Err(core::not_matched(format!(
+            "no desktop application named '{name}' was found — available desktop entries: {}",
+            if sample.is_empty() {
+                "none".to_string()
+            } else {
+                sample
+            }
+        )))
     }
 
     async fn activate_app(&self, app: &AppInfo) -> Result<Impact, anyhow::Error> {
@@ -3801,19 +3696,16 @@ impl Backend for LinuxBackend {
                 .take(8)
                 .collect::<Vec<_>>()
                 .join(", ");
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "'{}' is not running or exposes no accessibility tree — running applications: \
+            return Err(core::not_matched(format!(
+                "'{}' is not running or exposes no accessibility tree — running applications: \
                      {}",
-                    app.name,
-                    if available.is_empty() {
-                        "none".to_string()
-                    } else {
-                        available
-                    }
-                ),
-            ));
+                app.name,
+                if available.is_empty() {
+                    "none".to_string()
+                } else {
+                    available
+                }
+            )));
         };
         let window_ref = app_current_window(&conn, app_ref, &app.name, &budget).await?;
         let target = TargetSpec::App {
@@ -3858,8 +3750,7 @@ impl Backend for LinuxBackend {
         // Argument bounds first, before the channel check or any window lookup.
         core::check_raw_input(&input)?;
         if wayland() {
-            return Err(core::taxonomy_error(
-                core::ERR_DEGRADED,
+            return Err(core::degraded(
                 "this is a Wayland session, which cannot receive synthesized input: XTEST would \
                  reach only the XWayland windows, never the native ones on screen — use ref-based \
                  accessibility actions where the app exposes them",
@@ -3907,8 +3798,7 @@ impl Backend for LinuxBackend {
 
     async fn cursor_position(&self) -> Result<(f64, f64), anyhow::Error> {
         if wayland() {
-            return Err(core::taxonomy_error(
-                core::ERR_DEGRADED,
+            return Err(core::degraded(
                 "global pointer position is not exposed on Wayland",
             ));
         }

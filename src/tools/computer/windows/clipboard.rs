@@ -59,10 +59,7 @@ pub(super) fn set(text: &str) -> anyhow::Result<()> {
     if pointer.is_null() {
         // SAFETY: the clipboard has not taken `memory` yet, so this call still owns it.
         let _ = unsafe { GlobalFree(Some(memory)) };
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            "failed to lock clipboard memory",
-        ));
+        return Err(core::degraded("failed to lock clipboard memory"));
     }
     // SAFETY: `pointer` is valid for `units.len()` `u16` values and `units` is a separate live
     // buffer.
@@ -90,7 +87,7 @@ pub(super) fn set(text: &str) -> anyhow::Result<()> {
 }
 
 fn failed(action: &str, error: impl std::fmt::Display) -> anyhow::Error {
-    core::taxonomy_error(core::ERR_DEGRADED, format!("failed to {action}: {error}"))
+    core::degraded(format!("failed to {action}: {error}"))
 }
 
 /// Holds the clipboard open for the scope of one operation.

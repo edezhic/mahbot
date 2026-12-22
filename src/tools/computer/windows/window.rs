@@ -80,8 +80,7 @@ pub(super) fn resolve_hwnd(target: &TargetSpec) -> anyhow::Result<HWND> {
     match target {
         TargetSpec::Screen => Err(core::screen_act_error()),
         TargetSpec::Focused => foreground().ok_or_else(|| {
-            core::taxonomy_error(
-                core::ERR_DEGRADED,
+            core::degraded(
                 "no foreground window — the session is locked, the UAC secure desktop is up, \
                  or no window has focus; ask the owner to return to their desktop",
             )
@@ -735,10 +734,9 @@ pub(super) fn window_rect(hwnd: HWND) -> anyhow::Result<SurfaceGeometry> {
     let mut rect = RECT::default();
     // SAFETY: `rect` is a live local of exactly the type the call fills.
     unsafe { GetWindowRect(hwnd, &raw mut rect) }.map_err(|e| {
-        core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            format!("window is gone or has no frame ({e}) — re-enumerate windows"),
-        )
+        core::not_matched(format!(
+            "window is gone or has no frame ({e}) — re-enumerate windows"
+        ))
     })?;
     Ok(geometry(rect))
 }

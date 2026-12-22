@@ -403,7 +403,7 @@ impl std::error::Error for AxBusy {}
 /// A read's rendering of [`AxBusy`]: the retryable failure (an action reports the middle outcome).
 fn degraded_read(e: anyhow::Error) -> anyhow::Error {
     match e.downcast_ref::<AxBusy>() {
-        Some(busy) => core::taxonomy_error(core::ERR_DEGRADED, format!("{busy}; retry the read")),
+        Some(busy) => core::degraded(format!("{busy}; retry the read")),
         None => e,
     }
 }
@@ -577,14 +577,12 @@ fn normalize_action_name(name: &str) -> String {
 /// Error arms shared by [`ax_error`] and [`ax_window_error`].
 fn ax_error_shared(err: AXError, ctx: impl std::fmt::Display) -> Option<anyhow::Error> {
     match err {
-        AXError::CannotComplete => Some(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!("transient AX failure, retry: {ctx}"),
-        )),
-        AXError::InvalidUIElement => Some(core::taxonomy_error(
-            core::ERR_STALE_ELEMENT,
-            format!("window closed or changed — re-enumerate: {ctx}"),
-        )),
+        AXError::CannotComplete => Some(core::degraded(format!(
+            "transient AX failure, retry: {ctx}"
+        ))),
+        AXError::InvalidUIElement => Some(core::stale_element(format!(
+            "window closed or changed — re-enumerate: {ctx}"
+        ))),
         AXError::APIDisabled => Some(permission_error(Grant::Accessibility)),
         _ => None,
     }
@@ -614,10 +612,7 @@ fn ax_error(err: AXError, ctx: impl std::fmt::Display) -> anyhow::Error {
 /// Window-level error mapping (CannotComplete/InvalidUIElement are fatal).
 fn ax_window_error(err: AXError, ctx: impl std::fmt::Display) -> anyhow::Error {
     ax_error_shared(err, &ctx).unwrap_or_else(|| {
-        core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            format!("no windows enumerated — re-enumerate: {ctx}"),
-        )
+        core::not_matched(format!("no windows enumerated — re-enumerate: {ctx}"))
     })
 }
 
@@ -732,14 +727,11 @@ fn build_tree(
     )?
     .ok_or_else(|| {
         // The root is first, so only its own reads can leave it unread.
-        core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "{} did not answer for its accessibility root, so nothing was read — {}",
-                budget.target(),
-                core::unanswered_next_step()
-            ),
-        )
+        core::degraded(format!(
+            "{} did not answer for its accessibility root, so nothing was read — {}",
+            budget.target(),
+            core::unanswered_next_step()
+        ))
     })?;
     Ok((node, handles, truncation))
 }
@@ -1324,10 +1316,7 @@ fn app_name_for_pid(pid: u32) -> String {
 /// `kAXErrorCannotComplete` until Accessibility is granted to MahBot.
 fn frontmost_app() -> Result<CFRetained<AXUIElement>, anyhow::Error> {
     let pid = frontmost_pid().ok_or_else(|| {
-        core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            "no frontmost application — enumerate apps/windows first",
-        )
+        core::not_matched("no frontmost application — enumerate apps/windows first")
     })?;
     // SAFETY: AXUIElementCreateApplication never returns null; a stale pid surfaces on the first
     // read.
@@ -1480,8 +1469,7 @@ fn resolve_window(
             let Some(window) = focused_window_of_app(&app) else {
                 // Only a live application's answer says it has no focused window.
                 return Err(match attribute_value(&app, &axc(AX_ROLE)) {
-                    Ok(_) => core::taxonomy_error(
-                        core::ERR_NOT_MATCHED,
+                    Ok(_) => core::not_matched(
                         "no focused window (desktop frontmost/screensaver) — use \
                          'apps'/'windows' to pick a surface",
                     ),
@@ -2231,10 +2219,7 @@ fn sc_error(err: &NSError) -> anyhow::Error {
     {
         permission_error(Grant::ScreenRecording)
     } else if code == SCStreamErrorCode::NoWindowList.0 {
-        core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            "no window found — re-enumerate windows",
-        )
+        core::not_matched("no window found — re-enumerate windows")
     } else {
         anyhow!(
             "screen capture failed (code {code}): {}",
@@ -2471,15 +2456,12 @@ fn find_sc_window(
                 core::window_description("", title.unwrap_or_default())
             ),
         )),
-        many => Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "{} windows of the same application match this target's title or frame, so the \
+        many => Err(core::degraded(format!(
+            "{} windows of the same application match this target's title or frame, so the \
                  capture cannot tell which one to shoot — move or resize one of them, or \
                  screenshot the screen instead",
-                many.len()
-            ),
-        )),
+            many.len()
+        ))),
     }
 }
 
@@ -2568,15 +2550,12 @@ fn capture_screen_blocking(budget: &CaptureBudget) -> Result<Capture, anyhow::Er
         let cap = capture_filter_to_rgba(&filter, px_w, px_h, false, budget)?;
         // A display at another size cannot be placed at this scale; refusing beats black.
         if (cap.width as usize, cap.height as usize) != (px_w, px_h) {
-            return Err(core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!(
-                    "a display asked for {px_w}x{px_h} pixels came back at {}x{}, so this \
+            return Err(core::degraded(format!(
+                "a display asked for {px_w}x{px_h} pixels came back at {}x{}, so this \
                      mixed-density arrangement cannot be composited faithfully — screenshot a \
                      window instead, or capture with the display arrangement made uniform",
-                    cap.width, cap.height
-                ),
-            ));
+                cap.width, cap.height
+            )));
         }
         let dx = ((frame.x - bbox.x) * ref_scale).round();
         let dy = ((frame.y - bbox.y) * ref_scale).round();
@@ -2641,8 +2620,7 @@ fn press_element(
 ) -> Result<Impact, anyhow::Error> {
     let names = raw_action_names(element).map_err(|e| ax_error(e, "read element actions"))?;
     let Some(names) = names else {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
+        return Err(core::degraded(
             "the accessibility API answered without usable action names for this element — act \
              on it by coordinates instead of by ref",
         ));
@@ -2807,10 +2785,9 @@ fn act_on_element_blocking(
 fn map_action_err(err: AXError, ctx: &str) -> Result<Impact, anyhow::Error> {
     match err {
         AXError::Success => Ok(Impact::Done),
-        AXError::InvalidUIElement => Err(core::taxonomy_error(
-            core::ERR_STALE_ELEMENT,
-            format!("{ctx} — window closed or changed — re-enumerate"),
-        )),
+        AXError::InvalidUIElement => Err(core::stale_element(format!(
+            "{ctx} — window closed or changed — re-enumerate"
+        ))),
         AXError::APIDisabled => Err(permission_error(Grant::Accessibility)),
         AXError::CannotComplete => Ok(Impact::Unconfirmed(format!(
             "{ctx} — the application did not confirm the accessibility action, which may already \
@@ -3304,12 +3281,9 @@ fn menu_blocking(target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow:
     budget.check()?;
     let menu_bar = attribute_value(&app, &axc(AX_MENU_BAR))
         .map_err(|e| ax_error(e, format!("read the menu bar of {app_name}")))?;
-    let mut current = menu_bar.downcast::<AXUIElement>().map_err(|_| {
-        core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            format!("{app_name} exposes no accessibility menu bar"),
-        )
-    })?;
+    let mut current = menu_bar
+        .downcast::<AXUIElement>()
+        .map_err(|_| core::not_matched(format!("{app_name} exposes no accessibility menu bar")))?;
     let last = path.len() - 1;
     for (index, wanted) in path.iter().enumerate() {
         budget.check()?;
@@ -3334,17 +3308,14 @@ fn menu_blocking(target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow:
             } else {
                 format!("{} in {app_name}", path[..index].join(" > "))
             };
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "no menu item '{wanted}' under {where_} — available: {}",
-                    if available.is_empty() {
-                        "(none)".to_string()
-                    } else {
-                        available.join(", ")
-                    }
-                ),
-            ));
+            return Err(core::not_matched(format!(
+                "no menu item '{wanted}' under {where_} — available: {}",
+                if available.is_empty() {
+                    "(none)".to_string()
+                } else {
+                    available.join(", ")
+                }
+            )));
         };
         budget.check()?;
         let mut submenu = if index == last {
@@ -3357,14 +3328,11 @@ fn menu_blocking(target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow:
         // pressed even before its submenu is realized; a nested item without an AXMenu child
         // cannot be told from a leaf without activating it, so the path is refused instead.
         if index != last && index > 0 && submenu.is_none() {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "menu item '{wanted}' does not expose a submenu without being activated — the \
+            return Err(core::not_matched(format!(
+                "menu item '{wanted}' does not expose a submenu without being activated — the \
                      path could not be resolved past it; nothing was chosen, so open the menu and \
                      pass the path it reveals"
-                ),
-            ));
+            )));
         }
         // SAFETY: `item` is a live AXUIElement read from the menu bar.
         let err = unsafe { item.perform_action(&axc(AX_PRESS)) };
@@ -3381,12 +3349,9 @@ fn menu_blocking(target: &TargetSpec, path: &[String]) -> Result<Impact, anyhow:
             submenu = wait_for_submenu(&item, &budget)?;
         }
         let Some(submenu) = submenu else {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "menu item '{wanted}' has no submenu — the path continues past a leaf item"
-                ),
-            ));
+            return Err(core::not_matched(format!(
+                "menu item '{wanted}' has no submenu — the path continues past a leaf item"
+            )));
         };
         if attribute_children(&submenu).is_empty() {
             wait_for_menu_items(&submenu, &budget)?;
@@ -3462,19 +3427,13 @@ fn app_bundle_url(workspace: &NSWorkspace, name: &str) -> Option<Retained<NSURL>
 fn launch_app_blocking(name: &str) -> Result<AppInfo, anyhow::Error> {
     let trimmed = name.trim();
     if trimmed.is_empty() {
-        return Err(core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            "no application name was given",
-        ));
+        return Err(core::not_matched("no application name was given"));
     }
     let workspace = NSWorkspace::sharedWorkspace();
     let url = app_bundle_url(&workspace, trimmed).ok_or_else(|| {
-        core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
-            format!(
-                "no application named '{trimmed}' was found — check the name or list apps/windows"
-            ),
-        )
+        core::not_matched(format!(
+            "no application named '{trimmed}' was found — check the name or list apps/windows"
+        ))
     })?;
     let bundle_name = url
         .lastPathComponent()
@@ -3498,13 +3457,10 @@ fn launch_app_blocking(name: &str) -> Result<AppInfo, anyhow::Error> {
             if !err.is_null() {
                 // SAFETY: `err` is valid for the handler's duration.
                 let err = unsafe { &*err };
-                return Err(core::taxonomy_error(
-                    core::ERR_DEGRADED,
-                    format!(
-                        "the launch request for '{requested}' failed: {}",
-                        err.localizedDescription()
-                    ),
-                ));
+                return Err(core::degraded(format!(
+                    "the launch request for '{requested}' failed: {}",
+                    err.localizedDescription()
+                )));
             }
             if app.is_null() {
                 return Err(anyhow!("the launch reported no application"));
@@ -3528,14 +3484,11 @@ fn launch_app_blocking(name: &str) -> Result<AppInfo, anyhow::Error> {
     let Some(LaunchedApp(pid, name)) =
         handler_wait::<LaunchedApp>(&slot, &semaphore, "launch", timeout)?
     else {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "the launch request for '{trimmed}' did not report a launched application within \
+        return Err(core::degraded(format!(
+            "the launch request for '{trimmed}' did not report a launched application within \
                  {:.0}s — it may still be starting; check apps or windows",
-                timeout.as_secs_f64()
-            ),
-        ));
+            timeout.as_secs_f64()
+        )));
     };
     Ok(AppInfo {
         pid: Some(pid),
@@ -3839,10 +3792,9 @@ impl Backend for MacOsBackend {
         match result {
             // An own-window exchange that timed out before any event was posted: nothing was
             // actuated.
-            Err(e) if e.downcast_ref::<AxBusy>().is_some() => Err(core::taxonomy_error(
-                core::ERR_DEGRADED,
-                format!("{e} — nothing was sent to the window; retry the call"),
-            )),
+            Err(e) if e.downcast_ref::<AxBusy>().is_some() => Err(core::degraded(format!(
+                "{e} — nothing was sent to the window; retry the call"
+            ))),
             // An exception under the call: the events already posted stay posted, so this may have
             // landed.
             Err(e) if core::is_framework_failed(&e) => {

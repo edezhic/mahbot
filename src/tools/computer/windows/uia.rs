@@ -3,7 +3,7 @@
 //! handles are only ever held inside one call.
 //!
 //! The tree is the CONTROL view, not the raw provider scaffolding. Roles are UIA control types
-//! mapped onto the shared vocabulary [`super::super::core::INTERACTIVE_ROLES`] knows (`edit` →
+//! mapped onto the shared vocabulary `core::INTERACTIVE_ROLES` knows (`edit` →
 //! `textfield`, `hyperlink` → `link`, `tabitem` → `tab`), so a ref's role matches on every
 //! platform; `actions` is a hint, and real pattern support is probed when an action runs.
 //!
@@ -52,8 +52,8 @@ use windows::core::BSTR;
 /// so one stalled read spends the whole walk; the check before the next read stops it there.
 pub(super) const WALK_DEADLINE: Duration = Duration::from_secs(10);
 
-/// Below `core::MAX_TREE_NODES`, since UIA pays one cross-process read per property; reaching it
-/// stops the walk and is recorded as its ceiling.
+/// Below the 4000-node ceiling the other platforms use, since UIA pays one cross-process read per
+/// property; reaching it stops the walk and is recorded as its ceiling.
 const MAX_NODES: usize = 2000;
 
 const VALUE_ROLES: &[&str] = &[
@@ -108,8 +108,7 @@ pub(super) fn act_on_element(
     let (matched, confirmed) = core::resolve_locator_confirmed(&tree.root, locator)?;
     let index = core::pre_order_index(&tree.root, matched);
     let element = tree.handles.get(index).ok_or_else(|| {
-        core::taxonomy_error(
-            core::ERR_STALE_ELEMENT,
+        core::stale_element(
             "element is no longer in the window's tree — re-observe and use a fresh ref",
         )
     })?;
@@ -142,8 +141,7 @@ pub(super) fn element_center(
     let (matched, _) = core::resolve_locator_confirmed(&tree.root, locator)?;
     let index = core::pre_order_index(&tree.root, matched);
     let element = tree.handles.get(index).ok_or_else(|| {
-        core::taxonomy_error(
-            core::ERR_STALE_ELEMENT,
+        core::stale_element(
             "element is no longer in the window's tree — re-observe and use a fresh ref",
         )
     })?;
@@ -163,8 +161,7 @@ pub(super) fn menu(
     path: &[String],
 ) -> anyhow::Result<Impact> {
     if path.is_empty() {
-        return Err(core::taxonomy_error(
-            core::ERR_NOT_MATCHED,
+        return Err(core::not_matched(
             "menu path is empty — name at least one menu item",
         ));
     }
@@ -200,25 +197,19 @@ pub(super) fn menu(
             } else {
                 format!("available: {}", names.join(", "))
             };
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "no menu item named \"{wanted}\" under {level} — {available}; nothing was chosen"
-                ),
-            ));
+            return Err(core::not_matched(format!(
+                "no menu item named \"{wanted}\" under {level} — {available}; nothing was chosen"
+            )));
         };
         if index + 1 == path.len() {
             return invoke_menu_item(&found);
         }
         let realized = !menu_items(&walker, &found, &budget)?.is_empty();
         if !realized && !can_expand_menu_item(&found) {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "menu item \"{wanted}\" has no submenu — the path continues past a leaf item; \
+            return Err(core::not_matched(format!(
+                "menu item \"{wanted}\" has no submenu — the path continues past a leaf item; \
                      nothing was chosen"
-                ),
-            ));
+            )));
         }
         if let Impact::Unconfirmed(detail) = expand_menu_item(&found)? {
             return Ok(Impact::Unconfirmed(format!(
@@ -229,13 +220,10 @@ pub(super) fn menu(
         // UIA commonly realizes a submenu's items only once the item expands: poll for them
         // before descending, so the next lookup reads the opened menu.
         if !realized && !wait_for_submenu_items(&walker, &found, &budget)? {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "menu item \"{wanted}\" expanded but exposed no submenu items — the path \
+            return Err(core::not_matched(format!(
+                "menu item \"{wanted}\" expanded but exposed no submenu items — the path \
                      continues past a leaf item"
-                ),
-            ));
+            )));
         }
         parent = found;
         level = format!("menu item \"{wanted}\"");
@@ -904,14 +892,11 @@ fn set_value(element: &IUIAutomationElement, hwnd: HWND, text: &str) -> anyhow::
     // thread.
     unsafe { element.SetFocus() }.map_err(|e| map_uia_error("focus the element", &e))?;
     if let Impact::Unconfirmed(detail) = input::select_all()? {
-        return Err(core::taxonomy_error(
-            core::ERR_DEGRADED,
-            format!(
-                "the element's value was not set and no text was typed — selecting its existing \
+        return Err(core::degraded(format!(
+            "the element's value was not set and no text was typed — selecting its existing \
                  text was only partly delivered ({detail}), so the field's selection is now \
                  unknown"
-            ),
-        ));
+        )));
     }
     if text.is_empty() {
         return input::delete_selection();
@@ -941,13 +926,10 @@ fn map_uia_error(action: &str, error: &windows::core::Error) -> anyhow::Error {
     }
     match error.code().0.cast_unsigned() {
         // Gone: its ref no longer resolves, so re-observing is the way back.
-        UIA_E_ELEMENTNOTAVAILABLE => core::taxonomy_error(
-            core::ERR_STALE_ELEMENT,
-            format!(
-                "failed to {action}: the element is no longer there — re-observe and act on the \
+        UIA_E_ELEMENTNOTAVAILABLE => core::stale_element(format!(
+            "failed to {action}: the element is no longer there — re-observe and act on the \
                  element the tree shows now ({error})"
-            ),
-        ),
+        )),
         // Disabled: another element or a coordinate click is the way round it, not a retry.
         UIA_E_ELEMENTNOTENABLED => core::taxonomy_error(
             core::ERR_UNSUPPORTED,
@@ -964,6 +946,6 @@ fn map_uia_error(action: &str, error: &windows::core::Error) -> anyhow::Error {
                  or use another element ({error})"
             ),
         ),
-        _ => core::taxonomy_error(core::ERR_DEGRADED, format!("failed to {action}: {error}")),
+        _ => core::degraded(format!("failed to {action}: {error}")),
     }
 }

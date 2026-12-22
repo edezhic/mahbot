@@ -252,13 +252,10 @@ impl Backend for WindowsBackend {
         };
         let code = result.0 as usize;
         if code <= 32 {
-            return Err(core::taxonomy_error(
-                core::ERR_NOT_MATCHED,
-                format!(
-                    "could not launch \"{name}\" — Windows ShellExecute returned {code}; check the \
+            return Err(core::not_matched(format!(
+                "could not launch \"{name}\" — Windows ShellExecute returned {code}; check the \
                      application name or launch it by hand"
-                ),
-            ));
+            )));
         }
         // ShellExecuteW gives no process handle: wait briefly for the window the launch produced,
         // so the app identity returned is the process stem or title window resolution uses
@@ -333,20 +330,14 @@ impl Backend for WindowsBackend {
                     )
                 }
                 .map_err(|error| {
-                    core::taxonomy_error(
-                        core::ERR_DEGRADED,
-                        format!("failed to move {}: {error}", target.describe()),
-                    )
+                    core::degraded(format!("failed to move {}: {error}", target.describe()))
                 })?;
             }
             WindowOp::Close => {
                 // SAFETY: `hwnd` was resolved above; the message carries no pointers.
                 unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) }.map_err(
                     |error| {
-                        core::taxonomy_error(
-                            core::ERR_DEGRADED,
-                            format!("failed to close {}: {error}", target.describe()),
-                        )
+                        core::degraded(format!("failed to close {}: {error}", target.describe()))
                     },
                 )?;
             }
