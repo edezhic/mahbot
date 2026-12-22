@@ -65,23 +65,17 @@ pub(crate) fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option
         .and_then(parse_retry_after_value)
 }
 
-/// Parse a `Retry-After` value, delta-seconds or HTTP-date, into milliseconds.
+/// Parse a numeric `Retry-After` value (delta-seconds) into milliseconds. HTTP-date values and
+/// out-of-range numbers yield `None`.
 fn parse_retry_after_value(value: &str) -> Option<u64> {
     let num_str: String = value
         .trim()
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
         .collect();
-    if num_str.is_empty() {
-        return None;
-    }
     let secs = num_str.parse::<f64>().ok()?;
-    if secs.is_finite() && secs >= 0.0 {
-        let millis = Duration::from_secs_f64(secs).as_millis();
-        u64::try_from(millis).ok()
-    } else {
-        None
-    }
+    let millis = Duration::try_from_secs_f64(secs).ok()?.as_millis();
+    u64::try_from(millis).ok()
 }
 
 #[cfg(test)]
@@ -98,5 +92,21 @@ mod tests {
         assert!(!err.body.contains("<|"));
         assert!(err.body.contains(crate::util::control_token::PLACEHOLDER));
         assert!(!err.to_string().contains("<|"));
+    }
+
+    #[test]
+    fn retry_after_parses_delta_seconds() {
+        assert_eq!(parse_retry_after_value("5"), Some(5_000));
+        assert_eq!(parse_retry_after_value(" 1.5 "), Some(1_500));
+    }
+
+    #[test]
+    fn retry_after_rejects_overflowing_negative_and_http_date_values() {
+        assert_eq!(parse_retry_after_value("99999999999999999999"), None);
+        assert_eq!(parse_retry_after_value("-5"), None);
+        assert_eq!(
+            parse_retry_after_value("Wed, 21 Oct 2015 07:28:00 GMT"),
+            None
+        );
     }
 }
