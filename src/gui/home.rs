@@ -33,6 +33,8 @@ const DRAFT_SETTLE_MS: u64 = 700;
 
 const FOCUS_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
+const TYPING_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
 pub(super) const CHAT_SCROLL_ID: Id = Id::new("home_chat_scroll");
 
 const CHAT_COMPOSER_ID: Id = Id::new("home_chat_composer");
@@ -113,6 +115,13 @@ impl From<ChatHistoryEntry> for DisplayMessage {
     }
 }
 
+/// Whether `user_name`'s traffic in `workspace` belongs to the admin's own conversation: the admin,
+/// in their personal workspace — the only one the conversation lives in.
+fn in_admin_conversation(user_name: &str, workspace: &str) -> bool {
+    crate::users::is_admin_name(user_name)
+        && crate::users::personal_user_name(workspace).is_some_and(crate::users::is_admin_name)
+}
+
 fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
     if refused.is_empty() {
         return Task::none();
@@ -126,10 +135,10 @@ fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
 /// and when the provider picker closes. `kickoff_onboarding` no-ops unless a provider is
 /// configured.
 pub(crate) fn onboarding_kickoff_task() -> Task<HomeMessage> {
-    Task::perform(
-        async { crate::onboarding::kickoff_onboarding(crate::users::ADMIN_USER_NAME).await },
-        |_res| HomeMessage::OnboardingKickoffDone,
-    )
+    Task::future(async {
+        crate::onboarding::kickoff_onboarding(crate::users::ADMIN_USER_NAME).await
+    })
+    .discard()
 }
 
 /// Remove a send's staged copy on the runtime: it can land while a large copy runs, so it must not
@@ -203,20 +212,33 @@ fn reply_preview(reply: &ReplyReference) -> Element<'_, HomeMessage> {
     .into()
 }
 
-fn attach_control(disabled: bool) -> Element<'static, HomeMessage> {
+/// A composer toolbar icon button, muted and inert when `on_press` is `None`.
+fn composer_icon_button(
+    icon: iced::widget::text::Text<'static, iced::Theme, iced::Renderer>,
+    tooltip: &'static str,
+    on_press: Option<HomeMessage>,
+) -> Element<'static, HomeMessage> {
+    let disabled = on_press.is_none();
     super::widgets::icon_tooltip_button(
-        lucide::paperclip::<iced::Theme, iced::Renderer>()
-            .size(theme::composer_icon(theme::TEXT_14))
+        icon.size(theme::composer_icon(theme::TEXT_14))
             .color(if disabled {
                 theme::TEXT_MUTED
             } else {
                 theme::TEXT_SECONDARY
             }),
-        "attach files",
-        (!disabled).then_some(HomeMessage::PickAttachments),
+        tooltip,
+        on_press,
         theme::PAD_3,
         theme::icon_button_style(disabled),
         tooltip::Position::Top,
+    )
+}
+
+fn attach_control(disabled: bool) -> Element<'static, HomeMessage> {
+    composer_icon_button(
+        lucide::paperclip::<iced::Theme, iced::Renderer>(),
+        "attach files",
+        (!disabled).then_some(HomeMessage::PickAttachments),
     )
 }
 
@@ -241,19 +263,10 @@ fn mic_control(voice_status: &crate::audio::voice::VoiceStatus) -> Element<'stat
     // active when a new recording would be rejected.
     let mic_busy = voice_status.mic_busy();
 
-    super::widgets::icon_tooltip_button(
-        lucide::mic::<iced::Theme, iced::Renderer>()
-            .size(theme::composer_icon(theme::TEXT_14))
-            .color(if mic_busy {
-                theme::TEXT_MUTED
-            } else {
-                theme::TEXT_SECONDARY
-            }),
+    composer_icon_button(
+        lucide::mic::<iced::Theme, iced::Renderer>(),
         "record voice message",
         (!mic_busy).then_some(HomeMessage::StartVoiceRecording),
-        theme::PAD_3,
-        theme::icon_button_style(mic_busy),
-        tooltip::Position::Top,
     )
 }
 
@@ -268,15 +281,10 @@ fn recording_dot() -> Element<'static, HomeMessage> {
 
 /// Drops the running recording, whichever way it started; the field keeps its text and attachments.
 fn cancel_recording_control() -> Element<'static, HomeMessage> {
-    super::widgets::icon_tooltip_button(
-        lucide::circle_x::<iced::Theme, iced::Renderer>()
-            .size(theme::composer_icon(theme::TEXT_14))
-            .color(theme::TEXT_SECONDARY),
+    composer_icon_button(
+        lucide::circle_x::<iced::Theme, iced::Renderer>(),
         "cancel recording",
         Some(HomeMessage::StopVoiceRecordingDiscard),
-        theme::PAD_3,
-        theme::icon_button_style(false),
-        tooltip::Position::Top,
     )
 }
 
@@ -356,7 +364,6 @@ pub enum HomeMessage {
     /// A voice recording's progress: the field is committed when it stops, the message goes out
     /// once the transcript joins it.
     VoiceRecording(RecordingEvent),
-    OnboardingKickoffDone,
     /// The chat's empty background was pressed: drag the window where the title bar is hidden.
     DragWindow,
     /// A message bubble swallowed a press so the drag surface beneath it does not start a drag.
@@ -478,12 +485,6 @@ impl HomeState {
             voice_notice_at: None,
             voice_error_at: None,
         }
-    }
-
-    /// Whether `workspace` is the admin's personal workspace, the only one the conversation lives
-    /// in.
-    fn is_admin_personal_workspace(workspace: &str) -> bool {
-        crate::users::personal_user_name(workspace).is_some_and(crate::users::is_admin_name)
     }
 
     /// The conversation's workspace: the admin's personal space, where the Assistant is pinned.
@@ -620,8 +621,8 @@ impl HomeState {
 
     /// Replace an optimistic placeholder with the confirmed message: swaps in the real
     /// [`DisplayMessage`], marks the canonical ID as seen, clears `sending`, returns
-    /// `Some(snap_task)`. `None` when nothing was replaced — a stored copy already on screen is the
-    /// same message and is dropped instead.
+    /// `Some(snap_task)`. A stored copy already on screen means the placeholder is removed instead.
+    /// `None` only when no optimistic placeholder matched.
     #[expect(clippy::too_many_arguments)]
     fn replace_optimistic(
         &mut self,
@@ -688,12 +689,9 @@ impl HomeState {
     }
 
     /// An agent reply clears `typing` and `sending`; the admin's own echo clears `sending` only.
-    /// Does nothing outside the conversation's own workspace.
+    /// Does nothing for a non-admin user or outside the conversation's own workspace.
     fn update_sending_state(&mut self, direction: ChatDirection, user_name: &str, workspace: &str) {
-        if !Self::is_admin_personal_workspace(workspace) {
-            return;
-        }
-        if !crate::users::is_admin_name(user_name) {
+        if !in_admin_conversation(user_name, workspace) {
             return;
         }
 
@@ -719,10 +717,7 @@ impl HomeState {
         timestamp: Option<String>,
         reply_reference: Option<ReplyReference>,
     ) {
-        if !crate::users::is_admin_name(user_name) {
-            return;
-        }
-        if !Self::is_admin_personal_workspace(workspace) {
+        if !in_admin_conversation(user_name, workspace) {
             return;
         }
 
@@ -870,7 +865,7 @@ impl HomeState {
                             bubble.into()
                         };
 
-                    // Per-bubble menu: copy the raw markdown and reply (hidden on optimistic
+                    // Per-bubble menu: copy the raw markdown and reply (reply hidden on optimistic
                     // placeholders). Wrapping only the bubble, not the align_bubble row, keeps the
                     // spacer a fall-through for the outer menu.
                     let mut menu_items = vec![MenuItem::new(
@@ -1018,7 +1013,7 @@ impl HomeState {
         // Subscribe the typing tick only while the user types, to avoid waking the runtime at 2 Hz
         // when idle.
         if self.typing {
-            subs.push(iced::Subscription::run(typing_tick));
+            subs.push(iced::time::every(TYPING_TICK).map(|_| HomeMessage::TypingTick));
         }
 
         // The focus tick lives only until the composer has taken the keyboard.
@@ -1336,9 +1331,7 @@ impl HomeState {
                 } => {
                     // Only the admin, in the conversation's own workspace, shows a typing
                     // indicator.
-                    if crate::users::is_admin_name(&user_name)
-                        && Self::is_admin_personal_workspace(&workspace)
-                    {
+                    if in_admin_conversation(&user_name, &workspace) {
                         self.typing = is_typing;
                         if is_typing {
                             self.typing_tick_state = 0;
@@ -1432,9 +1425,7 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::VoiceRecording(event) => self.voice_recording(event),
-            HomeMessage::OnboardingKickoffDone | HomeMessage::DragWindow | HomeMessage::Noop => {
-                Task::none()
-            }
+            HomeMessage::DragWindow | HomeMessage::Noop => Task::none(),
         }
     }
 
@@ -1508,7 +1499,7 @@ impl HomeState {
         }
 
         // A command is read from the message's first character, and attachment markers lead the
-        // text; a dictated part needs no guard, as the spoken marker opens the message.
+        // text; the guard applies to the whole composer content, dictated part included.
         if trimmed.starts_with('/') && !self.attachments.is_empty() {
             return Err(Task::done(HomeMessage::Toast(ToastMessage::Warning(
                 "A command cannot carry attachments. Send them in a message of their own."
@@ -1869,20 +1860,6 @@ fn voice_recording_stream() -> impl futures_util::Stream<Item = HomeMessage> {
     })
 }
 
-fn typing_tick() -> impl futures_util::Stream<Item = HomeMessage> {
-    iced::stream::channel(
-        1,
-        move |mut output: iced::futures::channel::mpsc::Sender<HomeMessage>| async move {
-            loop {
-                tokio::time::sleep(std::time::Duration::from_millis(500)).await;
-                if output.send(HomeMessage::TypingTick).await.is_err() {
-                    break;
-                }
-            }
-        },
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::super::editor_widget::{EditorAction, EditorBuffer};
@@ -2156,7 +2133,6 @@ mod tests {
     struct ReloadCase {
         name: &'static str,
         on_screen: Vec<DisplayMessage>,
-        seen: &'static [&'static str],
         stored: &'static [(i64, &'static str, &'static str, Option<&'static str>)],
         page: &'static [(&'static str, &'static str)],
         stored_ids: Option<&'static [Option<i64>]>,
@@ -2176,7 +2152,6 @@ mod tests {
                     stored("old-1", "old", 1),
                     bubble("opt-1", "optimistic"),
                 ],
-                seen: &["live-1", "old-1", "opt-1"],
                 stored: &[(1, "old-1", "old", None), (2, "new-2", "new", None)],
                 page: &[
                     ("old-1", "old"),
@@ -2190,7 +2165,6 @@ mod tests {
             ReloadCase {
                 name: "a kept unstored message goes back among the stored ones",
                 on_screen: vec![unstored("unstored-1", "intro", SENT)],
-                seen: &[],
                 stored: &[(5, "reply", "the reply", Some(LATER))],
                 page: &[("unstored-1", "intro"), ("reply", "the reply")],
                 stored_ids: None,
@@ -2202,7 +2176,6 @@ mod tests {
                     pending("opt-1", "hello", SENT),
                     live("live-1", "later", Agent),
                 ],
-                seen: &[],
                 stored: &[(9, "pipeline-9", "hello", Some(SENT))],
                 page: &[("pipeline-9", "hello"), ("live-1", "later")],
                 stored_ids: None,
@@ -2211,7 +2184,6 @@ mod tests {
             ReloadCase {
                 name: "an older row of the same text is not the pending send's copy",
                 on_screen: vec![pending("opt-2", "hello", SENT)],
-                seen: &[],
                 stored: &[(1, "old-1", "hello", Some(EARLIER))],
                 page: &[("old-1", "hello"), ("opt-2", "hello")],
                 stored_ids: None,
@@ -2220,7 +2192,6 @@ mod tests {
             ReloadCase {
                 name: "a reload never doubles history",
                 on_screen: vec![live("in-flight", "text", Agent)],
-                seen: &["in-flight"],
                 stored: &[(5, "in-flight", "text", None)],
                 page: &[("in-flight", "text")],
                 stored_ids: Some(&[Some(5)]),
@@ -2235,7 +2206,6 @@ mod tests {
             });
             let mut state = HomeState::new();
             state.messages = case.on_screen;
-            state.seen_ids = case.seen.iter().map(|id| (*id).to_string()).collect();
             let g = state.history_gen;
             let loaded = HomeMessage::HistoryLoaded {
                 entries: entries.collect(),
