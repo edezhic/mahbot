@@ -395,6 +395,27 @@ fn build_shell_command(command: &str, workspace_root: &Path) -> tokio::process::
     process
 }
 
+/// Run one shell line in `cwd` as the agent's own command, with the agent memory ceiling and
+/// [`LeftoverPolicy::Command`].
+async fn run_shell_line(
+    text: &str,
+    cwd: &Path,
+    timeout: Duration,
+    drain_windows: DrainWindows,
+) -> ShellRunResult {
+    let mut cmd = build_shell_command(text, cwd);
+    run_command_with_timeout(
+        &mut cmd,
+        Some(timeout),
+        drain_windows,
+        mem::default_limit(),
+        RunOwner::Agent,
+        LeftoverPolicy::Command,
+        None,
+    )
+    .await
+}
+
 /// The shared setup of a direct program run: argv, cwd, its own process group or the runner's job,
 /// and `apply_env` last. `cwd` is the caller's choice, not necessarily a workspace.
 fn program_command_with(
@@ -1953,8 +1974,9 @@ fn format_timeout_error(
         let _ = write!(msg, "\npid: {p}");
     }
     msg.push_str("\nreason: command was killed after exceeding the timeout");
-    msg.push_str(
-        "\nhint: for known-long commands, pass a larger per-call timeout via the `timeout_secs` tool argument (max 3600s).",
+    let _ = write!(
+        msg,
+        "\nhint: for known-long commands, pass a larger per-call timeout via the `timeout_secs` tool argument (max {MAX_SHELL_TIMEOUT_SECS}s)."
     );
 
     msg.push_str(output);
@@ -2329,17 +2351,7 @@ impl ShellTool {
             )
             .await
         } else {
-            let mut cmd = build_shell_command(&exec_str, ws.as_path());
-            run_command_with_timeout(
-                &mut cmd,
-                Some(timeout),
-                drain_windows,
-                mem::default_limit(),
-                RunOwner::Agent,
-                LeftoverPolicy::Command,
-                None,
-            )
-            .await
+            run_shell_line(&exec_str, ws.as_path(), timeout, drain_windows).await
         };
 
         // Stream-size marker: the engine reports stdin-fed bytes consumed via a stderr marker,
@@ -2390,17 +2402,7 @@ impl ShellTool {
                 sentinel_rerun = true;
                 // This platform's interpreter reads the whole text itself, so the re-executed line
                 // has no single-line limit to check.
-                let mut original = build_shell_command(base.as_ref(), ws.as_path());
-                run_command_with_timeout(
-                    &mut original,
-                    Some(timeout),
-                    drain_windows,
-                    mem::default_limit(),
-                    RunOwner::Agent,
-                    LeftoverPolicy::Command,
-                    None,
-                )
-                .await
+                run_shell_line(base.as_ref(), ws.as_path(), timeout, drain_windows).await
             }
             None => result,
         };
@@ -2668,15 +2670,16 @@ impl ShellTool {
 /// `~/.cargo/bin` is added too. Managed bun is LAST, so a user-installed bun keeps precedence.
 fn extra_shell_path_prefixes() -> Vec<PathBuf> {
     let mut v = Vec::new();
+    let dirs = UserDirs::new();
 
-    // `$CARGO_HOME/bin` if set, else `~/.cargo/bin`.
+    // `$CARGO_HOME/bin` when set, plus `~/.cargo/bin` unconditionally as belt-and-suspenders.
     if let Some(dir) = crate::util::cargo_bin_dir() {
         v.push(dir);
     }
 
     if let Ok(cargo_home) = std::env::var("CARGO_HOME")
         && !cargo_home.is_empty()
-        && let Some(dirs) = UserDirs::new()
+        && let Some(dirs) = &dirs
     {
         v.push(dirs.home_dir().join(".cargo").join("bin"));
     }
@@ -2686,7 +2689,7 @@ fn extra_shell_path_prefixes() -> Vec<PathBuf> {
     }
 
     #[cfg(unix)]
-    if let Some(dirs) = UserDirs::new() {
+    if let Some(dirs) = &dirs {
         v.push(dirs.home_dir().join(".npm-global").join("bin"));
     }
     #[cfg(target_os = "macos")]
@@ -3056,9 +3059,13 @@ impl Tool for ShellTool {
         };
         let timeout_secs = json!({
             "type": "integer",
-            "description": format!("Timeout in seconds (default 600, max 3600){background_note}."),
+            "description": format!(
+                "Timeout in seconds (default {}, max {}){background_note}.",
+                DEFAULT_SHELL_TIMEOUT.as_secs(),
+                MAX_SHELL_TIMEOUT_SECS
+            ),
             "minimum": 1,
-            "maximum": 3600
+            "maximum": MAX_SHELL_TIMEOUT_SECS
         });
         match self.mode {
             ShellMode::ReadOnly => super::tool_params_schema(
