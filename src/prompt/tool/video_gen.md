@@ -3,3 +3,5 @@ Generate a clip with an AI video model, or restyle a clip you already have. The 
 A local path must be inside your own workspace; a frame anchor or an edit's guiding picture may also be a public HTTPS URL. An edit takes its length from its source clip.
 
 This changes what a model renders; it does not assemble a recording. Cutting, trimming, retitling and sound over real footage belong to `hyperframes` when it is in your tool set. Each call bills a paid job and may take up to an hour — never repeat a submitted call, even a stalled or timed-out one. The result is the path to the video, marked `[VIDEO:path]`, followed by the clip's timeline of frames, speech and sound labels; name the marker in your reply to send it, and send the result before making another call.
+
+After a result has come back, call this tool no more than 1–2 times in a row for a fresh result: when the latest clip is unsatisfactory, show it to the user and offer concrete options for refining it rather than generating again and again until you consider the result good. Where there is no user to show it to, stop after 1–2 tries and report the best result with what you would refine next.
