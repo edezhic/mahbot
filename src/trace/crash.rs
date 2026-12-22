@@ -183,8 +183,8 @@ mod unix {
         PANIC_SECS.store(secs, Ordering::Release);
     }
 
-    /// Install the death recorders and start the detail thread. Idempotent, and it reads no
-    /// environment: the tunables are parsed here, before any later `set_var`.
+    /// Install the death recorders and start the detail thread. Idempotent. The tunables are read
+    /// from the environment here, once; the handler itself reads no environment.
     pub fn install(root: Option<PathBuf>) {
         static INSTALLED: Once = Once::new();
         INSTALLED.call_once(|| {
@@ -507,7 +507,7 @@ mod unix {
         unsafe { libc::write(fd, byte.as_ptr().cast::<libc::c_void>(), 1) };
     }
 
-    /// Busy-wait in one-millisecond steps, bounded: `nanosleep` is async-signal-safe.
+    /// Sleep-wait in one-millisecond steps, bounded: `nanosleep` is async-signal-safe.
     fn wait_ms(bound: u64) {
         let mut elapsed = 0;
         while !DONE.load(Ordering::Acquire) && elapsed < bound {
@@ -600,8 +600,10 @@ mod unix {
         ready > 0 && poll.revents & libc::POLLOUT != 0
     }
 
-    /// Take what is still unread in the capture pipe into the file, one `output` event per line.
-    /// Non-blocking and bounded: the buffers stay small on the alternate signal stack.
+    /// Take what is still unread in the capture pipe into the file, one `output` event per
+    /// non-empty line fragment of each read: a line cut across reads becomes several events.
+    /// Non-blocking — the read end is non-blocking — and bounded: the buffers stay small on the
+    /// alternate signal stack.
     fn drain_capture() {
         let fd = crate::trace::capture_read_fd();
         if fd < 0 {
@@ -610,21 +612,18 @@ mod unix {
         let mut buffer = [0_u8; 1024];
         let mut total = 0_usize;
         while total < MAX_DRAIN_BYTES {
-            let mut poll = libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid descriptor, and the struct outlives the call.
-            let ready = unsafe { libc::poll(&raw mut poll, 1, 0) };
-            if ready <= 0 {
-                break;
-            }
-            // SAFETY: `read` on an open descriptor is async-signal-safe; the buffer is writable.
+            // SAFETY: `read` on an open non-blocking descriptor is async-signal-safe; the buffer
+            // is writable.
             let read =
                 unsafe { libc::read(fd, buffer.as_mut_ptr().cast::<libc::c_void>(), buffer.len()) };
-            if read <= 0 {
+            if read == 0 {
                 break;
+            }
+            if read < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                break; // `EAGAIN` — nothing more is readable now — or a broken descriptor.
             }
             let read = usize::try_from(read).unwrap_or(0);
             total += read;
@@ -744,7 +743,7 @@ mod unix {
         body
     }
 
-    /// Walk the frame pointer chain of the faulting thread. It runs while that thread spins in
+    /// Walk the frame pointer chain of the faulting thread. It runs while that thread sleeps in
     /// [`wait_ms`], not suspended, so the read is best-effort and the bounds keep a corrupt chain
     /// from wandering.
     fn walk(regs: &Regs, max: usize) -> Vec<usize> {
@@ -1316,9 +1315,19 @@ mod unix {
             let mut fds = [0_i32; 2];
             // SAFETY: `pipe` writes two open descriptors into the array.
             assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+            // SAFETY: `fcntl` on an open descriptor; the capture read end is non-blocking.
+            let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+            assert_ne!(flags, -1);
+            // SAFETY: `fcntl` on an open descriptor.
+            assert_ne!(
+                unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+                -1
+            );
             // SAFETY: the descriptor is open and the buffer outlives the call.
             unsafe { libc::write(fds[1], b"one\ntwo".as_ptr().cast(), 7) };
             crate::trace::arm_capture_for_test(fds[0]);
+            drain_capture();
+            // An empty non-blocking pipe with its writer still open must return, not wait.
             drain_capture();
             // SAFETY: both descriptors are open and owned here.
             unsafe {

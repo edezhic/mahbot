@@ -59,8 +59,18 @@ pub(super) fn install_platform(root: &Path) -> std::io::Result<()> {
     }
     super::save_fallback_fds(original_out, original_err);
 
-    // The reader must exist before the streams become a pipe nobody drains.
+    // The reader must exist before the streams become a pipe nobody drains. Its read end is
+    // non-blocking because the fault recorder shares it: a blocking read there would hang a dying
+    // process.
     let capture_fd = reader.as_raw_fd();
+    // SAFETY: `fcntl` on an open descriptor.
+    let flags = unsafe { libc::fcntl(capture_fd, libc::F_GETFL) };
+    if flags == -1
+        // SAFETY: `fcntl` on an open descriptor.
+        || unsafe { libc::fcntl(capture_fd, libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1
+    {
+        return Err(std::io::Error::last_os_error());
+    }
     super::CAPTURE_STATE.store(super::CaptureState::Arming);
     if let Err(error) = spawn_threads(reader, root.to_path_buf()) {
         super::CAPTURE_STATE.store(super::CaptureState::Idle);
@@ -192,7 +202,7 @@ fn spawn_threads(reader: std::fs::File, root: PathBuf) -> std::io::Result<()> {
 fn reader_loop(mut reader: std::fs::File, tx: &SyncSender<Vec<u8>>) {
     let mut buffer = [0_u8; 8192];
     let mut lines = Lines::new();
-    while let Some(read) = read_chunk(&mut reader, &mut buffer) {
+    while let Some(read) = next_chunk(&mut reader, &mut buffer) {
         for line in lines.push(&buffer[..read]) {
             send(tx, line);
         }
@@ -251,15 +261,72 @@ fn silence_standard_streams() {
     super::point_standard_streams(-1, -1);
 }
 
+/// The outcome of one read from the capture.
+#[derive(Debug, PartialEq, Eq)]
+enum Chunk {
+    Read(usize),
+    WouldBlock,
+    Eof,
+}
+
 /// One read a signal cannot end: `Interrupted` is retried, because std's `read` does not.
-fn read_chunk(reader: &mut impl std::io::Read, buffer: &mut [u8]) -> Option<usize> {
+fn read_chunk(reader: &mut impl std::io::Read, buffer: &mut [u8]) -> Chunk {
     loop {
         match reader.read(buffer) {
-            Ok(0) => return None,
-            Ok(read) => return Some(read),
+            Ok(0) => return Chunk::Eof,
+            Ok(read) => return Chunk::Read(read),
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(_) => return None,
+            Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                return Chunk::WouldBlock;
+            }
+            Err(_) => return Chunk::Eof,
         }
+    }
+}
+
+/// Wait until the non-blocking capture has bytes or hangs up; `false` when the wait itself failed.
+#[cfg(unix)]
+fn wait_readable(reader: &std::fs::File) -> bool {
+    use std::os::fd::AsRawFd as _;
+    loop {
+        let mut poll = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one valid descriptor, and the struct outlives the call.
+        let ready = unsafe { libc::poll(&raw mut poll, 1, -1) };
+        if ready > 0 {
+            return true;
+        }
+        if ready < 0 && std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+            return false;
+        }
+    }
+}
+
+/// The next chunk from the capture, or `None` at its end.
+#[cfg(unix)]
+fn next_chunk(reader: &mut std::fs::File, buffer: &mut [u8]) -> Option<usize> {
+    loop {
+        if !wait_readable(reader) {
+            return None;
+        }
+        match read_chunk(reader, buffer) {
+            Chunk::Read(read) => return Some(read),
+            // Another reader took the bytes first: wait again rather than end the capture.
+            Chunk::WouldBlock => {}
+            Chunk::Eof => return None,
+        }
+    }
+}
+
+/// The next chunk from the capture, or `None` at its end.
+#[cfg(not(unix))]
+fn next_chunk(reader: &mut std::fs::File, buffer: &mut [u8]) -> Option<usize> {
+    match read_chunk(reader, buffer) {
+        Chunk::Read(read) => Some(read),
+        Chunk::WouldBlock | Chunk::Eof => None,
     }
 }
 
@@ -454,9 +521,9 @@ mod tests {
 
     #[test]
     fn a_signal_on_the_drain_thread_does_not_end_it() {
-        struct SignalThenData(usize);
+        struct Scripted(usize);
 
-        impl std::io::Read for SignalThenData {
+        impl std::io::Read for Scripted {
             fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
                 match self.0 {
                     0 => {
@@ -465,6 +532,10 @@ mod tests {
                     }
                     1 => {
                         self.0 = 2;
+                        Err(std::io::Error::from(std::io::ErrorKind::WouldBlock))
+                    }
+                    2 => {
+                        self.0 = 3;
                         buffer[..3].copy_from_slice(b"abc");
                         Ok(3)
                     }
@@ -473,10 +544,51 @@ mod tests {
             }
         }
 
-        let mut reader = SignalThenData(0);
+        let mut reader = Scripted(0);
         let mut buffer = [0_u8; 8];
-        assert_eq!(read_chunk(&mut reader, &mut buffer), Some(3));
+        assert_eq!(read_chunk(&mut reader, &mut buffer), Chunk::WouldBlock);
+        assert_eq!(read_chunk(&mut reader, &mut buffer), Chunk::Read(3));
         assert_eq!(&buffer[..3], b"abc");
-        assert_eq!(read_chunk(&mut reader, &mut buffer), None);
+        assert_eq!(read_chunk(&mut reader, &mut buffer), Chunk::Eof);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(trace_crash)] // the capture state is global
+    fn the_reader_waits_on_a_nonblocking_pipe_and_ends_on_eof() {
+        use std::io::Write as _;
+        use std::os::fd::FromRawFd as _;
+
+        let mut fds = [0_i32; 2];
+        // SAFETY: `pipe` writes two open descriptors into the array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+        // SAFETY: `fcntl` on an open descriptor.
+        let flags = unsafe { libc::fcntl(fds[0], libc::F_GETFL) };
+        assert_ne!(flags, -1);
+        // SAFETY: `fcntl` on an open descriptor.
+        assert_ne!(
+            unsafe { libc::fcntl(fds[0], libc::F_SETFL, flags | libc::O_NONBLOCK) },
+            -1
+        );
+        // SAFETY: both descriptors are open and owned here.
+        let (reader, mut writer) = unsafe {
+            (
+                std::fs::File::from_raw_fd(fds[0]),
+                std::fs::File::from_raw_fd(fds[1]),
+            )
+        };
+        let (tx, rx) = sync_channel::<Vec<u8>>(4);
+        let tx_ref = &tx;
+        std::thread::scope(|scope| {
+            let handle = scope.spawn(move || reader_loop(reader, tx_ref));
+            // The reader polls an empty pipe instead of ending on the would-block.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            writer.write_all(b"one\ntwo\n").unwrap();
+            drop(writer);
+            handle.join().unwrap();
+        });
+        let lines: Vec<Vec<u8>> = rx.try_iter().collect();
+        assert_eq!(lines, [b"one".to_vec(), b"two".to_vec()]);
+        super::super::disarm_capture_for_test();
     }
 }
