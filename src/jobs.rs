@@ -1406,7 +1406,7 @@ async fn cancel_rounds_for_session(target_agent_id: &str) -> Result<usize> {
             }
             continue;
         }
-        if let Err(e) = crate::cancel::clear_quick_round(conn, id, None).await {
+        if let Err(e) = crate::cancel::clear_quick_round(conn, id).await {
             warn!(round = %id, error = %e, "Failed to delete a cancelled round's rows — ending the rest");
         }
     }
@@ -2358,33 +2358,22 @@ async fn job_caller(conn: &Connection, job_id: &str) -> Result<Option<JobCaller>
     }))
 }
 
-/// A live analyze round of the caller's: the cancel action needs its ownership AND the execution
-/// directory its synthetic search engine is named after — both from one read.
-pub(crate) struct CallerAnalyzeRound {
-    /// Its `place`, when dispatched with one.
-    pub(crate) exec_dir: Option<String>,
-}
-
-/// The analyze round named by `job_id` when it is `caller`'s to stop: its delivery address
+/// Whether the analyze round named by `job_id` is `caller`'s to stop: its delivery address
 /// ([`target_agent_id`]) must be the caller's session. The `kind = 'analyze'` filter is
 /// load-bearing: it refuses the `deep` depth's `research` job and every worker round.
 pub(crate) async fn analyze_round_owned_by(
     conn: &Connection,
     job_id: &str,
     caller: &str,
-) -> Result<Option<CallerAnalyzeRound>> {
-    let Some(exec_dir) = conn
-        .query_optional(
-            "SELECT exec_dir FROM jobs WHERE id = ?1 AND kind = ?2 AND target_agent_id = ?3",
+) -> Result<bool> {
+    Ok(!conn
+        .query(
+            "SELECT 1 FROM jobs WHERE id = ?1 AND kind = ?2 AND target_agent_id = ?3",
             params![job_id, ANALYZE_KIND, caller],
-            |r| r.get::<Option<String>>(0),
         )
         .await
-        .context("read the round's own row")?
-    else {
-        return Ok(None);
-    };
-    Ok(Some(CallerAnalyzeRound { exec_dir }))
+        .context("check the round's owner")?
+        .is_empty())
 }
 
 /// Boot-resume preamble shared by the analyze/research paths. Order is load-bearing: aborting-guard
@@ -6702,6 +6691,55 @@ mod tests {
         conn.execute("DELETE FROM jobs WHERE id = 'other_stage_round'", params![])
             .await
             .expect("clean up this test's other round");
+    }
+
+    /// Ending a stage releases the search engine its placed quick round held: the session-end
+    /// cancel path resolves the round's place itself.
+    #[tokio::test]
+    async fn cancel_rounds_for_session_releases_a_placed_rounds_engine() {
+        crate::util::test::init_management_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let dir = tempfile::tempdir().unwrap();
+        let place_path =
+            crate::util::strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap())
+                .to_str()
+                .unwrap()
+                .to_string();
+        let place = crate::tools::delegation::workspace_at_dir(&place_path)
+            .await
+            .expect("the fixture directory resolves to a place");
+        crate::workspace_index::get_or_init_engine(&place.name, std::path::Path::new(&place.path))
+            .expect("the placed round's engine registers");
+        spawn_job(
+            conn,
+            "stage_placed_round",
+            "task",
+            "cancel_rounds_ws",
+            "caller-user",
+            "gui",
+            Role::Engineer,
+            &[],
+            &SpawnChild::Analyze,
+            Dispatch {
+                target: Some("ticket_stage_placed_engineer"),
+                exec_dir: Some(&place_path),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("seed the placed round");
+        dir.close().unwrap();
+
+        assert_eq!(
+            cancel_rounds_for_session("ticket_stage_placed_engineer")
+                .await
+                .expect("the stage's rounds end"),
+            1
+        );
+        assert!(
+            crate::workspace_index::get_engine_by_name(&place.name).is_none(),
+            "an ended stage's placed round must not leave its picker/watcher held"
+        );
     }
 
     /// A ticket's stages are ended with it: a suspended one's rounds and queued results go.

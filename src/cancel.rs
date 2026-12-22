@@ -27,18 +27,18 @@ fn signal_round(job_id: &str, work: &WorkUnit) {
     crate::agent::registry::NON_AGENT_CALLS.remove_by_work(work);
 }
 
-/// Cancellation of a live quick round and deletion of its durable rows, the shared tail.
-pub(crate) async fn clear_quick_round(
-    conn: &Connection,
-    job_id: &str,
-    exec_dir: Option<&str>,
-) -> anyhow::Result<()> {
+/// Cancellation of a live quick round and deletion of its durable rows, the shared tail. The
+/// round's place is read FIRST, so a lookup failure leaves the cancel untouched.
+pub(crate) async fn clear_quick_round(conn: &Connection, job_id: &str) -> anyhow::Result<()> {
+    let exec_dir = crate::jobs::job_row(conn, job_id)
+        .await?
+        .and_then(|job| job.exec_dir);
     signal_round(job_id, &WorkUnit::analyze_round(job_id.to_string(), ""));
     // Row removal is what makes the stop durable: a failure means no cancellation.
     crate::jobs::delete_round_rows(conn, job_id).await?;
     // A cancelled round never resumes: its placed engine goes now, by path.
     if let Some(dir) = exec_dir {
-        crate::tools::delegation::release_placed_engine(dir);
+        crate::tools::delegation::release_placed_engine(&dir);
     }
     Ok(())
 }
@@ -50,13 +50,13 @@ pub(crate) async fn cancel_round(
     caller: &str,
 ) -> anyhow::Result<Option<CancelOutcome>> {
     let conn = &crate::session::store().conn;
-    let Some((outcome, place)) = locate(conn, job_id, caller)
+    let Some(outcome) = locate(conn, job_id, caller)
         .await
         .map_err(|e| e.context(not_located(job_id)))?
     else {
         return Ok(None);
     };
-    clear_quick_round(conn, job_id, place.as_deref())
+    clear_quick_round(conn, job_id)
         .await
         .map_err(|e| e.context(not_discarded(job_id)))?;
     tracing::info!(job = %job_id, ?outcome, "Analyze round cancelled");
@@ -66,12 +66,7 @@ pub(crate) async fn cancel_round(
 /// Stop one quick round by its id alone — the Running Agents view's cancel door.
 pub(crate) async fn cancel_quick_run(job_id: &str) -> anyhow::Result<CancelOutcome> {
     let conn = &crate::session::store().conn;
-    let exec_dir = crate::jobs::job_row(conn, job_id)
-        .await
-        .ok()
-        .flatten()
-        .and_then(|job| job.exec_dir);
-    clear_quick_round(conn, job_id, exec_dir.as_deref()).await?;
+    clear_quick_round(conn, job_id).await?;
     Ok(CancelOutcome::Signalled)
 }
 
@@ -83,12 +78,12 @@ fn not_located(job_id: &str) -> anyhow::Error {
     )
 }
 
-/// The rows could not be removed: the cancellation did not happen.
+/// The round's place could not be read or its rows removed: the cancellation did not happen.
 fn not_discarded(job_id: &str) -> anyhow::Error {
     anyhow::anyhow!(
-        "the cancellation of analysis job {job_id} could not be put in place — its rows could \
-         not be removed, so this round's live run delivers nothing but a later start of the \
-         product may still deliver its result"
+        "the cancellation of analysis job {job_id} could not be put in place — its row could not \
+         be read or removed, so this round may still run or a later start of the product may \
+         still deliver its result"
     )
 }
 
@@ -97,16 +92,16 @@ async fn locate(
     conn: &Connection,
     job_id: &str,
     caller: &str,
-) -> anyhow::Result<Option<(CancelOutcome, Option<String>)>> {
-    if let Some(round) = crate::jobs::analyze_round_owned_by(conn, job_id, caller).await? {
-        return Ok(Some((CancelOutcome::Signalled, round.exec_dir)));
+) -> anyhow::Result<Option<CancelOutcome>> {
+    if crate::jobs::analyze_round_owned_by(conn, job_id, caller).await? {
+        return Ok(Some(CancelOutcome::Signalled));
     }
     if let Some((envelope, target)) = crate::jobs::pending_envelope(conn, job_id).await? {
         // Only an analyze result addressed to this caller is a discard.
         if envelope.kind == crate::agent::message_router::MessageKind::AnalyzeToolResult
             && target == caller
         {
-            return Ok(Some((CancelOutcome::Swept, None)));
+            return Ok(Some(CancelOutcome::Swept));
         }
     }
     Ok(None)
@@ -177,13 +172,7 @@ async fn hand_off_rows(
     if crate::research_cleanup::research_cleanup_row_exists(conn, job_id).await? {
         // DEFENSIVE: not expected on the Cancelled exits — cleanup dispatch follows a completion
         // boundary they never reach; this keeps the racing-completion window safe.
-        if let Err(e) = conn
-            .execute(
-                "DELETE FROM pending_jobs WHERE id = ?1",
-                crate::db::params![job_id],
-            )
-            .await
-        {
+        if let Err(e) = crate::jobs::delete_pending_job(conn, job_id).await {
             tracing::warn!(job = %job_id, error = %e, "pending_jobs removal failed during cancel handoff");
         }
         delete_results_archive(job_id).await;
