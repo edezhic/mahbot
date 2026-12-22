@@ -4390,6 +4390,7 @@ mod tests {
             "PRAGMA `stats`",
             "PRAGMA foreign_key_list(tickets)",
             "PRAGMA page_size(8192)",
+            "SELECT \"PRAGMA\" FROM t",
             ";;SELECT 1",
         ] {
             assert!(

@@ -833,10 +833,11 @@ fn resolve_db_list(name: &str, root: &Path) -> Result<Vec<(String, PathBuf)>> {
 }
 
 /// Reject SQL containing mutation keywords (whole-word, case-insensitive) or a PRAGMA not on the
-/// read-only allowlist ([`turso_mod::READER_PRAGMAS`]); literals, comments and quoted identifiers
-/// are stripped first, and anything left in SQL position is matched fail-closed. The reader's own
-/// rule ([`turso_mod::reader_refusal`]) comes first, so a query this path accepts is never refused
-/// by the reader that serves it.
+/// read-only allowlist ([`turso_mod::READER_PRAGMAS`]); string literals and comments are stripped,
+/// quoted identifiers yield tokens marked `quoted` that keyword matching skips, and anything else
+/// in SQL position is matched fail-closed. The reader's own rule
+/// ([`turso_mod::reader_refusal`]) comes first, so a query this path accepts is never refused by
+/// the reader that serves it.
 pub(crate) fn validate_read_only(sql: &str) -> Result<()> {
     if let Some(refusal) = turso_mod::reader_refusal(sql) {
         bail!("query rejected: {refusal}");
@@ -844,36 +845,35 @@ pub(crate) fn validate_read_only(sql: &str) -> Result<()> {
     let tokens = scan_sql(sql).map_err(|e| anyhow!("query rejected: {e}"))?;
     for (idx, token) in tokens.iter().enumerate() {
         if !token.quoted {
-            let upper = token.text.to_uppercase();
-            if BLOCKLIST.contains(&upper.as_str()) {
+            if BLOCKLIST.contains(&token.text.to_uppercase().as_str()) {
                 bail!("query rejected: contains blocked keyword '{}'", token.text);
             }
-        }
-        if token.text.eq_ignore_ascii_case("PRAGMA") {
-            let Some(name) = tokens.get(idx + 1) else {
-                bail!("query rejected: incomplete PRAGMA statement");
-            };
-            if !turso_mod::READER_PRAGMAS.contains(&name.text.to_lowercase().as_str()) {
-                bail!(
-                    "query rejected: PRAGMA '{}' is not on the read-only allowlist \
-                     (mutating PRAGMAs are blocked; the connection is read-only)",
-                    name.text
-                );
+            if token.text.eq_ignore_ascii_case("PRAGMA") {
+                let Some(name) = tokens.get(idx + 1) else {
+                    bail!("query rejected: incomplete PRAGMA statement");
+                };
+                if !turso_mod::READER_PRAGMAS.contains(&name.text.to_lowercase().as_str()) {
+                    bail!(
+                        "query rejected: PRAGMA '{}' is not on the read-only allowlist \
+                         (mutating PRAGMAs are blocked; the connection is read-only)",
+                        name.text
+                    );
+                }
             }
         }
     }
     Ok(())
 }
 
-/// One token from [`scan_sql`]. `quoted` marks a token that came from a quoted identifier — its
-/// content never matches the mutation-keyword blocklist.
+/// One token from [`scan_sql`]. `quoted` marks a token that came from a quoted identifier: it still
+/// yields a token so a PRAGMA name resolves, while keyword matching skips it.
 struct SqlToken {
     text: String,
     quoted: bool,
 }
 
-/// Split SQL into whole-word tokens, stripping string literals, comments and quoted identifiers; a
-/// quoted identifier still yields one token so PRAGMA names can be resolved.
+/// Split SQL into whole-word tokens, stripping string literals and comments; a quoted identifier
+/// yields one token marked `quoted` so PRAGMA names resolve while keyword matching skips it.
 fn scan_sql(sql: &str) -> Result<Vec<SqlToken>, String> {
     fn flush_word(tokens: &mut Vec<SqlToken>, word: &mut String) {
         if !word.is_empty() {
@@ -1130,6 +1130,8 @@ mod tests {
             "/* DELETE FROM logs */ SELECT 1",
             "SELECT \"UPDATE\" FROM t",
             "SELECT [drop] FROM t",
+            "SELECT \"PRAGMA\" FROM t",
+            "SELECT [pragma] FROM t",
             "SELECT 'it''s analyze time' FROM t",
         ] {
             assert!(validate_read_only(sql).is_ok(), "should accept: {sql}");
