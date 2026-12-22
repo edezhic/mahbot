@@ -19,6 +19,7 @@ use crate::git::commands::{
     has_unstaged_changes, run_git_add_all, run_git_head, run_git_status, run_git_worktree_snapshot,
     run_git_write_tree,
 };
+use crate::jobs::AgentKind;
 use crate::outcome::Outcome;
 use crate::pipeline::board::Ticket;
 use crate::prompt::{load_prompt, load_prompt_sections, substitute};
@@ -58,7 +59,7 @@ const PASS_SCORE: u8 = 9;
 #[derive(Copy, Clone)]
 struct Cohort {
     slot: Slot,
-    kind: crate::jobs::AgentKind,
+    kind: AgentKind,
     prompt_template: &'static str,
     angles_path: &'static str,
     extraction_prompt_path: &'static str,
@@ -67,7 +68,7 @@ struct Cohort {
 /// Read-only code reviewers; the cohort size is calibrated per round.
 const REVIEWER: Cohort = Cohort {
     slot: Slot::Reviewer,
-    kind: crate::jobs::AgentKind::Reviewer,
+    kind: AgentKind::Reviewer,
     prompt_template: "review.md",
     angles_path: "review_angles.md",
     extraction_prompt_path: "extraction/reviewer.md",
@@ -76,7 +77,7 @@ const REVIEWER: Cohort = Cohort {
 /// The functional tester — the participant that may run the product.
 const TESTER: Cohort = Cohort {
     slot: Slot::Tester,
-    kind: crate::jobs::AgentKind::Tester,
+    kind: AgentKind::Tester,
     prompt_template: "qa.md",
     angles_path: "qa_angles.md",
     extraction_prompt_path: "extraction/qa.md",
@@ -106,7 +107,7 @@ impl Cohort {
     /// This participant's name: the tester is its only member, reviewers are numbered by slot.
     fn label(self, slot: &AgentSlot) -> String {
         match self.kind {
-            crate::jobs::AgentKind::Tester => "functional tester".to_string(),
+            AgentKind::Tester => "functional tester".to_string(),
             _ => format!("code reviewer {}", slot.idx + 1),
         }
     }
@@ -162,16 +163,15 @@ async fn round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str, resume: bo
 async fn resumed_round_profile(ws: &Workspace, ticket: &Ticket, job_id: &str) -> Profile {
     let live = crate::workspace_profile::read(ws).profile;
     match crate::jobs::round_profile(job_id).await {
-        Ok(Some(recorded)) => crate::workspace_profile::Profile::from_json(&recorded)
-            .unwrap_or_else(|e| {
-                warn!(
-                    ticket = %ticket.id,
-                    job = %job_id,
-                    error = %e,
-                    "Unreadable round profile — finishing the round on the live profile",
-                );
-                live
-            }),
+        Ok(Some(recorded)) => Profile::from_json(&recorded).unwrap_or_else(|e| {
+            warn!(
+                ticket = %ticket.id,
+                job = %job_id,
+                error = %e,
+                "Unreadable round profile — finishing the round on the live profile",
+            );
+            live
+        }),
         Ok(None) => live,
         Err(e) => {
             warn!(
@@ -229,15 +229,11 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
         record_round_profile(&ticket, &job_id, &profile).await;
     }
     let plan = if resume {
-        let reviewer_name = staffing
-            .reviewer
-            .as_ref()
-            .and_then(|staffed| staffed.name());
         let reviewers = roster
             .iter()
             .filter(|row| row.kind == REVIEWER.kind.as_str());
         let testers = roster.iter().filter(|row| row.kind == TESTER.kind.as_str());
-        if !super::roster_matches_staffing(reviewers, reviewer_name)
+        if !super::roster_matches_staffing(reviewers, staffing.reviewer_name())
             || !super::roster_matches_staffing(testers, staffing.tester.name())
         {
             warn!(
@@ -288,6 +284,13 @@ struct RoundStaffing {
     tester: Staffed,
 }
 
+impl RoundStaffing {
+    /// The reviewer's custom role name, `None` when the profile staffs no custom reviewer.
+    fn reviewer_name(&self) -> Option<&str> {
+        self.reviewer.as_ref().and_then(Staffed::name)
+    }
+}
+
 /// Staffing, or `None` when the round must wait: the reviewer may be dropped and the tester may
 /// not; an unreadable role waits.
 async fn round_staffing(profile: &Profile) -> Option<RoundStaffing> {
@@ -302,8 +305,9 @@ async fn round_staffing(profile: &Profile) -> Option<RoundStaffing> {
     Some(RoundStaffing { reviewer, tester })
 }
 
-/// One round's dispatch plan; the reviewer cohort is empty exactly when the code review does not
-/// run.
+/// One round's dispatch plan. The reviewer cohort is empty when the profile drops the code review
+/// or the identical-content rule skips it; a resumed round can still carry rows the live profile no
+/// longer staffs, so a non-empty cohort does not by itself mean the review runs.
 struct RoundPlan {
     reviewers: Vec<AgentSlot>,
     testers: Vec<AgentSlot>,
@@ -379,10 +383,7 @@ impl RoundPlan {
         let cohorts = [
             (
                 REVIEWER.kind,
-                staffing
-                    .reviewer
-                    .as_ref()
-                    .and_then(|staffed| staffed.name()),
+                staffing.reviewer_name(),
                 reviewers.as_slice(),
             ),
             (TESTER.kind, staffing.tester.name(), testers.as_slice()),
@@ -403,7 +404,7 @@ impl RoundPlan {
     ///
     /// `None` unless it carries exactly [`TESTER_COUNT`] tester row and no other kind.
     fn from_roster(roster: &[crate::jobs::AgentRow]) -> Option<Self> {
-        let cohort = |kind: crate::jobs::AgentKind| -> Vec<AgentSlot> {
+        let cohort = |kind: AgentKind| -> Vec<AgentSlot> {
             roster
                 .iter()
                 .filter(|row| row.kind == kind.as_str())
@@ -471,7 +472,7 @@ async fn run_project_commands(
     };
 
     let mut lines = String::new();
-    let mut failed_at: Option<&str> = None;
+    let mut failed_label: Option<&str> = None;
     for (label, cmd) in commands.commands() {
         let Some(cmd) = cmd else {
             continue;
@@ -491,24 +492,24 @@ async fn run_project_commands(
             }
             Ok((output, exit_code)) => {
                 failed_command_record(&mut lines, label, cmd, elapsed(), exit_code, &output);
-                failed_at = Some(label);
+                failed_label = Some(label);
                 break;
             }
             Err(e) => {
                 write_failed(&mut lines, label, cmd, elapsed(), "", &e.to_string());
-                failed_at = Some(label);
+                failed_label = Some(label);
                 break;
             }
         }
     }
 
-    let footer = match failed_at {
+    let footer = match failed_label {
         Some(label) => format!("{} `{label}`", load_prompt("pipeline/commands_failed.md")),
         None => load_prompt("pipeline/commands_passed.md"),
     };
     Ok(Some(ProjectCommands {
         section: format!("**Project commands**\n\n{}\n\n{footer}", lines.trim_end()),
-        passed: failed_at.is_none(),
+        passed: failed_label.is_none(),
     }))
 }
 
@@ -663,10 +664,7 @@ async fn execute_round(
     };
     // The custom role the comment is written beside: the one both cohorts share, or none when two
     // judged.
-    let reviewer_name = staffing
-        .reviewer
-        .as_ref()
-        .and_then(|staffed| staffed.name());
+    let reviewer_name = staffing.reviewer_name();
     let tester_name = staffing.tester.name();
     let (role_name, staff_line) = match (reviewer_name, tester_name) {
         (Some(reviewed), Some(tested)) if reviewed != tested => (
@@ -677,11 +675,7 @@ async fn execute_round(
         ),
         (reviewed, tested) => (reviewed.or(tested), None),
     };
-    let results: Vec<Labelled> = reviewer_results
-        .iter()
-        .chain(&tester_results)
-        .cloned()
-        .collect();
+    let results: Vec<Labelled> = reviewer_results.into_iter().chain(tester_results).collect();
     process_round_verdicts(
         &ws,
         &ticket,
@@ -948,10 +942,9 @@ fn should_skip_review(
     current_tree: Option<&str>,
     porcelain: &str,
 ) -> bool {
-    let (Some(base_head), Some(base_tree)) = (reviewed_head, reviewed_tree) else {
-        return false;
-    };
-    let (Some(head), Some(tree)) = (current_head, current_tree) else {
+    let (Some(base_head), Some(base_tree), Some(head), Some(tree)) =
+        (reviewed_head, reviewed_tree, current_head, current_tree)
+    else {
         return false;
     };
     head == base_head && tree == base_tree && !has_unstaged_changes(porcelain)
@@ -1227,7 +1220,7 @@ mod tests {
     }
 
     /// The criteria a prompt carries: the owner's text wins, the shipped list fills a shipped role,
-    /// a custom role gets none.
+    /// a custom role gets its own instructions.
     #[tokio::test]
     #[serial_test::serial]
     async fn approval_criteria_follow_the_owner_and_the_staffing() {
