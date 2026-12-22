@@ -522,7 +522,10 @@ impl Role {
                     "agents",
                     ToolGrant::Agents(Role::Maintainer),
                 ));
-                t.push(Box::new(CreateTicketTool::new("maintainer", ws)));
+                t.push(Box::new(CreateTicketTool::new(
+                    Role::Maintainer.as_str(),
+                    ws,
+                )));
                 t
             }
             Role::Assistant => Self::assistant_core_tools(account, &chrome_sessions),

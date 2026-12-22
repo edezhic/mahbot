@@ -13,7 +13,6 @@ use std::fmt::Write as _;
 
 use crate::pipeline::board::{TicketPhase, store as board_store};
 use crate::tools::ToolAnswer;
-use crate::workspace::WorkspaceStore;
 use crate::workspace_profile;
 use crate::workspace_profile::{Profile, Runs, Slot, SlotRole};
 use crate::{Role, Tool, Workspace, WorkspaceStatus};
@@ -402,15 +401,7 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
             None => "unknown (the selection could not be read)",
         }
     );
-    match commands.as_ref().filter(|commands| !commands.is_empty()) {
-        Some(commands) => {
-            let _ = writeln!(out, "- diagnostics:");
-            write_commands(&mut out, commands, "  ");
-        }
-        None => {
-            let _ = writeln!(out, "- diagnostics: not discovered");
-        }
-    }
+    write_diagnostics(&mut out, commands.as_ref(), "- diagnostics");
     Ok(out.trim_end().to_string())
 }
 
@@ -497,13 +488,15 @@ pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
     let read = workspace_profile::read(&ws);
     let state = &read.state;
     let mut out = format!("Workspace '{}' profile:\n", ws.name);
-    match state {
+    let staffing = match state {
+        // For an unconfirmed workspace the staffing below is what confirmation would put in force.
         ProfileState::Unconfirmed => {
             let _ = writeln!(
                 out,
                 "- status: waiting for confirmation — the pipeline does not run until the \
                  profile is confirmed; the `confirm_profile` action accepts it"
             );
+            "staffing (what confirmation puts in force):"
         }
         ProfileState::Invalid(error) => {
             let _ = writeln!(
@@ -511,36 +504,24 @@ pub(crate) async fn show_profile(name: &str) -> anyhow::Result<String> {
                 "- status: the confirmed profile is invalid ({error}) — the workspace runs on \
                  the default profile until it is fixed"
             );
+            "staffing:"
         }
         ProfileState::Confirmed => {
             let _ = writeln!(out, "- status: confirmed");
+            "staffing:"
         }
-    }
-    // For an unconfirmed workspace the staffing below is what confirmation would put in force.
-    if matches!(state, ProfileState::Unconfirmed) {
-        let _ = writeln!(out, "staffing (what confirmation puts in force):");
-    } else {
-        let _ = writeln!(out, "staffing:");
-    }
+    };
+    let _ = writeln!(out, "{staffing}");
     out.push_str(&render_profile(&read.profile).await);
     let _ = writeln!(out);
     let commands = crate::workspace::store().get_diagnostics(&ws.name).await?;
-    match commands.as_ref().filter(|commands| !commands.is_empty()) {
-        Some(commands) => {
-            let _ = writeln!(out, "checks:");
-            write_commands(&mut out, commands, "  ");
-        }
-        None => {
-            let _ = writeln!(out, "checks: not discovered");
-        }
-    }
+    write_diagnostics(&mut out, commands.as_ref(), "checks");
     Ok(out.trim_end().to_string())
 }
 
 /// Accept the workspace's profile. It records that the owner saw and accepted the settings and
 /// copies no value, so an unpinned field keeps following the default.
 pub(crate) async fn confirm_profile(name: &str) -> anyhow::Result<String> {
-    use crate::workspace_profile::Profile;
     let ws = managed_workspace(name).await?;
     let unreadable = ws
         .profile
@@ -580,7 +561,7 @@ pub(crate) async fn confirm_profile(name: &str) -> anyhow::Result<String> {
 /// only), or a custom role's name. Criteria belong to the reviewer and tester alone; empty text
 /// restores the shipped list.
 pub(crate) async fn set_profile(args: &serde_json::Value) -> anyhow::Result<String> {
-    use crate::workspace_profile::{Edit, EditError, Slot};
+    use crate::workspace_profile::{Edit, EditError};
     let ws = managed_workspace(super::get_str(args, "workspace")?).await?;
     let stage = super::get_opt_str_strict(args, "stage")?;
     let role = super::get_opt_str_strict(args, "role")?;
@@ -770,6 +751,24 @@ fn write_commands(out: &mut String, commands: &crate::DiagnosticsCommands, inden
     }
 }
 
+/// The diagnostics commands as printed under `heading`, or `<heading>: not discovered` when none
+/// were found.
+fn write_diagnostics(
+    out: &mut String,
+    commands: Option<&crate::DiagnosticsCommands>,
+    heading: &str,
+) {
+    match commands.filter(|commands| !commands.is_empty()) {
+        Some(commands) => {
+            let _ = writeln!(out, "{heading}:");
+            write_commands(out, commands, "  ");
+        }
+        None => {
+            let _ = writeln!(out, "{heading}: not discovered");
+        }
+    }
+}
+
 /// Write the project's diagnostics commands by hand. The stored blob is read first and the given
 /// fields applied over it, so a partial call cannot blank what it did not name. A call naming no
 /// command field is refused before the store: it would rewrite the identical blob and bump
@@ -837,60 +836,46 @@ async fn use_workspace(name: &str) -> anyhow::Result<String> {
     ))
 }
 
-/// What a pause/resume does to one workspace — the rule both forms follow, so named and fleet-wide
-/// answers cannot disagree about which rows are written. A pause is written for any status: one
-/// whose first discovery has not run is held out by `pending`.
-enum PipelineChange {
-    /// Already in the requested state: reported as such, never written again.
-    Already,
-    Write,
-}
-
-fn pipeline_change(ws: &Workspace, paused: bool) -> PipelineChange {
-    if ws.paused == paused {
-        PipelineChange::Already
-    } else {
-        PipelineChange::Write
-    }
-}
-
 /// Pause or resume the named workspace's pipeline, or every managed one when no name was given.
+///
+/// Both forms follow one rule, so named and fleet-wide answers cannot disagree about which rows
+/// are written: a workspace already in the requested state is reported as such and never written
+/// again, and a pause is written for any status — one whose first discovery has not run is held
+/// out by `pending`.
 async fn pause_or_resume(name: Option<&str>, paused: bool) -> anyhow::Result<ToolAnswer> {
-    match name {
-        Some(name) => Ok(ToolAnswer::done(
+    if let Some(name) = name {
+        Ok(ToolAnswer::done(
             set_one_pipeline_paused(name, paused).await?,
-        )),
-        None => set_all_pipelines_paused(paused).await,
+        ))
+    } else {
+        let workspaces = crate::users::managed_workspaces().await?;
+        set_pipelines_paused(&workspaces, paused).await
     }
 }
 
 async fn set_one_pipeline_paused(name: &str, paused: bool) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
-    match pipeline_change(&ws, paused) {
-        PipelineChange::Already => Ok(if paused {
+    if ws.paused == paused {
+        return Ok(if paused {
             format!("The pipeline of workspace '{}' is already paused.", ws.name)
         } else {
             format!(
                 "The pipeline of workspace '{}' is not paused — nothing to resume.",
                 ws.name
             )
-        }),
-        PipelineChange::Write => {
-            crate::workspace::store()
-                .set_paused(&ws.name, paused)
-                .await?;
-            let verb = if paused { "paused" } else { "resumed" };
-            Ok(format!("Pipeline {verb} for workspace '{}'.", ws.name))
-        }
+        });
     }
+    crate::workspace::store()
+        .set_paused(&ws.name, paused)
+        .await?;
+    let verb = if paused { "paused" } else { "resumed" };
+    Ok(format!("Pipeline {verb} for workspace '{}'.", ws.name))
 }
 
-/// Pause or resume every workspace of `workspaces` where the write is honest (see
-/// [`pipeline_change`]), one line each, or [`NO_WORKSPACE`] for an empty set. Takes the store, so a
-/// fleet-wide write can never reach a row a test created. PARTIAL exactly when the requested state
-/// was not reached for a workspace.
+/// Pause or resume every workspace of `workspaces` that is not already in the requested state
+/// (the rule [`pause_or_resume`] documents), one line each, or [`NO_WORKSPACE`] for an empty set.
+/// PARTIAL exactly when the requested state was not reached for a workspace.
 async fn set_pipelines_paused(
-    store: &WorkspaceStore,
     workspaces: &[Workspace],
     paused: bool,
 ) -> anyhow::Result<ToolAnswer> {
@@ -905,10 +890,18 @@ async fn set_pipelines_paused(
     let mut out = format!("{header}\n");
     let mut incomplete = false;
     for ws in workspaces {
-        let line = match pipeline_change(ws, paused) {
-            PipelineChange::Already if paused => format!("- {}: already paused", ws.name),
-            PipelineChange::Already => format!("- {}: not paused", ws.name),
-            PipelineChange::Write => match store.set_paused(&ws.name, paused).await {
+        let line = if ws.paused == paused {
+            format!(
+                "- {}: {}",
+                ws.name,
+                if paused {
+                    "already paused"
+                } else {
+                    "not paused"
+                }
+            )
+        } else {
+            match crate::workspace::store().set_paused(&ws.name, paused).await {
                 Ok(()) if paused => format!("- {}: paused", ws.name),
                 Ok(()) => format!("- {}: resumed", ws.name),
                 // Reported like every other outcome: rows written before a failure are real.
@@ -916,7 +909,7 @@ async fn set_pipelines_paused(
                     incomplete = true;
                     format!("- {}: failed — {e}", ws.name)
                 }
-            },
+            }
         };
         let _ = writeln!(out, "{line}");
     }
@@ -926,11 +919,6 @@ async fn set_pipelines_paused(
     } else {
         ToolAnswer::done(report)
     })
-}
-
-async fn set_all_pipelines_paused(paused: bool) -> anyhow::Result<ToolAnswer> {
-    let workspaces = crate::users::managed_workspaces().await?;
-    set_pipelines_paused(crate::workspace::store(), &workspaces, paused).await
 }
 
 /// List the live tickets of the managed workspaces, optionally narrowed to one workspace and/or

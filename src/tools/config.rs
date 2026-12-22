@@ -58,6 +58,18 @@ fn format_tools(tools: &[String]) -> String {
     }
 }
 
+/// The `add_user` answer: the account half is always true; the personal-workspace half is partial
+/// only when it did not happen.
+fn add_user_answer(outcome: AddUserOutcome, name: &str, answer: String) -> ToolAnswer {
+    match outcome {
+        AddUserOutcome::Complete => ToolAnswer::done(answer),
+        AddUserOutcome::WithoutPersonalWorkspace => ToolAnswer::partial(format!(
+            "{answer} {}",
+            crate::users::missing_personal_workspace_note(name)
+        )),
+    }
+}
+
 /// The arguments that carry a credential: each is a value the tool only writes, never reads back as
 /// data. `value` is not among them — every `set`'s value is dropped whatever setting it names,
 /// so no credential can ride along.
@@ -178,14 +190,12 @@ impl Tool for ConfigTool {
 
     /// Every `set` is recorded as the setting's name alone: the value may be a credential.
     fn recorded_arguments(&self, args: &serde_json::Value) -> Option<serde_json::Value> {
-        let action = args.get("action").and_then(serde_json::Value::as_str);
+        let action = super::get_opt_str(args, "action");
         if action == Some("set") {
-            return Some(
-                match args.get("setting").and_then(serde_json::Value::as_str) {
-                    Some(setting) => json!({ "action": "set", "setting": setting }),
-                    None => json!({ "action": "set" }),
-                },
-            );
+            return Some(match super::get_opt_str(args, "setting") {
+                Some(setting) => json!({ "action": "set", "setting": setting }),
+                None => json!({ "action": "set" }),
+            });
         }
         if !SECRET_ARGUMENTS
             .iter()
@@ -219,7 +229,7 @@ impl Tool for ConfigTool {
         args: serde_json::Value,
     ) -> anyhow::Result<crate::tools::ToolOutput> {
         let preserve_text = matches!(
-            args.get("action").and_then(serde_json::Value::as_str),
+            super::get_opt_str(&args, "action"),
             Some("reference" | "about")
         );
         let text = self.execute(ws, args.clone()).await?;
@@ -407,13 +417,7 @@ impl ConfigTool {
                      id, and ask them to send /start to the bot."
                 )
             };
-            return Ok(match outcome {
-                AddUserOutcome::Complete => ToolAnswer::done(answer),
-                AddUserOutcome::WithoutPersonalWorkspace => ToolAnswer::partial(format!(
-                    "{answer} {}",
-                    crate::users::missing_personal_workspace_note(name)
-                )),
-            });
+            return Ok(add_user_answer(outcome, name, answer));
         };
 
         // Guard the reserved sentinel, the service identities, an existing binding and a value
@@ -431,14 +435,7 @@ impl ConfigTool {
         };
         let answer =
             format!("{account} They are a guest — they chat with the Assistant agent only.");
-        // The account half is always true; the folder half only when it did not happen.
-        match outcome {
-            AddUserOutcome::Complete => Ok(ToolAnswer::done(answer)),
-            AddUserOutcome::WithoutPersonalWorkspace => Ok(ToolAnswer::partial(format!(
-                "{answer} {}",
-                crate::users::missing_personal_workspace_note(name)
-            ))),
-        }
+        Ok(add_user_answer(outcome, name, answer))
     }
 
     async fn exec_setup_web_search(&self, args: serde_json::Value) -> anyhow::Result<String> {
@@ -718,7 +715,7 @@ mod tests {
             );
         }
         assert_eq!(
-            tool.recorded_arguments(&json!({ "action": "bind_telegram", "owner": "12345" })),
+            tool.recorded_arguments(&json!({ "action": "bind_telegram", "handle": "12345" })),
             None
         );
 

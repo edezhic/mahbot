@@ -1,4 +1,5 @@
-//! Ticket management tools for the Manager role: create, update, list, inspect.
+//! Ticket management tools: the Manager owns create, update, list, get and comment; the Maintainer
+//! gets only `create_ticket`.
 
 use super::string_property;
 use crate::Role;
@@ -72,26 +73,6 @@ impl CreateTicketTool {
     fn is_manager(&self) -> bool {
         self.reporter == crate::Role::Manager.as_str()
     }
-
-    fn build_params(
-        &self,
-        title: &str,
-        description: &str,
-        prerequisites: &[String],
-        priority: i64,
-        label: TicketLabel,
-    ) -> TicketParams {
-        TicketParams {
-            title: title.to_string(),
-            description: description.to_string(),
-            workspace_name: self.ws_name.clone(),
-            phase: TicketPhase::Backlog,
-            prerequisites: prerequisites.to_vec(),
-            reporter: self.reporter.clone(),
-            priority,
-            label,
-        }
-    }
 }
 
 #[async_trait]
@@ -111,32 +92,23 @@ impl Tool for CreateTicketTool {
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
-        let mut props = serde_json::Map::new();
-        props.insert("title".into(), string_property("Short ticket title"));
-        props.insert(
-            "description".into(),
-            string_property("Full ticket description"),
-        );
-        props.insert(
-            "prerequisites".into(),
-            json!({
+        let mut props = json!({
+            "title": string_property("Short ticket title"),
+            "description": string_property("Full ticket description"),
+            "prerequisites": {
                 "type": "array",
                 "description": "Optional ticket IDs that must finish first",
-                "items": {
-                    "type": "string"
-                }
-            }),
-        );
-        props.insert(
-            "supersede".into(),
-            string_property(
+                "items": { "type": "string" }
+            },
+            "supersede": string_property(
                 "Optional ticket ID this one replaces; a `done` ticket cannot be superseded",
             ),
-        );
+        });
 
         // Only the Manager states `priority` and `label`; the Maintainer files `maint`.
         let mut required = vec!["title", "description"];
         if self.is_manager() {
+            let props = props.as_object_mut().expect("props is an object");
             props.insert(
                 "priority".into(),
                 json!({
@@ -155,7 +127,7 @@ impl Tool for CreateTicketTool {
             required.push("label");
         }
 
-        super::tool_params_schema(&serde_json::Value::Object(props), &required)
+        super::tool_params_schema(&props, &required)
     }
 
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> Result<String> {
@@ -205,7 +177,7 @@ impl Tool for CreateTicketTool {
             }
             (_, Some(p)) => p,
             (None, None) => {
-                if self.reporter == "maintainer" {
+                if self.reporter == Role::Maintainer.as_str() {
                     3
                 } else {
                     1
@@ -213,7 +185,16 @@ impl Tool for CreateTicketTool {
             }
         };
 
-        let params = self.build_params(title, description, &prerequisites, priority, label);
+        let params = TicketParams {
+            title: title.to_string(),
+            description: description.to_string(),
+            workspace_name: self.ws_name.clone(),
+            phase: TicketPhase::Backlog,
+            prerequisites,
+            reporter: self.reporter.clone(),
+            priority,
+            label,
+        };
         if let Some(supersede_id) = supersede_id {
             guard_not_pipeline_occupied(store, &supersede_id).await?;
 
@@ -328,13 +309,7 @@ impl Tool for ListTicketsTool {
             );
         }
 
-        let phase_filter = match raw_phase {
-            Some(s) => {
-                let parsed = s.parse::<TicketPhase>()?;
-                Some(parsed)
-            }
-            None => None,
-        };
+        let phase_filter = raw_phase.map(str::parse::<TicketPhase>).transpose()?;
 
         let store = board_store();
 
