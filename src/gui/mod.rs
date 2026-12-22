@@ -2815,25 +2815,38 @@ fn board_change_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
+/// Emits `message` once per CDC change or lag, optionally preceded by one synthetic BASELINE
+/// `message` so a full read happens at stream start.
+fn cdc_refresh_subscription(
+    source: &'static OnceLock<broadcast::Sender<crate::db::cdc::ChangeEvent>>,
+    message: Message,
+    baseline: bool,
+) -> impl futures_util::Stream<Item = Message> {
+    use iced::futures::channel::mpsc;
+    let emitted = message.clone();
+    let producer = common::broadcast_stream_producer(
+        128,
+        source,
+        move |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
+            let message = emitted.clone();
+            Box::pin(async move {
+                // Awaited send: a dropped trigger would leave the view stale until the next event.
+                let _ = futures_util::SinkExt::send(output, message).await;
+            })
+        },
+    );
+    futures_util::stream::iter(baseline.then_some(message)).chain(producer)
+}
+
 /// Emits [`Message::WorkspacesCdcChanged`] for a full map reload.
 ///
 /// It opens with one synthetic BASELINE event, so a full read happens at stream start, and the
 /// subscription lives only in the post-boot `ready` branch.
 fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
-    use iced::futures::channel::mpsc;
-    futures_util::stream::once(async { Message::WorkspacesCdcChanged }).chain(
-        common::broadcast_stream_producer(
-            128,
-            crate::db::cdc::workspace_sender_lock(),
-            |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
-                Box::pin(async move {
-                    // Awaited send: a dropped trigger would leave the picker stale until the next
-                    // event.
-                    let _ =
-                        futures_util::SinkExt::send(output, Message::WorkspacesCdcChanged).await;
-                })
-            },
-        ),
+    cdc_refresh_subscription(
+        crate::db::cdc::workspace_sender_lock(),
+        Message::WorkspacesCdcChanged,
+        true,
     )
 }
 
@@ -2842,34 +2855,19 @@ fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
 /// It opens with one synthetic BASELINE event, like [`workspaces_cdc_subscription`]: a switch
 /// written before the first poll would otherwise be missed.
 fn users_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
-    use iced::futures::channel::mpsc;
-    futures_util::stream::once(async { Message::UsersCdcChanged }).chain(
-        common::broadcast_stream_producer(
-            128,
-            crate::db::cdc::users_sender_lock(),
-            |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
-                Box::pin(async move {
-                    // Awaited send: a dropped trigger would leave the list stale until the next
-                    // event.
-                    let _ = futures_util::SinkExt::send(output, Message::UsersCdcChanged).await;
-                })
-            },
-        ),
+    cdc_refresh_subscription(
+        crate::db::cdc::users_sender_lock(),
+        Message::UsersCdcChanged,
+        true,
     )
 }
 
 /// Emits [`Message::UsersCdcChanged`] when a user_channels row changes or the stream lags.
 fn user_channels_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
-    use iced::futures::channel::mpsc;
-    common::broadcast_stream_producer(
-        128,
+    cdc_refresh_subscription(
         crate::db::cdc::user_channels_sender_lock(),
-        |output: &mut mpsc::Sender<Message>, _event: Option<crate::db::cdc::ChangeEvent>| {
-            Box::pin(async move {
-                // Awaited send: a dropped trigger would leave the list stale until the next event.
-                let _ = futures_util::SinkExt::send(output, Message::UsersCdcChanged).await;
-            })
-        },
+        Message::UsersCdcChanged,
+        false,
     )
 }
 
