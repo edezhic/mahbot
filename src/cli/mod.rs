@@ -571,8 +571,7 @@ const AGENTS_JOB_ID_FLAG: Flag = flag(
     "The job id a dispatch's acknowledgement printed",
 );
 
-/// The operation every family that publishes a reference uses — `config` has no reference document
-/// yet still publishes it, and `mcp` lists it last.
+/// The operation every family that publishes a reference uses; `mcp` lists it last.
 const REFERENCE_OPERATION: Operation = operation(
     "reference",
     "Print every action and field of this surface",
@@ -586,7 +585,7 @@ pub(crate) const FAMILIES: &[Family] = &[
     Family {
         word: "config",
         tool: "config",
-        reference: None,
+        reference: Some("config_reference.md"),
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
          media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
          and set it all up in one command",
@@ -2830,13 +2829,6 @@ fn family_help(family: &Family) -> String {
 /// Whether `family` publishes a `reference` — the text its help closes by naming.
 fn publishes_reference(family: &Family) -> bool {
     family.reference.is_some()
-        || matches!(
-            family.surface,
-            Surface::Operations(operations)
-                if operations
-                    .iter()
-                    .any(|operation| operation.action == Some(REFERENCE))
-        )
 }
 
 /// A flag's purpose with the shared vocabulary filled in, from the rules themselves, so the help
@@ -2934,16 +2926,13 @@ fn operation_help(family: &Family, operation: &Operation) -> String {
     out
 }
 
-/// The action whose answer is static text this command prints itself: a family's own reference
-/// asset when it ships one, and otherwise the settings reference
-/// ([`crate::settings::config_reference`]).
+/// The action a family answers with its own reference asset, printed here.
 const REFERENCE: &str = "reference";
 
 const ABOUT: &str = "about";
 
 #[derive(Clone, Copy)]
 enum StaticText {
-    Reference,
     About,
     Family(&'static str),
 }
@@ -2951,7 +2940,7 @@ enum StaticText {
 impl StaticText {
     const fn action(self) -> &'static str {
         match self {
-            Self::Reference | Self::Family(_) => REFERENCE,
+            Self::Family(_) => REFERENCE,
             Self::About => ABOUT,
         }
     }
@@ -2960,7 +2949,6 @@ impl StaticText {
     /// bytes and the tool's the same, and lets it answer with the product stopped.
     fn text(self) -> String {
         match self {
-            Self::Reference => crate::settings::config_reference().to_string(),
             Self::About => crate::settings::about().to_string(),
             Self::Family(asset) => crate::prompt::load_prompt(asset),
         }
@@ -2971,11 +2959,7 @@ impl StaticText {
 /// product.
 fn static_text(family: &Family, operation: &Operation) -> Option<StaticText> {
     match operation.action? {
-        REFERENCE => Some(
-            family
-                .reference
-                .map_or(StaticText::Reference, StaticText::Family),
-        ),
+        REFERENCE => family.reference.map(StaticText::Family),
         ABOUT => Some(StaticText::About),
         _ => None,
     }
@@ -4186,6 +4170,25 @@ mod tests {
                         );
                     }
                 }
+            }
+        }
+    }
+
+    /// A family publishing `reference` ships the asset it prints, and one without the asset does
+    /// not publish the operation — so its `reference` cannot fall through to the running product.
+    #[test]
+    fn every_reference_operation_has_its_reference_asset() {
+        for family in FAMILIES {
+            if let Surface::Operations(operations) = family.surface {
+                let publishes_operation = operations
+                    .iter()
+                    .any(|operation| operation.action == Some(REFERENCE));
+                assert_eq!(
+                    publishes_operation,
+                    family.reference.is_some(),
+                    "'mahbot {}': the `reference` operation and its asset must come together",
+                    family.word
+                );
             }
         }
     }

@@ -192,7 +192,6 @@ enum OrderTarget {
 }
 
 impl OrderTarget {
-    /// In the order [`order_setting`] matches them.
     const ALL: [Self; 3] = [
         Self::Media,
         Self::Slot(ModelSlot::Manager),
