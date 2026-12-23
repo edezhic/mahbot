@@ -385,7 +385,8 @@ async fn insert_messages_in_transaction(
         )
         .await?;
     }
-    // Message count = the number of `sessions` rows for this agent.
+    // The batch's row count is added by `counter_clause` on append, or replaces the count on
+    // replace.
     let count = i64::try_from(messages.len()).context("message batch exceeds i64")?;
     match meta.context {
         Some((channel, user_name, workspace_name, role)) => {
@@ -470,9 +471,9 @@ fn counter_clause(column: MetadataColumn, param: usize, replace: bool) -> String
     }
 }
 
-/// The `session_metadata.launch_stopped` marker value: `"1"` when stopped, `"0"` when cleared.
-fn launch_stopped_value(stopped: bool) -> Value {
-    Value::Text(if stopped { "1" } else { "0" }.into())
+/// A `session_metadata` boolean flag's marker value: `"1"` when set, `"0"` when cleared.
+fn flag_value(set: bool) -> Value {
+    Value::Text(if set { "1" } else { "0" }.into())
 }
 
 /// Upsert one `session_metadata` column in a caller-owned transaction.
@@ -1071,7 +1072,8 @@ impl SessionStore {
         // The single-conversation deletion path (`/clear`, the Sessions page, the maintainer's
         // self-cleanup, a discarded pipeline session). Read the recorded folder first: the folder's
         // search engine, the computer tool's session and the conversation's in-memory memories are
-        // released below, and the two bulk purges in this module release the same things.
+        // released below, as the two bulk purges do through `forget_swept` — which also forgets the
+        // agent in `AGENT_REGISTRY`, while `delete` leaves that to the run's own deregistration.
         let workspace = self.session_workspace_name(agent_id).await;
         let tx = self.conn.begin_tx().await?;
         let deleted = tx
@@ -1600,13 +1602,8 @@ impl SessionStore {
     /// Persist the sleep-ended marker (`"1"`) or clear it (`"0"`); the dead-session poller excludes
     /// such turn-ends.
     pub(crate) async fn set_sleep_ended(&self, agent_id: &str, ended: bool) -> Result<()> {
-        let flag = if ended { "1" } else { "0" };
-        self.set_metadata_value(
-            agent_id,
-            MetadataColumn::SleepEnded,
-            db::Value::Text(flag.into()),
-        )
-        .await
+        self.set_metadata_value(agent_id, MetadataColumn::SleepEnded, flag_value(ended))
+            .await
     }
 
     /// Whether the session's last turn ended via the `sleep` tool.
@@ -1627,7 +1624,7 @@ impl SessionStore {
         self.conn
             .execute(
                 "UPDATE session_metadata SET launch_stopped = ?1 WHERE agent_id = ?2",
-                params![launch_stopped_value(stopped), agent_id],
+                params![flag_value(stopped), agent_id],
             )
             .await
             .with_context(|| format!("record launch-stopped mark for {agent_id}"))?;
@@ -1640,7 +1637,7 @@ impl SessionStore {
     pub(crate) async fn set_launch_stopped_in_tx(tx: &TxGuard<'_>, agent_id: &str) -> Result<()> {
         tx.execute(
             "UPDATE session_metadata SET launch_stopped = ?1 WHERE agent_id = ?2",
-            params![launch_stopped_value(true), agent_id],
+            params![flag_value(true), agent_id],
         )
         .await
         .with_context(|| format!("record launch-stopped mark for {agent_id}"))?;
@@ -2565,8 +2562,8 @@ mod tests {
     }
 
     // Denormalized message_count consistency: the list reads counts from
-    // `session_metadata.message_count`, which must match COUNT(s.id) exactly across every write
-    // path.
+    // `session_metadata.message_count`, and a deleted or TTL-purged session's count must leave the
+    // list with its rows.
 
     #[tokio::test]
     #[serial_test::serial(transient_purge, handover_records)]
