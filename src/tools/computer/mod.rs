@@ -1826,30 +1826,25 @@ async fn escalate_set_value(
         .await?;
     // Typing nothing would leave the old value selected instead of cleared, so an empty value
     // deletes the selection.
-    let (actuation, typed) = if text.is_empty() {
-        let actuation = backend()
-            .raw_input(
-                &TargetSpec::Focused,
-                core::RawInput::KeyChord {
-                    chord: "delete".to_string(),
-                },
-            )
-            .await?;
-        (actuation, "the selected value was deleted".to_string())
-    } else {
-        let actuation = backend()
-            .raw_input(
-                surface,
-                core::RawInput::TypeText {
-                    text: text.to_string(),
-                },
-            )
-            .await?;
+    let focused = TargetSpec::Focused;
+    let (target, input, typed) = if text.is_empty() {
         (
-            actuation,
+            &focused,
+            core::RawInput::KeyChord {
+                chord: "delete".to_string(),
+            },
+            "the selected value was deleted".to_string(),
+        )
+    } else {
+        (
+            surface,
+            core::RawInput::TypeText {
+                text: text.to_string(),
+            },
             format!("{} chars were typed", text.chars().count()),
         )
     };
+    let actuation = backend().raw_input(target, input).await?;
     let out = core::impact_text(
         format!(
             "set value on element {reference} in {} by focusing it: background set-value was \
@@ -2418,19 +2413,13 @@ async fn window_action(
         impact,
     );
     match op {
-        WindowOpKind::Minimize => {
-            let minimized = concrete.unwrap_or(surface);
+        WindowOpKind::Minimize | WindowOpKind::Close => {
+            if matches!(op, WindowOpKind::Close) {
+                forget_gone_surface(target, concrete.as_ref().or(Some(&surface)));
+            }
             Ok(Delivered::Unobservable {
                 text,
-                surface: minimized,
-            })
-        }
-        WindowOpKind::Close => {
-            forget_gone_surface(target, concrete.as_ref().or(Some(&surface)));
-            let closed = concrete.unwrap_or(surface);
-            Ok(Delivered::Unobservable {
-                text,
-                surface: closed,
+                surface: concrete.unwrap_or(surface),
             })
         }
         _ => {
@@ -3944,9 +3933,9 @@ mod tests {
         }
     }
 
-    /// The new actions' argument rules: every refusal and acceptance in one table.
+    /// The wait and batch argument rules: every refusal and acceptance in one table.
     #[test]
-    fn new_actions_are_validated() {
+    fn wait_and_batch_are_validated() {
         let cases: &[(&str, Value, bool)] = &[
             ("wait", json!({}), false),
             (
@@ -5094,7 +5083,7 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(computer_backend)]
-    async fn new_actions_dispatch_to_the_backend() {
+    async fn launch_window_menu_and_clipboard_dispatch_to_the_backend() {
         let _backend = fake_backend(FakeState {
             clipboard: "copied text".to_string(),
             window: Some(test_window_info()),
@@ -5108,7 +5097,7 @@ mod tests {
             ..FakeState::default()
         });
         crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some("computer-new-actions".to_string()), async {
+            .scope(Some("computer-action-dispatch".to_string()), async {
                 core::store_observation(core::TargetSpec::Focused, &fake_observation(0.0));
                 let window_id = test_window_id();
 

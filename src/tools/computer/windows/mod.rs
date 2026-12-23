@@ -292,17 +292,15 @@ impl Backend for WindowsBackend {
         window::ensure_actuation_allowed(Some(hwnd))?;
         window::ensure_not_own_window(hwnd)?;
         match op {
-            WindowOp::Minimize => {
+            WindowOp::Minimize | WindowOp::Maximize | WindowOp::Restore => {
+                let command = match op {
+                    WindowOp::Minimize => SW_MINIMIZE,
+                    WindowOp::Maximize => SW_MAXIMIZE,
+                    WindowOp::Restore => SW_RESTORE,
+                    _ => unreachable!("only the three ShowWindow ops reach here"),
+                };
                 // SAFETY: `hwnd` was resolved above and no pointer crosses the call.
-                let _ = unsafe { ShowWindow(hwnd, SW_MINIMIZE) };
-            }
-            WindowOp::Maximize => {
-                // SAFETY: as above.
-                let _ = unsafe { ShowWindow(hwnd, SW_MAXIMIZE) };
-            }
-            WindowOp::Restore => {
-                // SAFETY: as above.
-                let _ = unsafe { ShowWindow(hwnd, SW_RESTORE) };
+                let _ = unsafe { ShowWindow(hwnd, command) };
             }
             WindowOp::Move {
                 x,
@@ -324,8 +322,8 @@ impl Backend for WindowsBackend {
                         None,
                         x as i32,
                         y as i32,
-                        width.map_or(0.0, |w| w) as i32,
-                        height.map_or(0.0, |h| h) as i32,
+                        width.unwrap_or_default() as i32,
+                        height.unwrap_or_default() as i32,
                         flags,
                     )
                 }

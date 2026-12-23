@@ -741,7 +741,7 @@ pub(super) fn window_rect(hwnd: HWND) -> anyhow::Result<SurfaceGeometry> {
     Ok(geometry(rect))
 }
 
-fn geometry(rect: RECT) -> SurfaceGeometry {
+pub(super) fn geometry(rect: RECT) -> SurfaceGeometry {
     SurfaceGeometry {
         x: f64::from(rect.left),
         y: f64::from(rect.top),

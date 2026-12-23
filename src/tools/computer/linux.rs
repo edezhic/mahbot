@@ -927,7 +927,7 @@ async fn window_still(
 ) -> Result<Capture, anyhow::Error> {
     let scale = a11y_pixel_scale(conn, Some((cap.width, cap.height)), lookup).await?;
     // The crop is clamped to the captured screen, so a window that hangs off it yields its visible
-    // part — the same result as before the reconciliation existed.
+    // part.
     core::crop_rgba(
         cap,
         core::window_capture_rect(&core::scale_geometry(*win, scale), cap_geo)?,

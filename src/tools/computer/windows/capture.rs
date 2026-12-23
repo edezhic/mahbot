@@ -170,12 +170,7 @@ fn screen_graphics(
             return Err(anyhow!("the displays did not produce frames in time"));
         }
         let frame = grab(gpu, &item, remaining.min(FRAME_WAIT), budget)?;
-        let extent = SurfaceGeometry {
-            x: f64::from(rect.left),
-            y: f64::from(rect.top),
-            width: f64::from(rect.right - rect.left),
-            height: f64::from(rect.bottom - rect.top),
-        };
+        let extent = window::geometry(rect);
         let (expected_width, expected_height) = edge(&extent)?;
         if !matches_extent(&frame, expected_width, expected_height) {
             return Err(anyhow!(

@@ -89,6 +89,34 @@ pub(super) fn observe(uia: &IUIAutomation, target: &TargetSpec) -> anyhow::Resul
     })
 }
 
+/// Resolve `locator` against a fresh tree walk of the window and return the element it names
+/// with the locator confirmation.
+fn locate_element(
+    uia: &IUIAutomation,
+    resolved: &window::TargetWindow,
+    locator: &Locator,
+) -> anyhow::Result<(IUIAutomationElement, core::LocatorConfirmation)> {
+    let element = window_element(uia, resolved)?;
+    let budget = core::Budget::new(
+        WALK_DEADLINE,
+        "tree walk",
+        core::window_description(&resolved.app_name, &resolved.title),
+    );
+    let tree = build_tree(uia, &element, resolved.surface, &budget)?;
+    let (matched, confirmed) = core::resolve_locator_confirmed(&tree.root, locator)?;
+    let index = core::pre_order_index(&tree.root, matched);
+    let element = tree
+        .handles
+        .get(index)
+        .ok_or_else(|| {
+            core::stale_element(
+                "element is no longer in the window's tree — re-observe and use a fresh ref",
+            )
+        })?
+        .clone();
+    Ok((element, confirmed))
+}
+
 pub(super) fn act_on_element(
     uia: &IUIAutomation,
     target: &TargetSpec,
@@ -98,23 +126,10 @@ pub(super) fn act_on_element(
     let resolved = window::resolve(target)?;
     window::ensure_actuation_allowed(Some(resolved.hwnd))?;
     window::ensure_not_own_window(resolved.hwnd)?;
-    let element = window_element(uia, &resolved)?;
-    let budget = core::Budget::new(
-        WALK_DEADLINE,
-        "tree walk",
-        core::window_description(&resolved.app_name, &resolved.title),
-    );
-    let tree = build_tree(uia, &element, resolved.surface, &budget)?;
-    let (matched, confirmed) = core::resolve_locator_confirmed(&tree.root, locator)?;
-    let index = core::pre_order_index(&tree.root, matched);
-    let element = tree.handles.get(index).ok_or_else(|| {
-        core::stale_element(
-            "element is no longer in the window's tree — re-observe and use a fresh ref",
-        )
-    })?;
+    let (element, confirmed) = locate_element(uia, &resolved, locator)?;
     let impact = match act {
-        ElementAct::Press => press(element, &resolved),
-        ElementAct::SetValue { text } => set_value(element, resolved.hwnd, text),
+        ElementAct::Press => press(&element, &resolved),
+        ElementAct::SetValue { text } => set_value(&element, resolved.hwnd, text),
         ElementAct::ShowMenu => Err(core::taxonomy_error(
             core::ERR_UNSUPPORTED,
             "context menu via accessibility is not supported — use a right click",
@@ -131,21 +146,8 @@ pub(super) fn element_center(
     locator: &Locator,
 ) -> anyhow::Result<(f64, f64)> {
     let resolved = window::resolve(target)?;
-    let element = window_element(uia, &resolved)?;
-    let budget = core::Budget::new(
-        WALK_DEADLINE,
-        "tree walk",
-        core::window_description(&resolved.app_name, &resolved.title),
-    );
-    let tree = build_tree(uia, &element, resolved.surface, &budget)?;
-    let (matched, _) = core::resolve_locator_confirmed(&tree.root, locator)?;
-    let index = core::pre_order_index(&tree.root, matched);
-    let element = tree.handles.get(index).ok_or_else(|| {
-        core::stale_element(
-            "element is no longer in the window's tree — re-observe and use a fresh ref",
-        )
-    })?;
-    let point = clickable_point(element).ok_or_else(|| {
+    let (element, _) = locate_element(uia, &resolved, locator)?;
+    let point = clickable_point(&element).ok_or_else(|| {
         core::taxonomy_error(
             core::ERR_UNSUPPORTED,
             "element has no visible point — re-observe, or act on it by coordinates",
