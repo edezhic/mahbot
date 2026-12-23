@@ -86,32 +86,17 @@ fn skip_to_next_line(i: &mut usize, chars: &[(usize, char)]) {
     }
 }
 
-/// True when `<<` at `i` (outside quotes) starts a heredoc whose body must be stripped, bare or
-/// fd-prefixed. `<<<` is a herestring: read as a heredoc it would swallow everything after it,
-/// including a real redirect (a live-reproduced bypass).
-fn is_heredoc_start(chars: &[(usize, char)], i: usize) -> bool {
-    let bare = chars[i].1 == '<' && chars.get(i + 1).is_some_and(|(_, c)| *c == '<');
-    let fd_prefixed = chars[i].1.is_ascii_digit()
-        && chars.get(i + 1).is_some_and(|(_, c)| *c == '<')
-        && chars.get(i + 2).is_some_and(|(_, c)| *c == '<');
-    if !bare && !fd_prefixed {
-        return false;
-    }
-    let herestring_start = if fd_prefixed { i + 3 } else { i + 2 };
-    chars.get(herestring_start).is_none_or(|(_, c)| *c != '<')
-}
-
-/// True when `<<<` at `i` starts a herestring, bare or fd-prefixed: no body, but its operator must
-/// be skipped so its second `<` is not read as a heredoc.
-fn is_herestring_start(chars: &[(usize, char)], i: usize) -> bool {
-    let bare = chars[i].1 == '<'
-        && chars.get(i + 1).is_some_and(|(_, c)| *c == '<')
-        && chars.get(i + 2).is_some_and(|(_, c)| *c == '<');
-    let fd_prefixed = chars[i].1.is_ascii_digit()
-        && chars.get(i + 1).is_some_and(|(_, c)| *c == '<')
-        && chars.get(i + 2).is_some_and(|(_, c)| *c == '<')
-        && chars.get(i + 3).is_some_and(|(_, c)| *c == '<');
-    bare || fd_prefixed
+/// The run of `<` at `i`, bare or after an optional single fd digit: `2` is a heredoc whose body
+/// must be stripped, `>= 3` a herestring with no body. `<<<` is NOT a heredoc: read as one it would
+/// swallow everything after it, including a real redirect (a live-reproduced bypass), and its
+/// operator must be skipped so its second `<` is not read as a heredoc.
+fn angle_run(chars: &[(usize, char)], i: usize) -> usize {
+    let start = if chars[i].1.is_ascii_digit() {
+        i + 1
+    } else {
+        i
+    };
+    chars[start..].iter().take_while(|(_, c)| *c == '<').count()
 }
 
 /// True when the line at `line_start` is the terminator for `delimiter`. `<<-` strips ALL leading
@@ -211,11 +196,12 @@ pub(super) fn strip_heredoc_bodies(command: &str) -> String {
             i += 1;
             continue;
         }
-        if is_herestring_start(&chars, i) {
+        let run = angle_run(&chars, i);
+        if run >= 3 {
             i = emit_herestring(&chars, i, &mut out);
             continue;
         }
-        if is_heredoc_start(&chars, i) {
+        if run == 2 {
             match consume_heredoc_marker(command, &chars, i, &mut out, &mut queue) {
                 Some(next) => i = next,
                 None => break, // dangling `<<` at end of input
@@ -533,19 +519,11 @@ pub(super) fn classify_shell_token(w: &str) -> TokenKind {
         return TokenKind::Redirect { needs_target: true };
     }
 
-    if w.starts_with('>') || w.starts_with('<') {
-        return TokenKind::Redirect {
-            needs_target: false,
-        };
-    }
-
-    if w.len() > 1 && w.as_bytes()[0].is_ascii_digit() && (w.contains('>') || w.contains('<')) {
-        return TokenKind::Redirect {
-            needs_target: false,
-        };
-    }
-
-    if w.contains("&>") {
+    if w.starts_with('>')
+        || w.starts_with('<')
+        || (w.len() > 1 && w.as_bytes()[0].is_ascii_digit() && (w.contains('>') || w.contains('<')))
+        || w.contains("&>")
+    {
         return TokenKind::Redirect {
             needs_target: false,
         };

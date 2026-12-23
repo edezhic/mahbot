@@ -380,7 +380,7 @@ fn parse_redirects(redirects: &[String]) -> Result<Vec<Redirect>, String> {
     let mut parsed = Vec::new();
     let mut words = redirects.iter();
     while let Some(token) = words.next() {
-        let spelling = split_redirect(token).map_err(|why| unsupported(token, why))?;
+        let spelling = split_redirect(token).map_err(|why| redirect_refusal(token, why))?;
         let (stream, append, glued) = match spelling {
             // The merge names both descriptors, so no word is its target.
             RedirectSpelling::MergeIntoStdout => {
@@ -399,30 +399,31 @@ fn parse_redirects(redirects: &[String]) -> Result<Vec<Redirect>, String> {
             glued
         } else {
             let Some(word) = words.next() else {
-                return Err(format!(
-                    "the runner cannot apply the redirection `{token}` to a member it \
-                     spawns itself — its target word is missing"
-                ));
+                return Err(redirect_refusal(token, "its target word is missing"));
             };
             word
         };
         // A target cmd.exe would have expanded: the runner would open it as text the shell never
         // delivered.
         if windows::has_percent_expansion(target) {
-            return Err(format!(
-                "the runner cannot apply the redirection `{token}` to a member it spawns \
-                 itself — its target `{target}` carries a `%…%` pair, which cmd.exe \
-                 would have expanded before the member ran"
+            return Err(redirect_refusal(
+                token,
+                format!(
+                    "its target `{target}` carries a `%…%` pair, which cmd.exe would have expanded \
+                     before the member ran"
+                ),
             ));
         }
         // A drive-relative target (`> C:out.txt`) names a file in ANOTHER drive's current
         // directory: joined onto the runner's cwd it would open a different file silently.
         let delivered = windows::unquote_word(target);
         if windows::is_drive_relative(&delivered) {
-            return Err(format!(
-                "the runner cannot apply the redirection `{token}` to a member it spawns \
-                 itself — its target `{delivered}` is drive-relative, naming another \
-                 drive's current directory"
+            return Err(redirect_refusal(
+                token,
+                format!(
+                    "its target `{delivered}` is drive-relative, naming another drive's current \
+                     directory"
+                ),
             ));
         }
         let target = target.to_string();
@@ -490,23 +491,27 @@ enum Unsupported {
     Spelling,
 }
 
-/// The refusal for one redirect token the runner cannot apply, naming the spelling and, for a
-/// non-merge dup, the descriptor it takes over.
-#[must_use]
-fn unsupported(token: &str, why: Unsupported) -> String {
-    match why {
-        Unsupported::Descriptor => format!(
-            "the runner cannot apply the redirection `{token}` to a member it spawns \
-             itself — the one descriptor merge it applies is `2>&1`, whose destination \
-             the member's stdout already has, and its combined `&>` is not applied either"
-        ),
-        Unsupported::Spelling => format!(
-            "the runner cannot apply the redirection `{token}` to a member it spawns \
-             itself — it applies `2>&1`, `>`, `1>`, `>>`, `1>>`, `2>`, `2>>` and `<`, \
-             the target-taking ones with their target glued to the operator or as the \
-             next word"
-        ),
+impl std::fmt::Display for Unsupported {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Descriptor => {
+                "the one descriptor merge it applies is `2>&1`, whose destination the member's \
+                 stdout already has, and its combined `&>` is not applied either"
+            }
+            Self::Spelling => {
+                "it applies `2>&1`, `>`, `1>`, `>>`, `1>>`, `2>`, `2>>` and `<`, the target-taking \
+                 ones with their target glued to the operator or as the next word"
+            }
+        })
     }
+}
+
+/// The refusal for one redirect token the runner cannot apply, naming the spelling and the reason.
+#[must_use]
+fn redirect_refusal(token: &str, reason: impl std::fmt::Display) -> String {
+    format!(
+        "the runner cannot apply the redirection `{token}` to a member it spawns itself — {reason}"
+    )
 }
 
 impl Plan {
