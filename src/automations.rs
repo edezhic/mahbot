@@ -225,6 +225,18 @@ fn automation_from_row(row: &db::Row) -> Result<Automation, ::turso::Error> {
     })
 }
 
+/// Read automations matching a literal `WHERE ... ORDER BY ...` suffix.
+async fn select_automations(
+    where_and_order: &str,
+    params: impl db::IntoParams + Send + 'static,
+) -> Result<Vec<Automation>> {
+    let sql = format!("SELECT {AUTOMATION_COLUMNS} FROM automations {where_and_order}");
+    store()
+        .conn
+        .query_map_strict(&sql, params, automation_from_row)
+        .await
+}
+
 /// Read a row's `trigger` column: `None` when NULL, otherwise the stored check.
 fn stored_trigger(row: &db::Row) -> Result<Option<StoredTrigger>, ::turso::Error> {
     match row.get_value(COL_AUTOMATION_TRIGGER)? {
@@ -519,58 +531,42 @@ pub(crate) async fn add_automation(
 }
 
 pub(crate) async fn list_automations(session_id: &str) -> Result<Vec<Automation>> {
-    let sql = format!(
-        "SELECT {AUTOMATION_COLUMNS} FROM automations \
-         WHERE session_id = ?1 AND status = 'active' \
-         ORDER BY next_fire_at ASC"
-    );
-    store()
-        .conn
-        .query_map_strict(&sql, db::params![session_id], automation_from_row)
-        .await
+    select_automations(
+        "WHERE session_id = ?1 AND status = 'active' ORDER BY next_fire_at ASC",
+        db::params![session_id],
+    )
+    .await
 }
 
 /// List the active automations for a user across all their sessions, ordered by next fire time —
 /// the user-wide view backing the Assistant's system-prompt automation snapshot.
 pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automation>> {
-    let sql = format!(
-        "SELECT {AUTOMATION_COLUMNS} FROM automations \
-         WHERE user_name = ?1 AND status = 'active' \
-         ORDER BY next_fire_at ASC"
-    );
-    store()
-        .conn
-        .query_map_strict(&sql, db::params![user_name], automation_from_row)
-        .await
+    select_automations(
+        "WHERE user_name = ?1 AND status = 'active' ORDER BY next_fire_at ASC",
+        db::params![user_name],
+    )
+    .await
 }
 
 /// Every active automation of every owner, ordered by owner name, then next fire time, then id —
 /// the read backing the automations page.
 pub(crate) async fn list_all_active_automations() -> Result<Vec<Automation>> {
-    let sql = format!(
-        "SELECT {AUTOMATION_COLUMNS} FROM automations \
-         WHERE status = 'active' \
-         ORDER BY user_name ASC, next_fire_at ASC, id ASC"
-    );
-    store()
-        .conn
-        .query_map_strict(&sql, db::params![], automation_from_row)
-        .await
+    select_automations(
+        "WHERE status = 'active' ORDER BY user_name ASC, next_fire_at ASC, id ASC",
+        db::params![],
+    )
+    .await
 }
 
 pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Option<Automation>> {
-    let sql = format!(
-        "SELECT {AUTOMATION_COLUMNS} FROM automations \
-         WHERE id = ?1 AND session_id = ?2 AND status = 'active'"
-    );
-    let rows = store()
-        .conn
-        .query(&sql, db::params![id, session_id])
-        .await?;
-    let Some(row) = rows.first() else {
+    let Some(automation) = select_automations(
+        "WHERE id = ?1 AND session_id = ?2 AND status = 'active'",
+        db::params![id, session_id],
+    )
+    .await?
+    .pop() else {
         return Ok(None);
     };
-    let automation = automation_from_row(row)?;
     // The SELECT and the UPDATE are separate statements, so a concurrent second removal can pass
     // the SELECT too and report it twice; the UPDATE is idempotent, so the duplicate report is not
     // a wrong outcome.
@@ -604,19 +600,16 @@ async fn mark_automation_removed(automation: &Automation) -> Result<()> {
 
 /// The due automations at `now`, ordered by next fire time: every due occurrence whose retry
 /// cool-down, if it is waiting for one, has passed. The read and each state advance are separate
-/// statements, so an overlapping sweep can fire the same automation twice; the attempt slot makes
-/// that a no-op.
+/// statements, so an overlapping sweep can fire the same automation twice; a triggered one's
+/// attempt slot makes a duplicate firing while the first attempt is in flight a no-op.
 async fn due_automations(now: &str) -> Result<Vec<Automation>> {
-    let sql = format!(
-        "SELECT {AUTOMATION_COLUMNS} FROM automations \
-         WHERE status = 'active' AND next_fire_at <= ?1 \
+    select_automations(
+        "WHERE status = 'active' AND next_fire_at <= ?1 \
          AND (retry_at IS NULL OR retry_at <= ?1) \
-         ORDER BY next_fire_at ASC"
-    );
-    store()
-        .conn
-        .query_map_strict(&sql, db::params![now], automation_from_row)
-        .await
+         ORDER BY next_fire_at ASC",
+        db::params![now],
+    )
+    .await
 }
 
 /// Route a due automation into the Assistant's own session and settle it. A role-addressed
@@ -1031,37 +1024,31 @@ async fn resolve_trigger_tool(
             .map(TriggerTool::Script)
             .map_err(|refusal| broken(tool, refusal));
     }
-    let found = entitlement
+    let Some(held) = entitlement
         .tools()
         .into_iter()
-        .find(|held| held.name() == tool);
-    let held = found.is_some();
-    match found.filter(|held| held.is_advertised()) {
-        Some(held) => {
-            // The arguments the arming path accepted are the ones stored: a release that changed a
-            // tool's parameters leaves a call that can never run, which is the same fact about the
-            // check a script's changed arguments are — not a run that failed.
-            crate::tools::automations::refuse_unusable_arguments(
-                held.as_ref(),
-                &serde_json::Value::Object(trigger.args.clone()),
-                "a stored check's arguments are fixed when it is armed",
-            )
-            .map_err(|error| arguments_no_longer_fit(tool, &error))?;
-            Ok(TriggerTool::Builtin(held))
-        }
-        None => Err(builtin_refusal(tool, held)),
+        .find(|held| held.name() == tool)
+    else {
+        return Err(no_longer_available(tool));
+    };
+    if !held.is_advertised() {
+        // A tool the set holds but this machine cannot serve now is waited for — the third attempt
+        // in a row tells the owner once.
+        return Err(TriggerOutcome::unfinished(
+            tool,
+            "the tool is not available on this machine right now",
+        ));
     }
-}
-
-/// Why a built-in a check names cannot run: whether the armer's own set still holds it. A tool the
-/// set holds but this machine cannot serve now is waited for — the third attempt in a row tells the
-/// owner once.
-fn builtin_refusal(tool: &str, held: bool) -> TriggerOutcome {
-    if held {
-        TriggerOutcome::unfinished(tool, "the tool is not available on this machine right now")
-    } else {
-        no_longer_available(tool)
-    }
+    // The arguments the arming path accepted are the ones stored: a release that changed a tool's
+    // parameters leaves a call that can never run, which is the same fact about the check a
+    // script's changed arguments are — not a run that failed.
+    crate::tools::automations::refuse_unusable_arguments(
+        held.as_ref(),
+        &serde_json::Value::Object(trigger.args.clone()),
+        "a stored check's arguments are fixed when it is armed",
+    )
+    .map_err(|error| arguments_no_longer_fit(tool, &error))?;
+    Ok(TriggerTool::Builtin(held))
 }
 
 /// A script refusal as the broken check it is: the script has gone, its header became unusable, or
@@ -1190,8 +1177,8 @@ async fn settle_trigger_attempt(
         }
     };
     // Delivered before the state advance, so a crash in between replays the report rather than
-    // losing it; a deletion that did not commit leaves the automation due, so the failed or broken
-    // check would notify on every sweep.
+    // losing it. The advance runs even when removal failed, so a failed or broken check moves on
+    // rather than re-notifying every sweep.
     if let Some(content) =
         trigger_notification(automation, trigger, &outcome, deletion.as_ref(), missed)
     {
@@ -1331,8 +1318,8 @@ fn parse_daily_time(raw: &str) -> Result<NaiveTime> {
     if !bytes[..2].iter().all(u8::is_ascii_digit) || !bytes[3..].iter().all(u8::is_ascii_digit) {
         return Err(invalid());
     }
-    let hour: u32 = raw[..2].parse().map_err(|_| invalid())?;
-    let minute: u32 = raw[3..].parse().map_err(|_| invalid())?;
+    let hour: u32 = raw[..2].parse()?;
+    let minute: u32 = raw[3..].parse()?;
     NaiveTime::from_hms_opt(hour, minute, 0).ok_or_else(invalid)
 }
 
@@ -1422,14 +1409,13 @@ fn startable(due: Vec<Automation>, batch_limit: usize) -> Vec<Automation> {
 /// Re-anchor active daily automations whose future firing was computed under a different host
 /// timezone: the next firing is the chosen local time in the current timezone.
 async fn reanchor_daily_automations(now: &str) -> Result<()> {
-    let sql = format!(
-        "SELECT {AUTOMATION_COLUMNS} FROM automations \
-         WHERE status = 'active' AND kind = 'daily' AND next_fire_at > ?1"
-    );
-    let rows = store().conn.query(&sql, db::params![now]).await?;
+    let automations = select_automations(
+        "WHERE status = 'active' AND kind = 'daily' AND next_fire_at > ?1",
+        db::params![now],
+    )
+    .await?;
     let now_dt = db::parse_utc_timestamp(now)?;
-    for row in &rows {
-        let automation = automation_from_row(row)?;
+    for automation in &automations {
         let Some(raw_time) = automation.daily_time.as_deref() else {
             continue;
         };
@@ -1940,7 +1926,7 @@ mod tests {
             .conn
             .execute(
                 "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
-                db::params!["2020-01-01T00:00:00+00:00", id],
+                db::params!["2020-01-01T00:00:00Z", id],
             )
             .await
             .unwrap();
@@ -2265,14 +2251,7 @@ mod tests {
         )
         .await
         .unwrap();
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
-                db::params!["2020-01-01T00:00:00Z", automation.id.as_str()],
-            )
-            .await
-            .unwrap();
+        make_overdue(&automation.id).await;
         let due = due_automations(&db::now()).await.unwrap();
         let stored = due
             .iter()
@@ -2689,14 +2668,7 @@ mod tests {
         )
         .await
         .unwrap();
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
-                db::params!["2020-01-01T09:00:00Z", automation.id.as_str()],
-            )
-            .await
-            .unwrap();
+        make_overdue(&automation.id).await;
         let due = due_automations(&db::now()).await.unwrap();
         let stored = due
             .iter()
