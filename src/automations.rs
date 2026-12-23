@@ -94,6 +94,26 @@ impl Automation {
             None => self.kind.clone(),
         }
     }
+
+    /// The line both the `automations` tool's `list` and the Assistant's context snapshot show:
+    /// `- <id>, <schedule>, <text>, next fire: <fire>[, trigger: ...][, addressed to ...]`.
+    pub(crate) fn list_line(&self) -> String {
+        let fire =
+            format_fire_time(&self.next_fire_at).unwrap_or_else(|_| self.next_fire_at.clone());
+        let mut out = format!(
+            "- {}, {}, {}, next fire: {fire}",
+            self.id,
+            self.schedule_label(),
+            one_line(&self.text),
+        );
+        if let Some(trigger) = &self.trigger {
+            let _ = write!(out, ", trigger: {}", trigger.render());
+        }
+        if let Some(target) = self.role_target() {
+            let _ = write!(out, ", {target}");
+        }
+        out
+    }
 }
 
 /// When an automation fires: once at an absolute time, every interval, or daily at a local time.
@@ -1569,6 +1589,30 @@ mod tests {
             next_fire_at: "2026-09-04T12:00:00+00:00".to_string(),
             unfinished_attempts: 0,
         }
+    }
+
+    #[test]
+    fn list_line_puts_the_trigger_before_the_role_target() {
+        let mut automation = trigger_automation();
+        automation.role = Some("weather_watcher".to_string());
+        automation.identifier = Some("main".to_string());
+        automation.workspace = Some("personal:alice".to_string());
+        let line = automation.list_line();
+        let trigger_at = line.find(", trigger: weather ").expect("trigger");
+        let target_at = line
+            .find(
+                ", addressed to custom role \"weather_watcher\" (branch \"main\") in personal:alice",
+            )
+            .expect("target");
+        assert!(trigger_at < target_at, "got: {line}");
+
+        automation.next_fire_at = "not-a-timestamp".to_string();
+        assert!(
+            automation
+                .list_line()
+                .contains("next fire: not-a-timestamp"),
+            "a malformed fire time falls back to the raw value"
+        );
     }
 
     fn ran(success: bool, detail: &str, output: &str, has_output: bool) -> ProgramOutcome {

@@ -1311,26 +1311,13 @@ fn render_automation_lines(automations: &[Automation]) -> Option<String> {
     if automations.is_empty() {
         return None;
     }
-    let mut out = String::new();
-    for automation in automations {
-        let fire = crate::automations::format_fire_time(&automation.next_fire_at)
-            .unwrap_or_else(|_| automation.next_fire_at.clone());
-        let schedule = automation.schedule_label();
-        let text = one_line(&automation.text);
-        let _ = write!(
-            out,
-            "- {}, {schedule}, {text}, next fire: {fire}",
-            automation.id
-        );
-        if let Some(trigger) = &automation.trigger {
-            let _ = write!(out, ", trigger: {}", trigger.render());
-        }
-        if let Some(target) = automation.role_target() {
-            let _ = write!(out, ", {target}");
-        }
-        out.push('\n');
-    }
-    Some(out.trim_end().to_string())
+    Some(
+        automations
+            .iter()
+            .map(Automation::list_line)
+            .collect::<Vec<_>>()
+            .join("\n"),
+    )
 }
 
 /// One entry per managed workspace — name, status, path, plus a collapsed discovery summary when

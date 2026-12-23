@@ -17,12 +17,11 @@ use serde_json::json;
 
 use crate::Workspace;
 use crate::automations::{
-    AutomationTarget, Entitlement, Schedule, Trigger, add_automation, format_fire_time,
+    Automation, AutomationTarget, Entitlement, Schedule, Trigger, add_automation, format_fire_time,
     list_automations, remove_automation,
 };
 use crate::tools::Tool;
 use crate::tools::one_action;
-use crate::util::one_line;
 
 const TRIGGER_ARGUMENTS_HINT: &str =
     "a trigger passes only the arguments the tool declares, with its own types and required fields";
@@ -408,25 +407,11 @@ async fn run_list() -> Result<String> {
     if automations.is_empty() {
         return Ok("(no active automations)".to_string());
     }
-    let mut out = String::new();
-    for automation in automations {
-        let display = format_fire_time(&automation.next_fire_at)?;
-        let schedule = automation.schedule_label();
-        let text = one_line(&automation.text);
-        let _ = write!(
-            out,
-            "- {}, {schedule}, {text}, next fire: {}",
-            automation.id, display
-        );
-        if let Some(target) = automation.role_target() {
-            let _ = write!(out, ", {target}");
-        }
-        if let Some(trigger) = &automation.trigger {
-            let _ = write!(out, ", trigger: {}", trigger.render());
-        }
-        out.push('\n');
-    }
-    Ok(out.trim().to_string())
+    Ok(automations
+        .iter()
+        .map(Automation::list_line)
+        .collect::<Vec<_>>()
+        .join("\n"))
 }
 
 /// The `remove` action's argument.
