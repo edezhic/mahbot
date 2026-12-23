@@ -158,10 +158,7 @@ pub(super) fn strip_heredoc_bodies(command: &str) -> String {
                 let line_end = command[line_start..]
                     .find('\n')
                     .map_or(command.len(), |off| line_start + off);
-                i = chars
-                    .iter()
-                    .position(|(byte, _)| *byte >= line_end)
-                    .unwrap_or(chars.len());
+                i = chars.partition_point(|(byte, _)| *byte < line_end);
                 queue.remove(0);
                 if queue.is_empty() {
                     skipping_body = false;
@@ -246,12 +243,7 @@ fn consume_heredoc_marker(
     }
     let (delimiter, delim_end, quoted) = parse_heredoc_delimiter(command, chars[i].0);
     queue.push((delimiter, strip_tabs, !quoted));
-    Some(
-        chars
-            .iter()
-            .position(|(byte, _)| *byte >= delim_end)
-            .unwrap_or(chars.len()),
-    )
+    Some(chars.partition_point(|(byte, _)| *byte < delim_end))
 }
 
 fn emit_herestring(chars: &[(usize, char)], i: usize, out: &mut String) -> usize {
@@ -486,6 +478,11 @@ pub(super) enum TokenKind {
     Redirect { needs_target: bool },
 }
 
+const NEEDS_TARGET: TokenKind = TokenKind::Redirect { needs_target: true };
+const SELF_CONTAINED: TokenKind = TokenKind::Redirect {
+    needs_target: false,
+};
+
 /// Classify a whitespace-split token as a redirect operator: [`TokenKind::Redirect`] with
 /// `needs_target`, or [`TokenKind::Regular`]. Heredoc markers classify as self-contained; the guard
 /// only sees stripped segments, so that is defensive.
@@ -496,14 +493,8 @@ pub(super) enum TokenKind {
 /// self-contained token and `&>` as a regular word.
 pub(super) fn classify_shell_token(w: &str) -> TokenKind {
     match w {
-        ">" | ">&" | ">>" | ">|" | "<" | "<&" | "<>" | "&>" | "&>>" => {
-            return TokenKind::Redirect { needs_target: true };
-        }
-        "2>&1" | "1>&2" => {
-            return TokenKind::Redirect {
-                needs_target: false,
-            };
-        }
+        ">" | ">&" | ">>" | ">|" | "<" | "<&" | "<>" | "&>" | "&>>" => return NEEDS_TARGET,
+        "2>&1" | "1>&2" => return SELF_CONTAINED,
         _ => {}
     }
 
@@ -512,11 +503,11 @@ pub(super) fn classify_shell_token(w: &str) -> TokenKind {
     if w.starts_with("<<<")
         || (w.len() > 3 && w.as_bytes()[0].is_ascii_digit() && w.ends_with("<<<"))
     {
-        return TokenKind::Redirect { needs_target: true };
+        return NEEDS_TARGET;
     }
 
     if is_digit_suffix_redirect(w, b'>') || is_digit_suffix_redirect(w, b'<') {
-        return TokenKind::Redirect { needs_target: true };
+        return NEEDS_TARGET;
     }
 
     if w.starts_with('>')
@@ -524,9 +515,7 @@ pub(super) fn classify_shell_token(w: &str) -> TokenKind {
         || (w.len() > 1 && w.as_bytes()[0].is_ascii_digit() && (w.contains('>') || w.contains('<')))
         || w.contains("&>")
     {
-        return TokenKind::Redirect {
-            needs_target: false,
-        };
+        return SELF_CONTAINED;
     }
 
     TokenKind::Regular
