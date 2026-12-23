@@ -2,7 +2,7 @@
 
 Every command runs inside the running product and takes effect at once. A connection is a named server: a remote URL, or a local command run on this machine. Its state is `connected`, `awaiting sign-in`, `not started`, `failed` (with the reason) or `disabled`. A local server starts on first use, not at boot, and one that has died is started again by the next call that needs it. A command that cannot use a connection — it is disabled, its start failed, or it awaits a sign-in no stored refresh token can renew — exits non-zero with the reason, never as a healthy empty answer.
 
-The model-visible `mcp` tool is a dispatcher (`describe`, `call`, `read_resource`, `get_prompt`). The actions below are the command line's own, except `call` and `describe`, which both surfaces share: a script calls a connection's tool and reads its arguments from here, while reading a server's resources and prompt templates stays the assistant's alone — a script has no conversation to feed them into.
+The model-visible `mcp` tool is a dispatcher (`describe`, `call`, `read_resource`, `get_prompt`). The actions below are the command line's own, except `call` and `describe`, which both surfaces share: a script calls a connection's tool and reads its arguments from here, while reading a server's resources and prompt templates stays the assistant's alone — a script has no conversation to feed them into. Granting or revoking a connection to an account or a custom role is done with `mahbot users grant-mcp` / `mahbot users revoke-mcp`, not here.
 
 ## Actions
 
@@ -73,10 +73,6 @@ Drop a remote connection's credentials — its OAuth tokens and any static token
 ### `search`
 
 `--query <text>` searches the official MCP registry for the latest version of each server and prints one line per server, with a ready-to-run `add` line when the server offers the current Streamable HTTP transport or a package. The line carries the arguments and required environment variables the registry declares, pins the package version they describe, and suggests a name no other server uses, so it runs as printed; a required variable the registry gives no default for is left empty for you to fill, and the line names it along with any required argument it declares without a value. A package that names nothing to install, or one of a type this product does not add by name — an image, a bundle — gets no `add` line and is named with the command that runs it, and a server publishing several packages gets a line when any of them can be added. A server reachable only over the retired HTTP+SSE transport, at a URL template, or behind a header this product cannot send is named as such and gets no `add` line, because `add` would refuse it or the connection could not authenticate; one that needs a bearer token gets a line saying to supply it with `--token`.
-
-### `grant` / `revoke`
-
-`--server <name>` and exactly one of `--user <account>` or `--role <custom-role>`. A connection is granted as `mcp:<server>`; the recipient sees it in its catalogue and can use it, sees no credentials, and cannot add, remove, reconfigure or re-sign-in.
 
 ### `reference`
 

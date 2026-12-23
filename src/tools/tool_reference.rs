@@ -119,24 +119,29 @@ pub(crate) fn standing(tool: &str, body: &str) -> String {
 pub(crate) struct ReferenceTool {
     /// The tools the caller holds — the only references it may ask for.
     holders: Vec<&'static str>,
-    /// Whether this caller's `agents` takes the owner's own `extract` and `for`.
-    owner_arguments: bool,
+    /// Whether this caller is the owner's own Assistant: only it takes the `agents` `extract` and
+    /// `for` arguments and manages custom roles.
+    owner_detail: bool,
     /// Whether this caller's read/edit/search are confined to its workspace's plans folder.
     plans: bool,
 }
 
-/// The detail a holder of the owner's own `agents` arguments may read on top.
-const AGENTS_ARGUMENT_DETAIL: &[&str] = &["reference/agents_extract.md", "reference/agents_for.md"];
+/// The detail the owner's own Assistant may read on top of the shared `agents` reference.
+const AGENTS_OWNER_DETAIL: &[&str] = &[
+    "reference/agents_extract.md",
+    "reference/agents_for.md",
+    "reference/agents_custom_roles.md",
+];
 
 impl ReferenceTool {
     /// This tool's own name.
     pub(crate) const NAME: &'static str = "reference";
 
     #[must_use]
-    pub(crate) fn new(holders: Vec<&'static str>, owner_arguments: bool) -> Self {
+    pub(crate) fn new(holders: Vec<&'static str>, owner_detail: bool) -> Self {
         Self {
             holders,
-            owner_arguments,
+            owner_detail,
             plans: false,
         }
     }
@@ -235,8 +240,8 @@ impl Tool for ReferenceTool {
         }
         let mut text = text_for(&tool, self.plans)
             .ok_or_else(|| anyhow::anyhow!("`{tool}` has no reference — {}", self.index()))?;
-        if tool == "agents" && self.owner_arguments {
-            for asset in AGENTS_ARGUMENT_DETAIL {
+        if tool == "agents" && self.owner_detail {
+            for asset in AGENTS_OWNER_DETAIL {
                 text.push_str("\n\n");
                 text.push_str(crate::prompt::load_prompt(asset).trim_end());
             }
@@ -384,18 +389,19 @@ mod tests {
         assert!(engineer.is_advertised());
     }
 
-    /// The owner's argument detail reaches only a holder whose `agents` takes those arguments.
+    /// The owner's detail reaches only the owner's Assistant; every other holder reads the shared
+    /// reference without the admin-only arguments and custom-role actions.
     #[tokio::test]
-    async fn the_argument_detail_reaches_only_a_holder_that_can_use_it() {
+    async fn the_owner_detail_reaches_only_the_owner_assistant() {
         let ws = crate::workspace::test_ws("reference");
         let plain = ReferenceTool::new(vec!["agents"], false)
             .execute(&ws, serde_json::json!({"tool": "agents"}))
             .await
             .expect("a held tool's reference arrives");
-        // The base reference states every argument once, for every holder; only the detail assets
-        // are withheld. Each one opens with its own heading, which is what a plain holder never
-        // reads.
-        for asset in AGENTS_ARGUMENT_DETAIL {
+        // The base reference states every common action once, for every holder; only the detail
+        // assets are withheld. Each one opens with its own heading, which is what a plain holder
+        // never reads.
+        for asset in AGENTS_OWNER_DETAIL {
             let heading = crate::prompt::load_prompt(asset)
                 .lines()
                 .next()
@@ -403,7 +409,7 @@ mod tests {
                 .to_owned();
             assert!(
                 !heading.is_empty() && !plain.contains(&heading),
-                "a holder without the argument never reads `{asset}`: {plain}"
+                "a holder without the owner detail never reads `{asset}`: {plain}"
             );
         }
         let full = ReferenceTool::new(vec!["agents"], true)
@@ -412,7 +418,7 @@ mod tests {
             .expect("a held tool's reference arrives");
         // Every asset the table keeps for `agents`, in order.
         let mut expected = plain;
-        for asset in AGENTS_ARGUMENT_DETAIL {
+        for asset in AGENTS_OWNER_DETAIL {
             expected.push_str("\n\n");
             expected.push_str(crate::prompt::load_prompt(asset).trim_end());
         }
@@ -427,6 +433,10 @@ mod tests {
         assert!(
             full.contains("the folder the nearest earlier step named"),
             "and the folder a chain step that names none works in: {full}"
+        );
+        assert!(
+            full.contains("create_custom_role"),
+            "the owner's custom-role detail is handed over: {full}"
         );
     }
     /// Plans-bound references differ from the defaults, carry no placeholders, and replace the

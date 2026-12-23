@@ -1,7 +1,7 @@
 //! The product's own configuration surface — the admin's Assistant's one way to change it without a
-//! window: the settings (`get` / `list` / `set`), the provider/Telegram/owner setup, accounts, tool
-//! grants, custom roles, plus the two texts it serves whole. A managed workspace and its profile are
-//! not its actions — those live in the `workspace` tool.
+//! window: the settings (`get` / `list` / `set`), the provider/Telegram/owner setup, web-search
+//! setup, plus the two texts it serves whole. Accounts, grants and custom roles live in `users` and
+//! `agents`; a managed workspace and its profile live in the `workspace` tool.
 //!
 //! The whole text is the `reference` asset, which `mahbot config reference` prints too, so the two
 //! cannot drift; the Telegram policy lives in [`crate::users::telegram`].
@@ -10,10 +10,6 @@ use crate::config::{
     CONFIG_KEY_DEEPSEEK_KEY, CONFIG_KEY_EXA_KEY, CONFIG_KEY_TELEGRAM_BOT_TOKEN,
     CONFIG_KEY_WEB_SEARCH_PROVIDER,
 };
-use crate::custom_role::CustomRoleBehavior;
-use crate::tools::ToolAnswer;
-use crate::users::telegram;
-use crate::users::{ADMIN_USER_NAME, AddUserOutcome, GrantChange};
 use crate::{Tool, Workspace};
 use anyhow::anyhow;
 use async_trait::async_trait;
@@ -21,53 +17,6 @@ use serde_json::json;
 
 fn err(msg: impl Into<String>) -> anyhow::Error {
     anyhow!(msg.into())
-}
-
-/// The `telegram` field of `add_user`: absent yields `None`, a bare number is the id.
-fn optional_binding_value(args: &serde_json::Value, key: &str) -> anyhow::Result<Option<String>> {
-    match args.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(value) if value.is_i64() || value.is_u64() => Ok(Some(value.to_string())),
-        Some(_) => Ok(Some(super::get_str(args, key)?.to_string())),
-    }
-}
-
-/// The `tools` name list: absent yields `None`; else an array of strings.
-fn optional_tools(args: &serde_json::Value) -> anyhow::Result<Option<Vec<String>>> {
-    match args.get("tools") {
-        None | Some(serde_json::Value::Null) => Ok(None),
-        Some(_) => Ok(Some(super::get_str_array(args, "tools")?)),
-    }
-}
-
-/// The `behavior` field: absent yields `None`; else `continuous` or `one_off`.
-fn read_behavior(args: &serde_json::Value) -> anyhow::Result<Option<CustomRoleBehavior>> {
-    match super::get_opt_str_strict(args, "behavior")? {
-        None => Ok(None),
-        Some(value) => Ok(Some(CustomRoleBehavior::parse(value)?)),
-    }
-}
-
-/// Render a role's tool subset for a human.
-fn format_tools(tools: &[String]) -> String {
-    let described = crate::tools::grants::describe_all(tools);
-    if described.is_empty() {
-        "none".to_string()
-    } else {
-        described.join(", ")
-    }
-}
-
-/// The `add_user` answer: the account half is always true; the personal-workspace half is partial
-/// only when it did not happen.
-fn add_user_answer(outcome: AddUserOutcome, name: &str, answer: String) -> ToolAnswer {
-    match outcome {
-        AddUserOutcome::Complete => ToolAnswer::done(answer),
-        AddUserOutcome::WithoutPersonalWorkspace => ToolAnswer::partial(format!(
-            "{answer} {}",
-            crate::users::missing_personal_workspace_note(name)
-        )),
-    }
 }
 
 /// The arguments that carry a credential: each is a value the tool only writes, never reads back as
@@ -100,19 +49,7 @@ fn build_schema() -> serde_json::Value {
                     "set",
                     "setup",
                     "setup_telegram_bot",
-                    "bind_telegram",
-                    "unbind_telegram",
-                    "add_user",
-                    "delete_user",
-                    "list_users",
                     "setup_web_search",
-                    "grant_tool",
-                    "revoke_tool",
-                    "list_grants",
-                    "create_custom_role",
-                    "update_custom_role",
-                    "list_custom_roles",
-                    "delete_custom_role",
                 ],
                 "description": "Which action. Its `reference` action gives every action and field in full."
             },
@@ -136,41 +73,8 @@ fn build_schema() -> serde_json::Value {
                 "description": "(setup) Remove the owner's Telegram binding."
             },
             "token": string_property("(setup_telegram_bot) The bot token from BotFather."),
-            "handle": string_property(
-                "(bind_telegram) The @username or numeric id to bind — the owner's own, or a guest \
-                 named by `user`."
-            ),
-            "name": string_property(
-                "(add_user) The account's name, also its folder; (custom roles) the role's name."
-            ),
-            "telegram": string_property(
-                "(add_user) Its Telegram @username or numeric id; omit for an account with no way \
-                 in yet."
-            ),
-            "user": string_property(
-                "(bind_telegram / unbind_telegram / delete_user / grant_tool / revoke_tool / \
-                 list_grants) The account. `bind_telegram` defaults to the owner and `list_grants` \
-                 to every account; the other four require it."
-            ),
             "provider": string_property("(setup_web_search) `deepseek` or `exa`."),
-            "key": string_property("(setup_web_search) That backend's key."),
-            "tool": string_property(
-                "(grant_tool / revoke_tool) The tool's name — `agents`, `image_gen`, `video_gen`, \
-                 or a script in the 'shared' folder of your personal workspace."
-            ),
-            "tools": {
-                "type": "array",
-                "items": { "type": "string" },
-                "description": "(custom roles) The tools it may use: a catalogue tool name, optionally `name:kind`, or `custom:<script>` for one script in your `shared` folder (one entry per script). An empty array clears them."
-            },
-            "behavior": {
-                "type": "string",
-                "enum": ["continuous", "one_off"],
-                "description": "(custom roles) Its launch behaviour."
-            },
-            "prompt": string_property(
-                "(custom roles) Its whole definition — everything the role is told."
-            )
+            "key": string_property("(setup_web_search) That backend's key.")
         }),
         &["action"],
     )
@@ -210,19 +114,30 @@ impl Tool for ConfigTool {
     }
 
     async fn execute(&self, _ws: &Workspace, args: serde_json::Value) -> anyhow::Result<String> {
-        Ok(self.answer(args).await?.text)
+        super::refuse_unknown_fields(schema(), &args, super::REFERENCE_ACTION_HINT)?;
+        match super::get_str(&args, "action")? {
+            "reference" => Ok(crate::settings::config_reference().to_string()),
+            "about" => Ok(crate::settings::about().to_string()),
+            "get" => crate::settings::get(super::get_str(&args, "setting")?).await,
+            "list" => Ok(crate::settings::list().await),
+            "set" => {
+                crate::settings::set(
+                    super::get_str(&args, "setting")?,
+                    super::get_str(&args, "value")?,
+                )
+                .await
+            }
+            crate::setup::ACTION => crate::setup::run(&args).await,
+            "setup_telegram_bot" => self.exec_setup_telegram_bot(args).await,
+            "setup_web_search" => self.exec_setup_web_search(args).await,
+            other => Err(err(format!(
+                "unknown action '{other}' — call the `reference` action (`mahbot config \
+                 reference`) for every action and field"
+            ))),
+        }
     }
 
-    async fn execute_answer(
-        &self,
-        _ws: &Workspace,
-        args: serde_json::Value,
-    ) -> anyhow::Result<ToolAnswer> {
-        self.answer(args).await
-    }
-
-    /// The `reference` and `about` answers reach the model whole; every other answer keeps the
-    /// ~5000-character budget.
+    /// The reference and the README are served whole — the ~5000-character budget would cut them.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -240,202 +155,16 @@ impl Tool for ConfigTool {
 }
 
 impl ConfigTool {
-    /// The one dispatch both faces of the tool go through: `execute` renders it to its text and
-    /// [`Tool::execute_answer`] hands it over with the partiality flag a command-line caller reads.
-    ///
-    /// `add_user` alone can half-succeed — the account is created whatever happens, its personal
-    /// workspace folder separately — so it builds its own answer; every other action happens in
-    /// full or fails.
-    async fn answer(&self, args: serde_json::Value) -> anyhow::Result<ToolAnswer> {
-        super::refuse_unknown_fields(schema(), &args, super::REFERENCE_ACTION_HINT)?;
-        match super::get_str(&args, "action")? {
-            "reference" => Ok(ToolAnswer::done(crate::settings::config_reference())),
-            "about" => Ok(ToolAnswer::done(crate::settings::about())),
-            "get" => Ok(ToolAnswer::done(
-                crate::settings::get(super::get_str(&args, "setting")?).await?,
-            )),
-            "list" => Ok(ToolAnswer::done(crate::settings::list().await)),
-            "set" => Ok(ToolAnswer::done(
-                crate::settings::set(
-                    super::get_str(&args, "setting")?,
-                    super::get_str(&args, "value")?,
-                )
-                .await?,
-            )),
-            crate::setup::ACTION => Ok(ToolAnswer::done(crate::setup::run(&args).await?)),
-            "add_user" => self.answer_add_user(args).await,
-            "setup_telegram_bot" => Ok(ToolAnswer::done(self.exec_setup_telegram_bot(args).await?)),
-            "bind_telegram" => Ok(ToolAnswer::done(self.exec_bind_telegram(args).await?)),
-            "unbind_telegram" => Ok(ToolAnswer::done(self.exec_unbind_telegram(args).await?)),
-            "delete_user" => Ok(ToolAnswer::done(self.exec_delete_user(args).await?)),
-            "list_users" => Ok(ToolAnswer::done(self.exec_list_users().await?)),
-            "setup_web_search" => Ok(ToolAnswer::done(self.exec_setup_web_search(args).await?)),
-            "grant_tool" => Ok(ToolAnswer::done(self.exec_grant_tool(args).await?)),
-            "revoke_tool" => Ok(ToolAnswer::done(self.exec_revoke_tool(args).await?)),
-            "list_grants" => Ok(ToolAnswer::done(self.exec_list_grants(args).await?)),
-            "create_custom_role" => Ok(ToolAnswer::done(self.exec_create_custom_role(args).await?)),
-            "update_custom_role" => Ok(ToolAnswer::done(self.exec_update_custom_role(args).await?)),
-            "list_custom_roles" => Ok(ToolAnswer::done(self.exec_list_custom_roles().await?)),
-            "delete_custom_role" => Ok(ToolAnswer::done(self.exec_delete_custom_role(args).await?)),
-            other => Err(err(format!(
-                "unknown action '{other}' — call the `reference` action (`mahbot config \
-                 reference`) for every action and field"
-            ))),
-        }
-    }
-
-    /// Remove an account's Telegram binding; idempotent.
-    async fn exec_unbind_telegram(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let user = super::get_str(&args, "user")?;
-        let store = crate::users::store();
-        if !store.user_exists(user).await? {
-            return Err(err(format!("not-found: no user '{user}'")));
-        }
-        Ok(if telegram::unbind(user).await? {
-            format!(
-                "Unbound {user}'s Telegram account — messages from it no longer reach the service."
-            )
-        } else {
-            format!("{user} held no Telegram binding; nothing was removed.")
-        })
-    }
-
-    /// Delete an account and its channel bindings, naming what stays on disk.
-    async fn exec_delete_user(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let user = super::get_str(&args, "user")?;
-        // The admin is the owner: deleting it would take away the only way in.
-        if user == ADMIN_USER_NAME {
-            return Err(err(format!(
-                "'{user}' is the owner's own account and cannot be deleted — bind or unbind it, \
-                 but it is the account the service answers"
-            )));
-        }
-        let store = crate::users::store();
-        if !store.user_exists(user).await? {
-            return Err(err(format!("not-found: no user '{user}'")));
-        }
-        store.delete_user(user).await?;
-        let folder = crate::users::personal_workspace_path(user);
-        Ok(format!(
-            "Deleted account '{user}' and its channel bindings. What stays on disk: its sessions \
-             and chat history, and its personal workspace folder '{}' with everything in it — \
-             nothing was removed from there.",
-            folder.display()
-        ))
-    }
-
-    async fn exec_list_users(&self) -> anyhow::Result<String> {
-        let users = crate::users::store().list_users().await?;
-        if users.is_empty() {
-            return Ok("No accounts exist.".to_string());
-        }
-        Ok(users
-            .iter()
-            .map(|entry| {
-                let binding = match telegram::of(&entry.record.channels) {
-                    Some(bound) => telegram::describe(&bound.identifier),
-                    None => "no Telegram binding — no way in yet".to_string(),
-                };
-                let role = if entry.record.name == ADMIN_USER_NAME {
-                    "owner"
-                } else {
-                    "guest"
-                };
-                format!("{} ({role}): {binding}", entry.record.name)
-            })
-            .collect::<Vec<String>>()
-            .join("\n"))
-    }
-
     async fn exec_setup_telegram_bot(&self, args: serde_json::Value) -> anyhow::Result<String> {
         let token = super::get_str(&args, "token")?;
         crate::config::persist_settled_string_field(CONFIG_KEY_TELEGRAM_BOT_TOKEN, token).await?;
         Ok(
             "Telegram bot token saved — the Telegram listener hot-reloads it immediately. \
-             Next, send `/start` to your bot in Telegram, then use `bind_telegram` to bind \
-             your Telegram account — your @username or your numeric id — so messages are \
-             routed to you."
+             Next, send `/start` to your bot in Telegram, then use the `users` tool's \
+             `bind_telegram` action (or `mahbot users bind-telegram`) to bind your Telegram \
+             account — your @username or your numeric id — so messages are routed to you."
                 .to_string(),
         )
-    }
-
-    /// Bind an account's Telegram identity; the owner's account is the default target. The target
-    /// is checked first, so a guessed name is a plain not-found.
-    async fn exec_bind_telegram(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let value = optional_binding_value(&args, "handle")?.ok_or_else(|| {
-            err("usage: missing required argument \"handle\" — the Telegram @username or numeric id")
-        })?;
-        let user = super::get_opt_named_str(&args, "user")?.unwrap_or(ADMIN_USER_NAME);
-        let store = crate::users::store();
-        if !store.user_exists(user).await? {
-            return Err(err(format!("not-found: no user '{user}'")));
-        }
-
-        let identifier = telegram::bind(user, &value).await?;
-
-        Ok(format!(
-            "Bound Telegram {} to '{user}'. Messages sent to the bot from that account will now \
-             be routed there{}.",
-            telegram::describe(&identifier),
-            if user == ADMIN_USER_NAME {
-                ""
-            } else {
-                " — a guest chats with the Assistant agent only"
-            }
-        ))
-    }
-
-    /// Create guest account `name` and bind it when `telegram` is given; the answer is partial when
-    /// only the account was made.
-    async fn answer_add_user(&self, args: serde_json::Value) -> anyhow::Result<ToolAnswer> {
-        let name = super::get_str(&args, "name")?;
-        let value = optional_binding_value(&args, "telegram")?;
-
-        // The name IS the admin marker, so the reserved name is refused before any store access.
-        crate::users::refuse_admin_name(name)?;
-
-        let store = crate::users::store();
-        let exists = store.user_exists(name).await?;
-        // A name that exists and already holds a binding cannot be completed by a retry.
-        if exists && let Some(existing) = telegram::binding(name).await? {
-            return Err(err(format!(
-                "A user named '{name}' already exists, with the Telegram binding {} — remove \
-                 that binding with `unbind_telegram` first, then attach the new one",
-                telegram::describe(&existing)
-            )));
-        }
-
-        let Some(value) = value else {
-            // No binding: the account has no way in until one is attached.
-            let outcome = store.add_user(name).await?;
-            let answer = if exists {
-                format!("The account '{name}' already exists and holds no Telegram binding.")
-            } else {
-                format!(
-                    "Created guest account '{name}' with no Telegram binding — they have no way \
-                     in yet. Bind their Telegram account when you know their @username or numeric \
-                     id, and ask them to send /start to the bot."
-                )
-            };
-            return Ok(add_user_answer(outcome, name, answer));
-        };
-
-        // Guard the reserved sentinel, the service identities, an existing binding and a value
-        // owned by another account.
-        let identifier = telegram::validate(name, &value).await?;
-
-        let outcome = store.add_user(name).await?;
-        telegram::attach(name, &identifier).await?;
-
-        let bound = telegram::describe(&identifier);
-        let account = if exists {
-            format!("Bound {bound} to the existing user '{name}'.")
-        } else {
-            format!("Created guest account '{name}' and bound {bound} to them.")
-        };
-        let answer =
-            format!("{account} They are a guest — they chat with the Assistant agent only.");
-        Ok(add_user_answer(outcome, name, answer))
     }
 
     async fn exec_setup_web_search(&self, args: serde_json::Value) -> anyhow::Result<String> {
@@ -468,152 +197,11 @@ impl ConfigTool {
             "Web-search backend registered: {provider}. Agents can now use `web_search`."
         ))
     }
-
-    async fn exec_grant_tool(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let user = super::get_str(&args, "user")?;
-        let tool = super::get_str(&args, "tool")?;
-        // A grant names a grantable built-in or a script in the shared folder; a name that could
-        // never resolve is a typo.
-        if let Some(refusal) = crate::tools::custom::grant_refusal(tool) {
-            return Err(err(format!("usage: {refusal}")));
-        }
-
-        let store = crate::users::store();
-        match store.add_grant(user, tool).await? {
-            GrantChange::NoUser => {
-                return Err(err(format!(
-                    "not-found: no user '{user}' — hint: grants need an existing user; create \
-                     them first"
-                )));
-            }
-            // An idempotent re-grant changes nothing to announce.
-            GrantChange::Unchanged => {}
-            GrantChange::Changed => {
-                crate::tools::custom::notify_grant_change(user, tool, true).await;
-            }
-        }
-        let grants = store.get_grants(user).await?;
-        Ok(format!(
-            "Granted tool '{tool}' to '{user}'. Their tools are now: {}.",
-            crate::users::render_grants(&grants)
-        ))
-    }
-
-    async fn exec_revoke_tool(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let user = super::get_str(&args, "user")?;
-        let tool = super::get_str(&args, "tool")?;
-
-        let store = crate::users::store();
-        match store.remove_grant(user, tool).await? {
-            // A missing user is not an error, but a revoke that touched nothing is a false
-            // confirmation.
-            GrantChange::NoUser => {
-                return Ok(format!("No user '{user}' — nothing was revoked."));
-            }
-            // Likewise a name that was not granted: the answer says nothing was revoked.
-            GrantChange::Unchanged => {
-                return Ok(format!(
-                    "'{tool}' is not granted to '{user}' — nothing was revoked."
-                ));
-            }
-            GrantChange::Changed => {
-                crate::tools::custom::notify_grant_change(user, tool, false).await;
-            }
-        }
-        let grants = store.get_grants(user).await?;
-        Ok(format!(
-            "Revoked tool '{tool}' from '{user}'. Their tools are now: {}.",
-            crate::users::render_grants(&grants)
-        ))
-    }
-
-    async fn exec_list_grants(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        // Refuse a wrong-typed user before the store is touched.
-        let user = super::get_opt_str_strict(&args, "user")?;
-        let store = crate::users::store();
-        let Some(user) = user else {
-            let all = store.list_grants().await?;
-            if all.is_empty() {
-                return Ok("No tools are granted to any user.".to_string());
-            }
-            return Ok(all
-                .iter()
-                .map(|(user, grants)| format!("{user}: {}", crate::users::render_grants(grants)))
-                .collect::<Vec<String>>()
-                .join("\n"));
-        };
-        let grants = store.get_grants(user).await?;
-        if grants.is_empty() {
-            // "No grants" and "no such user" read the same, and the first would be false.
-            if !store.user_exists(user).await? {
-                return Ok(format!("No user '{user}' — nothing to list."));
-            }
-            return Ok(format!("No tools are granted to {user}."));
-        }
-        Ok(format!("{user}: {}", crate::users::render_grants(&grants)))
-    }
-
-    async fn exec_create_custom_role(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let name = super::get_str(&args, "name")?;
-        let prompt = super::get_str(&args, "prompt")?;
-        let tools = optional_tools(&args)?.unwrap_or_default();
-        let behavior = read_behavior(&args)?.unwrap_or(CustomRoleBehavior::Continuous);
-        crate::custom_role::create(name, prompt, &tools, behavior).await?;
-        Ok(format!(
-            "Created custom role '{name}' (behaviour: {}) with tools: {}.",
-            behavior.as_str(),
-            format_tools(&tools)
-        ))
-    }
-
-    async fn exec_update_custom_role(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let name = super::get_str(&args, "name")?;
-        let prompt = super::get_opt_str_strict(&args, "prompt")?;
-        let tools = optional_tools(&args)?;
-        let behavior = read_behavior(&args)?;
-        anyhow::ensure!(
-            prompt.is_some() || tools.is_some() || behavior.is_some(),
-            "usage: update_custom_role needs at least one of `prompt`, `tools` or `behavior` to \
-             change"
-        );
-        crate::custom_role::update(name, prompt, tools.as_deref(), behavior).await?;
-        Ok(format!("Updated custom role '{name}'."))
-    }
-
-    async fn exec_list_custom_roles(&self) -> anyhow::Result<String> {
-        let roles = crate::custom_role::list().await?;
-        if roles.is_empty() {
-            return Ok("No custom roles are defined.".to_string());
-        }
-        Ok(roles
-            .iter()
-            .map(|role| {
-                format!(
-                    "{} — behaviour: {}, tools: {}\n  prompt: {}",
-                    role.name,
-                    role.behavior.as_str(),
-                    format_tools(&role.tools),
-                    role.prompt
-                )
-            })
-            .collect::<Vec<String>>()
-            .join("\n\n"))
-    }
-
-    async fn exec_delete_custom_role(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let name = super::get_str(&args, "name")?;
-        crate::workspace_profile::delete_role(name).await?;
-        Ok(format!(
-            "Deleted custom role '{name}'. Automations addressed to it can no longer wake anyone, and \
-             the owner was notified through the assistant."
-        ))
-    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tools::custom::AccountTools;
     use crate::workspace::test_ws;
     use serde_json::json;
 
@@ -683,10 +271,7 @@ mod tests {
         assert_eq!(recorded, json!({ "action": "setup" }));
 
         // A call that carries no credential is not copied at all.
-        assert_eq!(
-            tool.recorded_arguments(&json!({ "action": "list_grants" })),
-            None
-        );
+        assert_eq!(tool.recorded_arguments(&json!({ "action": "list" })), None);
         assert_eq!(
             crate::tools::shell::ShellTool::new(crate::tools::shell::ShellMode::Full)
                 .recorded_arguments(&json!({ "command": "ls" })),
@@ -714,10 +299,7 @@ mod tests {
                 "'{action}' takes a credential and must not be recorded with it"
             );
         }
-        assert_eq!(
-            tool.recorded_arguments(&json!({ "action": "bind_telegram", "handle": "12345" })),
-            None
-        );
+        assert_eq!(tool.recorded_arguments(&json!({ "action": "about" })), None);
 
         // Every `set` is recorded as the setting's name alone.
         for args in [
@@ -742,233 +324,5 @@ mod tests {
                 "the record keeps the setting's name exactly when there is one: {recorded}"
             );
         }
-    }
-
-    /// A gated built-in granted here reaches the guest's own turn, and a revoke takes it out.
-    #[tokio::test]
-    async fn a_granted_builtin_reaches_the_guest_turn_and_revoking_takes_it_back() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
-        let tool = ConfigTool;
-        let ws = test_ws("/tmp/test_ws");
-        let guest = "granted_builtin_guest";
-        crate::users::store()
-            .add_user(guest)
-            .await
-            .expect("create the guest account");
-        let sessions = std::sync::Arc::new(crate::tools::chrome::ChromeRunSessions::default());
-        // The guest's own turn, built from what the store answers.
-        let held = || async {
-            crate::Role::Assistant
-                .tools(&ws, &AccountTools::of(guest).await, sessions.clone())
-                .iter()
-                .any(|built| built.name() == "image_gen")
-        };
-
-        let answer = tool
-            .execute(
-                &ws,
-                json!({ "action": "grant_tool", "user": guest, "tool": "image_gen" }),
-            )
-            .await
-            .expect("a grant of a gated built-in is recorded");
-        assert!(
-            answer.contains("Granted tool 'image_gen'"),
-            "the answer must report the grant, got: {answer}"
-        );
-        assert!(
-            held().await,
-            "the guest's own turn must hold `image_gen` once granted"
-        );
-
-        let answer = tool
-            .execute(
-                &ws,
-                json!({ "action": "revoke_tool", "user": guest, "tool": "image_gen" }),
-            )
-            .await
-            .expect("a revocation of a gated built-in is recorded");
-        assert!(
-            answer.contains("Revoked tool 'image_gen'"),
-            "the answer must report the revocation, got: {answer}"
-        );
-        assert!(
-            !held().await,
-            "the guest's own turn must not hold `image_gen` once revoked"
-        );
-    }
-
-    /// A revoke of a name the list does not hold answers honestly.
-    #[tokio::test]
-    async fn an_unstorable_grant_entry_is_never_reported_as_a_permission() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
-        let tool = ConfigTool;
-        let ws = test_ws("/tmp/test_ws");
-        let guest = "unstorable_grant_guest";
-        crate::users::store()
-            .add_user(guest)
-            .await
-            .expect("create the guest account");
-
-        // A name the list can never hold and one never granted: neither is a revocation.
-        for name in ["web_search", "agents:research:quick", "never_granted"] {
-            let answer = tool
-                .execute(
-                    &ws,
-                    json!({ "action": "revoke_tool", "user": guest, "tool": name }),
-                )
-                .await
-                .expect("a revoke of an absent grant is answered, not refused");
-            assert!(
-                answer.contains("nothing was revoked"),
-                "'{name}' must not be reported as revoked, got: {answer}"
-            );
-        }
-
-        // A stored entry the list does not act on still shows, flagged.
-        crate::users::store()
-            .add_grant(guest, "agents:research:quick")
-            .await
-            .expect("seed the entry the list does not act on");
-        let answer = tool
-            .execute(&ws, json!({ "action": "list_grants", "user": guest }))
-            .await
-            .expect("the list is answered");
-        assert!(
-            answer.contains("agents:research:quick") && answer.contains("granted nothing"),
-            "the inert entry must be listed and flagged, got: {answer}"
-        );
-    }
-
-    /// The account lifecycle as an owner meets it: created, bound, listed, unbound, deleted.
-    #[tokio::test]
-    async fn an_account_lives_through_creation_binding_and_deletion() {
-        let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let tool = ConfigTool;
-        let ws = test_ws("/tmp/test_ws");
-        let name = "probe_guest";
-        let handle = "77700042";
-
-        let created = tool
-            .execute(&ws, json!({ "action": "add_user", "name": name }))
-            .await
-            .unwrap();
-        assert!(created.contains("no way in yet"), "{created}");
-        let store = crate::users::store();
-        assert!(store.user_exists(name).await.unwrap());
-        assert_eq!(
-            telegram::binding(name).await.unwrap(),
-            None,
-            "an account created without a binding holds none"
-        );
-
-        let listed = tool
-            .execute(&ws, json!({ "action": "list_users" }))
-            .await
-            .unwrap();
-        assert!(
-            listed.contains(&format!("{name} (guest): no Telegram binding")),
-            "{listed}"
-        );
-
-        let bound = tool
-            .execute(
-                &ws,
-                json!({ "action": "bind_telegram", "user": name, "handle": handle }),
-            )
-            .await
-            .unwrap();
-        assert!(bound.contains(name) && bound.contains(handle), "{bound}");
-        assert_eq!(
-            telegram::binding(name).await.unwrap().as_deref(),
-            Some(handle)
-        );
-
-        // A guessed account is a plain not-found.
-        let missing = tool
-            .execute(
-                &ws,
-                json!({ "action": "bind_telegram", "user": "no_such_guest", "handle": "77700043" }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            missing.contains("not-found: no user 'no_such_guest'"),
-            "{missing}"
-        );
-
-        let unbound = tool
-            .execute(&ws, json!({ "action": "unbind_telegram", "user": name }))
-            .await
-            .unwrap();
-        assert!(unbound.contains("no longer reach"), "{unbound}");
-        assert_eq!(telegram::binding(name).await.unwrap(), None);
-
-        let deleted = tool
-            .execute(&ws, json!({ "action": "delete_user", "user": name }))
-            .await
-            .unwrap();
-        assert!(
-            deleted.contains(name) && deleted.contains("personal workspace folder"),
-            "a deletion names what it leaves on disk: {deleted}"
-        );
-        assert!(!store.user_exists(name).await.unwrap());
-
-        let owner = tool
-            .execute(
-                &ws,
-                json!({ "action": "delete_user", "user": ADMIN_USER_NAME }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(owner.contains("cannot be deleted"), "{owner}");
-    }
-
-    /// The account is still created and the answer says so, partial.
-    #[tokio::test]
-    async fn add_user_answers_a_partial_result_when_the_folder_cannot_be_created() {
-        crate::util::test::init_test_stores().await;
-        let tool = ConfigTool;
-        let ws = test_ws("/tmp/test_ws");
-        // A file where the folder must go makes `create_dir_all` fail.
-        let name = "FolderRefusedGuest";
-        let marker = crate::users::personal_workspace_path(name);
-        std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-        std::fs::write(&marker, b"a file, not a folder").unwrap();
-
-        let answer = tool
-            .execute_answer(
-                &ws,
-                json!({ "action": "add_user", "name": name, "telegram": "@folder_refused" }),
-            )
-            .await
-            .unwrap();
-
-        assert!(
-            answer.partial,
-            "a folder that was not created is not a whole success, got: {}",
-            answer.text
-        );
-        assert!(
-            answer
-                .text
-                .contains("Created guest account 'FolderRefusedGuest'"),
-            "the account half must still be reported: {}",
-            answer.text
-        );
-        assert!(
-            answer
-                .text
-                .contains(&crate::users::missing_personal_workspace_note(name)),
-            "the folder half must be reported as not created: {}",
-            answer.text
-        );
-        assert!(
-            crate::users::store().user_exists(name).await.unwrap(),
-            "the account exists even though its folder does not"
-        );
-
-        std::fs::remove_file(&marker).unwrap();
     }
 }

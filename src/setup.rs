@@ -680,7 +680,7 @@ mod tests {
             .and_then(|family| match family.surface {
                 crate::cli::Surface::Operations(operations) => operations
                     .iter()
-                    .find(|operation| operation.action == Some(ACTION)),
+                    .find(|operation| operation.action == ACTION),
                 crate::cli::Surface::Standalone(_) => None,
             })
             .expect("the command line exposes 'mahbot config setup'");

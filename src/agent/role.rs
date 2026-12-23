@@ -232,9 +232,9 @@ use crate::tools::{
     UpdateTicketTool, WebSearchTool,
 };
 
-/// Tools the admin Assistant holds that a custom role is never offered: `computer`, `say` and
-/// `show_tab`.
-const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab"];
+/// Tools the admin Assistant holds that a custom role is never offered: `computer`, `say`,
+/// `show_tab`, and the admin-only settings and accounts surfaces `config` and `users`.
+const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab", "config", "users"];
 
 /// Every built-in tool's name, whatever role holds it.
 #[must_use]
@@ -382,8 +382,10 @@ impl Role {
             // to anything that can run a command. The chrome tool never holds it, reaching guest
             // workspaces with no identity to refuse on.
             t.push(Self::from_registry("show_tab", ToolGrant::Default));
-            // The admin's settings surface: `config` and the read-only DB query tool.
+            // The admin's settings and accounts surfaces: `config`, `users` and the read-only DB
+            // query tool.
             t.push(Self::from_registry("config", ToolGrant::Default));
+            t.push(Self::from_registry("users", ToolGrant::Default));
             t.push(Self::from_registry("debug", ToolGrant::Default));
             t.push(Self::from_registry("workspace", ToolGrant::Default));
             t.push(Self::from_registry("say", ToolGrant::Default));
@@ -538,10 +540,10 @@ impl Role {
         // The reference entry point: every role's short descriptions point here. It is handed the
         // tools this machine serves, so a role is never told about a capability it cannot call.
         if self != Role::Custom {
-            // Only the admin Assistant's set holds `agents`, so only its reference carries `extract`
-            // and `for` ([`Role::is_owner_assistant`]).
-            let owner_arguments = account.is_admin() && self.is_owner_assistant();
-            let mut reference = ReferenceTool::new(Self::holders(&tools), owner_arguments);
+            // Only the admin Assistant's set holds `agents`, so only its reference carries
+            // `extract`, `for` and the custom-role actions ([`Role::is_owner_assistant`]).
+            let owner_detail = account.is_admin() && self.is_owner_assistant();
+            let mut reference = ReferenceTool::new(Self::holders(&tools), owner_detail);
             if self == Role::Manager {
                 reference = reference.plans_bound();
             }
@@ -687,6 +689,7 @@ mod tests {
             "say",
             "show_tab",
             "config",
+            "users",
             "workspace",
         ] {
             assert!(admin.contains(&name), "the admin holds `{name}`");
@@ -749,6 +752,7 @@ mod tests {
                 "shell",
                 "show_tab",
                 "sleep",
+                "users",
                 "video_gen",
                 "workspace",
             ],
@@ -1148,6 +1152,7 @@ mod tests {
         let ws = crate::workspace::test_ws("test");
         let rules: Vec<Rule> = vec![
             ("config", admin_assistant),
+            ("users", admin_assistant),
             ("debug", admin_assistant),
             ("workspace", admin_assistant),
             ("computer", admin_assistant),
@@ -1189,6 +1194,14 @@ mod tests {
         assert!(
             !Role::custom_role_tool_catalog().contains(&"show_tab"),
             "a custom role must not be offered the browser raise"
+        );
+        assert!(
+            !Role::custom_role_tool_catalog().contains(&"config"),
+            "a custom role must not be offered the admin settings surface"
+        );
+        assert!(
+            !Role::custom_role_tool_catalog().contains(&"users"),
+            "a custom role must not be offered the admin accounts surface"
         );
         assert!(
             Role::custom_role_tool_catalog().contains(&"photocraft"),

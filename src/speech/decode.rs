@@ -19,7 +19,7 @@ pub(crate) enum AudioFormat {
 
 /// What the recogniser makes of a recording.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(crate) enum Sound {
+enum Sound {
     InProcess(AudioFormat),
     /// No decoder here: the product's media toolchain reads it.
     Managed,
@@ -140,11 +140,6 @@ fn ogg_sound(bytes: &[u8]) -> Sound {
 
 /// How much of a file is read to ask what it holds.
 const HEAD: usize = 64 * 1024;
-
-/// What this file is: its bytes first, then a name the media path reads as a sound.
-pub(crate) fn sound_of_file(path: &Path) -> std::io::Result<Option<Sound>> {
-    sniff(path).map(|(_, _, sound)| sound)
-}
 
 /// The bytes a sniff needed, and whether they are the whole file.
 fn sniff(path: &Path) -> std::io::Result<(Vec<u8>, bool, Option<Sound>)> {
@@ -631,20 +626,28 @@ mod tests {
         };
         // Bytes that name no codec: the name says which decoder it gets.
         assert_eq!(
-            sound_of_file(&file("a.m4a", b"\0\0\0\0\0\0\0\0")).expect("a file"),
+            sniff(&file("a.m4a", b"\0\0\0\0\0\0\0\0"))
+                .expect("a file")
+                .2,
             Some(Sound::Managed)
         );
         assert_eq!(
-            sound_of_file(&file("a.wav", b"\0\0\0\0\0\0\0\0")).expect("a file"),
+            sniff(&file("a.wav", b"\0\0\0\0\0\0\0\0"))
+                .expect("a file")
+                .2,
             Some(Sound::InProcess(AudioFormat::Wav))
         );
         // Bytes that name one decide it, whatever the name says.
         assert_eq!(
-            sound_of_file(&file("a.ogg", &ogg(b"\x01vorbis\0\0\0\0"))).expect("a file"),
+            sniff(&file("a.ogg", &ogg(b"\x01vorbis\0\0\0\0")))
+                .expect("a file")
+                .2,
             Some(Sound::Managed)
         );
         assert_eq!(
-            sound_of_file(&file("a.wav", &wav(8, 6, 1, 8_000, 8))).expect("a file"),
+            sniff(&file("a.wav", &wav(8, 6, 1, 8_000, 8)))
+                .expect("a file")
+                .2,
             Some(Sound::Managed)
         );
     }

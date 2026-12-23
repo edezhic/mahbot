@@ -53,6 +53,7 @@ pub(crate) mod sleep;
 pub(crate) mod ticket;
 // The on-demand detail behind every tool's short standing description.
 pub(crate) mod tool_reference;
+pub(crate) mod users;
 pub(crate) mod video_gen;
 pub(crate) mod web_search;
 pub(crate) mod workspace;
@@ -208,6 +209,7 @@ pub(crate) use ticket::{
     AddCommentTool, CreateTicketTool, GetTicketTool, ListTicketsTool, UpdateTicketTool,
 };
 pub(crate) use tool_reference::ReferenceTool;
+pub(crate) use users::UsersTool;
 pub(crate) use video_gen::VideoGenTool;
 pub(crate) use web_search::WebSearchTool;
 pub(crate) use workspace::WorkspaceTool;

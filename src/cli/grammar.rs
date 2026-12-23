@@ -3,8 +3,8 @@
 //! `-h`/`--help` counts only where a FLAG could stand. The refusals are worded here too, so
 //! frontends cannot drift apart.
 //!
-//! Shared by [`crate::cli`] (including `mahbot trace`) and `mahbot audio`; the browser-automation
-//! command ([`crate::chrome::cli`]) and the OpenRouter benchmark read their own flags.
+//! Shared by [`crate::cli`] (including `mahbot trace`); the browser-automation command
+//! ([`crate::chrome::cli`]) and the OpenRouter benchmark read their own flags.
 
 pub(crate) fn is_help(token: &str) -> bool {
     token == "-h" || token == "--help"

@@ -531,9 +531,9 @@ pub fn panic_message(payload: &(dyn std::any::Any + Send)) -> String {
 ///
 /// **Policy — a notice is never a panic.** The prints that belong to a launch go through these two
 /// rather than the standard macros, which panic on a write that really fails (a closed pipe, a full
-/// disk). The CLIs that always run with wired stdio still print through the macros. The
-/// `mahbot audio …` families print through these too: their exit code, not the delivered text,
-/// reports whether the operation was carried out, so a closed pipe must not turn it into a crash. A
+/// disk). The CLIs that always run with wired stdio still print through the macros. The `mahbot`
+/// command lines print through these too: their exit code, not the delivered text, reports
+/// whether the operation was carried out, so a closed pipe must not turn it into a crash. A
 /// windowed launch may have no streams at all, and a detached launch prints into the capture the
 /// service installs ([`crate::trace`]).
 #[doc(hidden)]

@@ -1463,4 +1463,13 @@ mod tests {
         let empty = grant_refusal("mcp:").expect("an empty server is refused");
         assert!(empty.contains("MCP connection"), "got: {empty}");
     }
+
+    /// The admin-only settings and accounts surfaces are built-ins a guest can never be granted.
+    #[test]
+    fn the_admin_only_tools_are_never_grantable() {
+        for name in ["config", "users"] {
+            let refusal = grant_refusal(name).expect("an admin-only tool is not a grant");
+            assert!(refusal.contains("built-in"), "{name}: {refusal}");
+        }
+    }
 }

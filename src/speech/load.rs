@@ -288,18 +288,6 @@ impl<E: Send + 'static> Lazy<E> {
         }
     }
 
-    /// The command line's entry point: obtain the set once, noticing a fetch that really begins,
-    /// and open. One attempt; a failure is the caller's to report.
-    pub(crate) async fn ensure_ready_once(&self, announce: impl FnOnce(&Path)) -> Result<()> {
-        let mut said = Some(announce);
-        let mut fetch_starting = |dir: &Path| {
-            if let Some(say) = said.take() {
-                say(dir);
-            }
-        };
-        self.load_or_fetch(&mut fetch_starting).await
-    }
-
     /// Wait for a load to settle, ending at [`LOAD_WAIT_LIMIT`].
     async fn wait_until_settled(&self) -> bool {
         let deadline = tokio::time::Instant::now() + LOAD_WAIT_LIMIT;

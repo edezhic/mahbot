@@ -148,8 +148,6 @@ pub(crate) mod prompt;
 pub mod audio;
 // The product's own speech engines: recognition, spoken replies, and the model set both read.
 pub(crate) mod speech;
-// The `mahbot audio` command line: a recording into text, text into a spoken file.
-pub(crate) mod audio_cli;
 
 // Handing the terminal back; what the service prints goes to `trace.log`.
 pub mod detach;
@@ -205,9 +203,6 @@ pub mod util;
 /// Hidden grep-engine entry, dispatched from `main()` before the instance lock; the shell tool's
 /// grep interception rewrites served invocations to this subcommand of the current binary.
 pub use tools::shell::grep_engine::run_engine as run_grep_engine;
-
-/// `mahbot audio` entry, dispatched before the instance lock: neither operation needs the product.
-pub use audio_cli::run as run_audio_cli;
 
 /// `mahbot chrome` entry, dispatched before the instance lock.
 pub use chrome::cli::run_cli as run_chrome_cli;

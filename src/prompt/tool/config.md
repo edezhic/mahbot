@@ -1,7 +1,8 @@
 Change this product's own settings from here — the model provider and its endpoint, the model
 slots, the media models and their provider routing, web search, Telegram and its local Bot
-API mode, the audio switches, auto-update and start-at-login, accounts and their tool grants, and
-custom roles. `get` reads one setting back whole with its effective value, `list` summarises
+API mode, the audio switches, auto-update and start-at-login. `setup` sets the provider and the
+owner's Telegram binding, `setup_web_search` registers a search backend, and `setup_telegram_bot`
+saves the bot token. `get` reads one setting back whole with its effective value, `list` summarises
 every one (a long value is clipped), and `set` changes one; every change takes effect at once, and a
 credential is never read back in full.
 

@@ -25,10 +25,11 @@ When a server needs OAuth, run `mahbot mcp login --server <name>`. It returns at
 
 ## Managing connections
 
-`list`, `add`, `update`, `remove`, `enable`, `disable`, `tools`, `status`, `login`, `logout`, `search`, `grant`, `revoke` and `reference` are command-line actions: `mahbot mcp …`. They are not part of this tool's schema. The catalogue is a session-start snapshot, so a change appears at the next session or compaction; do not try to hot-patch a live session.
+`list`, `add`, `update`, `remove`, `enable`, `disable`, `tools`, `status`, `login`, `logout`, `search` and `reference` are command-line actions: `mahbot mcp …`. They are not part of this tool's schema. The catalogue is a session-start snapshot, so a change appears at the next session or compaction; do not try to hot-patch a live session.
 
 `call` and `describe` are the two actions the command line shares with this tool: `mahbot mcp call` runs a tool and prints its answer whole, and `mahbot mcp describe` prints a tool's arguments as a list, for a script that acts on the answer itself rather than sending it to you. `read_resource` and `get_prompt` stay yours alone — a script has no conversation to feed them into.
 
-## Grants
+## Granted connections
 
-A connection you own can be granted to another account's assistant or to a custom role with `mahbot mcp grant`. The recipient sees it in its catalogue and can use it, sees no credentials, and cannot add, remove, reconfigure or re-sign-in. `mahbot mcp revoke` takes it away.
+A connection granted to you appears in your catalogue and can be used; you see no credentials, and
+cannot add, remove, reconfigure or re-sign-in from here.

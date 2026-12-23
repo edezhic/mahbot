@@ -30,38 +30,10 @@ Bracketed fields are the ones the action reads.
   configured provider also finishes onboarding. The key is checked live; a rejected one is a warning
   on a saved key. `clear_provider_endpoint` goes back to OpenRouter's own, dropping its key row,
   leftover ones included.
-- `setup_telegram_bot` (`token`) — save the bot token; checked live, and the listener reloads.
-- `bind_telegram` (`handle`, `user`) / `unbind_telegram` (`user`) — bind a Telegram account (the
-  owner's own, or a guest named by `user`) or remove its binding. A numeric handle is an address at
-  once; a nickname gains one when its owner writes. One binding per account: a second is refused, so
-  `unbind_telegram` frees one first.
-- `add_user` (`name`, `telegram`) — create a guest account and, when `telegram` is given, bind it;
-  without one it has no way in yet. The name is the account's folder too; names are caseless
-  (`ALICE` collides with `Alice`), the owner's name is reserved, and an account already bound is
-  refused.
-- `delete_user` (`user`) — remove an account and its bindings; its sessions, chat history and folder
-  stay on disk, and the answer names them. The owner cannot be deleted.
-- `list_users` — every account with its Telegram binding.
+- `setup_telegram_bot` (`token`) — save the BotFather bot token; checked live, and the listener
+  reloads. The follow-up account binding is the `users` tool's `bind_telegram`.
 - `setup_web_search` (`provider`, `key`) — register `deepseek` or `exa` with its key; both are
   required.
-- `grant_tool` / `revoke_tool` (`user`, `tool`) — grant or revoke one tool for one account;
-  idempotent. `tool` is `agents`, `image_gen`, `video_gen`, or a script in the owner's `shared`
-  folder; any other built-in tool's name is refused, and a kind (`agents:research`) is not accepted
-  for the three.
-- `list_grants` (`user`) — the recorded grants: `user` for one account, omitted for every account
-  with any.
-- `create_custom_role` / `update_custom_role` / `list_custom_roles` / `delete_custom_role`
-  (`name`, `tools`, `behavior`, `prompt`) — the owner's own agents. `create_custom_role` needs
-  `prompt`, `update_custom_role` one of `prompt`, `tools`, `behavior`; a name is up to 32 letters,
-  digits, `_` and `-`, starting with a letter, and must not shadow an agent-id namespace (`role`,
-  `ticket`, `maintainer`, `discovery`, …). A `tools` entry is a catalogue tool name, optionally
-  `name:kind1,kind2` for one with kinds, or `custom:<script>` for one script in the owner's `shared`
-  folder — one entry per script, so several scripts sit in the same list. A role holds the `custom`
-  dispatcher exactly when its list names at least one script, and the plain `custom` entry means
-  nothing; an empty array clears the list.
-
-`user` names the account an action acts on: `bind_telegram` defaults to the owner and `list_grants`
-to every account; the other four require it.
 
 ## settings for get / set
 
@@ -186,8 +158,11 @@ frontend that panics or dies by signal still writes its record.
 
 ## Other command lines
 
-`mahbot mcp …` is the MCP connection surface: add a remote URL or a local command, sign in, grant a
-connection to another account's assistant or a custom role, and inspect what a server offers. It has
-its own reference — `mahbot mcp reference`. The model-visible `mcp` tool is a four-action dispatcher
-(`describe`, `call`, `read_resource`, `get_prompt`); adding, removing, enabling, signing in and
-granting are command-line only, so the native tool array never changes shape when a connection does.
+`mahbot mcp …` is the MCP connection surface: connection management — `add`, `update`, `remove`,
+`enable`, `disable`, `login`, `logout`, `status`, `search`, `tools` — plus `list` and
+`call`/`describe`. It has its own reference — `mahbot mcp reference`. Grants of a connection to an
+account or a custom role live in the `users` tool and `mahbot users grant-mcp` / `revoke-mcp`, not
+in `mahbot mcp`. `mahbot users` manages accounts, Telegram bindings and grants; `mahbot agents`
+manages custom roles and dispatches work to agents. The model-visible `mcp` tool is a four-action
+dispatcher (`describe`, `call`, `read_resource`, `get_prompt`); connection management is
+command-line only, so the native tool array never changes shape when a connection does.

@@ -40,7 +40,7 @@ pub(crate) const INFERENCE_TIMEOUT: Duration = Duration::from_mins(10);
 pub(crate) const UNTRANSCRIBED: &str = "[untranscribed speech]";
 
 /// The recogniser's own bound on one inference ([`INFERENCE_TIMEOUT`]) was reached. A type rather
-/// than a message, so `mahbot audio` can answer it in its own words.
+/// than a message, so a caller can answer it in its own words.
 #[derive(Debug)]
 pub(crate) struct InferenceTimedOut;
 
@@ -199,10 +199,6 @@ pub(crate) fn retry_transcription() {
 /// Demand the full engine now: its load overlaps the recording instead of delaying the end.
 pub(crate) fn spawn_transcriber_init() {
     TRANSCRIBER.spawn_background_init();
-}
-
-pub(crate) async fn ensure_ready_once(announce: impl FnOnce(&Path)) -> Result<()> {
-    TRANSCRIBER.ensure_ready_once(announce).await
 }
 
 /// One recording into words: the whole file, decoded — here when the codec is one this process

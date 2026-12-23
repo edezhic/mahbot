@@ -1,8 +1,8 @@
 //! Spoken replies: text into speech on the inference crate's talker, and the machine's output
 //! device.
 //!
-//! The engine behind the `say` tool and `mahbot audio speak`: one text in, one waveform out, mono
-//! f32 PCM at the engine's 24 kHz. The whole text is spoken — never split or truncated — and a text
+//! The engine behind the `say` tool: one text in, one waveform out, mono f32 PCM at the engine's
+//! 24 kHz. The whole text is spoken — never split or truncated — and a text
 //! the engine refuses is a refusal, never a shorter answer. The engine carries its one voice.
 //!
 //! Nothing is spoken by itself: a phrase is spoken only when speech output is enabled, the set can
@@ -15,7 +15,6 @@ use crate::util::{UnwrapPoison, one_line};
 use anyhow::{Context as _, Result};
 use mahbot_inference::loader::{Pair, Role};
 use mahbot_inference::synth::Synthesis;
-use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -75,11 +74,6 @@ pub(crate) fn retry() {
     ENGINE.retry();
 }
 
-/// Obtain the set once, with a notice before a fetch that really begins, and open the engine.
-pub(crate) async fn ensure_ready_once(announce: impl FnOnce(&Path)) -> Result<()> {
-    ENGINE.ensure_ready_once(announce).await
-}
-
 /// Speak one short phrase for the admin's Assistant and return once rendered.
 ///
 /// A phrase is not spoken to an empty room, decided before the engine is asked for, so an absent
@@ -126,18 +120,6 @@ pub(crate) async fn say_phrase(text: &str) -> SayOutcome {
         }
         Err(e) => SayOutcome::Failed(format!("the text could not be spoken — {e:#}")),
     }
-}
-
-/// Render `text` to the spoken file's bytes: the product's preparation and one engine call, as
-/// 16-bit mono WAV.
-pub(crate) async fn render_speech_wav(text: &str) -> Result<Vec<u8>> {
-    let dir = models::root()?;
-    let engine = ENGINE
-        .acquire(&dir)
-        .await
-        .context("the speech model set is not on this machine yet, or it failed to load")?;
-    let samples = render(engine, text).await?;
-    wav(&samples, SAMPLE_RATE)
 }
 
 async fn render(engine: Arc<Mutex<Synthesis>>, text: &str) -> Result<Vec<f32>> {
@@ -194,43 +176,6 @@ async fn play(samples: Vec<f32>, generation: u64) {
     // Keep the flag raised briefly after playback, so room acoustics cannot reach the microphone.
     tokio::time::sleep(output::SPEAKING_TAIL).await;
     drop(speaking);
-}
-
-/// Render PCM float samples to an in-memory 16-bit mono WAV file.
-fn wav(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
-    let channels: u16 = 1;
-    let bps: u16 = 16;
-    let byte_rate = sample_rate * u32::from(channels) * u32::from(bps / 8);
-    let block_align = channels * (bps / 8);
-    let data_size = u32::try_from(samples.len() * (bps / 8) as usize)
-        .context("WAV data size exceeds u32 range")?;
-    let file_size = data_size
-        .checked_add(36)
-        .context("WAV size exceeds u32 range")?;
-
-    let mut buf = Vec::with_capacity(44 + data_size as usize);
-    buf.extend_from_slice(b"RIFF");
-    buf.extend_from_slice(&file_size.to_le_bytes());
-    buf.extend_from_slice(b"WAVE");
-    buf.extend_from_slice(b"fmt ");
-    buf.extend_from_slice(&(16u32).to_le_bytes());
-    buf.extend_from_slice(&(1u16).to_le_bytes()); // PCM
-    buf.extend_from_slice(&channels.to_le_bytes());
-    buf.extend_from_slice(&sample_rate.to_le_bytes());
-    buf.extend_from_slice(&byte_rate.to_le_bytes());
-    buf.extend_from_slice(&block_align.to_le_bytes());
-    buf.extend_from_slice(&bps.to_le_bytes());
-    buf.extend_from_slice(b"data");
-    buf.extend_from_slice(&data_size.to_le_bytes());
-
-    for &s in samples {
-        let clamped = s.clamp(-1.0, 1.0);
-        #[expect(clippy::cast_possible_truncation)]
-        let sample_i16 = (clamped * 32767.0) as i16;
-        buf.extend_from_slice(&sample_i16.to_le_bytes());
-    }
-
-    Ok(buf)
 }
 
 static RE_CODE_BLOCK: std::sync::LazyLock<regex::Regex> =
@@ -360,38 +305,4 @@ fn has_ending_punctuation(text: &str) -> bool {
             '.' | '!' | '?' | '\u{3002}' /* 。 */ | '\u{FF01}' /* ！ */ | '\u{FF1F}' /* ？ */
         )
     })
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_render_wav_decodes_via_hound() {
-        use rodio::Source;
-        // WAV decode goes through hound: verify it still decodes the written PCM16 mono output.
-        let samples = vec![0.0f32, 0.5, -0.5, 1.0, -1.0];
-        let wav_bytes = wav(&samples, SAMPLE_RATE).expect("the WAV should render");
-
-        let cursor = std::io::Cursor::new(wav_bytes);
-        let decoder = rodio::Decoder::new(cursor).expect("WAV should decode via hound");
-        assert_eq!(
-            decoder.sample_rate().get(),
-            SAMPLE_RATE,
-            "sample rate mismatch"
-        );
-        assert_eq!(decoder.channels().get(), 1, "should be mono");
-        let decoded_samples: Vec<f32> = decoder.collect();
-        assert_eq!(
-            decoded_samples.len(),
-            samples.len(),
-            "sample count mismatch"
-        );
-        for (got, expected) in decoded_samples.iter().zip(&samples) {
-            assert!(
-                (got - expected).abs() < 1e-3,
-                "sample {got} != expected {expected}"
-            );
-        }
-    }
 }

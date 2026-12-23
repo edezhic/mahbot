@@ -4157,42 +4157,25 @@ mod tests {
             "envelope line must survive intact"
         );
 
-        // `mahbot audio transcribe` prints the transcript as ONE line, so the same cap would cut it
-        // off after 500 characters — the harm the chrome case exists to prevent.
-        let transcript = "x".repeat(600);
-        let result = process_shell_output(
-            "mahbot audio transcribe --input voice.wav",
-            &transcript,
-            "",
-            0,
-            Duration::from_secs_f64(1.0),
-        );
-        assert_contains_not_contains(
-            "mahbot audio transcript",
-            &result,
-            &[&transcript],
-            &["more chars on this line"],
-        );
-
         // The one profile covers the CLI's other prose families too, whose answers can be as long a
         // single line (a role or key listing): it must come through intact as well.
         let prose = format!("custom-role `{}`: write, read, verify", "x".repeat(600));
         let result = process_shell_output(
-            "mahbot config list-custom-roles",
+            "mahbot agents list-custom-roles",
             &prose,
             "",
             0,
             Duration::from_secs_f64(1.0),
         );
         assert_contains_not_contains(
-            "mahbot config answer",
+            "mahbot agents answer",
             &result,
             &["custom-role"],
             &["more chars on this line"],
         );
         assert!(
             result.contains(&prose),
-            "config answer line must survive intact"
+            "agents answer line must survive intact"
         );
 
         // `mahbot agents result` prints a record's answer whole — head/tail would cut it and the

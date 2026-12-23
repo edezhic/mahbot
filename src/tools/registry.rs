@@ -21,7 +21,7 @@ use super::{
     AgentsTool, AutomationsTool, ComputerTool, ConfigTool, CustomTool, DebugTool, EditTool,
     FilesTool, HyperframesTool, ImageGenTool, PhotocraftTool, ReportGapTool, SayTool,
     SearchArchivedTicketsTool, SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool,
-    VideoGenTool, WorkspaceTool,
+    UsersTool, VideoGenTool, WorkspaceTool,
 };
 
 /// One tool the product can offer: the name the model calls and the factory that builds it.
@@ -89,6 +89,7 @@ pub fn init_global() {
         add("computer", |_| Box::new(ComputerTool));
         add("show_tab", |_| Box::new(ShowTabTool));
         add("config", |_| Box::new(ConfigTool));
+        add("users", |_| Box::new(UsersTool));
         add("debug", |_| Box::new(DebugTool));
         add("workspace", |_| Box::new(WorkspaceTool));
         add("say", |_| Box::new(SayTool));

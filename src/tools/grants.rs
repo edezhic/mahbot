@@ -316,20 +316,28 @@ pub(crate) fn toggle(entries: &[String], tool: &str, kind: &str) -> Vec<String> 
     out
 }
 
-/// Add or remove `entry` in one custom role's list, keeping the rest.
-pub(crate) async fn set_role_grant(role: &str, entry: &str, granted: bool) -> Result<()> {
+/// Grant or revoke one entry on a custom role, keeping the rest, answering whether the role changed.
+pub(crate) async fn set_role_grant(role: &str, entry: &str, granted: bool) -> Result<bool> {
     let existing = crate::custom_role::get(role)
         .await?
         .ok_or_else(|| anyhow::anyhow!("no custom role named '{role}'"))?;
     let mut tools = existing.tools.clone();
-    if granted {
-        if !tools.iter().any(|tool| tool == entry) {
+    let changed = if granted {
+        if tools.iter().any(|tool| tool == entry) {
+            false
+        } else {
             tools.push(entry.to_string());
+            true
         }
     } else {
+        let before = tools.len();
         tools.retain(|tool| tool != entry);
+        tools.len() != before
+    };
+    if changed {
+        crate::custom_role::update(role, None, Some(&tools), None).await?;
     }
-    crate::custom_role::update(role, None, Some(&tools), None).await
+    Ok(changed)
 }
 
 /// Take `entry` away from every account and custom role, telling each live session.

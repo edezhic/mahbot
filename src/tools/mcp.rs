@@ -6,10 +6,11 @@
 //! takes and runs it, getting the whole answer as it is. Reading a resource and getting a prompt
 //! template stay the assistant's alone, since a script has no conversation to feed them into. The
 //! management actions (`list`, `add`, `remove`, `enable`, `disable`, `tools`, `status`, `login`,
-//! `logout`, `search`, `grant`, `revoke`, `update`) are accepted here because a tool call is the
-//! command line's one transport, but never advertised, so the native tool array never changes shape
-//! when a connection does; they are refused when the call did not come from the command line.
-//! (`reference` is the command line's own static text and never reaches this tool.)
+//! `logout`, `search`, `update`) are accepted here because a tool call is the command line's one
+//! transport, but never advertised, so the native tool array never changes shape when a connection
+//! does; they are refused when the call did not come from the command line. (`reference` is the
+//! command line's own static text and never reaches this tool; granting a connection to an account
+//! or custom role lives in the `users` tool.)
 
 use std::fmt::Write as _;
 
@@ -27,9 +28,9 @@ fn model_actions() -> String {
 }
 
 /// The management actions `manage` runs: no model schema, which would be read every turn.
-pub(crate) const CLI_ACTIONS: [&str; 13] = [
+pub(crate) const CLI_ACTIONS: [&str; 11] = [
     "list", "add", "remove", "enable", "disable", "tools", "status", "login", "logout", "search",
-    "grant", "revoke", "update",
+    "update",
 ];
 
 /// `KEY=VALUE` entries split at the first `=`; the value may be empty and is a credential.
@@ -216,8 +217,6 @@ impl McpTool {
                 })
             }
             "search" => self.search(args).await,
-            "grant" => self.grant(args, true).await,
-            "revoke" => self.grant(args, false).await,
             other => anyhow::bail!("unknown action '{other}'"),
         }
     }
@@ -689,36 +688,6 @@ impl McpTool {
 
     async fn search(&self, args: &Value) -> Result<String> {
         mcp::registry::search(required(args, "query")?).await
-    }
-
-    async fn grant(&self, args: &Value, grant: bool) -> Result<String> {
-        let server = required(args, "server")?;
-        store::store().require(server).await?;
-        let grant_entry = crate::tools::grants::connection_entry(server);
-        let verb = if grant { "granted to" } else { "revoked from" };
-        match (optional(args, "user"), optional(args, "role")) {
-            (Some(user), None) => {
-                let outcome = if grant {
-                    crate::users::store().add_grant(&user, &grant_entry).await?
-                } else {
-                    crate::users::store()
-                        .remove_grant(&user, &grant_entry)
-                        .await?
-                };
-                anyhow::ensure!(
-                    outcome != crate::users::GrantChange::NoUser,
-                    "no account named '{user}'"
-                );
-                // The notice every grant path sends, so a live session is told at once.
-                crate::tools::custom::notify_grant_change(&user, &grant_entry, grant).await;
-                Ok(format!("'{server}' is {verb} {user}."))
-            }
-            (None, Some(role)) => {
-                crate::tools::grants::set_role_grant(&role, &grant_entry, grant).await?;
-                Ok(format!("'{server}' is {verb} custom role '{role}'."))
-            }
-            _ => anyhow::bail!("give exactly one of --user or --role"),
-        }
     }
 }
 

@@ -1037,7 +1037,7 @@ mod tests {
         let agent_id = crate::address::AgentAddress::custom_role("arming_role", None).id();
         let (text, fire) = ("check the machine", "2099-01-01T00:00:00Z");
 
-        for tool in ["computer", "shell", "say", "config"] {
+        for tool in ["computer", "shell", "say", "config", "users"] {
             let err = arm_as(
                 &agent_id,
                 crate::users::ADMIN_USER_NAME,

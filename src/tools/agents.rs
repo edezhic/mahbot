@@ -9,11 +9,16 @@
 //! a dispatched job cooperatively, withdrawing a report only when the caller names the record by its
 //! job id; `result` reads a branch's or a job's state and answer without waiting.
 //!
+//! The admin Assistant's tool also manages custom roles: `create_custom_role`,
+//! `update_custom_role`, `list_custom_roles` and `delete_custom_role`. Those four are admin-only —
+//! every other holder of this tool neither sees nor can call them.
+//!
 //! The two engines stay where they were — [`SendTool`] and [`AnalyzeTool`] — and this tool is the
 //! single door onto them.
 
 use super::string_property;
 use crate::agent::registry::AGENT_REGISTRY;
+use crate::custom_role::CustomRoleBehavior;
 use crate::db::Connection;
 use crate::jobs::{
     ANALYZE_KIND, CHAIN_KIND, RESEARCH_CLEANUP_KIND, RESEARCH_KIND, TURN_KIND, is_dispatch_kind,
@@ -32,6 +37,13 @@ use std::fmt::Write as _;
 /// The tool's own name.
 pub(crate) const NAME: &str = "agents";
 
+/// Where the accepted fields are listed: the shared `reference` tool's `agents` detail.
+const REFERENCE_HINT: &str = "call `reference` with `tool: \"agents\"` for every action and field";
+
+/// The `name` argument's `message` clause: a custom role that has never run starts with the note.
+const MESSAGE_NAME_NOTE: &str =
+    "(message) The custom role to start with the note, when it has never run.";
+
 /// One action of the tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum AgentsAction {
@@ -41,16 +53,24 @@ pub(crate) enum AgentsAction {
     List,
     Stop,
     Result,
+    CreateCustomRole,
+    UpdateCustomRole,
+    ListCustomRoles,
+    DeleteCustomRole,
 }
 
 impl AgentsAction {
-    const ALL: [Self; 6] = [
+    const ALL: [Self; 10] = [
         Self::Dispatch,
         Self::Message,
         Self::Research,
         Self::List,
         Self::Stop,
         Self::Result,
+        Self::CreateCustomRole,
+        Self::UpdateCustomRole,
+        Self::ListCustomRoles,
+        Self::DeleteCustomRole,
     ];
 
     const fn as_str(self) -> &'static str {
@@ -61,6 +81,10 @@ impl AgentsAction {
             Self::List => "list",
             Self::Stop => "stop",
             Self::Result => "result",
+            Self::CreateCustomRole => "create_custom_role",
+            Self::UpdateCustomRole => "update_custom_role",
+            Self::ListCustomRoles => "list_custom_roles",
+            Self::DeleteCustomRole => "delete_custom_role",
         }
     }
 
@@ -334,6 +358,16 @@ impl AgentsTool {
 
     const WATCH: [AgentsAction; 2] = [AgentsAction::Stop, AgentsAction::Result];
 
+    /// The admin Assistant's extra actions: the two watch actions plus custom-role management.
+    const ADMIN_WATCH: [AgentsAction; 6] = [
+        AgentsAction::Stop,
+        AgentsAction::Result,
+        AgentsAction::CreateCustomRole,
+        AgentsAction::UpdateCustomRole,
+        AgentsAction::ListCustomRoles,
+        AgentsAction::DeleteCustomRole,
+    ];
+
     /// The owner's Assistant and its command-line twin: every action, every addressee.
     #[must_use]
     pub fn admin() -> Self {
@@ -342,7 +376,7 @@ impl AgentsTool {
             Some(SendTool::admin()),
             Some(AnalyzeTool::admin()),
             true,
-            &Self::WATCH,
+            &Self::ADMIN_WATCH,
             false,
         )
     }
@@ -444,6 +478,11 @@ impl AgentsTool {
 
     fn actions(&self) -> Vec<&'static str> {
         self.actions.iter().map(|action| action.as_str()).collect()
+    }
+
+    /// Whether this holder is the admin Assistant that manages custom roles.
+    fn manages_custom_roles(&self) -> bool {
+        self.actions.contains(&AgentsAction::CreateCustomRole)
     }
 
     fn action_of(&self, args: &Value) -> Result<AgentsAction> {
@@ -1400,6 +1439,63 @@ impl AgentsTool {
         }
     }
 
+    /// Create a custom role from a prompt.
+    async fn exec_create_custom_role(&self, args: &Value) -> Result<String> {
+        let name = get_str(args, "name")?;
+        let prompt = get_str(args, "prompt")?;
+        let tools = optional_tools(args)?.unwrap_or_default();
+        let behavior = read_behavior(args)?.unwrap_or(CustomRoleBehavior::Continuous);
+        crate::custom_role::create(name, prompt, &tools, behavior).await?;
+        Ok(format!(
+            "Created custom role '{name}' (behaviour: {}) with tools: {}.",
+            behavior.as_str(),
+            format_tools(&tools)
+        ))
+    }
+
+    async fn exec_update_custom_role(&self, args: &Value) -> Result<String> {
+        let name = get_str(args, "name")?;
+        let prompt = super::get_opt_str_strict(args, "prompt")?;
+        let tools = optional_tools(args)?;
+        let behavior = read_behavior(args)?;
+        anyhow::ensure!(
+            prompt.is_some() || tools.is_some() || behavior.is_some(),
+            "usage: update_custom_role needs at least one of `prompt`, `tools` or `behavior` to \
+             change"
+        );
+        crate::custom_role::update(name, prompt, tools.as_deref(), behavior).await?;
+        Ok(format!("Updated custom role '{name}'."))
+    }
+
+    async fn exec_list_custom_roles(&self) -> Result<String> {
+        let roles = crate::custom_role::list().await?;
+        if roles.is_empty() {
+            return Ok("No custom roles are defined.".to_string());
+        }
+        Ok(roles
+            .iter()
+            .map(|role| {
+                format!(
+                    "{} — behaviour: {}, tools: {}\n  prompt: {}",
+                    role.name,
+                    role.behavior.as_str(),
+                    format_tools(&role.tools),
+                    role.prompt
+                )
+            })
+            .collect::<Vec<String>>()
+            .join("\n\n"))
+    }
+
+    async fn exec_delete_custom_role(&self, args: &Value) -> Result<String> {
+        let name = get_str(args, "name")?;
+        crate::workspace_profile::delete_role(name).await?;
+        Ok(format!(
+            "Deleted custom role '{name}'. Automations addressed to it can no longer wake anyone, and \
+             the owner was notified through the assistant."
+        ))
+    }
+
     /// One `if`/`then` clause per action the holder has: the arguments that action cannot run
     /// without. `list` needs nothing beyond the action, so it states no clause.
     fn action_requirements(actions: &[AgentsAction], schema: &Value) -> Vec<Value> {
@@ -1420,7 +1516,13 @@ impl AgentsTool {
                 AgentsAction::Stop | AgentsAction::Result => json!({
                     "anyOf": [{ "required": ["agent"] }, { "required": ["job_id"] }]
                 }),
-                AgentsAction::List => continue,
+                AgentsAction::CreateCustomRole => {
+                    json!({ "required": ["name", "prompt"] })
+                }
+                AgentsAction::UpdateCustomRole | AgentsAction::DeleteCustomRole => {
+                    json!({ "required": ["name"] })
+                }
+                AgentsAction::List | AgentsAction::ListCustomRoles => continue,
             };
             clauses.push(json!({
                 "if": {
@@ -1431,6 +1533,32 @@ impl AgentsTool {
             }));
         }
         clauses
+    }
+}
+
+/// The `tools` name list of a custom role: absent yields `None`; else an array of strings.
+fn optional_tools(args: &Value) -> Result<Option<Vec<String>>> {
+    match args.get("tools") {
+        None | Some(Value::Null) => Ok(None),
+        Some(_) => Ok(Some(super::get_str_array(args, "tools")?)),
+    }
+}
+
+/// The `behavior` field: absent yields `None`; else `continuous` or `one_off`.
+fn read_behavior(args: &Value) -> Result<Option<CustomRoleBehavior>> {
+    match super::get_opt_str_strict(args, "behavior")? {
+        None => Ok(None),
+        Some(value) => Ok(Some(CustomRoleBehavior::parse(value)?)),
+    }
+}
+
+/// Render a role's tool subset for a human.
+fn format_tools(tools: &[String]) -> String {
+    let described = crate::tools::grants::describe_all(tools);
+    if described.is_empty() {
+        "none".to_string()
+    } else {
+        described.join(", ")
     }
 }
 
@@ -1715,6 +1843,30 @@ fn caller_user(agent_id: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Append a clause to a property's description, inserting the property when it is not declared
+/// yet: one field can serve several actions of the same tool.
+fn append_description(properties: &mut serde_json::Map<String, Value>, key: &str, clause: &str) {
+    match properties.get_mut(key).and_then(Value::as_object_mut) {
+        Some(property) => {
+            let existing = property
+                .get("description")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .trim()
+                .to_string();
+            let description = if existing.is_empty() {
+                clause.to_string()
+            } else {
+                format!("{existing} {clause}")
+            };
+            property.insert("description".to_string(), Value::String(description));
+        }
+        None => {
+            properties.insert(key.to_string(), string_property(clause));
+        }
+    }
+}
+
 /// One optional dispatch argument's description, grouped by the addressees that share its note.
 fn send_argument_description(send: &SendTool, arg: Argument) -> Option<String> {
     if !send.declares(arg) {
@@ -1791,15 +1943,39 @@ impl Tool for AgentsTool {
         false
     }
 
+    /// The owner's Assistant is told about the custom-role actions it alone manages; every other
+    /// holder reads the shared description without them.
+    fn description(&self) -> String {
+        let mut body = crate::prompt::load_prompt("tool/agents.md");
+        if self.manages_custom_roles() {
+            body.push_str("\n\n");
+            body.push_str(crate::prompt::load_prompt("tool/agents_custom_roles.md").trim_end());
+        }
+        crate::tools::tool_reference::standing(NAME, &body)
+    }
+
     #[expect(clippy::too_many_lines)] // one tool schema, declared once
     fn parameters_schema(&self) -> Value {
         let mut properties = serde_json::Map::new();
+        let mut description = String::from(
+            "`dispatch` starts or continues a conversation; `message` puts a note into an agent \
+             at a running turn's next round boundary or as a new turn; `research` runs a research \
+             round; `list` shows every active agent and job; `stop` ends a branch, a round or a \
+             job at its next round boundary; `result` reads a branch's or a job's state and answer.",
+        );
+        if self.manages_custom_roles() {
+            description.push_str(
+                " As the owner's assistant you also manage custom roles: `create_custom_role` \
+                 needs `name` and `prompt`; `update_custom_role` changes `prompt`, `tools` or \
+                 `behavior`; `list_custom_roles` lists them; `delete_custom_role` removes one.",
+            );
+        }
         properties.insert(
             "action".to_string(),
             json!({
                 "type": "string",
                 "enum": self.actions(),
-                "description": "`dispatch` starts or continues a conversation; `message` puts a note into an agent at a running turn's next round boundary or as a new turn; `research` runs a research round; `list` shows every active agent and job; `stop` ends a branch, a round or a job at its next round boundary; `result` reads a branch's or a job's state and answer."
+                "description": description
             }),
         );
         let carries_text = self.actions.iter().any(|action| {
@@ -1844,15 +2020,6 @@ impl Tool for AgentsTool {
                          addresses.",
                     ),
                 );
-                if self.actions.contains(&AgentsAction::Message) {
-                    properties.insert(
-                        "name".to_string(),
-                        string_property(
-                            "(message) The custom role to start with the note, when it has never \
-                             run.",
-                        ),
-                    );
-                }
             }
         }
         if names_a_job {
@@ -1903,6 +2070,11 @@ impl Tool for AgentsTool {
                 );
             }
         }
+        // `message` starts a custom role that has never run from its name; the property may
+        // already stand for `dispatch`'s `role`/`guest` addresses, so its clause is appended.
+        if self.actions.contains(&AgentsAction::Message) {
+            append_description(&mut properties, "name", MESSAGE_NAME_NOTE);
+        }
         // The research engine's own choices and optional argument.
         if let Some(research) = &self.research {
             if research.kinds.len() > 1 {
@@ -1923,6 +2095,38 @@ impl Tool for AgentsTool {
                     .or_insert_with(|| string_property(place_description(false)));
             }
         }
+        // The custom-role actions' own arguments: the admin Assistant's alone.
+        if self.manages_custom_roles() {
+            append_description(
+                &mut properties,
+                "name",
+                "(create_custom_role / update_custom_role / delete_custom_role) The custom role's \
+                 name.",
+            );
+            properties.insert(
+                "prompt".to_string(),
+                string_property(
+                    "(create_custom_role / update_custom_role) The role's whole definition — \
+                     everything it is told besides the folder it works in.",
+                ),
+            );
+            properties.insert(
+                "tools".to_string(),
+                json!({
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "(create_custom_role / update_custom_role) The tools it may use: a catalogue tool name, optionally `name:kind`, or `custom:<script>` for one script in your `shared` folder (one entry per script). An empty array clears them."
+                }),
+            );
+            properties.insert(
+                "behavior".to_string(),
+                json!({
+                    "type": "string",
+                    "enum": ["continuous", "one_off"],
+                    "description": "(create_custom_role / update_custom_role) Its launch behaviour."
+                }),
+            );
+        }
         let mut schema = super::tool_params_schema(&Value::Object(properties), &["action"]);
         let clauses = Self::action_requirements(&self.actions, &schema);
         if !clauses.is_empty() {
@@ -1937,7 +2141,17 @@ impl Tool for AgentsTool {
     }
 
     async fn execute(&self, ws: &Workspace, args: Value) -> Result<String> {
-        match self.action_of(&args)? {
+        let action = self.action_of(&args)?;
+        if matches!(
+            action,
+            AgentsAction::CreateCustomRole
+                | AgentsAction::UpdateCustomRole
+                | AgentsAction::ListCustomRoles
+                | AgentsAction::DeleteCustomRole
+        ) {
+            super::refuse_unknown_fields(&self.parameters_schema(), &args, REFERENCE_HINT)?;
+        }
+        match action {
             AgentsAction::Dispatch => {
                 let Some(send) = &self.send else {
                     anyhow::bail!("usage: this holder may not dispatch");
@@ -1958,6 +2172,10 @@ impl Tool for AgentsTool {
             AgentsAction::List => self.list().await,
             AgentsAction::Stop => self.stop(&args).await,
             AgentsAction::Result => self.result(&args).await,
+            AgentsAction::CreateCustomRole => self.exec_create_custom_role(&args).await,
+            AgentsAction::UpdateCustomRole => self.exec_update_custom_role(&args).await,
+            AgentsAction::ListCustomRoles => self.exec_list_custom_roles().await,
+            AgentsAction::DeleteCustomRole => self.exec_delete_custom_role(&args).await,
         }
     }
 }
@@ -1988,7 +2206,18 @@ mod tests {
     fn every_holder_gets_list_and_only_its_own_actions() {
         assert_eq!(
             actions(&AgentsTool::admin()),
-            ["dispatch", "message", "research", "list", "stop", "result"]
+            [
+                "dispatch",
+                "message",
+                "research",
+                "list",
+                "stop",
+                "result",
+                "create_custom_role",
+                "update_custom_role",
+                "list_custom_roles",
+                "delete_custom_role"
+            ]
         );
         assert_eq!(
             actions(&AgentsTool::guest()),
@@ -2021,6 +2250,91 @@ mod tests {
                 Addressee::Worker
             )])),
             ["dispatch", "list"]
+        );
+    }
+
+    /// The custom-role actions are the admin Assistant's alone: every other holder neither sees
+    /// their names or fields nor can call them.
+    #[test]
+    fn custom_role_actions_are_the_admin_assistants_alone() {
+        let custom_role_actions = [
+            "create_custom_role",
+            "update_custom_role",
+            "list_custom_roles",
+            "delete_custom_role",
+        ];
+        let non_admin = [
+            AgentsTool::guest(),
+            AgentsTool::engineer(),
+            AgentsTool::manager(),
+            AgentsTool::maintainer(),
+            AgentsTool::granted(&[AgentsKind::Dispatch(Addressee::Worker), AgentsKind::Message]),
+        ];
+        for tool in non_admin {
+            let schema = tool.parameters_schema();
+            let actions = schema["properties"]["action"]["enum"]
+                .as_array()
+                .expect("the action enum");
+            for action in custom_role_actions {
+                assert!(
+                    !actions.iter().any(|value| value == action),
+                    "a non-admin holder must not be offered `{action}`"
+                );
+            }
+            for field in ["prompt", "tools", "behavior"] {
+                assert!(
+                    schema["properties"].get(field).is_none(),
+                    "a non-admin holder must not be offered `{field}`"
+                );
+            }
+        }
+
+        let admin = AgentsTool::admin().parameters_schema();
+        for action in custom_role_actions {
+            assert!(
+                admin["properties"]["action"]["enum"]
+                    .as_array()
+                    .expect("the action enum")
+                    .iter()
+                    .any(|value| value == action),
+                "the admin Assistant must be offered `{action}`"
+            );
+        }
+        for field in ["name", "prompt", "tools", "behavior"] {
+            assert!(
+                admin["properties"].get(field).is_some(),
+                "the admin Assistant must be offered `{field}`"
+            );
+        }
+        let name = admin["properties"]["name"]["description"]
+            .as_str()
+            .expect("the name description");
+        assert!(
+            name.contains("message") && name.contains("create_custom_role"),
+            "the admin's `name` serves both `message` and the custom-role actions: {name}"
+        );
+    }
+
+    /// A guessed field of a custom-role action is refused by name instead of silently doing less.
+    #[tokio::test]
+    async fn a_custom_role_action_refuses_a_guessed_field() {
+        let ws = crate::workspace::test_ws("agents-custom-role-fields");
+        let err = AgentsTool::admin()
+            .execute(
+                &ws,
+                json!({
+                    "action": "create_custom_role",
+                    "name": "reviewer",
+                    "prompt": "Review things",
+                    "tool": "image_gen"
+                }),
+            )
+            .await
+            .expect_err("`tool` is no field of create_custom_role");
+        assert!(
+            err.to_string().contains("unknown field 'tool'")
+                && err.to_string().contains("reference"),
+            "got: {err}"
         );
     }
 

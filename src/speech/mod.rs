@@ -12,8 +12,7 @@
 //! two tiers, and the wake word keeps only the listening one, sharing the pair's weights.
 //!
 //! A codec this process cannot decode is converted by the product's own ffmpeg first, where that
-//! copy is installed ([`decode`]). Synthesis is the `say` tool and `mahbot audio speak`; nothing is
-//! spoken on its own.
+//! copy is installed ([`decode`]). Synthesis is the `say` tool; nothing is spoken on its own.
 
 use anyhow::Result;
 use tracing::{info, warn};
@@ -24,13 +23,12 @@ mod load;
 pub(crate) mod models;
 pub(crate) mod synth;
 
-pub(crate) use decode::{Sound, sound_of_file};
 pub(crate) use engine::{
     INFERENCE_TIMEOUT, Interrupted, Segment, UNTRANSCRIBED, Unreadable, embed_clip, embed_clips,
-    embed_pair, ensure_ready_once, is_listening_failed, is_listening_loaded, is_listening_loading,
-    is_silence_label, is_speech_label, is_timeout, is_transcriber_failed, listening_state,
-    retry_listening, retry_transcription, spawn_listening_init, spawn_transcriber_init,
-    transcribe_file_async, transcribe_pieces, transcribe_samples,
+    embed_pair, is_listening_failed, is_listening_loaded, is_listening_loading, is_silence_label,
+    is_speech_label, is_timeout, is_transcriber_failed, listening_state, retry_listening,
+    retry_transcription, spawn_listening_init, spawn_transcriber_init, transcribe_file_async,
+    transcribe_pieces, transcribe_samples,
 };
 
 pub use models::check_once as verify_models_once;

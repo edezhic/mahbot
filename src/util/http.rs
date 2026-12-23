@@ -402,10 +402,10 @@ impl std::error::Error for ChecksumMismatch {}
 
 /// A temp path beside `dest` that no other writer can be using.
 ///
-/// Two fetchers of the same file — the daemon and a `mahbot audio` process, say — must never share
-/// one: each verifies only the bytes it streamed, so interleaved writes would install a file nobody
-/// verified. The pid and a per-process sequence make the name unique, and the rename publishes a
-/// whole file. A leftover from a killed process is inert until the next fetch clears it.
+/// Two fetchers of the same file — the daemon and a `mahbot` command-line process, say — must
+/// never share one: each verifies only the bytes it streamed, so interleaved writes would install
+/// a file nobody verified. The pid and a per-process sequence make the name unique, and the rename
+/// publishes a whole file. A leftover from a killed process is inert until the next fetch clears it.
 fn temp_sibling(dest: &Path) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);

@@ -1,15 +1,14 @@
 //! Command-line frontends onto the RUNNING product.
 //!
-//! A family here is no second implementation: `mahbot config …`, `workspace`, `agents`, `edit`,
-//! `mcp` and the file families carry the operation into the live instance, where the very tool an
-//! agent calls runs it. No store is opened or written here, so there is no second writer and no
-//! second copy of any rule. `debug` and `trace` read the product itself and are dispatched before
-//! the instance lock, so they answer with the product stopped.
+//! A family here is no second implementation: `mahbot config …`, `users`, `workspace`, `agents`,
+//! `edit`, `mcp` and the file families carry the operation into the live instance, where the very
+//! tool an agent calls runs it. No store is opened or written here, so there is no second writer
+//! and no second copy of any rule. `debug` and `trace` read the product itself and are dispatched
+//! before the instance lock, so they answer with the product stopped.
 //!
 //! A producing family adds a destination — the COMMAND LINE's own operand, never a tool argument
 //! ([`FlagKind::Destination`]) — refused where the product's cleanup would later empty it
-//! ([`resolve_output_dir`]). It is the FALLBACK for the place an operation writes into, so an
-//! operation whose own [`FlagKind::Output`] always names where its files go declares none.
+//! ([`resolve_output_dir`]). It is the directory every produced file goes into.
 //!
 //! Also here: the readiness signal, [`instance`], the family registry, the command table
 //! ([`entry_point`]), argv parsing, help and [`Exit`]. The flag grammar is [`grammar`].
@@ -36,9 +35,6 @@ Usage:
   mahbot                 Launch the GUI dashboard daemon
   mahbot paused          Launch the daemon with every managed workspace
                          paused (no ticket is claimed or advanced)
-  mahbot audio <operation> [flags]
-                         Speech on the command line: a recording into text, text
-                         into a spoken WAV file
   mahbot chrome <args>   Browser automation CLI over the shared chrome core
   mahbot debug           Read-only SQL query tool against the live stores
   mahbot trace [flags]   Read the tail or a byte range of the product's own record
@@ -46,10 +42,13 @@ Usage:
   mahbot bench-openrouter <args>
                          Standalone OpenRouter provider benchmark
   mahbot config <operation> [flags]
-                         Read and write the RUNNING product's settings, set it up
-                         in one command, and manage its users, tool grants, web
-                         search and custom roles; 'mahbot config reference' lists
-                         every action and field
+                         Read and write the RUNNING product's settings and set it
+                         up in one command; 'mahbot config reference' lists every
+                         action and field
+  mahbot users <operation> [flags]
+                         Manage the RUNNING product's accounts, Telegram bindings
+                         and tool and MCP grants; 'mahbot users -h' lists every
+                         operation and flag
   mahbot workspace <operation> [flags]
                          Work with the RUNNING product's workspaces, their
                          tickets and board, each workspace's own settings and
@@ -58,14 +57,15 @@ Usage:
   mahbot agents <operation> [flags]
                          Hand work to any agent — dispatch a message, put a note
                          into a running one, start a research round, list the
-                         active ones, stop one, or read a dispatch's result; the
-                         acknowledgement prints the branch name and the job id
-                         that 'mahbot agents result --job-id <id>' reads
+                         active ones, stop one, or read a dispatch's result — and
+                         manage custom roles; the acknowledgement prints the
+                         branch name and the job id that 'mahbot agents result
+                         --job-id <id>' reads
   mahbot mcp <operation> [flags]
-                         Add, connect and grant MCP servers — remote over HTTP or
-                         local through bun or uvx — inspect what they offer, and
-                         call one of their tools; 'mahbot mcp reference' lists
-                         every action and field
+                         Add and connect MCP servers — remote over HTTP or local
+                         through bun or uvx — inspect what they offer, and call
+                         one of their tools; 'mahbot mcp reference' lists every
+                         action and field
   mahbot edit <operation> [flags]
                          Write plain text and produce a document with the RUNNING
                          product's edit tool — create, replace, fill a template,
@@ -78,19 +78,6 @@ Usage:
                          session, no agent, no tools; the turns are sent in the order
                          given, and --extract asks for the answer as JSON matching a
                          schema
-  mahbot image gen [flags]
-                         Produce a picture with the RUNNING product's picture tool
-  mahbot video gen [flags]
-                         Produce or edit a clip with the RUNNING product's video
-                         tool
-  mahbot photocraft <operation> [flags]
-                         Edit images deterministically with the RUNNING product's
-                         PhotoCraft engine — layered editing with styles, masks and
-                         groups, adjustments, filters, geometry, crop, perspective
-                         and content-aware work, type, paths, selections and
-                         timeline operations, wide format conversion, export
-                         options, folder batches and recorded actions;
-                         'mahbot photocraft reference' lists every action and field
 
 Options:
   -h, --help             Print this help and exit
@@ -171,7 +158,7 @@ pub(crate) async fn wait_for_service() -> ServiceGate {
     }
 }
 
-/// The exit-code classes a command line here separates — the same numbering `mahbot audio` uses.
+/// The exit-code classes a command line here separates.
 ///
 /// Who judges separates misuse from failure: what a frontend settles without the target is misuse,
 /// everything the TARGET judges is a failed operation.
@@ -208,9 +195,8 @@ pub(crate) enum Surface {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Operation {
-    /// The tool's own `action` value, or `None` where the tool takes no action (the picture tool
-    /// and the video tool): the operation then IS that tool.
-    pub(crate) action: Option<&'static str>,
+    /// The tool's own `action` value.
+    pub(crate) action: &'static str,
     pub(crate) purpose: &'static str,
     /// The flags this operation takes, in the order its help lists them.
     pub(crate) flags: &'static [Flag],
@@ -223,57 +209,16 @@ const fn operation(
     flags: &'static [Flag],
 ) -> Operation {
     Operation {
-        action: Some(action),
-        purpose,
-        flags,
-    }
-}
-
-/// A table operation that IS its whole tool (the picture and video tools take no action).
-const fn tool_operation(purpose: &'static str, flags: &'static [Flag]) -> Operation {
-    Operation {
-        action: None,
+        action,
         purpose,
         flags,
     }
 }
 
 /// The sub-command word of one operation, derived so it can never be spelled a way its tool or
-/// action is not (`fill_template` → `fill-template`, `image_gen` in `image` → `gen`).
-fn operation_word(family: &Family, operation: &Operation) -> String {
-    match operation.action {
-        Some(action) => action.replace('_', "-"),
-        None => family
-            .tool
-            .strip_prefix(family.word)
-            .unwrap_or(family.tool)
-            .trim_start_matches('_')
-            .replace('_', "-"),
-    }
-}
-
-/// The argument carrying the picture tool's generations: its flags are one generation's own
-/// settings, so this command builds the single generation it asks for itself.
-const GENERATIONS_ARG: &str = "generations";
-
-/// Fold the picture tool's flat flags into the one generation this command asks for, a flag left
-/// out left out of the generation too.
-fn fold_one_generation(args: &mut serde_json::Value) {
-    /// The settings one picture's generation carries — the tool schema's own entries.
-    const GENERATION_SETTINGS: &[&str] = &["images", "aspect_ratio", "size"];
-    let Some(map) = args.as_object_mut() else {
-        return;
-    };
-    let mut generation = serde_json::Map::new();
-    for setting in GENERATION_SETTINGS {
-        if let Some(value) = map.remove(*setting) {
-            generation.insert((*setting).to_string(), value);
-        }
-    }
-    map.insert(
-        GENERATIONS_ARG.to_string(),
-        serde_json::Value::Array(vec![generation.into()]),
-    );
+/// action is not (`fill_template` → `fill-template`).
+fn operation_word(operation: &Operation) -> String {
+    operation.action.replace('_', "-")
 }
 
 /// Whether this family's operations produce FILES: a producing family has [`FlagKind::Destination`]
@@ -295,11 +240,6 @@ fn produces_files(family: &Family) -> bool {
 fn family_syntax(family: &Family) -> String {
     match family.surface {
         Surface::Standalone(_) => format!("mahbot {} [flags]", family.word),
-        Surface::Operations([operation]) if operation.action.is_none() => format!(
-            "mahbot {} {} [flags]",
-            family.word,
-            operation_word(family, operation)
-        ),
         Surface::Operations(_) => format!("mahbot {} <operation> [flags]", family.word),
     }
 }
@@ -322,8 +262,8 @@ const fn flag(arg: &'static str, kind: FlagKind, purpose: &'static str) -> Flag 
 /// text beginning with `@`, and — for the kinds that say so ([`Self::has_file_form`]) — `@<file>`
 /// IS what that file holds. A kind whose value names a path also RESOLVES it (see [`caller_path`]):
 /// a `Path` its one value, a `PathList` every entry, a `Structured` every string its fields name, a
-/// `Directory` its folder — and an `UncheckedPath`, an `Output` and an `AddressOrPath` too, minus
-/// the proof it is there.
+/// `Directory` its folder — and an `UncheckedPath` and an `AddressOrPath` too, minus the proof it
+/// is there.
 #[derive(Clone, Copy)]
 pub(crate) enum FlagKind {
     Value,
@@ -344,7 +284,7 @@ pub(crate) enum FlagKind {
     /// One DIRECTORY per occurrence (`--path ./proj`): resolved as [`Path`](Self::Path) is, and it
     /// must be there — a typo is misuse here. No `@<file>` form.
     Directory,
-    /// One NUMBER per occurrence (`--duration 8`). A value that is no JSON number travels as text,
+    /// One NUMBER per occurrence (`--limit 5`). A value that is no JSON number travels as text,
     /// so the tool's own refusal is what the caller gets.
     Number,
     /// Repeatable, one array entry per occurrence — taken VERBATIM, so an entry holding a comma is
@@ -361,9 +301,6 @@ pub(crate) enum FlagKind {
     /// A switch, for a boolean argument: `--full` and `--full=true` are `true`, `--full=false` the
     /// `false` a bare switch cannot carry.
     Present,
-    /// The operation's OWN output flag: one path per occurrence naming where its produced files go.
-    /// A call that gives it takes the place from it, so the destination is only the fallback.
-    Output,
     /// The destination of the produced files — the command line's OWN operand, and the single flag
     /// no tool reads. No `@<file>` form.
     Destination,
@@ -587,8 +524,7 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "config",
         reference: Some("config_reference.md"),
         purpose: "Read and write the running product's settings — provider and endpoint, models, \
-         media, web search, Telegram, audio, updates, accounts, grants and custom roles — \
-         and set it all up in one command",
+         media, web search, Telegram, audio, updates — and set it all up in one command",
         surface: Surface::Operations(&[
             REFERENCE_OPERATION,
             operation(
@@ -686,49 +622,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                 )],
             ),
             operation(
-                "bind_telegram",
-                "Bind a Telegram account — your own, or a guest named with --user",
-                &[
-                    flag(
-                        "handle",
-                        FlagKind::Value,
-                        "Their Telegram username or numeric id — write './@name' for the \
-                         '@' spelling, which otherwise names a file",
-                    ),
-                    USER_FLAG,
-                ],
-            ),
-            operation(
-                "unbind_telegram",
-                "Remove an account's Telegram binding",
-                &[USER_FLAG],
-            ),
-            operation(
-                "add_user",
-                "Create a guest account and, when a Telegram account is named, bind it",
-                &[
-                    flag(
-                        "name",
-                        FlagKind::Value,
-                        "The new user's display name, which is also their personal \
-                         workspace folder",
-                    ),
-                    flag(
-                        "telegram",
-                        FlagKind::Value,
-                        "Their Telegram username or their numeric id — omit it to create \
-                         an account with no binding yet; write './@name' for the '@' \
-                         spelling, which otherwise names a file",
-                    ),
-                ],
-            ),
-            operation("delete_user", "Delete a guest account", &[USER_FLAG]),
-            operation(
-                "list_users",
-                "List the accounts and their Telegram bindings",
-                &[],
-            ),
-            operation(
                 "setup_web_search",
                 "Choose the web-search provider and store its API key",
                 &[
@@ -739,6 +632,36 @@ pub(crate) const FAMILIES: &[Family] = &[
                         "The API key for the chosen provider",
                     ),
                 ],
+            ),
+        ]),
+    },
+    Family {
+        word: "users",
+        tool: "users",
+        reference: None,
+        purpose: "Manage the running product's accounts, Telegram bindings and tool and MCP \
+         grants",
+        surface: Surface::Operations(&[
+            operation(
+                "add_user",
+                "Create a guest account and, when a Telegram account is named, bind it",
+                &[USER_NAME_FLAG, USER_TELEGRAM_FLAG],
+            ),
+            operation("delete_user", "Delete a guest account", &[USER_FLAG]),
+            operation(
+                "list_users",
+                "List the accounts and their Telegram bindings",
+                &[],
+            ),
+            operation(
+                "bind_telegram",
+                "Bind a Telegram account — your own, or a guest named with --user",
+                &[USER_HANDLE_FLAG, USER_FLAG],
+            ),
+            operation(
+                "unbind_telegram",
+                "Remove an account's Telegram binding",
+                &[USER_FLAG],
             ),
             operation(
                 "grant_tool",
@@ -754,73 +677,17 @@ pub(crate) const FAMILIES: &[Family] = &[
             operation(
                 "list_grants",
                 "List the tools granted to a user, or to every user",
-                &[flag(
-                    "user",
-                    FlagKind::Value,
-                    "The user's name; omit it to list every user's grants",
-                )],
+                &[LIST_GRANTS_USER_FLAG],
             ),
             operation(
-                "create_custom_role",
-                "Create a custom role from a prompt",
-                &[
-                    flag(
-                        "name",
-                        FlagKind::Value,
-                        "The role's name — ASCII letters, digits, '_' and '-' only, and \
-                         not a built-in agent namespace",
-                    ),
-                    flag(
-                        "prompt",
-                        FlagKind::Value,
-                        "The whole definition of the role: everything it is told besides \
-                         the folder it works in",
-                    ),
-                    flag(
-                        "tools",
-                        FlagKind::List,
-                        "A tool name, optionally `name:kind1,kind2` for one with kinds, \
-                         or `custom:<script>` for one of your `shared` folder's scripts; \
-                         repeat once per tool (omit for none)",
-                    ),
-                    flag(
-                        "behavior",
-                        FlagKind::Value,
-                        "'continuous' (one shared branch of the role) or 'one_off' (runs \
-                         once and reports back)",
-                    ),
-                ],
+                "grant_mcp",
+                "Grant an MCP connection to another account's assistant or to a custom role",
+                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
             ),
             operation(
-                "update_custom_role",
-                "Change a custom role's prompt, tools or behaviour",
-                &[
-                    flag("name", FlagKind::Value, "The custom role to change"),
-                    flag(
-                        "prompt",
-                        FlagKind::Value,
-                        "The role's new definition (omit to leave it as it is)",
-                    ),
-                    flag(
-                        "tools",
-                        FlagKind::List,
-                        "The role's new tool subset — `name`, `name:kind1,kind2` or \
-                         `custom:<script>` entries; repeat once per tool (omit to leave \
-                         it as it is)",
-                    ),
-                    flag(
-                        "behavior",
-                        FlagKind::Value,
-                        "The role's new behaviour: 'continuous' or 'one_off' (omit to \
-                         leave it as it is)",
-                    ),
-                ],
-            ),
-            operation("list_custom_roles", "List the custom roles", &[]),
-            operation(
-                "delete_custom_role",
-                "Delete a custom role",
-                &[flag("name", FlagKind::Value, "The custom role to delete")],
+                "revoke_mcp",
+                "Take a granted MCP connection back",
+                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
             ),
         ]),
     },
@@ -1055,10 +922,10 @@ pub(crate) const FAMILIES: &[Family] = &[
         reference: None,
         purpose: "Hand work to any agent — dispatch a message, put a note into a running one, \
          start a research round, list the active ones, stop one, or read a dispatch's \
-         result. A dispatch finishes at once: its answer is injected into your \
-         assistant's conversation at its next round boundary if its turn is still \
-         running, or starts a new turn afterwards, and its acknowledgement prints the \
-         branch name and the job id 'mahbot agents result --job-id <id>' reads",
+         result — and manage custom roles. A dispatch finishes at once: its answer is \
+         injected into your assistant's conversation at its next round boundary if its turn \
+         is still running, or starts a new turn afterwards, and its acknowledgement prints \
+         the branch name and the job id 'mahbot agents result --job-id <id>' reads",
         surface: Surface::Operations(&[
             operation(
                 "dispatch",
@@ -1109,6 +976,32 @@ pub(crate) const FAMILIES: &[Family] = &[
                 "result",
                 "Read a branch's or a job's state and answer, without waiting",
                 &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
+            ),
+            operation(
+                "create_custom_role",
+                "Create a custom role from a prompt",
+                &[
+                    CUSTOM_ROLE_NAME_FLAG,
+                    CUSTOM_ROLE_PROMPT_FLAG,
+                    CUSTOM_ROLE_TOOLS_FLAG,
+                    CUSTOM_ROLE_BEHAVIOR_FLAG,
+                ],
+            ),
+            operation(
+                "update_custom_role",
+                "Change a custom role's prompt, tools or behaviour",
+                &[
+                    CUSTOM_ROLE_NAME_FLAG,
+                    CUSTOM_ROLE_PROMPT_FLAG,
+                    CUSTOM_ROLE_TOOLS_FLAG,
+                    CUSTOM_ROLE_BEHAVIOR_FLAG,
+                ],
+            ),
+            operation("list_custom_roles", "List the custom roles", &[]),
+            operation(
+                "delete_custom_role",
+                "Delete a custom role",
+                &[CUSTOM_ROLE_NAME_FLAG],
             ),
         ]),
     },
@@ -1320,139 +1213,11 @@ pub(crate) const FAMILIES: &[Family] = &[
         ]),
     },
     Family {
-        word: "image",
-        tool: "image_gen",
-        reference: None,
-        purpose: "Produce a picture with the running product's own picture tool",
-        surface: Surface::Operations(&[tool_operation(
-            "Produce a picture from a description, or from reference pictures",
-            &[
-                IMAGE_PROMPT_FLAG,
-                IMAGE_IMAGES_FLAG,
-                IMAGE_ASPECT_RATIO_FLAG,
-                IMAGE_SIZE_FLAG,
-                OUTPUT_DIR_FLAG,
-            ],
-        )]),
-    },
-    Family {
-        word: "video",
-        tool: "video_gen",
-        reference: None,
-        purpose: "Produce a clip from a description, or from a reference — a clip to edit, a \
-         picture to start from, or its first and last frames",
-        surface: Surface::Operations(&[tool_operation(
-            "Produce a new clip, or edit a clip the caller references",
-            &[
-                VIDEO_PROMPT_FLAG,
-                VIDEO_URL_FLAG,
-                VIDEO_IMAGES_FLAG,
-                VIDEO_DURATION_FLAG,
-                VIDEO_RESOLUTION_FLAG,
-                VIDEO_ASPECT_RATIO_FLAG,
-                VIDEO_SIZE_FLAG,
-                VIDEO_GENERATE_AUDIO_FLAG,
-                VIDEO_SEED_FLAG,
-                VIDEO_FIRST_FRAME_FLAG,
-                VIDEO_LAST_FRAME_FLAG,
-                OUTPUT_DIR_FLAG,
-            ],
-        )]),
-    },
-    Family {
-        word: "photocraft",
-        tool: "photocraft",
-        reference: Some("reference/photocraft.md"),
-        purpose: "Edit images deterministically with the running product's PhotoCraft engine — \
-         layered editing with styles, masks and groups, adjustments, filters, geometry, \
-         crop, perspective and content-aware work, type, paths, selections and timeline \
-         operations, wide format conversion, export options, folder batches and recorded \
-         actions",
-        surface: Surface::Operations(&[
-            REFERENCE_OPERATION,
-            operation(
-                "commands",
-                "List the engine's full command registry a chain can name, optionally \
-                 narrowed by --filter",
-                &[PHOTOCRAFT_FILTER_FLAG],
-            ),
-            operation(
-                "inspect",
-                "Report a document's size, colour mode, depth, layers and the format its \
-                 name gives; --detail adds text runs, anti-aliasing and full layer effects",
-                &[PHOTOCRAFT_INPUT_FLAG, PHOTOCRAFT_DETAIL_FLAG],
-            ),
-            operation(
-                "run",
-                "Run a chain of engine commands over one document — or over a new canvas \
-                 named by --canvas — with export options and PDF import options, into a \
-                 new file",
-                &[
-                    PHOTOCRAFT_INPUT_FLAG,
-                    PHOTOCRAFT_CANVAS_FLAG,
-                    PHOTOCRAFT_OUTPUT_FLAG,
-                    PHOTOCRAFT_CHAIN_FLAG,
-                    OUTPUT_DIR_FLAG,
-                    PHOTOCRAFT_FORMAT_FLAG,
-                    PHOTOCRAFT_QUALITY_FLAG,
-                    PHOTOCRAFT_METADATA_FLAG,
-                    PHOTOCRAFT_TIFF_LAYERS_FLAG,
-                    PHOTOCRAFT_TIFF_COMPRESSION_FLAG,
-                    PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG,
-                    PHOTOCRAFT_TIFF_PYRAMID_FLAG,
-                    PHOTOCRAFT_TGA_BITS_FLAG,
-                    PHOTOCRAFT_DPX_BITS_FLAG,
-                    PHOTOCRAFT_DDS_COMPRESSION_FLAG,
-                    PHOTOCRAFT_DDS_MIPMAPS_FLAG,
-                    PHOTOCRAFT_JPEG_FORMAT_FLAG,
-                    PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG,
-                    PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG,
-                    PHOTOCRAFT_GPU_FLAG,
-                    PHOTOCRAFT_PDF_DPI_FLAG,
-                    PHOTOCRAFT_PDF_PAGES_FLAG,
-                ],
-            ),
-            operation(
-                "batch",
-                "Apply a chain, format conversion or recorded actions file to every \
-                 document in a folder, with export options, recursion, naming, \
-                 stop-on-error and an error log, writing into --output",
-                &[
-                    PHOTOCRAFT_INPUT_FLAG,
-                    PHOTOCRAFT_OUTPUT_FLAG,
-                    PHOTOCRAFT_CHAIN_FLAG,
-                    PHOTOCRAFT_FORMAT_FLAG,
-                    PHOTOCRAFT_QUALITY_FLAG,
-                    PHOTOCRAFT_TIFF_LAYERS_FLAG,
-                    PHOTOCRAFT_ACTIONS_FLAG,
-                    PHOTOCRAFT_ACTION_NAME_FLAG,
-                    PHOTOCRAFT_METADATA_FLAG,
-                    PHOTOCRAFT_TIFF_COMPRESSION_FLAG,
-                    PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG,
-                    PHOTOCRAFT_TIFF_PYRAMID_FLAG,
-                    PHOTOCRAFT_TGA_BITS_FLAG,
-                    PHOTOCRAFT_DPX_BITS_FLAG,
-                    PHOTOCRAFT_DDS_COMPRESSION_FLAG,
-                    PHOTOCRAFT_DDS_MIPMAPS_FLAG,
-                    PHOTOCRAFT_JPEG_FORMAT_FLAG,
-                    PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG,
-                    PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG,
-                    PHOTOCRAFT_GPU_FLAG,
-                    PHOTOCRAFT_RECURSIVE_FLAG,
-                    PHOTOCRAFT_NAMING_FLAG,
-                    PHOTOCRAFT_START_SERIAL_FLAG,
-                    PHOTOCRAFT_STOP_ON_ERROR_FLAG,
-                    PHOTOCRAFT_ERROR_LOG_FLAG,
-                ],
-            ),
-        ]),
-    },
-    Family {
         word: "mcp",
         tool: crate::tools::McpTool::NAME,
         reference: Some("mcp_reference.md"),
-        purpose: "Add, connect and grant MCP servers — remote over HTTP or local through bun or \
-         uvx — inspect what they offer, and call one of their tools",
+        purpose: "Add and connect MCP servers — remote over HTTP or local through bun or uvx — \
+         inspect what they offer, and call one of their tools",
         surface: Surface::Operations(&[
             operation(
                 "call",
@@ -1540,16 +1305,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                 "Search the official MCP registry; a server that offers the current \
                  transport or a package also gets a ready-to-run `add` line",
                 &[MCP_QUERY_FLAG],
-            ),
-            operation(
-                "grant",
-                "Grant a connection to another account's assistant or to a custom role",
-                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
-            ),
-            operation(
-                "revoke",
-                "Take a granted connection back",
-                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
             ),
             REFERENCE_OPERATION,
         ]),
@@ -1691,8 +1446,7 @@ const OUTPUT_DIR_FLAG: Flag = flag(
     FlagKind::Destination,
     "The directory the operation writes into — the produced file(s), or the one folder \
      they are all in; it must already exist, and it is the directory this command is run \
-     in when it is left out. An operation whose own flag names the output takes it from \
-     there instead",
+     in when it is left out",
 );
 
 const DOCUMENT_SLIDE_FLAG: Flag = flag(
@@ -1868,304 +1622,7 @@ const DOCUMENT_FLATTEN_FLAG: Flag = flag(
     "Bake the fields into the page content and remove them",
 );
 
-const IMAGE_PROMPT_FLAG: Flag = flag(
-    "prompt",
-    FlagKind::Value,
-    "The text description of the picture to produce (required)",
-);
-
-/// The one generation's reference pictures: given any, it is picture-to-picture.
-const IMAGE_IMAGES_FLAG: Flag = flag(
-    "images",
-    FlagKind::PathList,
-    "One reference picture, by path; repeat once per picture, or name a file holding \
-     them as a JSON array with '@<file>' — given any, the request is \
-     picture-to-picture rather than text-to-picture",
-);
-
-const IMAGE_ASPECT_RATIO_FLAG: Flag = flag(
-    "aspect_ratio",
-    FlagKind::Value,
-    "The aspect ratio, like '16:9', '1:1' or '4:3'",
-);
-
-const IMAGE_SIZE_FLAG: Flag = flag(
-    "size",
-    FlagKind::Value,
-    "The picture's size — a tier like '1K'/'2K' or explicit pixels like '1024x1024'; \
-     a model that cannot express the value is not sent the request",
-);
-
-const VIDEO_PROMPT_FLAG: Flag = flag(
-    "prompt",
-    FlagKind::Value,
-    "The text description of the clip to produce, or of the edit to apply (required)",
-);
-
-const VIDEO_IMAGES_FLAG: Flag = flag(
-    "images",
-    FlagKind::PathList,
-    "The path of ONE local picture to start a new clip from — or, with a clip to edit, \
-     of a picture guiding the edit: repeat once per picture, up to nine, or name a file \
-     holding them as a JSON array with '@<file>'. A new clip's start picture is a local \
-     file only; an edit's guiding pictures may also be public https URLs",
-);
-
-const VIDEO_DURATION_FLAG: Flag = flag(
-    "duration",
-    FlagKind::Number,
-    "The clip's length in seconds — a new clip's, or an edit's; the values the \
-     active video model takes are the ones it takes",
-);
-
-const VIDEO_RESOLUTION_FLAG: Flag = flag(
-    "resolution",
-    FlagKind::Value,
-    "A new clip's resolution, as the model states it — refused with a clip to edit or \
-     frame anchors",
-);
-
-const VIDEO_ASPECT_RATIO_FLAG: Flag = flag(
-    "aspect_ratio",
-    FlagKind::Value,
-    "A new clip's aspect ratio, as the model states it — refused with a clip to edit \
-     or frame anchors",
-);
-
-const VIDEO_SIZE_FLAG: Flag = flag(
-    "size",
-    FlagKind::Value,
-    "A new clip's exact size, as WxH (like '1280x720') — refused with a clip to edit \
-     or frame anchors",
-);
-
-const VIDEO_GENERATE_AUDIO_FLAG: Flag = flag(
-    "generate_audio",
-    FlagKind::Present,
-    "Ask a new clip for an audio track, where the model offers one — omitted, the \
-     model's own default applies and `=false` asks for a silent clip; refused with a \
-     clip to edit or frame anchors",
-);
-
-const VIDEO_SEED_FLAG: Flag = flag(
-    "seed",
-    FlagKind::Number,
-    "A new clip's seed for a repeatable generation — refused with a clip to edit or \
-     frame anchors",
-);
-
-const VIDEO_URL_FLAG: Flag = flag(
-    "video_url",
-    FlagKind::Path,
-    "The clip to edit: a local path or a public https URL — given it the call edits \
-     that clip; omitted, a new clip is generated; mutually exclusive with the first \
-     and last frames",
-);
-
-const VIDEO_FIRST_FRAME_FLAG: Flag = flag(
-    "first_frame",
-    FlagKind::Path,
-    "The picture to use as the exact first frame, by local path or public https URL — \
-     the frame-anchor form, which excludes a clip and reference pictures",
-);
-
-const VIDEO_LAST_FRAME_FLAG: Flag = flag(
-    "last_frame",
-    FlagKind::Path,
-    "The picture to use as the exact last frame, by local path or public https URL — \
-     the frame-anchor form, which excludes a clip and reference pictures",
-);
-
-const PHOTOCRAFT_INPUT_FLAG: Flag = flag(
-    "input",
-    FlagKind::UncheckedPath,
-    "The document to work on, or with a batch the folder to process",
-);
-
-const PHOTOCRAFT_OUTPUT_FLAG: Flag = flag(
-    "output",
-    FlagKind::Output,
-    "The file to write, which must not already exist, or with a batch the folder to \
-     write into (new or empty); missing parent folders are created",
-);
-
-const PHOTOCRAFT_CHAIN_FLAG: Flag = flag(
-    "chain",
-    FlagKind::Structured(&[]),
-    "The commands to run, as a JSON array — one object per step with its 'command' id \
-     ('filter.sharpen.smartSharpen', 'layer.newAdjustmentLayer.curves') and its \
-     'params'; the 'commands' operation lists the registry, and '@<file>' reads the \
-     array from a file",
-);
-
-const PHOTOCRAFT_CANVAS_FLAG: Flag = flag(
-    "canvas",
-    FlagKind::Structured(&[]),
-    "Start from a new document with these JSON parameters instead of opening --input, like \
-     '{\"width\": 800, \"height\": 600}'; a fresh output for one is PNG",
-);
-
-const PHOTOCRAFT_FILTER_FLAG: Flag = flag(
-    "filter",
-    FlagKind::Value,
-    "Text to narrow the command registry by; a narrowed answer adds each match's parameter \
-     documentation",
-);
-
-const PHOTOCRAFT_FORMAT_FLAG: Flag = flag(
-    "format",
-    FlagKind::Value,
-    "The output format extension: names a fresh output's extension, and with --output \
-     must match its extension; with a batch and no --chain or --actions it is what a \
-     conversion writes",
-);
-
-const PHOTOCRAFT_QUALITY_FLAG: Flag = flag(
-    "quality",
-    FlagKind::Number,
-    "JPEG or WebP encoder quality, 1 to 100",
-);
-
-const PHOTOCRAFT_TIFF_LAYERS_FLAG: Flag = flag(
-    "tiff_layers",
-    FlagKind::Present,
-    "Keep layers in TIFF output — a `format` of tif or tiff keeps them anyway",
-);
-
-const PHOTOCRAFT_DETAIL_FLAG: Flag = flag(
-    "detail",
-    FlagKind::Present,
-    "Also list every text run and paragraph run, anti-aliasing and full layer-effect \
-     settings",
-);
-
-const PHOTOCRAFT_METADATA_FLAG: Flag = flag(
-    "metadata",
-    FlagKind::Value,
-    "Flat export metadata: all keeps XMP, text and EXIF; none omits XMP and text; scrub \
-     also omits EXIF",
-);
-
-const PHOTOCRAFT_TIFF_COMPRESSION_FLAG: Flag = flag(
-    "tiff_compression",
-    FlagKind::Value,
-    "TIFF compression: none, lzw or zip",
-);
-
-const PHOTOCRAFT_TIFF_TRANSPARENCY_FLAG: Flag = flag(
-    "tiff_transparency",
-    FlagKind::Value,
-    "TIFF Save Transparency: on keeps transparency, off composites over white",
-);
-
-const PHOTOCRAFT_TIFF_PYRAMID_FLAG: Flag = flag(
-    "tiff_pyramid",
-    FlagKind::Present,
-    "Also write a TIFF image pyramid",
-);
-
-const PHOTOCRAFT_TGA_BITS_FLAG: Flag =
-    flag("tga_bits", FlagKind::Number, "TGA bits per pixel: 24 or 32");
-
-const PHOTOCRAFT_DPX_BITS_FLAG: Flag = flag(
-    "dpx_bits",
-    FlagKind::Number,
-    "DPX bits per sample: 8, 10, 12 or 16",
-);
-
-const PHOTOCRAFT_DDS_COMPRESSION_FLAG: Flag = flag(
-    "dds_compression",
-    FlagKind::Value,
-    "DDS texture compression: none, bc1, bc2 or bc3",
-);
-
-const PHOTOCRAFT_DDS_MIPMAPS_FLAG: Flag = flag(
-    "dds_mipmaps",
-    FlagKind::Present,
-    "Also write a DDS texture's full mip chain",
-);
-
-const PHOTOCRAFT_JPEG_FORMAT_FLAG: Flag = flag(
-    "jpeg_format",
-    FlagKind::Value,
-    "A JPEG's scans: baseline, optimized or progressive",
-);
-
-const PHOTOCRAFT_PCRAFT_FULL_COMPOSITE_FLAG: Flag = flag(
-    "pcraft_full_composite",
-    FlagKind::Present,
-    "Request the flattened canvas-size composite in .pcraft output",
-);
-
-const PHOTOCRAFT_NO_MAXIMIZE_COMPATIBILITY_FLAG: Flag = flag(
-    "no_maximize_compatibility",
-    FlagKind::Present,
-    "Write a layered PSD/PSB without the merged image (Maximize Compatibility off)",
-);
-
-const PHOTOCRAFT_GPU_FLAG: Flag = flag(
-    "gpu",
-    FlagKind::Present,
-    "Prefer GPU rendering, falling back to CPU; --gpu=false forces CPU",
-);
-
-const PHOTOCRAFT_PDF_DPI_FLAG: Flag = flag(
-    "pdf_dpi",
-    FlagKind::Number,
-    "PDF import resolution in DPI (default 300)",
-);
-
-const PHOTOCRAFT_PDF_PAGES_FLAG: Flag = flag(
-    "pdf_pages",
-    FlagKind::Value,
-    "PDF pages to import, 1-based: '3' or '2-7' (default all)",
-);
-
-const PHOTOCRAFT_ACTIONS_FLAG: Flag = flag(
-    "actions",
-    FlagKind::Path,
-    "An existing actions file to play: a .atn, actions.json or droplet",
-);
-
-const PHOTOCRAFT_ACTION_NAME_FLAG: Flag = flag(
-    "action_name",
-    FlagKind::Value,
-    "With --actions: which named action of the set to play",
-);
-
-const PHOTOCRAFT_RECURSIVE_FLAG: Flag = flag(
-    "recursive",
-    FlagKind::Present,
-    "Include images in subfolders; every result goes straight into --output, so a later \
-     file of the same name replaces an earlier one",
-);
-
-const PHOTOCRAFT_NAMING_FLAG: Flag = flag(
-    "naming",
-    FlagKind::Value,
-    "Name each result with tokens such as {name}, {serial}, {date} and {ext}",
-);
-
-const PHOTOCRAFT_START_SERIAL_FLAG: Flag = flag(
-    "start_serial",
-    FlagKind::Number,
-    "First serial number used by --naming (1-4294967295)",
-);
-
-const PHOTOCRAFT_STOP_ON_ERROR_FLAG: Flag = flag(
-    "stop_on_error",
-    FlagKind::Present,
-    "Stop after the first failed input",
-);
-
-const PHOTOCRAFT_ERROR_LOG_FLAG: Flag = flag(
-    "error_log",
-    FlagKind::UncheckedPath,
-    "Write failed inputs and reasons to this text file; missing parent folders are created",
-);
-
-/// The `user` argument of the account actions, shared by the five that take it so they cannot
-/// describe it differently.
+/// The `user` argument of the account actions, shared so they cannot describe it differently.
 const USER_FLAG: Flag = flag("user", FlagKind::Value, "The user's name");
 
 const GRANT_TOOL_FLAG: Flag = flag(
@@ -2173,6 +1630,70 @@ const GRANT_TOOL_FLAG: Flag = flag(
     FlagKind::Value,
     "The tool's name — `agents`, `image_gen`, `video_gen`, or a script in the 'shared' \
      folder of your personal workspace",
+);
+
+/// The `name` argument of `users add_user`.
+const USER_NAME_FLAG: Flag = flag(
+    "name",
+    FlagKind::Value,
+    "The new user's display name, which is also their personal workspace folder",
+);
+
+/// The `telegram` argument of `users add_user`.
+const USER_TELEGRAM_FLAG: Flag = flag(
+    "telegram",
+    FlagKind::Value,
+    "Their Telegram username or their numeric id — omit it to create an account with no \
+     binding yet; write './@name' for the '@' spelling, which otherwise names a file",
+);
+
+/// The `handle` argument of `users bind_telegram`.
+const USER_HANDLE_FLAG: Flag = flag(
+    "handle",
+    FlagKind::Value,
+    "Their Telegram username or numeric id — write './@name' for the '@' spelling, which \
+     otherwise names a file",
+);
+
+/// The `user` argument of `users list_grants`: optional, so the description says what omitting it
+/// lists.
+const LIST_GRANTS_USER_FLAG: Flag = flag(
+    "user",
+    FlagKind::Value,
+    "The user's name; omit it to list every user's grants",
+);
+
+/// The `name` argument of the custom-role operations.
+const CUSTOM_ROLE_NAME_FLAG: Flag = flag(
+    "name",
+    FlagKind::Value,
+    "The custom role's name — ASCII letters, digits, '_' and '-' only, and not a built-in \
+     agent namespace",
+);
+
+/// The `prompt` argument of the custom-role operations.
+const CUSTOM_ROLE_PROMPT_FLAG: Flag = flag(
+    "prompt",
+    FlagKind::Value,
+    "The whole definition of the role: everything it is told besides the folder it works in \
+     (omit to leave it as it is when updating)",
+);
+
+/// The `tools` argument of the custom-role operations.
+const CUSTOM_ROLE_TOOLS_FLAG: Flag = flag(
+    "tools",
+    FlagKind::List,
+    "A tool name, optionally `name:kind1,kind2` for one with kinds, or `custom:<script>` \
+     for one of your `shared` folder's scripts; repeat once per tool (omit for none when \
+     creating, or to leave them as they are when updating)",
+);
+
+/// The `behavior` argument of the custom-role operations.
+const CUSTOM_ROLE_BEHAVIOR_FLAG: Flag = flag(
+    "behavior",
+    FlagKind::Value,
+    "'continuous' (one shared branch of the role) or 'one_off' (runs once and reports back); \
+     omit for 'continuous' when creating, or to leave it as it is when updating",
 );
 
 /// One of the command lines this module fronts. Opaque on purpose: the gate and the dispatch cannot
@@ -2206,7 +1727,6 @@ pub enum EntryPoint {
     GrepEngine,
     EnvDump,
     BenchOpenRouter,
-    Audio,
     Chrome,
     Ask,
     Family(Cli),
@@ -2244,7 +1764,6 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("__grep-engine") => EntryPoint::GrepEngine,
         Some("__env-dump") => EntryPoint::EnvDump,
         Some("bench-openrouter") => EntryPoint::BenchOpenRouter,
-        Some("audio") => EntryPoint::Audio,
         Some("chrome") => EntryPoint::Chrome,
         Some(crate::ask::OPERATION) => EntryPoint::Ask,
         Some(word) => EntryPoint::Family(family(word)?),
@@ -2287,7 +1806,7 @@ enum Tail {
 }
 
 struct Parsed {
-    /// The tool's args object: the `action` where the tool takes one, plus exactly the flags given.
+    /// The tool's args object: its `action`, plus exactly the flags given.
     /// An absent flag leaves its key ABSENT, never null — the tools tell the two apart, and
     /// `pause`/`resume` read an absent `workspace` as the fleet-wide form.
     args: serde_json::Value,
@@ -2305,7 +1824,7 @@ fn flag_spelling(arg: &str) -> String {
 /// not echoed either. A value the tool refuses travels as written, which is why a `Number` or a
 /// `Structured` value that is neither travels as text.
 ///
-/// `action` is the tool's own action, and `None` where the tool takes none.
+/// `action` is the tool's own action, `None` for a standalone family whose tool takes none.
 fn parse_flags(
     action: Option<&'static str>,
     operation_word: &str,
@@ -2356,7 +1875,6 @@ fn parse_flags(
             | FlagKind::UncheckedPath
             | FlagKind::AddressOrPath
             | FlagKind::Directory
-            | FlagKind::Output
             | FlagKind::Number
             | FlagKind::List
             | FlagKind::PathList
@@ -2407,7 +1925,7 @@ fn take_value(
         FlagKind::Path => {
             args.insert(arg, serde_json::Value::String(caller_path(flag, value)?));
         }
-        FlagKind::UncheckedPath | FlagKind::Output => {
+        FlagKind::UncheckedPath => {
             args.insert(arg, serde_json::Value::String(resolved_path(value)));
         }
         FlagKind::AddressOrPath => {
@@ -2731,8 +2249,7 @@ fn producing_help() -> String {
     out.push_str(&flag_rows(std::iter::once(&OUTPUT_DIR_FLAG)));
     out.push_str(
         "\nThe names are this command's own: a free one is chosen so nothing already there is \
-         overwritten, and an operation producing several files puts all of them there — unless a \
-         flag of the operation names the output itself, whose own description states the rule. The \
+         overwritten, and an operation producing several files puts all of them there. The \
          destination is refused when it is the product's own data directory or one of its temporary \
          areas, because the product's own cleanup would take a file left there.\n\nPaths:\n  Every \
          path this command takes as a flag — the destination, a reference file, and every path a \
@@ -2775,16 +2292,18 @@ fn family_help(family: &Family) -> String {
             );
             let _ = write!(out, "\nUsage: {}\n", family_syntax(family));
             out.push_str("\nOperations:\n");
-            out.push_str(&crate::util::aligned_rows(operations.iter().map(
-                |operation| (operation_word(family, operation), operation.purpose),
-            )));
+            out.push_str(&crate::util::aligned_rows(
+                operations
+                    .iter()
+                    .map(|operation| (operation_word(operation), operation.purpose)),
+            ));
             if produces_files(family) {
                 out.push_str(&producing_help());
             }
             out.push_str(if produces_files(family) {
-                "\nFlags:\n  The destination above is the fallback for an operation that does not \
-                 name its own output; every other flag belongs to the operation whose argument it \
-                 names.\n\n  -h, --help  Print this help and exit\n"
+                "\nFlags:\n  The destination above applies to every operation; every other flag \
+                 belongs to the operation whose argument it names.\n\n  -h, --help  Print this \
+                 help and exit\n"
             } else {
                 "\nFlags:\n  None are common to every operation: a flag belongs to the operation \
                  whose argument it names.\n\n  -h, --help  Print this help and exit\n"
@@ -2848,8 +2367,7 @@ fn flag_row(flag: &Flag) -> (String, String) {
         FlagKind::Path
         | FlagKind::UncheckedPath
         | FlagKind::AddressOrPath
-        | FlagKind::Directory
-        | FlagKind::Output => {
+        | FlagKind::Directory => {
             spelling.push_str(" <path>");
         }
         FlagKind::Number => spelling.push_str(" <number>"),
@@ -2885,7 +2403,7 @@ fn flag_table(flags: &[Flag]) -> String {
 /// `mahbot <word> <operation> -h`: what one operation does and the flags it takes — plus the
 /// contract it really has.
 fn operation_help(family: &Family, operation: &Operation) -> String {
-    let word = operation_word(family, operation);
+    let word = operation_word(operation);
     let mut out = String::new();
     let _ = writeln!(
         out,
@@ -2948,7 +2466,7 @@ impl StaticText {
 /// The static text `operation` answers with — `None` for every operation carried to the running
 /// product.
 fn static_text(family: &Family, operation: &Operation) -> Option<StaticText> {
-    match operation.action? {
+    match operation.action {
         REFERENCE => family.reference.map(StaticText::Family),
         ABOUT => Some(StaticText::About),
         _ => None,
@@ -2967,7 +2485,7 @@ pub(crate) fn printed_line(text: &str) -> &str {
 /// own goes to STDERR, help to stdout, and the exit code is what a script reads ([`Exit`]).
 pub async fn run(cli: Cli, args: &[String]) -> i32 {
     let family = cli.0;
-    let (mut parsed, flags) = match family.surface {
+    let (parsed, flags) = match family.surface {
         Surface::Operations(operations) => {
             let Some(named) = args.first().map(String::as_str) else {
                 return misuse(family.word, "no operation was given");
@@ -2978,11 +2496,11 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
             }
             let Some(operation) = operations
                 .iter()
-                .find(|operation| operation_word(family, operation) == named)
+                .find(|operation| operation_word(operation) == named)
             else {
                 return misuse(family.word, &format!("unknown operation '{named}'"));
             };
-            match parse_flags(operation.action, named, operation.flags, &args[1..]) {
+            match parse_flags(Some(operation.action), named, operation.flags, &args[1..]) {
                 Ok(Tail::Call(parsed)) => {
                     // Static text — a family's reference or the README — is answered HERE, the
                     // way `-h` is: no storage root, no lock and no call, and both routes print the
@@ -3028,12 +2546,6 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
         }
     };
     let tool = family.tool;
-
-    // The picture tool's flags are one generation's settings, and this asks for one picture: it
-    // builds that generation itself.
-    if tool == "image_gen" {
-        fold_one_generation(&mut parsed.args);
-    }
 
     // The destination, like the words: an operation that writes into it takes it from there, and a
     // place it cannot write into is misuse, judged before the probe.
@@ -3295,16 +2807,12 @@ fn ask_help() -> String {
     out
 }
 
-/// The directory this call's produced files go into, or `None` when it needs none. The destination
-/// is the FALLBACK: resolved only when the call left the operation's own [`FlagKind::Output`] out.
+/// The directory this call's produced files go into, or `None` when it needs none.
 fn destination(flags: &[Flag], parsed: &Parsed) -> Result<Option<String>, String> {
-    let names_its_own = flags
-        .iter()
-        .any(|flag| matches!(flag.kind, FlagKind::Output) && parsed.args.get(flag.arg).is_some());
     let writes_into_it = flags
         .iter()
         .any(|flag| matches!(flag.kind, FlagKind::Destination));
-    if !writes_into_it || names_its_own {
+    if !writes_into_it {
         return Ok(None);
     }
     resolve_output_dir(parsed.output_dir.as_deref()).map(Some)
@@ -3538,17 +3046,12 @@ mod tests {
             Some(EntryPoint::BenchOpenRouter)
         ));
         assert!(matches!(
-            entry_point(Some("audio")),
-            Some(EntryPoint::Audio)
-        ));
-        assert!(matches!(
             entry_point(Some("chrome")),
             Some(EntryPoint::Chrome)
         ));
         assert!(matches!(entry_point(Some("ask")), Some(EntryPoint::Ask)));
         for word in [
             "paused",
-            "audio",
             "chrome",
             "ask",
             "debug",
@@ -3646,9 +3149,7 @@ mod tests {
             .as_object()
             .expect("the tool's properties")
             .clone();
-        let Some(action) = operation.action else {
-            return top;
-        };
+        let action = operation.action;
         // An enum-shaped action states only WHICH action runs: its arguments stand beside it at the
         // tool's top level.
         if !declares_per_action_arguments(family.tool) {
@@ -3711,7 +3212,7 @@ mod tests {
         match family.surface {
             Surface::Operations(operations) => operations
                 .iter()
-                .find(|entry| super::operation_word(family, entry) == operation_word)
+                .find(|entry| super::operation_word(entry) == operation_word)
                 .unwrap_or_else(|| {
                     panic!("no 'mahbot {family_word} {operation_word}' command line")
                 }),
@@ -3729,7 +3230,7 @@ mod tests {
     fn parse(family_word: &str, operation_word: &str, tokens: &[&str]) -> Result<Tail, String> {
         let operation = operation_of(family_word, operation_word);
         parse_flags(
-            operation.action,
+            Some(operation.action),
             operation_word,
             operation.flags,
             &tokens.iter().map(ToString::to_string).collect::<Vec<_>>(),
@@ -3753,7 +3254,7 @@ mod tests {
                 continue;
             };
             let tool = family.tool;
-            let ours: Vec<Option<&str>> = operations
+            let ours: Vec<&str> = operations
                 .iter()
                 .map(|operation| operation.action)
                 .collect();
@@ -3763,27 +3264,14 @@ mod tests {
                 family.word
             );
             let schema = tool_schema(tool);
-            let taken: Vec<&str> = ours.iter().flatten().copied().collect();
             if model_dispatcher(family, &schema) {
                 // The model sees the dispatcher and the command line its management set, two
                 // surfaces with nothing in common.
                 continue;
             }
-            if taken.is_empty() {
-                assert!(
-                    schema["properties"].get("action").is_none(),
-                    "'{tool}' takes an `action`, so its operations must name one"
-                );
-                continue;
-            }
-            assert_eq!(
-                taken.len(),
-                ours.len(),
-                "one of '{tool}'s command lines names an action where another does not"
-            );
             let theirs: Vec<&str> = tool_actions(&schema);
             assert!(
-                duplicates(taken.iter().copied()).is_empty(),
+                duplicates(ours.iter().copied()).is_empty(),
                 "the '{}' command line repeats an action of '{tool}'",
                 family.word
             );
@@ -3792,7 +3280,7 @@ mod tests {
                 "'{tool}' repeats an action"
             );
             let mut theirs: Vec<String> = theirs.into_iter().map(str::to_string).collect();
-            let mut ours: Vec<String> = taken.into_iter().map(str::to_string).collect();
+            let mut ours: Vec<String> = ours.into_iter().map(str::to_string).collect();
             ours.sort_unstable();
             theirs.sort_unstable();
             assert_eq!(
@@ -3913,16 +3401,8 @@ mod tests {
 
     struct CommandLine {
         called: String,
-        tool: &'static str,
         arguments: serde_json::Map<String, serde_json::Value>,
         flags: &'static [Flag],
-    }
-
-    impl CommandLine {
-        /// The argument holding the picture command's one generation, if this is it.
-        fn generation(&self) -> Option<&'static str> {
-            (self.tool == "image_gen").then_some(super::GENERATIONS_ARG)
-        }
     }
 
     fn command_lines(family: &'static Family) -> Vec<CommandLine> {
@@ -3931,8 +3411,7 @@ mod tests {
                 .iter()
                 .filter(|operation| static_text(family, operation).is_none())
                 .map(|operation| CommandLine {
-                    called: format!("{} {}", family.word, operation_word(family, operation)),
-                    tool: family.tool,
+                    called: format!("{} {}", family.word, operation_word(operation)),
                     arguments: argument_schema(family, operation),
                     flags: operation.flags,
                 })
@@ -3951,7 +3430,6 @@ mod tests {
                 }
                 vec![CommandLine {
                     called: family.word.to_string(),
-                    tool,
                     arguments,
                     flags,
                 }]
@@ -3973,20 +3451,17 @@ mod tests {
             let mut reachable: Vec<&str> = Vec::new();
             let mut declared: Vec<&str> = Vec::new();
             for line in &lines {
-                // Its generation argument is this frontend's OWN shape, never a flag.
                 let line_reachable: Vec<&str> = line
                     .flags
                     .iter()
                     .filter(|flag| !matches!(flag.kind, FlagKind::Destination))
                     .map(|flag| flag.arg)
-                    .chain(line.generation())
                     .collect();
                 let line_declared: Vec<&str> = line
                     .arguments
                     .keys()
                     .map(String::as_str)
                     .filter(|key| *key != "action")
-                    .chain(line.generation())
                     .collect();
                 if strict {
                     for argument in &line_declared {
@@ -4156,7 +3631,7 @@ mod tests {
                             "'mahbot {} {}': the destination row must appear exactly when the \
                              operation carries it",
                             family.word,
-                            operation_word(family, operation)
+                            operation_word(operation)
                         );
                     }
                 }
@@ -4172,7 +3647,7 @@ mod tests {
             if let Surface::Operations(operations) = family.surface {
                 let publishes_operation = operations
                     .iter()
-                    .any(|operation| operation.action == Some(REFERENCE));
+                    .any(|operation| operation.action == REFERENCE);
                 assert_eq!(
                     publishes_operation,
                     family.reference.is_some(),
@@ -4184,10 +3659,10 @@ mod tests {
     }
 
     /// Each family's `reference` operation prints its own surface and nothing else: the settings
-    /// text for `config`, the workspaces text for `workspace`, the photocraft reference for
-    /// `photocraft` — the same bytes each tool's `reference` action answers with.
-    #[tokio::test]
-    async fn each_reference_operation_prints_its_own_surface() {
+    /// text for `config` and the workspaces text for `workspace` — the same bytes each tool's
+    /// `reference` action answers with.
+    #[test]
+    fn each_reference_operation_prints_its_own_surface() {
         let reference = |word: &str| -> String {
             let family = family_of(word);
             static_text(family, operation_of(word, REFERENCE))
@@ -4203,23 +3678,6 @@ mod tests {
             reference("workspace"),
             crate::settings::workspace_reference(),
             "'mahbot workspace reference' must print the workspaces reference"
-        );
-        let ws = crate::workspace::test_ws("photocraft-reference");
-        let tools = admin_toolset();
-        let tool = crate::tools::find_tool(&tools, "photocraft")
-            .expect("the admin Assistant must hold 'photocraft'");
-        let answered = crate::Tool::execute(tool, &ws, serde_json::json!({"action": "reference"}))
-            .await
-            .expect("the photocraft reference action answers");
-        assert_eq!(
-            reference("photocraft"),
-            answered,
-            "'mahbot photocraft reference' must print what the tool's reference action answers"
-        );
-        assert_eq!(
-            reference("photocraft"),
-            crate::prompt::load_prompt("reference/photocraft.md"),
-            "'mahbot photocraft reference' must print the photocraft reference"
         );
         assert_ne!(
             reference("config"),
@@ -4268,7 +3726,7 @@ mod tests {
                 values: &["VAL4"],
             },
             Case {
-                family: "config",
+                family: "users",
                 operation: "grant-tool",
                 tokens: &["--user", "VAL5", "--user", "VAL6"],
                 names: "--user",
@@ -4319,48 +3777,44 @@ mod tests {
         );
     }
 
-    /// A path that need not exist yet — the photocraft family's `run` output and `batch` folders —
-    /// resolves where the command runs, and demands nothing of the filesystem.
+    /// A path that need not exist yet resolves where the command runs, and demands nothing of the
+    /// filesystem; a reader's address travels verbatim while an absolute path resolves as it is.
     #[test]
     fn a_destination_path_need_not_exist_and_resolves_where_the_command_runs() {
         let here = std::env::current_dir().expect("a working directory");
         let relative = |name: &str| here.join(name).to_string_lossy().into_owned();
 
-        let p = parsed(
-            "photocraft",
-            "run",
-            &["--input", "Cargo.toml", "--output", "out.png"],
-        );
-        assert_eq!(p.args["output"], relative("out.png"));
-        let p = parsed(
-            "photocraft",
-            "batch",
-            &["--input", "photos", "--output", "out", "--format", "png"],
-        );
-        assert_eq!(p.args["input"], relative("photos"));
-        assert_eq!(p.args["output"], relative("out"));
         // `edit create` writes its target, so a path that is not there yet is a call, not misuse.
         let p = parsed("edit", "create", &["--path", "fresh.docx"]);
         assert_eq!(p.args["path"], relative("fresh.docx"));
-        let p = parsed(
-            "photocraft",
-            "inspect",
-            &["--input", "https://example.com/a.png"],
-        );
-        assert_eq!(p.args["input"], "https://example.com/a.png");
-        let absolute = relative("plate.psd");
-        let p = parsed("photocraft", "inspect", &["--input", &absolute]);
-        assert_eq!(p.args["input"], absolute);
         if let Ok(home) = std::env::var("HOME") {
-            let p = parsed("photocraft", "run", &["--output", "~/out.png"]);
+            let p = parsed("edit", "create", &["--path", "~/fresh.docx"]);
             assert_eq!(
-                p.args["output"],
+                p.args["path"],
                 std::path::Path::new(&home)
-                    .join("out.png")
+                    .join("fresh.docx")
                     .to_string_lossy()
                     .into_owned()
             );
         }
+
+        let Surface::Standalone(flags) = &family_of("read").surface else {
+            panic!("'mahbot read' is a standalone family");
+        };
+        let flags: &'static [Flag] = *flags;
+        let read = |tokens: &[&str]| -> Parsed {
+            let tokens: Vec<String> = tokens.iter().map(ToString::to_string).collect();
+            match parse_flags(None, "read", flags, &tokens) {
+                Ok(Tail::Call(parsed)) => parsed,
+                Ok(Tail::Help) => panic!("'read' must not ask for help"),
+                Err(e) => panic!("'read' must parse: {e}"),
+            }
+        };
+        let p = read(&["--path", "https://example.com/a.png"]);
+        assert_eq!(p.args["path"], "https://example.com/a.png");
+        let absolute = relative("plate.png");
+        let p = read(&["--path", &absolute]);
+        assert_eq!(p.args["path"], absolute);
     }
 
     /// A file the caller names must be a REGULAR file it can read: a pipe would hold the command
@@ -4392,18 +3846,6 @@ mod tests {
         .expect("one missing entry of a path list is misuse");
         assert!(reason.contains("--paths"), "{reason}");
 
-        let p = parsed(
-            "video",
-            "gen",
-            &[
-                "--prompt",
-                "restyle",
-                "--video-url",
-                "https://example.test/x.mp4",
-            ],
-        );
-        assert_eq!(p.args["video_url"], "https://example.test/x.mp4");
-
         // Something that exists but is no regular file is misuse: only metadata is read.
         let dir = crate::util::test::test_root().join("cli-reference-not-a-file");
         std::fs::create_dir_all(&dir).expect("a directory that is no reference file");
@@ -4422,13 +3864,13 @@ mod tests {
         let values = crate::util::test::test_root().join("cli-value-file-guards");
         std::fs::create_dir_all(&values).expect("a place for the guard fixtures");
         let reason = parse(
-            "image",
-            "gen",
-            &["--prompt", &format!("@{}", values.display())],
+            "config",
+            "setup",
+            &["--provider-key", &format!("@{}", values.display())],
         )
         .err()
         .expect("a directory is misuse");
-        assert!(reason.contains("--prompt"), "{reason}");
+        assert!(reason.contains("--provider-key"), "{reason}");
         assert!(reason.contains("regular file"), "{reason}");
 
         let huge = values.join("huge.txt");
@@ -4436,9 +3878,9 @@ mod tests {
             .and_then(|file| file.set_len(MAX_VALUE_FILE_BYTES + 1))
             .expect("a sparse file past the bound");
         let reason = parse(
-            "image",
-            "gen",
-            &["--prompt", &format!("@{}", huge.display())],
+            "config",
+            "setup",
+            &["--provider-key", &format!("@{}", huge.display())],
         )
         .err()
         .expect("a value file past the bound is misuse");
@@ -4447,13 +3889,13 @@ mod tests {
         #[cfg(unix)]
         {
             // A pipe would block the read until something writes it.
-            let fifo = dir.join("clip.mp4");
+            let fifo = dir.join("input.pdf");
             let _ = std::fs::remove_file(&fifo);
             let path = std::ffi::CString::new(fifo.to_string_lossy().as_bytes())
                 .expect("a path without a NUL");
             // SAFETY: `mkfifo` takes a NUL-terminated path and a mode.
             if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
-                let reason = parse("video", "gen", &["--video-url", &fifo.to_string_lossy()])
+                let reason = parse("edit", "pdf-rotate", &["--path", &fifo.to_string_lossy()])
                     .err()
                     .expect("a pipe is not a reference file");
                 assert!(reason.contains("regular file"), "{reason}");
@@ -4478,9 +3920,9 @@ mod tests {
                 // SAFETY: `mkfifo` takes a NUL-terminated path and a mode.
                 if unsafe { libc::mkfifo(path.as_ptr(), 0o600) } == 0 {
                     let reason = parse(
-                        "image",
-                        "gen",
-                        &["--prompt", &format!("@{}", value_fifo.display())],
+                        "config",
+                        "setup",
+                        &["--provider-key", &format!("@{}", value_fifo.display())],
                     )
                     .err()
                     .expect("a pipe is misuse");
@@ -4488,7 +3930,7 @@ mod tests {
                 }
             }
             // An endless device would read until memory runs out.
-            let reason = parse("image", "gen", &["--prompt", "@/dev/zero"])
+            let reason = parse("config", "setup", &["--provider-key", "@/dev/zero"])
                 .err()
                 .expect("a device is misuse");
             assert!(reason.contains("regular file"), "{reason}");
@@ -4648,12 +4090,12 @@ mod tests {
             &["agents", "--nope"],
             &["edit"],
             &["edit", "no-such-operation"],
-            &["image", "gen", "--nope"],
-            &["video", "gen", "--prompt"],
+            &["users", "grant-tool", "--nope"],
+            &["edit", "create", "--nope"],
             &[
-                "image",
-                "gen",
-                "--prompt",
+                "edit",
+                "create",
+                "--path",
                 "x",
                 "--output-dir",
                 "/no/such/place",

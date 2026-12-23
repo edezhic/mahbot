@@ -857,13 +857,6 @@ fn main() -> Result<()> {
             std::process::exit(rt.block_on(mahbot::bench_openrouter::run_cli()));
         }
 
-        // A recording into text, text into a spoken file. It touches the speech models and the
-        // media toolchain, never a store or the settings, so it works while the product is stopped.
-        EntryPoint::Audio => {
-            let rt = command_line_runtime()?;
-            std::process::exit(rt.block_on(mahbot::run_audio_cli(&command_line_args())));
-        }
-
         // Over the shared chrome core, alongside the instance (its own session namespace).
         // chrome-use resolves to the product's own copy.
         EntryPoint::Chrome => {

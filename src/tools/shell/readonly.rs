@@ -814,15 +814,14 @@ const PRODUCT_READ_ONLY: &[&[&str]] = &[
     &["__env-dump"],
 ];
 
-/// The `config`/`workspace`/`agents` print-only operations.
+/// The `config`/`users`/`workspace`/`agents` print-only operations.
 const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["config", "reference"],
     &["config", "about"],
     &["config", "get"],
     &["config", "list"],
-    &["config", "list-users"],
-    &["config", "list-grants"],
-    &["config", "list-custom-roles"],
+    &["users", "list-users"],
+    &["users", "list-grants"],
     &["workspace", "reference"],
     &["workspace", "list"],
     &["workspace", "show"],
@@ -831,6 +830,7 @@ const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["workspace", "profile"],
     &["agents", "list"],
     &["agents", "result"],
+    &["agents", "list-custom-roles"],
 ];
 
 /// The words after a segment's command word, quotes kept.
@@ -861,14 +861,14 @@ fn words_without_redirects(segment: &str) -> Option<Vec<&str>> {
 
 /// The verdict for the product's own binary: only its read-only forms run.
 ///
-/// Its other command lines start it, change it or drive it: the `config`/`workspace` writing
-/// operations carry the owner's authority, `agents` dispatches the work and drives the agents it
-/// reaches, and the producing families make files with the owner's account — a read-only shell must
-/// not be a way around those roles' permissions. Each allowed form is named in full. Two commands
-/// have sentences of their own below: the `read` family, whose reading reaches any path, and `ask`,
-/// which buys a model request. `mahbot chrome …` is refused deliberately — the CLI drives the LIVE
-/// daemon, while the chrome tool works in a per-run namespace — and `mahbot audio …` too: `speak`
-/// writes a file at a caller-named path, `transcribe` fetches a model.
+/// Its other command lines start it, change it or drive it: the `config`/`users`/`workspace`
+/// writing operations carry the owner's authority (configuration, accounts and grants, and
+/// workspaces), `agents` dispatches the work and drives the agents it reaches, and the producing
+/// families make files with the owner's account — a read-only shell must not be a way around those
+/// roles' permissions. Each allowed form is named in full. Two commands have sentences of their
+/// own below: the `read` family, whose reading reaches any path, and `ask`, which buys a model
+/// request. `mahbot chrome …` is refused deliberately — the CLI drives the LIVE daemon, while the
+/// chrome tool works in a per-run namespace.
 fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), String> {
     let Some(words) = words_after_verb(segment) else {
         return Ok(());
@@ -950,14 +950,13 @@ fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), S
             "{called} is the product's own binary, and not one of its read-only forms ({allowed}). \
              Its other command lines start the product, change it or drive it: a launch that \
              finds one already running brings its window forward or restarts a windowless \
-             instance into a windowed one, its `config`/`workspace` \
-             families' writing operations carry the owner's own configuration and workspace \
-             authority, its `agents` family dispatches work and drives the agents it reaches, and \
-             its {producing} families run the assistant's own tools for them, making files with \
-             the owner's own account (a picture or a video paid for through his provider account, \
-             a document written where the caller says) — \
-             the same authority the roles holding those tools already have, so a read-only shell \
-             must not be a way around them."
+             instance into a windowed one, its `config`/`users`/`workspace` \
+             families' writing operations carry the owner's own configuration, account and \
+             workspace authority, its `agents` family dispatches work and drives the agents it \
+             reaches, and its {producing} operations run the assistant's own tools for them, \
+             making files with the owner's own account (a document written where the caller \
+             says) — the same authority the roles holding those tools already have, so a \
+             read-only shell must not be a way around them."
         ),
         "use `mahbot debug` or `mahbot trace` for read-only data, and leave anything that changes or drives the product to the assistant.",
     )
@@ -6340,7 +6339,7 @@ mod tests {
             ("mahbot", false),
             ("mahbot paused", false),
             ("mahbot chrome status", false),
-            ("mahbot config add-user --name bob", false),
+            ("mahbot users add-user --name bob", false),
             ("mahbot workspace pause", false),
             // `agents` dispatches work and drives the agents it reaches.
             ("mahbot agents dispatch --message 'go do it'", false),
@@ -6350,8 +6349,12 @@ mod tests {
             ),
             ("mahbot agents stop --agent w-1", false),
             ("mahbot bench-openrouter", false),
-            // `speak` writes a file at a caller-named path; the whole family stays out.
-            ("mahbot audio speak --text hi --output /tmp/x.wav", false),
+            // `users` and `agents` writing operations carry the owner's authority.
+            ("mahbot users grant-tool --user x --tool y", false),
+            (
+                "mahbot agents create-custom-role --name r --prompt p",
+                false,
+            ),
             // They run the assistant's own tools, making files with the owner's account.
             ("mahbot edit create --format pdf --output-dir /tmp", false),
             (
@@ -6362,12 +6365,6 @@ mod tests {
             ("mahbot read --path /tmp/x.txt", false),
             // `ask` buys a model request.
             ("mahbot ask --turn user:hi", false),
-            ("mahbot image gen --prompt a cat", false),
-            ("mahbot video gen --prompt a cat", false),
-            (
-                "mahbot video gen --prompt restyle it --video-url /tmp/x.mp4",
-                false,
-            ),
             ("mahbot DEBUG", false), // no entry point by that word, not `debug`
             ("mahbot foo debug", false), // the verb's own next word is the one read
             ("mahbot -V", true),
@@ -6921,9 +6918,9 @@ mod tests {
             ("mahbot config about", true),
             ("mahbot config list", true),
             ("mahbot config get chat_model", true),
-            ("mahbot config list-users", true),
-            ("mahbot config list-grants", true),
-            ("mahbot config list-custom-roles", true),
+            ("mahbot users list-users", true),
+            ("mahbot users list-grants", true),
+            ("mahbot agents list-custom-roles", true),
             ("mahbot workspace reference", true),
             ("mahbot workspace board", true),
             ("mahbot workspace ticket --ticket-id w-1", true),
@@ -6942,6 +6939,12 @@ mod tests {
             ("mahbot config set chat_model x", false),
             ("mahbot config list_users", false),
             ("mahbot config", false),
+            ("mahbot users", false),
+            ("mahbot users add-user --name bob", false),
+            (
+                "mahbot agents create-custom-role --name r --prompt p",
+                false,
+            ),
             ("mahbot workspace", false),
             // A help or version request the CLI answers by printing, whatever family.
             ("mahbot --help", true),
