@@ -15,7 +15,7 @@
 //! deliberately do not use it: a decode must not run on the render thread or during serialization.
 //! A `data:...` URI is not classified here: it is an inline payload behind [`is_native_data_uri`].
 
-use super::{INBOUND_IMAGE_MAX_INPUT_BYTES, MediaMarkerKind};
+use super::{INBOUND_IMAGE_MAX_INPUT_BYTES, MediaMarkerKind, UnwrapPoison};
 use base64::{
     Engine as _,
     engine::general_purpose::{STANDARD, URL_SAFE, URL_SAFE_NO_PAD},
@@ -581,17 +581,13 @@ fn is_decodable_local_raster(target: &str) -> bool {
     let canonical = super::canonical_or_self(path);
     let key = (canonical.clone(), mtime);
     {
-        let cache = LOCAL_RASTER_DECODE_CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let cache = LOCAL_RASTER_DECODE_CACHE.lock().unwrap_poison();
         if let Some(&result) = cache.get(&key) {
             return result;
         }
     }
     let result = is_decodable_raster_file(&canonical);
-    let mut cache = LOCAL_RASTER_DECODE_CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut cache = LOCAL_RASTER_DECODE_CACHE.lock().unwrap_poison();
     if cache.len() >= LOCAL_RASTER_CACHE_MAX_ENTRIES {
         cache.clear();
     }

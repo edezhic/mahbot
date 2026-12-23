@@ -137,15 +137,6 @@ impl ChannelRegistry {
         }
     }
 
-    pub fn list(&self) -> Vec<(String, Arc<dyn Channel>)> {
-        self.channels
-            .read()
-            .unwrap_poison()
-            .iter()
-            .map(|(k, v)| (k.clone(), Arc::clone(v)))
-            .collect()
-    }
-
     /// Note that `name`'s transport is configured, before its listener has registered anything.
     ///
     /// A binding's channel is absent at boot either because it is coming up or because its

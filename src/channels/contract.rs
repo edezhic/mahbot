@@ -3,8 +3,9 @@
 //! It names only its own types and general-purpose crates (`std`, `serde`, `serde_json`, `anyhow`,
 //! `async-trait`, `regex`, `strum`, `reqwest`, `tokio`, `image`, `base64`, `unicode-normalization`,
 //! `unicase`) — no ticket, store, config or pipeline. That is what lets this file become a
-//! package of its own, and it holds by review: nothing here names the product. The package must
-//! not depend on the product, and the toolchain refuses the dependency the other way.
+//! package of its own, and it holds by review: nothing here names the product. The intended
+//! package split has two directions: the package must not depend on the product, and the product
+//! may depend on the package.
 //!
 //! Every struct is `#[non_exhaustive]`, so a field added later never breaks a transport: a type a
 //! transport *constructs* has a constructor (or `Default`, where an empty value means something),
@@ -15,9 +16,10 @@
 //! error at every match rather than a case a transport silently misses.
 //!
 //! No transport's wire shape appears here: a channel stamps [`ChannelMessage::sent_at`] rather
-//! than carrying the Bot API's `update_date`. The control plane is the same split: a channel
-//! answers its own commands through [`Channel::handle_control`], so what a command *is* stays the
-//! transport's and what it *means* stays the product's ([`Operations`]).
+//! than carrying the Bot API's `update_date` — the one exception is the raw platform update JSON
+//! [`IntakeJournal::hold`] takes to hold a polled batch. The control plane is the same split: a
+//! channel answers its own commands through [`Channel::handle_control`], so what a command *is*
+//! stays the transport's and what it *means* stays the product's ([`Operations`]).
 //!
 //! The services a channel is handed are here too, and arrive in one [`ChannelServices`] when the
 //! channel is built — never looked up by the channel itself. The credential claim
@@ -29,8 +31,8 @@
 
 pub mod media_target;
 mod primitives;
-// The shared vocabulary. It aliases these from `util` rather than duplicating them, so there is one
-// definition of each; `contract.rs` holds the interface, `primitives.rs` every self-contained rule.
+// The shared vocabulary. `util` re-exports these from here rather than duplicating them, so there is
+// one definition of each; `contract.rs` holds the interface, `primitives.rs` every self-contained rule.
 // This list is the seam: nothing crosses by glob.
 pub use primitives::{
     DATA_URI_OMITTED_PREFIX, DELIVERABLE_IMAGE_EXTENSIONS, INBOUND_IMAGE_MAX_INPUT_BYTES,
@@ -639,8 +641,8 @@ pub struct ChannelServices {
 }
 
 /// One transport: it delivers outbound messages, produces inbound ones, and reports what else it
-/// can do. Every other operation has a no-op default, so a caller asks
-/// [`capabilities`](Self::capabilities) before relying on one.
+/// can do. Optional operations default optimistically — `stop` reports done and `is_ready` is
+/// `true` — so a caller asks [`capabilities`](Self::capabilities) before relying on one.
 #[async_trait]
 pub trait Channel: Send + Sync {
     /// The name this channel is registered under and carries in [`ChannelMessage::channel`].

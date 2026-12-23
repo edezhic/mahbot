@@ -3,19 +3,14 @@
 use crate::Role;
 use crate::channels::ReplyReference;
 
-/// The marker prefix; the trailing colon is intentional.
-#[must_use]
-fn format_reply_marker(reply: &ReplyReference) -> String {
-    format!(
-        "<reply-to>{}: {}</reply-to>:\n",
-        reply.author, reply.snippet
-    )
-}
-
 /// Prepended at the very front, ahead of any `[Forwarded from …]` prefix.
 #[must_use]
 pub fn apply_reply_marker(content: &str, reply: &ReplyReference) -> String {
-    format!("{}{content}", format_reply_marker(reply))
+    // The trailing colon is intentional.
+    format!(
+        "<reply-to>{}: {}</reply-to>:\n{content}",
+        reply.author, reply.snippet
+    )
 }
 
 /// Strip a trailing `_<digits>` suffix (`"analyst_3"` → `"analyst"`), the rule the GUI shares.
