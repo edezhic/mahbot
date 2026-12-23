@@ -11,7 +11,7 @@
 //! the first phrase after a release blocking for the load.
 
 use crate::config::CONFIG;
-use crate::util::UnwrapPoison;
+use crate::util::{UnwrapPoison, one_line};
 use anyhow::{Context as _, Result};
 use mahbot_inference::loader::{Pair, Role};
 use mahbot_inference::synth::Synthesis;
@@ -266,7 +266,7 @@ fn preprocess_text(text: &str) -> String {
     s = expand_abbreviations(&s);
     s = fix_punctuation_spacing(&s);
     s = remove_duplicate_quotes(&s);
-    s = clean_whitespace(&s);
+    s = one_line(&s);
 
     if !has_ending_punctuation(&s) {
         s.push('.');
@@ -351,23 +351,6 @@ fn remove_duplicate_quotes(text: &str) -> String {
         }
     }
     result
-}
-
-fn clean_whitespace(text: &str) -> String {
-    let mut result = String::with_capacity(text.len());
-    let mut prev_space = false;
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !prev_space {
-                result.push(' ');
-                prev_space = true;
-            }
-        } else {
-            result.push(c);
-            prev_space = false;
-        }
-    }
-    result.trim().to_string()
 }
 
 fn has_ending_punctuation(text: &str) -> bool {

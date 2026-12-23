@@ -1108,10 +1108,7 @@ fn render_flat_claim_list(items_by_agent: &[Vec<String>]) -> String {
 
 /// Normalize a claim for deterministic comparisons (QueryLedger, dedup).
 pub(crate) fn normalize_claim(s: &str) -> String {
-    s.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .to_lowercase()
+    crate::util::one_line(s).to_lowercase()
 }
 
 /// Max of two confidence tiers ("low" < "medium" < "high").

@@ -1407,7 +1407,9 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
     // When the running file IS the standard location the swap rewrites it in place; otherwise this
     // copy "moves itself" there.
     let current_exe = std::env::current_exe().context("Failed to resolve current_exe()")?;
-    let (spawn_path, relocated) = if canonicalize_safe(&current_exe) == canonicalize_safe(&dest) {
+    let (spawn_path, relocated) = if crate::util::canonical_or_self(&current_exe)
+        == crate::util::canonical_or_self(&dest)
+    {
         if let Err(e) = self_replace::self_replace(&fresh) {
             record_update_unfinished(STANDARD_DIR_UNUSABLE).await;
             return Err(e).with_context(|| format!("Failed to swap binary at {}", fresh.display()));
@@ -1774,11 +1776,6 @@ pub async fn handle_update_command(msg: &ChannelMessage) {
             }
         }
     });
-}
-
-/// Canonicalize a path, falling back to the lexical path when it does not exist yet.
-fn canonicalize_safe(path: &Path) -> PathBuf {
-    path.canonicalize().unwrap_or_else(|_| path.to_path_buf())
 }
 
 /// The argv a replacement is started with: the launcher's mode, never the old argv — a word with no
