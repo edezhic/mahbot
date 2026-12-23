@@ -25,7 +25,7 @@ mod install;
 mod migrate;
 mod server;
 
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
@@ -148,18 +148,15 @@ impl Status {
     }
 }
 
-static STATUS: OnceLock<std::sync::Mutex<Status>> = OnceLock::new();
-
-fn status_cell() -> &'static std::sync::Mutex<Status> {
-    STATUS.get_or_init(|| std::sync::Mutex::new(Status::idle()))
-}
+static STATUS: LazyLock<std::sync::Mutex<Status>> =
+    LazyLock::new(|| std::sync::Mutex::new(Status::idle()));
 
 /// The current state. Stored fields come from the supervisor; the switch's facts are derived here
 /// from the one journal read. A blocked switch stays `migrating` — waiting, not finished — while
 /// one whose only work is the chat message is not migrating.
 pub(crate) fn status() -> Status {
     let switch = migrate::current();
-    let mut snapshot = status_cell().lock().unwrap_poison().clone();
+    let mut snapshot = STATUS.lock().unwrap_poison().clone();
     snapshot.credentials_set = credentials_set();
     snapshot.migrating = switch.as_ref().is_some_and(|switch| !switch.finishing());
     snapshot.target = switch
@@ -182,7 +179,7 @@ pub(crate) fn status() -> Status {
 
 fn set_status(update: impl FnOnce(&mut Status)) {
     {
-        let mut guard = status_cell().lock().unwrap_poison();
+        let mut guard = STATUS.lock().unwrap_poison();
         update(&mut guard);
     }
     crate::runtime_events::publish();
@@ -191,7 +188,7 @@ fn set_status(update: impl FnOnce(&mut Status)) {
 /// The server's Bot API base, when it is serving. `None` in local mode means no endpoint exists and
 /// a listener must not run: pointing it at the cloud would undo the switch.
 pub(crate) fn local_endpoint() -> Option<String> {
-    let port = status_cell().lock().unwrap_poison().port?;
+    let port = STATUS.lock().unwrap_poison().port?;
     Some(format!("http://127.0.0.1:{port}"))
 }
 

@@ -15,7 +15,7 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
@@ -81,19 +81,12 @@ impl Carried {
 }
 
 /// The cache of live connections, keyed by name.
-static CONNECTIONS: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<Connection>>>> =
-    OnceLock::new();
-
-fn connections() -> &'static tokio::sync::Mutex<HashMap<String, Arc<Connection>>> {
-    CONNECTIONS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
+static CONNECTIONS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<Connection>>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
 /// Consecutive failed starts per server: a caller that keeps asking is paced.
-static START_ATTEMPTS: OnceLock<tokio::sync::Mutex<HashMap<String, u32>>> = OnceLock::new();
-
-fn start_attempts() -> &'static tokio::sync::Mutex<HashMap<String, u32>> {
-    START_ATTEMPTS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
+static START_ATTEMPTS: LazyLock<tokio::sync::Mutex<HashMap<String, u32>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
 /// The explicit era negotiation: the current revision first, the older handshake as the fallback.
 fn lifecycle() -> ClientLifecycleMode {
@@ -108,7 +101,7 @@ fn lifecycle() -> ClientLifecycleMode {
 pub(crate) async fn forget(name: &str) {
     // The map guard is released before the stop: a server holding its stream open must not hold
     // every other lookup.
-    let removed = connections().lock().await.remove(name);
+    let removed = CONNECTIONS.lock().await.remove(name);
     if let Some(connection) = removed {
         connection.stop().await;
     }
@@ -118,11 +111,11 @@ pub(crate) async fn forget(name: &str) {
 /// The live connection for `name` when one is cached and still serving; a closed one, or one whose
 /// child exited, is dropped here.
 async fn live(name: &str) -> Option<Arc<Connection>> {
-    let cached = connections().lock().await.get(name).cloned()?;
+    let cached = CONNECTIONS.lock().await.get(name).cloned()?;
     if !cached.was_stopped() && !cached.child_exited().await {
         return Some(cached);
     }
-    let mut map = connections().lock().await;
+    let mut map = CONNECTIONS.lock().await;
     let ours = map
         .get(name)
         .is_some_and(|entry| Arc::ptr_eq(entry, &cached));
@@ -149,7 +142,7 @@ async fn mark_dropped(name: &str) {
 /// on its pacing.
 pub(crate) async fn forget_all(name: &str) {
     forget(name).await;
-    start_attempts().lock().await.remove(name);
+    START_ATTEMPTS.lock().await.remove(name);
 }
 
 /// Stop every live connection, recording that nothing holds them when `demote` says so. The closing
@@ -157,7 +150,7 @@ pub(crate) async fn forget_all(name: &str) {
 /// process running, where the next boot's [`store::reset_after_restart`] never runs and the records
 /// would keep saying `connected`.
 pub(crate) async fn stop_all(demote: bool) {
-    let all: Vec<(String, Arc<Connection>)> = connections().lock().await.drain().collect();
+    let all: Vec<(String, Arc<Connection>)> = CONNECTIONS.lock().await.drain().collect();
     for (name, connection) in all {
         connection.stop().await;
         if demote {
@@ -221,17 +214,13 @@ impl LocalProcess {
 }
 
 /// Per-connection connect locks: a slow or dead server must not hold every other start behind it.
-static CONNECT_LOCKS: OnceLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
-    OnceLock::new();
-
-fn connect_locks() -> &'static tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>> {
-    CONNECT_LOCKS.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()))
-}
+static CONNECT_LOCKS: LazyLock<tokio::sync::Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(HashMap::new()));
 
 /// The lock that serialises starts of one connection; never dropped, or a second start could open
 /// the same server twice.
 async fn connect_lock(name: &str) -> Arc<tokio::sync::Mutex<()>> {
-    let mut locks = connect_locks().lock().await;
+    let mut locks = CONNECT_LOCKS.lock().await;
     Arc::clone(
         locks
             .entry(name.to_string())
@@ -335,7 +324,7 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
     // The record and credential this start belongs to, captured before it reads anything.
     let claim = store::WriteClaim::background(&row);
     let connection = Arc::new(open(&row, &claim).await?);
-    connections()
+    CONNECTIONS
         .lock()
         .await
         .insert(name.to_string(), Arc::clone(&connection));
@@ -363,7 +352,7 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
 /// Take `connection` out of the cache and stop it, unless an owner action or a later call replaced
 /// the entry.
 async fn take_back(name: &str, connection: &Arc<Connection>) -> bool {
-    let mut cached = connections().lock().await;
+    let mut cached = CONNECTIONS.lock().await;
     if !cached
         .get(name)
         .is_some_and(|cached| Arc::ptr_eq(cached, connection))
@@ -381,7 +370,7 @@ async fn take_back(name: &str, connection: &Arc<Connection>) -> bool {
 /// stopped by [`take_back`] alone.
 async fn release(name: &str, connection: &Arc<Connection>) {
     let token = connection.carried.access_token.as_deref();
-    let mut cached = connections().lock().await;
+    let mut cached = CONNECTIONS.lock().await;
     let stale = cached.get(name).is_some_and(|entry| {
         Arc::ptr_eq(entry, connection)
             || token.is_some_and(|token| entry.carried.access_token.as_deref() == Some(token))
@@ -432,7 +421,7 @@ async fn take_back_and_report(
 /// Open the connection, pacing it after the failed starts before it: a throttle, never a schedule.
 async fn open(row: &ServerRow, claim: &store::WriteClaim) -> Result<Connection> {
     let attempt = {
-        let mut attempts = start_attempts().lock().await;
+        let mut attempts = START_ATTEMPTS.lock().await;
         let attempt = *attempts.get(&row.name).unwrap_or(&0);
         *attempts.entry(row.name.clone()).or_insert(0) += 1;
         attempt
@@ -443,7 +432,7 @@ async fn open(row: &ServerRow, claim: &store::WriteClaim) -> Result<Connection> 
     }
     match open_once(row, claim).await {
         Ok(connection) => {
-            start_attempts().lock().await.remove(&row.name);
+            START_ATTEMPTS.lock().await.remove(&row.name);
             Ok(connection)
         }
         Err(StartFailure {

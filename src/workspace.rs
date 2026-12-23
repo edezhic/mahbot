@@ -16,7 +16,7 @@ use chrono::{DateTime, Timelike, Utc};
 use futures_util::future::join_all;
 use std::collections::HashMap;
 use std::path::Path;
-use std::sync::OnceLock;
+use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 use strum::IntoEnumIterator;
 use tracing::warn;
@@ -504,18 +504,14 @@ struct PickupCooldown {
 }
 
 /// In-memory cooldown map: workspace name → state.
-static PENDING_PICKUP_COOLDOWNS: OnceLock<std::sync::Mutex<HashMap<String, PickupCooldown>>> =
-    OnceLock::new();
-
-fn pending_pickup_cooldowns() -> &'static std::sync::Mutex<HashMap<String, PickupCooldown>> {
-    PENDING_PICKUP_COOLDOWNS.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
-}
+static PENDING_PICKUP_COOLDOWNS: LazyLock<std::sync::Mutex<HashMap<String, PickupCooldown>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Arm the escalating cooldown for a provider-class failure, so the pickup waits before claiming
 /// `ws_name` again. Success, manual rediscover, delete and re-add reset it; a stale entry left by a
 /// concurrent delete is harmless.
 fn record_pending_pickup_cooldown(ws_name: &str) {
-    let mut map = pending_pickup_cooldowns().lock().unwrap_poison();
+    let mut map = PENDING_PICKUP_COOLDOWNS.lock().unwrap_poison();
     let attempts = map.get(ws_name).map_or(0, |c| c.attempts) + 1;
     let deadline = Instant::now() + pending_pickup_cooldown_duration(attempts);
     map.insert(ws_name.to_string(), PickupCooldown { deadline, attempts });
@@ -523,7 +519,7 @@ fn record_pending_pickup_cooldown(ws_name: &str) {
 
 /// Clear the cooldown for a workspace — also resets the escalation counter.
 fn clear_pending_pickup_cooldown(ws_name: &str) {
-    pending_pickup_cooldowns()
+    PENDING_PICKUP_COOLDOWNS
         .lock()
         .unwrap_poison()
         .remove(ws_name);
@@ -532,7 +528,7 @@ fn clear_pending_pickup_cooldown(ws_name: &str) {
 /// Whether the pickup must wait out a cooldown before claiming `ws_name`. Expired entries are
 /// deliberately retained: the `attempts` escalation counter must survive expiry.
 pub(crate) fn pending_pickup_cooldown_active(ws_name: &str) -> bool {
-    let map = pending_pickup_cooldowns().lock().unwrap_poison();
+    let map = PENDING_PICKUP_COOLDOWNS.lock().unwrap_poison();
     map.get(ws_name)
         .is_some_and(|c| Instant::now() < c.deadline)
 }

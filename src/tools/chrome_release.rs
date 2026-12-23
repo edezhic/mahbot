@@ -18,7 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
 use tracing::{debug, info, warn};
@@ -86,43 +86,26 @@ struct EvictedRun {
     at: Instant,
 }
 
-static PENDING_RELEASES: OnceLock<Mutex<VecDeque<PendingRunRelease>>> = OnceLock::new();
+static PENDING_RELEASES: Mutex<VecDeque<PendingRunRelease>> = Mutex::new(VecDeque::new());
 /// The records passes in flight took out of the queue, tagged with their [`ReleasePass`] id;
 /// [`persist_pending_releases`] writes them too, so a persist never loses one.
-static PARKED_RELEASES: OnceLock<Mutex<Vec<(u64, PendingRunRelease)>>> = OnceLock::new();
+static PARKED_RELEASES: Mutex<Vec<(u64, PendingRunRelease)>> = Mutex::new(Vec::new());
 /// Source of [`ReleasePass`] ids, unique within one process.
 static NEXT_PASS_ID: AtomicU64 = AtomicU64::new(0);
-static RELEASE_WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
+static RELEASE_WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 /// Namespaces of the runs live RIGHT NOW, refcounted: a replacement run may overlap its
 /// predecessor.
-static LIVE_RUN_NAMESPACES: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+static LIVE_RUN_NAMESPACES: LazyLock<Mutex<HashMap<String, usize>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// When the sweep last asked, and how many asks went unanswered (see [`reclaim_due`]).
-static RECLAIM: OnceLock<Mutex<ReclaimSchedule>> = OnceLock::new();
+static RECLAIM: LazyLock<Mutex<ReclaimSchedule>> =
+    LazyLock::new(|| Mutex::new(ReclaimSchedule::default()));
 /// Namespaces the sweep concluded no route here closes, and when ([`stuck`]); in-process only.
-static STUCK_NAMESPACES: OnceLock<Mutex<HashMap<String, Instant>>> = OnceLock::new();
+static STUCK_NAMESPACES: LazyLock<Mutex<HashMap<String, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 /// Sessions a pass closed but had no budget to let go of, with their failed attempts.
-static PENDING_FORGET: OnceLock<Mutex<Vec<(String, u32)>>> = OnceLock::new();
-static EVICTED_RUNS: OnceLock<Mutex<VecDeque<EvictedRun>>> = OnceLock::new();
-
-fn pending_releases() -> &'static Mutex<VecDeque<PendingRunRelease>> {
-    PENDING_RELEASES.get_or_init(|| Mutex::new(VecDeque::new()))
-}
-
-fn parked_releases() -> &'static Mutex<Vec<(u64, PendingRunRelease)>> {
-    PARKED_RELEASES.get_or_init(|| Mutex::new(Vec::new()))
-}
-
-fn release_wake() -> &'static tokio::sync::Notify {
-    RELEASE_WAKE.get_or_init(tokio::sync::Notify::new)
-}
-
-fn live_run_namespaces() -> &'static Mutex<HashMap<String, usize>> {
-    LIVE_RUN_NAMESPACES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn evicted_runs() -> &'static Mutex<VecDeque<EvictedRun>> {
-    EVICTED_RUNS.get_or_init(|| Mutex::new(VecDeque::new()))
-}
+static PENDING_FORGET: Mutex<Vec<(String, u32)>> = Mutex::new(Vec::new());
+static EVICTED_RUNS: Mutex<VecDeque<EvictedRun>> = Mutex::new(VecDeque::new());
 
 /// Mark a run's namespace live: an earlier record's release must never close a session a live run
 /// re-attached. Empty namespaces are ignored.
@@ -130,7 +113,7 @@ pub(crate) fn register_run_namespace(namespace: &str) {
     if namespace.is_empty() {
         return;
     }
-    *live_run_namespaces()
+    *LIVE_RUN_NAMESPACES
         .lock()
         .unwrap_poison()
         .entry(namespace.to_string())
@@ -143,7 +126,7 @@ pub(crate) fn unregister_run_namespace(namespace: &str) {
         return;
     }
     {
-        let mut live = live_run_namespaces().lock().unwrap_poison();
+        let mut live = LIVE_RUN_NAMESPACES.lock().unwrap_poison();
         match live.get_mut(namespace) {
             Some(count) if *count > 1 => *count -= 1,
             Some(_) => {
@@ -152,12 +135,12 @@ pub(crate) fn unregister_run_namespace(namespace: &str) {
             None => return, // never registered (or already deregistered)
         }
     }
-    release_wake().notify_one();
+    RELEASE_WAKE.notify_one();
 }
 
 fn run_namespace_is_live(namespace: &str) -> bool {
     !namespace.is_empty()
-        && live_run_namespaces()
+        && LIVE_RUN_NAMESPACES
             .lock()
             .unwrap_poison()
             .contains_key(namespace)
@@ -221,7 +204,7 @@ fn evict_oldest(queue: &mut VecDeque<PendingRunRelease>) -> Option<PendingRunRel
 /// [`EVICTED_RUN_TTL`] go.
 fn remember_evicted_run(namespace: &str, run: &str) {
     let now = Instant::now();
-    let mut runs = evicted_runs().lock().unwrap_poison();
+    let mut runs = EVICTED_RUNS.lock().unwrap_poison();
     runs.retain(|entry| now.saturating_duration_since(entry.at) < EVICTED_RUN_TTL);
     runs.push_back(EvictedRun {
         namespace: namespace.to_string(),
@@ -237,7 +220,7 @@ fn remember_evicted_run(namespace: &str, run: &str) {
 /// belongs to the later run.
 fn evicted_run(namespace: &str) -> Option<String> {
     let now = Instant::now();
-    evicted_runs()
+    EVICTED_RUNS
         .lock()
         .unwrap_poison()
         .iter()
@@ -257,7 +240,7 @@ fn merge_record(entry: PendingRunRelease, eligibility: Eligibility) {
     if entry.namespace.is_empty() || entry.names.is_empty() {
         return;
     }
-    let mut queue = pending_releases().lock().unwrap_poison();
+    let mut queue = PENDING_RELEASES.lock().unwrap_poison();
     if let Some(existing) = queue.iter_mut().find(|e| e.namespace == entry.namespace) {
         absorb(existing, entry, eligibility);
         return;
@@ -329,7 +312,7 @@ fn queue_run_session_release_after(
     // The run end is what brings a crashed run's leftover to light — a crash leaves exactly the
     // names no record has. A run that queued nothing must not arm the sweep.
     schedule_reclaim_now();
-    release_wake().notify_one();
+    RELEASE_WAKE.notify_one();
 }
 
 /// Restore the records a previous process left queued, once: a pending release is retried rather
@@ -384,7 +367,7 @@ fn restore_pending_releases() {
         // Work a previous process left queued is exactly what the sweep is owed a read for,
         // including the names no record carries.
         schedule_reclaim_now();
-        release_wake().notify_one();
+        RELEASE_WAKE.notify_one();
     }
 }
 
@@ -406,8 +389,8 @@ fn persist_pending_releases() {
     let Some(path) = release_settings().store else {
         return;
     };
-    let parked = parked_releases().lock().unwrap_poison();
-    let queue = pending_releases().lock().unwrap_poison();
+    let parked = PARKED_RELEASES.lock().unwrap_poison();
+    let queue = PENDING_RELEASES.lock().unwrap_poison();
     // Indexed by namespace rather than searched per record: the fold runs over the whole queue
     // every pass, which is where its size is paid for quadratically.
     let mut folded: Vec<PendingRunRelease> = Vec::new();
@@ -490,7 +473,7 @@ async fn release_queue(shutdown: CancellationToken) {
     loop {
         tokio::select! {
             () = wait_for_release_work() => {}
-            () = release_wake().notified() => {}
+            () = RELEASE_WAKE.notified() => {}
             () = shutdown.cancelled() => break,
         }
         release_due().await;
@@ -510,8 +493,8 @@ async fn wait_for_release_work() {
 /// sweep's ask and the let-go queue's retry, whichever comes first; `None` when none exists, and
 /// the loop then waits on a wake alone.
 fn next_release_deadline() -> Option<Instant> {
-    let sweep = reclaim_schedule().lock().unwrap_poison().next_at;
-    pending_releases()
+    let sweep = RECLAIM.lock().unwrap_poison().next_at;
+    PENDING_RELEASES
         .lock()
         .unwrap_poison()
         .iter()
@@ -527,7 +510,7 @@ fn next_release_deadline() -> Option<Instant> {
 /// Take the records a pass may attempt: those whose hold or retry elapsed and no live run owns.
 fn take_releasable() -> Vec<PendingRunRelease> {
     let now = Instant::now();
-    let mut queue = pending_releases().lock().unwrap_poison();
+    let mut queue = PENDING_RELEASES.lock().unwrap_poison();
     let mut taken = Vec::new();
     let mut waiting = VecDeque::with_capacity(queue.len());
     while let Some(mut entry) = queue.pop_front() {
@@ -617,7 +600,7 @@ impl ReleasePass {
     /// The records a pass may attempt, or `None` when nothing is due. They stay parked while the
     /// pass holds them, and the parked lock is held across the pop too.
     fn take() -> Option<Self> {
-        let mut parked = parked_releases().lock().unwrap_poison();
+        let mut parked = PARKED_RELEASES.lock().unwrap_poison();
         let records = take_releasable();
         if records.is_empty() {
             return None;
@@ -654,7 +637,7 @@ impl ReleasePass {
     /// Stop parking this pass's records: the ones `finish` dropped are gone and the ones it
     /// re-queued are back in the queue. `keep` is the namespace a mid-panic `finish` held.
     fn unpark(&self, keep: Option<&str>) {
-        parked_releases()
+        PARKED_RELEASES
             .lock()
             .unwrap_poison()
             .retain(|(pass, record)| *pass != self.id || keep == Some(record.namespace.as_str()));
@@ -709,8 +692,8 @@ fn read_session(pass: Option<&ReleasePass>) -> String {
     {
         return name.clone();
     }
-    let parked = parked_releases().lock().unwrap_poison();
-    let queued = pending_releases().lock().unwrap_poison();
+    let parked = PARKED_RELEASES.lock().unwrap_poison();
+    let queued = PENDING_RELEASES.lock().unwrap_poison();
     parked
         .iter()
         .map(|(_, record)| record)
@@ -821,7 +804,7 @@ async fn let_go_gone(
 /// whole bound keeps its rung, one a run owns again leaves the queue, and
 /// [`chrome_tabs::OWN_SESSION`] waits for the call holding it.
 async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) {
-    let mut todo: Vec<(String, u32)> = pending_forget().lock().unwrap_poison().clone();
+    let mut todo: Vec<(String, u32)> = PENDING_FORGET.lock().unwrap_poison().clone();
     // The names this pass takes out of the live queue, read BEFORE the cap trims them: a name the
     // cap drops must not be written back by the merge at the end.
     let snapshot: HashSet<String> = todo.iter().map(|(name, _)| name.clone()).collect();
@@ -830,9 +813,9 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
     dedupe_and_bound_forgotten(&mut todo);
     if todo.is_empty() {
         // Nothing to try. Only a queue that is still empty loses its retry.
-        let queue = pending_forget().lock().unwrap_poison();
+        let queue = PENDING_FORGET.lock().unwrap_poison();
         if queue.is_empty() {
-            *forget_retry().lock().unwrap_poison() = None;
+            *FORGET_RETRY.lock().unwrap_poison() = None;
         }
         return;
     }
@@ -873,7 +856,7 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
     }
     // What is left drives its own retry ([`forget_retry_at`]).
     let deferred_behind_call = !left.busy.is_empty();
-    let mut queue = pending_forget().lock().unwrap_poison();
+    let mut queue = PENDING_FORGET.lock().unwrap_poison();
     // What the pass leaves: the names it held, minus what it let go or found a run owning again,
     // plus whatever an overlapping pass queued.
     let mut merged = kept;
@@ -892,7 +875,7 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
     dedupe_and_bound_forgotten(&mut queue);
     let most_attempts = queue.iter().map(|(_, attempts)| *attempts).max();
     let retry_at = most_attempts.map(|attempts| Instant::now() + release_backoff(attempts));
-    *forget_retry().lock().unwrap_poison() = if deferred_behind_call {
+    *FORGET_RETRY.lock().unwrap_poison() = if deferred_behind_call {
         // Nothing is owed until the call holding the session is done.
         let floor = Instant::now() + BUSY_FORGET_FLOOR;
         Some(retry_at.map_or(floor, |at| at.max(floor)))
@@ -905,28 +888,24 @@ async fn forget_settled(cli: &Path, just_settled: &[String], deadline: Instant) 
 /// name already has, and arm the queue's retry deadline. While no chrome-use binary resolves no
 /// pass runs the queue, so such a name waits for the next event.
 fn queue_forget(name: &str) {
-    let mut queue = pending_forget().lock().unwrap_poison();
+    let mut queue = PENDING_FORGET.lock().unwrap_poison();
     if queue.iter().any(|(queued, _)| queued == name) {
         return;
     }
     queue.push((name.to_string(), 0));
     dedupe_and_bound_forgotten(&mut queue);
-    *forget_retry().lock().unwrap_poison() = Some(Instant::now() + release_backoff(0));
+    *FORGET_RETRY.lock().unwrap_poison() = Some(Instant::now() + release_backoff(0));
 }
 
 /// When the let-go queue must be tried again; `None` while it is empty.
-static FORGET_RETRY: OnceLock<Mutex<Option<Instant>>> = OnceLock::new();
-
-fn forget_retry() -> &'static Mutex<Option<Instant>> {
-    FORGET_RETRY.get_or_init(|| Mutex::new(None))
-}
+static FORGET_RETRY: Mutex<Option<Instant>> = Mutex::new(None);
 
 /// The queue's own retry deadline: `None` while no chrome-use binary is resolvable, because a
 /// deadline left over from before the binary went away would read as due forever and spin the
 /// driver.
 fn forget_retry_at() -> Option<Instant> {
     release_cli()?;
-    *forget_retry().lock().unwrap_poison()
+    *FORGET_RETRY.lock().unwrap_poison()
 }
 
 /// Cap on the sessions waiting to be let go: past it the oldest names go — chrome-use's own
@@ -965,10 +944,6 @@ fn dedupe_and_bound_forgotten(names: &mut Vec<(String, u32)>) {
         "settled chrome sessions past the let-go cap were dropped — chrome-use records left \
          behind by it, never a run's tab"
     );
-}
-
-fn pending_forget() -> &'static Mutex<Vec<(String, u32)>> {
-    PENDING_FORGET.get_or_init(|| Mutex::new(Vec::new()))
 }
 
 /// The names one pass is about: the reclaim set first, then every name its records still carry,
@@ -1018,7 +993,7 @@ fn reclaim_issues(
         match outcome {
             TabOutcome::Gone => {
                 reclaimed += 1;
-                stuck_namespaces().lock().unwrap_poison().remove(&namespace);
+                STUCK_NAMESPACES.lock().unwrap_poison().remove(&namespace);
             }
             // No route here closes these tabs: reported once, then skipped for a while.
             TabOutcome::Unclosable => {
@@ -1048,7 +1023,7 @@ fn reclaim_issues(
 /// Remember that nothing here is worth asking about `namespace` for a while: the entry expires
 /// after [`STUCK_REVISIT`], with its revisit armed.
 fn park_stuck(namespace: &str) {
-    stuck_namespaces()
+    STUCK_NAMESPACES
         .lock()
         .unwrap_poison()
         .insert(namespace.to_string(), Instant::now());
@@ -1392,19 +1367,15 @@ struct ReclaimSchedule {
     failures: u32,
 }
 
-fn reclaim_schedule() -> &'static Mutex<ReclaimSchedule> {
-    RECLAIM.get_or_init(|| Mutex::new(ReclaimSchedule::default()))
-}
-
 fn arm_reclaim_at(at: Instant) {
-    let mut schedule = reclaim_schedule().lock().unwrap_poison();
+    let mut schedule = RECLAIM.lock().unwrap_poison();
     schedule.next_at = Some(schedule.next_at.map_or(at, |old| old.min(at)));
 }
 
 /// The ask the stuck verdicts still inside their window owe; strictly in the future by
 /// construction.
 fn next_reclaim_revisit() -> Option<Instant> {
-    stuck_namespaces()
+    STUCK_NAMESPACES
         .lock()
         .unwrap_poison()
         .values()
@@ -1425,12 +1396,8 @@ fn schedule_reclaim_revisit() {
 /// is tried again.
 const STUCK_REVISIT: Duration = Duration::from_mins(30);
 
-fn stuck_namespaces() -> &'static Mutex<HashMap<String, Instant>> {
-    STUCK_NAMESPACES.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
 fn stuck(namespace: &str) -> bool {
-    let mut stuck = stuck_namespaces().lock().unwrap_poison();
+    let mut stuck = STUCK_NAMESPACES.lock().unwrap_poison();
     match stuck.get(namespace) {
         Some(concluded) if concluded.elapsed() < STUCK_REVISIT => true,
         Some(_) => {
@@ -1443,7 +1410,7 @@ fn stuck(namespace: &str) -> bool {
 
 fn prune_stuck() {
     let now = Instant::now();
-    stuck_namespaces()
+    STUCK_NAMESPACES
         .lock()
         .unwrap_poison()
         .retain(|_, concluded| now.saturating_duration_since(*concluded) < STUCK_REVISIT);
@@ -1451,7 +1418,7 @@ fn prune_stuck() {
 
 /// Whether the sweep may ask the browser this pass: only once the ask the schedule carries is due.
 fn reclaim_due() -> bool {
-    let mut schedule = reclaim_schedule().lock().unwrap_poison();
+    let mut schedule = RECLAIM.lock().unwrap_poison();
     match schedule.next_at {
         Some(at) if at <= Instant::now() => {
             schedule.next_at = None;
@@ -1464,19 +1431,19 @@ fn reclaim_due() -> bool {
 /// A clean ask: only the earliest parked revisit stays scheduled, derived from the verdicts.
 fn reclaim_answered() {
     let revisit = next_reclaim_revisit();
-    let mut schedule = reclaim_schedule().lock().unwrap_poison();
+    let mut schedule = RECLAIM.lock().unwrap_poison();
     if let Some(at) = revisit {
         schedule.next_at = Some(schedule.next_at.map_or(at, |armed| armed.min(at)));
     }
 }
 
 fn reset_reclaim_failures() {
-    reclaim_schedule().lock().unwrap_poison().failures = 0;
+    RECLAIM.lock().unwrap_poison().failures = 0;
 }
 
 fn reclaim_unfinished() {
     let failures = {
-        let mut schedule = reclaim_schedule().lock().unwrap_poison();
+        let mut schedule = RECLAIM.lock().unwrap_poison();
         schedule.failures = schedule.failures.saturating_add(1);
         schedule.failures
     };
@@ -1518,8 +1485,8 @@ async fn durable_resume_namespaces_checked() -> Option<Vec<String>> {
 /// The session names every record queued or in a pass still holds — matched EXACTLY, because record
 /// names ARE the physical session names.
 fn claimed_names() -> HashSet<String> {
-    let parked = parked_releases().lock().unwrap_poison();
-    let queue = pending_releases().lock().unwrap_poison();
+    let parked = PARKED_RELEASES.lock().unwrap_poison();
+    let queue = PENDING_RELEASES.lock().unwrap_poison();
     queue
         .iter()
         .chain(parked.iter().map(|(_, record)| record))
@@ -1536,13 +1503,13 @@ struct ProtectedNamespaces {
 impl ProtectedNamespaces {
     fn snapshot(durable: &[String]) -> Self {
         let now = Instant::now();
-        let live: Vec<String> = live_run_namespaces()
+        let live: Vec<String> = LIVE_RUN_NAMESPACES
             .lock()
             .unwrap_poison()
             .keys()
             .cloned()
             .collect();
-        let held: Vec<String> = pending_releases()
+        let held: Vec<String> = PENDING_RELEASES
             .lock()
             .unwrap_poison()
             .iter()
@@ -1560,7 +1527,7 @@ impl ProtectedNamespaces {
     }
 
     fn protects_live_or_held(name: &str) -> bool {
-        let live = live_run_namespaces().lock().unwrap_poison();
+        let live = LIVE_RUN_NAMESPACES.lock().unwrap_poison();
         if live
             .keys()
             .any(|namespace| names_a_namespace(namespace, name))
@@ -1569,7 +1536,7 @@ impl ProtectedNamespaces {
         }
         drop(live);
         let now = Instant::now();
-        pending_releases()
+        PENDING_RELEASES
             .lock()
             .unwrap_poison()
             .iter()
@@ -1630,11 +1597,8 @@ const UNREADABLE_REASON: &str = "chrome-tabs:unreadable-answer";
 /// Cap on the joined `session` field of a report, so one wide leftover group cannot bloat the row.
 const SESSION_NAMES_MAX_CHARS: usize = 300;
 /// Reasons already reported in THIS process, so a re-read leftover never reports twice.
-static REPORTED_REASONS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
-
-fn reported_reasons() -> &'static Mutex<HashSet<String>> {
-    REPORTED_REASONS.get_or_init(|| Mutex::new(HashSet::new()))
-}
+static REPORTED_REASONS: LazyLock<Mutex<HashSet<String>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
 
 /// Which fact one report carries: the first ends its record's retries, the second keeps retrying.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1725,7 +1689,7 @@ async fn report_issues(issues: Vec<Issue>) {
 /// is marked only after the write landed. Fail-open — a fact lost to a down store is reported
 /// again.
 async fn report_once(message: &str, reason: &str, fields: serde_json::Value) {
-    if reported_reasons().lock().unwrap_poison().contains(reason) {
+    if REPORTED_REASONS.lock().unwrap_poison().contains(reason) {
         return;
     }
     #[cfg(test)]
@@ -1744,7 +1708,7 @@ async fn report_once(message: &str, reason: &str, fields: serde_json::Value) {
 }
 
 fn mark_reported(reason: &str) {
-    reported_reasons()
+    REPORTED_REASONS
         .lock()
         .unwrap_poison()
         .insert(reason.to_string());
@@ -1832,7 +1796,7 @@ fn release_backoff(attempts: u32) -> Duration {
 #[cfg(test)]
 fn pending_releases_snapshot() -> Vec<(Vec<String>, u32, Duration)> {
     let now = Instant::now();
-    pending_releases()
+    PENDING_RELEASES
         .lock()
         .unwrap_poison()
         .iter()
@@ -1865,14 +1829,14 @@ pub(crate) fn pending_release_delays() -> Vec<Duration> {
 #[cfg(test)]
 pub(crate) fn clear_pending_releases() {
     // Parked first, the order [`ReleasePass::take`] acquires them in, so no lock cycle can form.
-    parked_releases().lock().unwrap_poison().clear();
-    pending_releases().lock().unwrap_poison().clear();
-    reported_reasons().lock().unwrap_poison().clear();
-    *reclaim_schedule().lock().unwrap_poison() = ReclaimSchedule::default();
-    stuck_namespaces().lock().unwrap_poison().clear();
-    pending_forget().lock().unwrap_poison().clear();
-    *forget_retry().lock().unwrap_poison() = None;
-    evicted_runs().lock().unwrap_poison().clear();
+    PARKED_RELEASES.lock().unwrap_poison().clear();
+    PENDING_RELEASES.lock().unwrap_poison().clear();
+    REPORTED_REASONS.lock().unwrap_poison().clear();
+    *RECLAIM.lock().unwrap_poison() = ReclaimSchedule::default();
+    STUCK_NAMESPACES.lock().unwrap_poison().clear();
+    PENDING_FORGET.lock().unwrap_poison().clear();
+    *FORGET_RETRY.lock().unwrap_poison() = None;
+    EVICTED_RUNS.lock().unwrap_poison().clear();
     // The chrome_tabs process latch is cleared too, so a met unreadable answer cannot report again.
     crate::tools::chrome_tabs::reset_unreadable_answer();
 }
@@ -1913,7 +1877,7 @@ mod tests {
 
     fn spend_eligibility() {
         let now = Instant::now();
-        for record in pending_releases().lock().unwrap_poison().iter_mut() {
+        for record in PENDING_RELEASES.lock().unwrap_poison().iter_mut() {
             record.next_attempt_at = now;
         }
     }
@@ -1930,7 +1894,7 @@ mod tests {
     }
 
     fn pending_left_open() -> Vec<u32> {
-        pending_releases()
+        PENDING_RELEASES
             .lock()
             .unwrap_poison()
             .iter()
@@ -2137,7 +2101,7 @@ exit 0
     /// macOS runs a first-exec assessment on a new executable inode (~0.3 s) and a hard link keeps
     /// the inode.
     fn stub_template() -> &'static Path {
-        static TEMPLATE: OnceLock<PathBuf> = OnceLock::new();
+        static TEMPLATE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
         TEMPLATE.get_or_init(|| {
             let dir = crate::util::test::test_root().join("chrome-release-stub");
             fs::create_dir_all(&dir).expect("release stub template dir");
@@ -2738,7 +2702,7 @@ exit 0
             let stale = Instant::now()
                 .checked_sub(EVICTED_RUN_TTL)
                 .expect("the process clock reaches back an hour");
-            evicted_runs().lock().unwrap_poison()[1].at = stale;
+            EVICTED_RUNS.lock().unwrap_poison()[1].at = stale;
             remember_evicted_run("agent-tab-z-", "run-z");
             assert_eq!(
                 evicted_run("agent-tab-y-"),
@@ -2934,7 +2898,7 @@ exit 0
                 "case {case}: neither entry is a record the queue would hold"
             );
             assert!(
-                reclaim_schedule().lock().unwrap_poison().next_at.is_none(),
+                RECLAIM.lock().unwrap_poison().next_at.is_none(),
                 "case {case}: and none of them arms a read: a start with no work opens no page"
             );
         }

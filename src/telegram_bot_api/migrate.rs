@@ -139,15 +139,12 @@ async fn clear() -> anyhow::Result<()> {
 }
 
 /// The single switch runs at a time: two would interleave their `logOut`s.
-fn switch_lock() -> &'static tokio::sync::Mutex<()> {
-    static SWITCH: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    SWITCH.get_or_init(|| tokio::sync::Mutex::new(()))
-}
+static SWITCH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Record the decision and begin the switch. The write is serialized with a running switch: the
 /// journal and the mode are one decision.
 pub(super) async fn start(target: Mode) -> anyhow::Result<()> {
-    let _guard = switch_lock().lock().await;
+    let _guard = SWITCH.lock().await;
     let journal = requested(current(), super::serving_mode(), target);
     // The journal first: it is the decision, and a crash between the two writes would leave the
     // switch with no goal.
@@ -204,7 +201,7 @@ fn requested(existing: Option<Journal>, serving: Mode, target: Mode) -> Journal 
 const SWITCH_ATTEMPT_LIMIT: u32 = 15;
 
 pub(super) async fn resume() {
-    let _guard = switch_lock().lock().await;
+    let _guard = SWITCH.lock().await;
     let Some(mut journal) = current() else {
         return;
     };

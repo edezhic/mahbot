@@ -525,11 +525,7 @@ pub static CONFIG: ConfigReload = ConfigReload::const_new();
 
 /// Serializes every settled-field persist, held across the warmup, so read-modify-write sequences
 /// cannot clobber each other's rows.
-static CONFIG_PERSIST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
-
-fn persist_lock() -> &'static tokio::sync::Mutex<()> {
-    CONFIG_PERSIST_LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
+static CONFIG_PERSIST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Reloadable configuration with atomic swap; writes happen only at startup and on GUI saves.
 pub struct ConfigReload {
@@ -849,7 +845,7 @@ fn is_integration_key(key: &str) -> bool {
 }
 
 // Per-field persistence (settings-page autosave): one KV row or one routing row per settled field,
-// never a whole-config rewrite. Every function runs under [`persist_lock`], validates BEFORE
+// never a whole-config rewrite. Every function runs under [`CONFIG_PERSIST_LOCK`], validates BEFORE
 // writing, and returns the canonical value. `wake_word_templates` is excluded: the voice pipeline
 // owns it.
 
@@ -878,7 +874,7 @@ pub async fn persist_settled_string_field(key: &str, value: &str) -> Result<Pers
         crate::tools::media_catalog::image::validate_image_model(&trimmed).await?;
     }
 
-    let _guard = persist_lock().lock().await;
+    let _guard = CONFIG_PERSIST_LOCK.lock().await;
 
     // Defense in depth: no control renders for this key, but refuse it structurally anyway.
     if key == CONFIG_KEY_WAKE_WORD_TEMPLATES {
@@ -980,7 +976,7 @@ pub(crate) struct ProviderConfig<'a> {
 /// and drops the custom key, `provider_key: None` leaves the account row alone, and the endpoint is
 /// warmed up in the background rather than probed.
 pub(crate) async fn persist_provider_choice(choice: ProviderConfig<'_>) -> Result<()> {
-    let _guard = persist_lock().lock().await;
+    let _guard = CONFIG_PERSIST_LOCK.lock().await;
     let manager_model = choice.manager_model.trim();
     let worker_model = choice.worker_model.trim();
     anyhow::ensure!(
@@ -1031,12 +1027,12 @@ pub(crate) async fn persist_provider_choice(choice: ProviderConfig<'_>) -> Resul
 /// that owns the key, and that answer names the account. Returns the identity, or `None` when
 /// nothing was checked.
 pub(crate) async fn persist_credential(key: &str, value: &str) -> Result<Option<String>> {
-    let _guard = persist_lock().lock().await;
+    let _guard = CONFIG_PERSIST_LOCK.lock().await;
     write_channel_credential(key, trimmed_or_none(value.trim()).as_deref()).await
 }
 
 /// Check a changed value through the channel that owns the key, then write the KV row and tell that
-/// channel its configuration moved. Caller holds [`persist_lock`].
+/// channel its configuration moved. Caller holds [`CONFIG_PERSIST_LOCK`].
 async fn write_channel_credential(key: &str, value: Option<&str>) -> Result<Option<String>> {
     // Normalised on both sides, so a cleared row (`""` stored, `None` read back) compares equal.
     let unchanged = trimmed_or_none(CONFIG.snapshot().get_string_field(key).unwrap_or_default())
@@ -1073,7 +1069,7 @@ fn validated_probe(rows: &[(&str, &str)]) -> Result<ConfigData> {
 
 /// Probe→validate→write for the provider arms: snapshot the live CONFIG, apply `key = trimmed`,
 /// validate, write the KV row and mirror it into CONFIG. Returns the probe, so concurrent changes
-/// elsewhere are never clobbered. Caller holds [`persist_lock`].
+/// elsewhere are never clobbered. Caller holds [`CONFIG_PERSIST_LOCK`].
 async fn probe_validate_write(key: &str, trimmed: &str) -> Result<ConfigData> {
     let probe = validated_probe(&[(key, trimmed)])?;
     write_kv_and_update_config(key, trimmed).await?;
@@ -1083,7 +1079,7 @@ async fn probe_validate_write(key: &str, trimmed: &str) -> Result<ConfigData> {
 /// Persist a media model's settled provider priority list (`""` or a zero-slug value clears it),
 /// returning the canonical value.
 pub async fn persist_settled_routing_order(model: &str, order: &str) -> Result<String> {
-    let _guard = persist_lock().lock().await;
+    let _guard = CONFIG_PERSIST_LOCK.lock().await;
     let order = settled_order(order);
     save_routing_row(model, order).await
 }
@@ -1103,7 +1099,7 @@ pub async fn persist_settled_slot_routing_order(
     model: &str,
     order: &str,
 ) -> Result<String> {
-    let _guard = persist_lock().lock().await;
+    let _guard = CONFIG_PERSIST_LOCK.lock().await;
     let order = settled_order(order);
     let store = crate::config_db::store();
     store

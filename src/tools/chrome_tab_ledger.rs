@@ -19,7 +19,7 @@ use crate::util::UnwrapPoison;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use tracing::warn;
 
 pub(crate) const MAX_AGENT_TABS: usize = 5;
@@ -120,11 +120,7 @@ fn read_ledger(path: &Path) -> Namespaces {
 }
 
 /// Loaded lazily; reloaded when the store moves.
-static LEDGER: OnceLock<Mutex<LedgerState>> = OnceLock::new();
-
-fn ledger_state() -> &'static Mutex<LedgerState> {
-    LEDGER.get_or_init(|| Mutex::new(LedgerState::default()))
-}
+static LEDGER: LazyLock<Mutex<LedgerState>> = LazyLock::new(|| Mutex::new(LedgerState::default()));
 
 /// The configured storage root, or whatever a test asked for.
 fn store_path() -> Option<PathBuf> {
@@ -148,7 +144,7 @@ pub(crate) struct Eviction {
 /// close when the cap is crossed.
 #[must_use]
 pub(crate) fn note_addressed(namespace: &str, tab: &str, reached: bool) -> Option<Eviction> {
-    let mut state = ledger_state().lock().unwrap_poison();
+    let mut state = LEDGER.lock().unwrap_poison();
     state.ensure_loaded();
     let victim = record_addressed(&mut state.namespaces, namespace, tab, reached);
     if reached {
@@ -212,7 +208,7 @@ fn choose_eviction(record: &mut NamespaceRecord, current: &str) -> Option<Evicti
 /// Addressing a closed tab errors until an `open` mints the page again.
 #[must_use]
 pub(crate) fn is_closed(namespace: &str, tab: &str) -> bool {
-    let mut state = ledger_state().lock().unwrap_poison();
+    let mut state = LEDGER.lock().unwrap_poison();
     state.ensure_loaded();
     state
         .entry_mut(namespace, tab)
@@ -221,7 +217,7 @@ pub(crate) fn is_closed(namespace: &str, tab: &str) -> bool {
 
 /// `false` when the run addressed the tab since it was picked: the eviction is dropped.
 pub(crate) fn take_eviction(namespace: &str, eviction: &Eviction) -> bool {
-    let mut state = ledger_state().lock().unwrap_poison();
+    let mut state = LEDGER.lock().unwrap_poison();
     state.ensure_loaded();
     let Some(entry) = state.entry_mut(namespace, &eviction.name) else {
         return false;
@@ -236,7 +232,7 @@ pub(crate) fn take_eviction(namespace: &str, eviction: &Eviction) -> bool {
 /// `confirmed_closed` marks it closed unless the run addressed it since the pick; otherwise it
 /// clears the mark.
 pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, confirmed_closed: bool) {
-    let mut state = ledger_state().lock().unwrap_poison();
+    let mut state = LEDGER.lock().unwrap_poison();
     state.ensure_loaded();
     let closed_now = {
         let Some(entry) = state.entry_mut(namespace, &eviction.name) else {
@@ -257,7 +253,7 @@ pub(crate) fn settle_eviction(namespace: &str, eviction: &Eviction, confirmed_cl
 
 /// Drop one namespace's record: the run-end release concluded.
 pub(crate) fn forget_namespace(namespace: &str) {
-    let mut state = ledger_state().lock().unwrap_poison();
+    let mut state = LEDGER.lock().unwrap_poison();
     state.ensure_loaded();
     if state.namespaces.remove(namespace).is_some() {
         state.persist();
@@ -266,7 +262,7 @@ pub(crate) fn forget_namespace(namespace: &str) {
 
 /// Drop every record `protected` does not claim (boot prune).
 pub(crate) fn prune(protected: impl Fn(&str) -> bool) {
-    let mut state = ledger_state().lock().unwrap_poison();
+    let mut state = LEDGER.lock().unwrap_poison();
     state.ensure_loaded();
     let before = state.namespaces.len();
     state.namespaces.retain(|namespace, _| protected(namespace));
@@ -298,7 +294,7 @@ fn restore_store(previous: Option<PathBuf>) {
 /// Drop the in-memory record without writing, so the next access reloads.
 #[cfg(test)]
 fn reset_state() {
-    *ledger_state().lock().unwrap_poison() = LedgerState::default();
+    *LEDGER.lock().unwrap_poison() = LedgerState::default();
 }
 
 /// A private record store for a test; the holder needs `serial(chrome_tabs)`.
@@ -352,7 +348,7 @@ mod tests {
     use super::*;
 
     fn namespaces() -> Namespaces {
-        let mut state = ledger_state().lock().unwrap_poison();
+        let mut state = LEDGER.lock().unwrap_poison();
         state.ensure_loaded();
         state.namespaces.clone()
     }

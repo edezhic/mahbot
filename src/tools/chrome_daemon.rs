@@ -39,7 +39,7 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 use tokio::process::Command;
 use tracing::{debug, error, info, warn};
@@ -271,19 +271,12 @@ impl DaemonHealth {
     }
 }
 
-static HEALTH: OnceLock<Mutex<DaemonHealth>> = OnceLock::new();
-static WAKE: OnceLock<tokio::sync::Notify> = OnceLock::new();
-
-fn health() -> &'static Mutex<DaemonHealth> {
-    HEALTH.get_or_init(|| Mutex::new(DaemonHealth::default()))
-}
-
-fn wake() -> &'static tokio::sync::Notify {
-    WAKE.get_or_init(tokio::sync::Notify::new)
-}
+static HEALTH: LazyLock<Mutex<DaemonHealth>> =
+    LazyLock::new(|| Mutex::new(DaemonHealth::default()));
+static WAKE: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 fn record_launch_outcome(outcome: ChromeLaunchOutcome) {
-    health().lock().unwrap_poison().launch_outcome = Some(outcome);
+    HEALTH.lock().unwrap_poison().launch_outcome = Some(outcome);
 }
 
 /// Classify a fast CLI failure text into a health cause. Unreachable-tab is its own state — daemon
@@ -352,15 +345,12 @@ pub(crate) const CHROME_USE_INSTALL_HINT: &str = "It is checked automatically ev
      missing or broken the automatic install failed; check the logs and it will \
      retry on the next start.";
 
-static CLI_PATH: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+static CLI_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 
 /// Absolute path of the chrome-use binary, or `None` when definitively not installed. Spawns must
 /// go through this, never the bare name.
 pub(crate) fn cli_path() -> Option<PathBuf> {
-    let mut cache = CLI_PATH
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_poison();
+    let mut cache = CLI_PATH.lock().unwrap_poison();
     // Same executability predicate as the resolver, so a binary that loses its execute bit mid-run
     // is re-resolved instead of pinning every probe in PermissionDenied.
     if let Some(path) = cache.as_ref().filter(|p| crate::util::is_executable(p)) {
@@ -372,10 +362,7 @@ pub(crate) fn cli_path() -> Option<PathBuf> {
 }
 
 fn invalidate_cli_path() {
-    *CLI_PATH
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_poison() = None;
+    *CLI_PATH.lock().unwrap_poison() = None;
 }
 
 /// Locate the product's own copy at [`crate::util::managed_bin::chrome_use_bin_path`] and nothing
@@ -906,7 +893,7 @@ async fn probe_readiness() -> Readiness {
 /// The last readiness snapshot while it is still fresh — the cache that keeps a burst of per-call
 /// gates from re-probing.
 fn cached_readiness() -> Option<Readiness> {
-    health()
+    HEALTH
         .lock()
         .unwrap_poison()
         .readiness
@@ -923,7 +910,7 @@ pub(crate) async fn readiness() -> Readiness {
 }
 
 fn last_readiness() -> Option<Readiness> {
-    health()
+    HEALTH
         .lock()
         .unwrap_poison()
         .readiness
@@ -939,7 +926,7 @@ async fn probe_and_record(seeding: bool) -> Readiness {
     let readiness = probe_readiness().await;
     let outcome = readiness.outcome();
     let now = Instant::now();
-    let mut h = health().lock().unwrap_poison();
+    let mut h = HEALTH.lock().unwrap_poison();
     h.readiness = Some((now, readiness.clone()));
     h.apply_outcome(outcome, now, seeding);
     readiness
@@ -1210,13 +1197,10 @@ enum SweepWarn {
 
 /// Last-cause anti-spam state, global across sessions: a clean sweep in one session clears it for
 /// all — an accepted trade for not keeping a per-session map.
-static LAST_SWEEP_WARN: OnceLock<Mutex<Option<SweepWarn>>> = OnceLock::new();
+static LAST_SWEEP_WARN: Mutex<Option<SweepWarn>> = Mutex::new(None);
 
 fn sweep_warn_transition(cause: SweepWarn) {
-    let mut last = LAST_SWEEP_WARN
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_poison();
+    let mut last = LAST_SWEEP_WARN.lock().unwrap_poison();
     if *last == Some(cause) {
         return;
     }
@@ -1239,10 +1223,7 @@ fn sweep_warn_transition(cause: SweepWarn) {
 }
 
 fn clear_sweep_warn() {
-    *LAST_SWEEP_WARN
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_poison() = None;
+    *LAST_SWEEP_WARN.lock().unwrap_poison() = None;
 }
 
 /// Map a session-CLI error to its [`SweepWarn`] and return `None` for the caller's `Option<T>`; the
@@ -1402,7 +1383,7 @@ impl SessionRecovery {
 /// wake the watchdog so the background health path recovers too.
 fn note_session_wedge() {
     set_health(ProbeOutcome::Down(ProbeFailure::DaemonWedge));
-    wake().notify_one();
+    WAKE.notify_one();
 }
 
 /// Bounded `session stop` through an already-resolved binary, under [`SESSION_RECOVERY_TIMEOUT`].
@@ -1487,7 +1468,7 @@ pub(crate) async fn recover_unresponsive_session(session: &str) -> SessionRecove
 }
 
 fn set_health(outcome: ProbeOutcome) {
-    let mut h = health().lock().unwrap_poison();
+    let mut h = HEALTH.lock().unwrap_poison();
     h.apply_outcome(outcome, Instant::now(), true);
 }
 
@@ -1495,7 +1476,7 @@ fn set_health(outcome: ProbeOutcome) {
 /// verdict hides the tool: `Unknown` is advertised optimistically.
 pub(crate) fn is_advertised() -> bool {
     !matches!(
-        health().lock().unwrap_poison().verdict,
+        HEALTH.lock().unwrap_poison().verdict,
         Some(ProbeOutcome::Down(_))
     )
 }
@@ -1506,7 +1487,7 @@ pub(crate) fn note_unhealthy(error: &str) {
     set_health(ProbeOutcome::Down(
         classify_failure_text(error).unwrap_or(ProbeFailure::DaemonWedge),
     ));
-    wake().notify_one();
+    WAKE.notify_one();
 }
 
 /// Appended to every integration-level failure the agent reads: report it as it came, leave the
@@ -1521,7 +1502,7 @@ pub(crate) fn daemon_down_message() -> String {
 
 fn daemon_down_cause() -> String {
     let answered = last_readiness().filter(|r| r.answered);
-    let h = health().lock().unwrap_poison();
+    let h = HEALTH.lock().unwrap_poison();
     if h.verdict == Some(ProbeOutcome::Unknown) {
         return unknown_down_cause(answered.as_ref());
     }
@@ -1617,7 +1598,7 @@ fn unknown_down_cause(answered: Option<&Readiness>) -> String {
 /// when the stored verdict classified a failure. No report tail.
 #[must_use]
 pub(crate) fn refusal_message(refusal: &str) -> String {
-    let classified = health().lock().unwrap_poison().failure().is_some();
+    let classified = HEALTH.lock().unwrap_poison().failure().is_some();
     if classified {
         format!("{refusal} {}", daemon_down_cause())
     } else {
@@ -1708,7 +1689,7 @@ pub async fn run_watchdog() {
             // it directly; on interval ticks run the daemon-free evaluation and recover from a
             // service-level failure only.
             let failure = if woken {
-                health().lock().unwrap_poison().failure()
+                HEALTH.lock().unwrap_poison().failure()
             } else {
                 None
             };
@@ -1730,14 +1711,14 @@ pub async fn run_watchdog() {
         let shutdown = crate::shutdown::shutdown_token();
         woken = tokio::select! {
             () = tokio::time::sleep(sleep) => false,
-            () = wake().notified() => true,
+            () = WAKE.notified() => true,
             () = shutdown.cancelled() => break,
         };
     }
 }
 
 /// Last (expected, live) extension-version pair advised on, logged only on a transition.
-static LAST_EXTENSION_SKEW: OnceLock<Mutex<Option<(String, String)>>> = OnceLock::new();
+static LAST_EXTENSION_SKEW: Mutex<Option<(String, String)>> = Mutex::new(None);
 
 /// Extension-skew advisory from an already-fetched `status --json`: the Store extension is NEVER
 /// force-updated, so a `liveVersion` behind the expected one only logs once per transition.
@@ -1754,10 +1735,7 @@ fn advise_extension_skew(status: &Value) {
     if expected.is_empty() || live.is_empty() {
         return;
     }
-    let mut last = LAST_EXTENSION_SKEW
-        .get_or_init(|| Mutex::new(None))
-        .lock()
-        .unwrap_poison();
+    let mut last = LAST_EXTENSION_SKEW.lock().unwrap_poison();
     if expected == live {
         *last = None;
         return;
@@ -2027,7 +2005,7 @@ async fn attempt_chrome_launch() {
             return;
         }
     };
-    let gate = { health().lock().unwrap_poison().gate_launch(Instant::now()) };
+    let gate = { HEALTH.lock().unwrap_poison().gate_launch(Instant::now()) };
     let RecoveryGate::Allowed(attempt) = gate else {
         log_gate_denied(gate, "chrome launch", MAX_LAUNCH_ATTEMPTS);
         return;
@@ -2178,7 +2156,7 @@ fn spawn_chrome_detached(binary: &Path, profile_dir: Option<&str>) -> std::io::R
 /// Report the cause once per transition — an ongoing failure does not spam every interval. The
 /// wedge record is informational; every other cause warns.
 fn report_cause(failure: ProbeFailure) {
-    let mut h = health().lock().unwrap_poison();
+    let mut h = HEALTH.lock().unwrap_poison();
     if h.last_cause_reported == Some(failure) {
         return;
     }
@@ -2270,11 +2248,7 @@ async fn attempt_recovery(mut failure: ProbeFailure) {
     // While a recovery timer is pending, that timer IS the wait — don't poll the relay on top of
     // it; the next watchdog cycle re-enters recovery.
     let now = Instant::now();
-    let throttled = health()
-        .lock()
-        .unwrap_poison()
-        .restart_budget
-        .is_waiting(now);
+    let throttled = HEALTH.lock().unwrap_poison().restart_budget.is_waiting(now);
     if throttled {
         return;
     }
@@ -2313,7 +2287,7 @@ async fn attempt_recovery(mut failure: ProbeFailure) {
 
     // Decide the restart within a scoped lock, so the guard is never held across an await point.
     let gate = {
-        let mut h = health().lock().unwrap_poison();
+        let mut h = HEALTH.lock().unwrap_poison();
         h.gate_restart(Instant::now())
     };
     let RecoveryGate::Allowed(attempt) = gate else {
@@ -2365,7 +2339,7 @@ async fn run_cli(args: &[&str]) -> bool {
 
 #[cfg(test)]
 pub(crate) async fn with_health_test_lock() -> tokio::sync::MutexGuard<'static, ()> {
-    static LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
         .lock()
         .await
@@ -2373,12 +2347,12 @@ pub(crate) async fn with_health_test_lock() -> tokio::sync::MutexGuard<'static, 
 
 #[cfg(test)]
 pub(crate) fn reset_health() {
-    *health().lock().unwrap_poison() = DaemonHealth::default();
+    *HEALTH.lock().unwrap_poison() = DaemonHealth::default();
 }
 
 #[cfg(test)]
 pub(crate) fn set_readiness_snapshot(readiness: Option<Readiness>) {
-    health().lock().unwrap_poison().readiness = readiness.map(|r| (Instant::now(), r));
+    HEALTH.lock().unwrap_poison().readiness = readiness.map(|r| (Instant::now(), r));
 }
 
 #[cfg(test)]
@@ -2445,7 +2419,7 @@ mod tests {
                 ..Readiness::default()
             }));
             assert!(ensure_ready_for_actions().await.is_ok(), "case {case}");
-            let h = health().lock().unwrap_poison();
+            let h = HEALTH.lock().unwrap_poison();
             assert_eq!(h.verdict, None, "case {case}");
             assert_eq!(h.restart_budget.attempts, 0, "case {case}");
             drop(h);

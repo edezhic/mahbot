@@ -37,7 +37,7 @@ pub mod verification;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::future::join_all;
@@ -80,22 +80,19 @@ pub(crate) async fn git_usable(ws: &Workspace) -> bool {
 /// `tickets.phase` plus the job/roster remain the authority. It closes the sub-second window
 /// between a job's creation and its body's first roster write: the unique `(kind, ticket_id)` index
 /// prevents duplicate *jobs*, this registry duplicate *bodies* on one job.
-static PHASE_BODIES_RUNNING: OnceLock<std::sync::Mutex<HashSet<String>>> = OnceLock::new();
-
-fn phase_bodies_running() -> &'static std::sync::Mutex<HashSet<String>> {
-    PHASE_BODIES_RUNNING.get_or_init(|| std::sync::Mutex::new(HashSet::new()))
-}
+static PHASE_BODIES_RUNNING: LazyLock<std::sync::Mutex<HashSet<String>>> =
+    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
 
 /// Claim a phase body's spawn slot; `false` = one is already live, do not re-spawn.
 fn claim_phase_body(job_id: &str) -> bool {
-    phase_bodies_running()
+    PHASE_BODIES_RUNNING
         .lock()
         .unwrap_poison()
         .insert(job_id.to_string())
 }
 
 fn release_phase_body(job_id: &str) {
-    phase_bodies_running().lock().unwrap_poison().remove(job_id);
+    PHASE_BODIES_RUNNING.lock().unwrap_poison().remove(job_id);
 }
 
 struct PhaseBodyGuard(String);

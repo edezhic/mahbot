@@ -43,17 +43,9 @@ struct Owned {
     pid: u32,
 }
 
-static OWNED: std::sync::OnceLock<tokio::sync::Mutex<Option<Owned>>> = std::sync::OnceLock::new();
+static OWNED: tokio::sync::Mutex<Option<Owned>> = tokio::sync::Mutex::const_new(None);
 
-fn owned() -> &'static tokio::sync::Mutex<Option<Owned>> {
-    OWNED.get_or_init(|| tokio::sync::Mutex::new(None))
-}
-
-static ENSURE: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-
-fn ensure_lock() -> &'static tokio::sync::Mutex<()> {
-    ENSURE.get_or_init(|| tokio::sync::Mutex::new(()))
-}
+static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) fn root() -> Option<PathBuf> {
     Some(
@@ -228,7 +220,7 @@ pub(super) async fn reported_version_at(path: &std::path::Path) -> Option<String
 pub(super) async fn ensure(credentials: &str) -> Result<Instance, String> {
     // Serialized: the boot path and the supervisor ask at once, and two answers to "is it running"
     // start a second process.
-    let _guard = ensure_lock().lock().await;
+    let _guard = ENSURE.lock().await;
     if let Some(instance) = read_record()
         && instance.credentials == credentials
         && verify(&instance)
@@ -397,11 +389,11 @@ async fn spawn(port: u16) -> Result<(u32, u64), String> {
     let pid = child
         .id()
         .ok_or_else(|| "the server reported no process id".to_string())?;
-    *owned().lock().await = Some(Owned { child, pid });
+    *OWNED.lock().await = Some(Owned { child, pid });
     // It is stopped while it is still ours to stop: unidentified, it could never be proven ours
     // again.
     let Some(start) = crate::util::process_identity(pid) else {
-        let child = owned().lock().await.take();
+        let child = OWNED.lock().await.take();
         if let Some(Owned { mut child, .. }) = child {
             let _ = child.start_kill();
             let _ = child.wait().await;
@@ -432,7 +424,7 @@ fn startup_failure(reason: &str) -> String {
 }
 
 async fn exit_status() -> Option<std::process::ExitStatus> {
-    let mut guard = owned().lock().await;
+    let mut guard = OWNED.lock().await;
     let owned = guard.as_mut()?;
     owned.child.try_wait().unwrap_or_default()
 }
@@ -482,7 +474,7 @@ pub(super) async fn stop() {
 
 /// The published endpoint is the caller's.
 async fn stop_process() {
-    if let Some(Owned { child, pid }) = owned().lock().await.take() {
+    if let Some(Owned { child, pid }) = OWNED.lock().await.take() {
         // Its pid cannot be reused until reaped, so this is the one path that may signal without
         // the record.
         stop_child(child, pid).await;
