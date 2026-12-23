@@ -369,8 +369,16 @@ impl UndoStack {
     }
 }
 
-/// Broadcast-stream producer for the chat and logs pages: subscribes to `source` — skipped past 100
-/// receivers — and forwards events through `emit`.
+/// A receiver on `source`, or `None` past the 100-subscriber guard.
+fn bounded_receiver<T: Clone>(
+    source: &'static std::sync::OnceLock<broadcast::Sender<T>>,
+) -> Option<broadcast::Receiver<T>> {
+    let tx = source.get()?;
+    (tx.receiver_count() <= 100).then(|| tx.subscribe())
+}
+
+/// Broadcast-stream producer for the chat and logs pages: subscribes to `source` and forwards
+/// events through `emit`.
 pub(crate) fn broadcast_stream_producer<Msg, T, E>(
     capacity: usize,
     source: &'static std::sync::OnceLock<tokio::sync::broadcast::Sender<T>>,
@@ -389,13 +397,7 @@ where
     iced::stream::channel(
         capacity,
         move |mut output: iced::futures::channel::mpsc::Sender<Msg>| async move {
-            let Some(mut rx) = source.get().and_then(|tx| {
-                if tx.receiver_count() > 100 {
-                    None
-                } else {
-                    Some(tx.subscribe())
-                }
-            }) else {
+            let Some(mut rx) = bounded_receiver(source) else {
                 return;
             };
 
@@ -428,13 +430,7 @@ where
     iced::stream::channel(
         capacity,
         move |output: iced::futures::channel::mpsc::Sender<Msg>| async move {
-            let Some(rx) = source.get().and_then(|tx| {
-                if tx.receiver_count() > 100 {
-                    None
-                } else {
-                    Some(tx.subscribe())
-                }
-            }) else {
+            let Some(rx) = bounded_receiver(source) else {
                 return;
             };
             coalesce_loop(rx, output, window, make_msg).await;
