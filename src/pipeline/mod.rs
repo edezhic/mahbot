@@ -1225,9 +1225,8 @@ async fn checkpoint_parallel_outcomes(
     job_id: &str,
     launched: &[&AgentSlot],
     run_results: &[MemberOutcome],
-) -> std::collections::HashMap<String, MemberOutcome> {
+) {
     let conn = &crate::session::store().conn;
-    let mut by_agent = std::collections::HashMap::with_capacity(launched.len());
     for (slot, result) in launched.iter().zip(run_results) {
         let outcome = serialize_verdict_outcome(&result.verdict);
         // A ParseFailed member is not-Done (re-run on resume): its stored outcome is a diagnostic
@@ -1249,25 +1248,28 @@ async fn checkpoint_parallel_outcomes(
                 "Failed to checkpoint agent outcome",
             );
         }
-        by_agent.insert(slot.agent_id.clone(), result.clone());
     }
-    by_agent
 }
 
+/// Rebuild the per-slot outcomes: a Done slot carries its stored verdict, and every other slot
+/// takes the next run result. `run_results` is 1:1 with the non-Done slots of `slots`, in the
+/// order `launched` collected them.
 fn assemble_parallel_results(
     slots: &[AgentSlot],
-    by_agent: &std::collections::HashMap<String, MemberOutcome>,
+    run_results: Vec<MemberOutcome>,
 ) -> Vec<MemberOutcome> {
+    let mut run_results = run_results.into_iter();
     let mut results = Vec::with_capacity(slots.len());
     for slot in slots {
         if slot.status == crate::outcome::Outcome::Done {
             results.push(MemberOutcome::of_verdict(deserialize_verdict_outcome(
                 slot.outcome.as_deref().unwrap_or(""),
             )));
-        } else if let Some(r) = by_agent.get(slot.agent_id.as_str()) {
-            results.push(r.clone());
         } else {
-            unreachable!("every non-Done slot is launched and recorded 1:1 in by_agent");
+            let Some(r) = run_results.next() else {
+                unreachable!("every non-Done slot has a run result, 1:1 and in order");
+            };
+            results.push(r);
         }
     }
     results
@@ -1455,9 +1457,8 @@ async fn run_parallel_agents(
             }
         }
 
-        let by_agent =
-            checkpoint_parallel_outcomes(&ticket.id, job_id, &launched, &run_results).await;
-        (assemble_parallel_results(slots, &by_agent), paused)
+        checkpoint_parallel_outcomes(&ticket.id, job_id, &launched, &run_results).await;
+        (assemble_parallel_results(slots, run_results), paused)
     }
 }
 

@@ -313,7 +313,6 @@ impl ParallelVerdict {
 /// facts a failure carried. `paused` and `cut_short` drive the round's freeze and the death
 /// predicate — a cancellation, a freeze or a phase-gate bail is never a stage death; `class` and
 /// `attempts` are what a death notice says about the failure.
-#[derive(Clone)]
 pub(crate) struct MemberOutcome {
     pub verdict: ParallelVerdict,
     pub paused: bool,
