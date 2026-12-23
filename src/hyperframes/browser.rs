@@ -385,7 +385,7 @@ async fn place(
     tree: &Path,
 ) -> Result<PathBuf, Unavailable> {
     let placed = root.join(version.spelling());
-    let _swap = IN_USE.write().await;
+    let _swap = crate::util::managed_bin::swap_when_idle(&IN_USE).await;
     crate::util::managed_bin::place_staged_tree(tree, &placed).map_err(Unavailable::Missing)?;
     prune(root, version);
     Ok(placed.join(folder).join(binary_name()))
