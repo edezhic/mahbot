@@ -1245,43 +1245,43 @@ async fn a_sender_without_a_real_nickname_reports_only_its_number() {
     }
 }
 
+/// A sender that is a bot, or one that speaks for the chat rather than for a person
+/// (`sender_chat`), is refused before the product is asked, even when its `from` names a bound
+/// nickname.
 #[tokio::test]
-async fn a_bot_sender_never_reaches_the_product() {
-    let accounts = RecordingAccounts::answering(Some("alice"));
-    assert!(
-        resolve_authorized_sender(
-            &accounts,
-            &serde_json::json!({
+async fn a_bot_or_chat_attributed_sender_never_reaches_the_product() {
+    for (case, sender) in [
+        (
+            "a bot sender",
+            serde_json::json!({
                 "from": {"id": 424_242, "username": "alice", "is_bot": true}
             }),
-            &serde_json::json!({"chat": {"id": 42}}),
-        )
-        .await
-        .expect("resolve the sender")
-        .is_none()
-    );
-    assert!(accounts.seen().is_empty());
-}
-
-/// A message that speaks for the chat rather than for a person (`sender_chat`) is refused before
-/// the product is asked, even when its `from` names a bound nickname.
-#[tokio::test]
-async fn a_chat_attributed_sender_never_reaches_the_product() {
-    let accounts = RecordingAccounts::answering(Some("alice"));
-    assert!(
-        resolve_authorized_sender(
-            &accounts,
-            &serde_json::json!({
+        ),
+        (
+            "a chat-attributed sender",
+            serde_json::json!({
                 "sender_chat": {"id": -100_200_300, "type": "channel", "title": "Chan"},
                 "from": {"id": 424_243, "username": "alice"}
             }),
-            &serde_json::json!({"chat": {"id": 42}}),
-        )
-        .await
-        .expect("resolve the sender")
-        .is_none()
-    );
-    assert!(accounts.seen().is_empty());
+        ),
+    ] {
+        let accounts = RecordingAccounts::answering(Some("alice"));
+        assert!(
+            resolve_authorized_sender(
+                &accounts,
+                &sender,
+                &serde_json::json!({"chat": {"id": 42}}),
+            )
+            .await
+            .expect("resolve the sender")
+            .is_none(),
+            "{case} reached the product"
+        );
+        assert!(
+            accounts.seen().is_empty(),
+            "{case} was reported to the product"
+        );
+    }
 }
 
 #[tokio::test]
@@ -2642,67 +2642,103 @@ async fn an_event_the_retention_bound_swept_is_not_taken_for_a_repeat() {
     listener.abort();
 }
 
-/// A listener's frame is over only once what it held has been handed on: the frame waits for its
-/// collector, which hands over and settles the burst.
-#[tokio::test(flavor = "multi_thread")]
-#[serial_test::serial(drain)] // serializes the process-global drain flag
-async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on() {
+/// A listener over a full pipeline, holding the one event the platform offered: the setup the
+/// held-burst checks share.
+struct HeldBurst {
+    fake: FakeTelegram,
+    store: IntakeLedgerStore,
+    telegram: Arc<TelegramChannel>,
+    rx: tokio::sync::mpsc::Receiver<ChannelMessage>,
+    listener: tokio::task::JoinHandle<()>,
+    _dir: tempfile::TempDir,
+}
+
+async fn held_burst() -> HeldBurst {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_batch("token-a", vec![test_update(&[])]);
     let (store, _dir) = test_store().await;
 
     // A pipeline with no room in it: the collector cannot hand the burst over until the check takes
     // something out, which is what holds the listener's frame open.
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+    let (tx, rx) = tokio::sync::mpsc::channel(1);
     tx.send(ChannelMessage::default())
         .await
         .expect("the pipeline accepts the message that fills it");
-    let telegram = std::sync::Arc::new(channel("token-a", &fake, &store));
+    let telegram = Arc::new(channel("token-a", &fake, &store));
     let listener = tokio::spawn({
-        let telegram = std::sync::Arc::clone(&telegram);
+        let telegram = Arc::clone(&telegram);
         async move {
             let _ = telegram.listen(tx).await;
         }
     });
+    HeldBurst {
+        fake,
+        store,
+        telegram,
+        rx,
+        listener,
+        _dir,
+    }
+}
+
+/// Take the filler out of the full pipeline and the burst handed over after it.
+async fn take_held_burst(burst: &mut HeldBurst, what: &str) -> ChannelMessage {
+    let filler = burst
+        .rx
+        .recv()
+        .await
+        .expect("the message that filled the pipeline");
+    assert!(filler.content.is_empty());
+    let msg = next_message(&mut burst.rx, what).await;
+    assert_eq!(msg.content, "hello");
+    msg
+}
+
+/// Settle the handed-over event once the pipeline acknowledges it: the transport keeps it held
+/// until then.
+async fn settle_held_burst(burst: &HeldBurst, msg: &ChannelMessage) {
+    assert!(
+        !burst.store.held_ids("700").await.is_empty(),
+        "the transport must leave the event held until the pipeline acknowledges it"
+    );
+    ack_intake(&burst.store, msg).await;
+    until("the hand-over settles the event", || async {
+        burst.store.held_ids("700").await.is_empty()
+    })
+    .await;
+}
+
+/// A listener's frame is over only once what it held has been handed on: the frame waits for its
+/// collector, which hands over and settles the burst.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(drain)] // serializes the process-global drain flag
+async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on() {
+    let mut burst = held_burst().await;
 
     until("the intake takes the event on", || async {
-        !store.held_ids("700").await.is_empty()
+        !burst.store.held_ids("700").await.is_empty()
     })
     .await;
 
-    telegram.cancel_own();
+    burst.telegram.cancel_own();
     assert!(
-        tokio::time::timeout(no_release_bound(), telegram.wait_stopped())
+        tokio::time::timeout(no_release_bound(), burst.telegram.wait_stopped())
             .await
             .is_err(),
         "the frame ended while the burst it held was still unhanded"
     );
 
-    let filler = rx
-        .recv()
-        .await
-        .expect("the message that filled the pipeline");
-    assert!(filler.content.is_empty());
-    let msg = next_message(&mut rx, "the event the frame held").await;
-    assert_eq!(msg.content, "hello");
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, telegram.wait_stopped())
+    let msg = take_held_burst(&mut burst, "the event the frame held").await;
+    tokio::time::timeout(OBSERVABLE_TIMEOUT, burst.telegram.wait_stopped())
         .await
         .expect("the frame must end once what it held was handed on");
-    assert!(
-        !store.held_ids("700").await.is_empty(),
-        "the transport must leave the event held until the pipeline acknowledges it"
-    );
-    ack_intake(&store, &msg).await;
-    until("the hand-over settles the event", || async {
-        store.held_ids("700").await.is_empty()
-    })
-    .await;
-    listener.abort();
+    settle_held_burst(&burst, &msg).await;
+    burst.listener.abort();
 
     // The replacement a cancel-and-wait makes room for: since the event was acknowledged before the
     // replacement started, nothing is left to take up and it reaches the pipeline once.
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
-    let replacement = channel("token-a", &fake, &store);
+    let replacement = channel("token-a", &burst.fake, &burst.store);
     let listener = tokio::spawn(async move {
         let _ = replacement.listen(tx).await;
     });
@@ -2721,66 +2757,36 @@ async fn a_cancelled_listener_ends_its_frame_only_once_what_it_held_is_handed_on
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on() {
-    let fake = FakeTelegram::start(&[("token-a", 700)]);
-    fake.push_batch("token-a", vec![test_update(&[])]);
-    let (store, _dir) = test_store().await;
-
-    // A pipeline with no room in it: the collector cannot hand the burst over until the check takes
-    // something out, which is what holds the listener's frame open.
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    tx.send(ChannelMessage::default())
-        .await
-        .expect("the pipeline accepts the message that fills it");
-    let telegram = std::sync::Arc::new(channel("token-a", &fake, &store));
-    let listener = tokio::spawn({
-        let telegram = std::sync::Arc::clone(&telegram);
-        async move {
-            let _ = telegram.listen(tx).await;
-        }
-    });
+    let mut burst = held_burst().await;
 
     // The frame is the collector's before the listener is dropped. Neither wait is a poll count
     // (the startup handshake polls too), and the collector's own state is not observable — its
     // burst row is written only after the hand-over a full pipeline blocks, so the quiet-window
     // sleep covers it.
     until("the intake took the event on", || async {
-        !store.held_ids("700").await.is_empty()
+        !burst.store.held_ids("700").await.is_empty()
     })
     .await;
     tokio::time::sleep(check_windows().quiet + Duration::from_millis(100)).await;
-    listener.abort();
-    let _ = listener.await;
+    burst.listener.abort();
+    let _ = (&mut burst.listener).await;
 
     assert!(
-        telegram.running(),
+        burst.telegram.running(),
         "the frame must be the collector's, not the listening future's"
     );
     assert!(
-        tokio::time::timeout(no_release_bound(), telegram.wait_stopped())
+        tokio::time::timeout(no_release_bound(), burst.telegram.wait_stopped())
             .await
             .is_err(),
         "the frame ended while the burst it held was still unhanded"
     );
 
-    let filler = rx
-        .recv()
-        .await
-        .expect("the message that filled the pipeline");
-    assert!(filler.content.is_empty());
-    let msg = next_message(&mut rx, "the burst the dropped listener held").await;
-    assert_eq!(msg.content, "hello");
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, telegram.wait_stopped())
+    let msg = take_held_burst(&mut burst, "the burst the dropped listener held").await;
+    tokio::time::timeout(OBSERVABLE_TIMEOUT, burst.telegram.wait_stopped())
         .await
         .expect("the frame must end once what it held was handed on");
-    assert!(
-        !store.held_ids("700").await.is_empty(),
-        "the transport must leave the event held until the pipeline acknowledges it"
-    );
-    ack_intake(&store, &msg).await;
-    until("the hand-over settles the event", || async {
-        store.held_ids("700").await.is_empty()
-    })
-    .await;
+    settle_held_burst(&burst, &msg).await;
 }
 
 /// Once the daemon winds down the intake stops fetching — but the event it already holds is still
@@ -2788,62 +2794,53 @@ async fn a_dropped_listener_leaves_its_frame_open_until_the_burst_is_handed_on()
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn a_wind_down_stops_fetching_and_keeps_what_it_holds() {
-    let fake = FakeTelegram::start(&[("token-a", 700)]);
-    fake.push_batch("token-a", vec![test_update(&[])]);
-    let (store, _dir) = test_store().await;
-    let telegram = channel("token-a", &fake, &store);
-
-    let (tx, mut rx) = tokio::sync::mpsc::channel(1);
-    tx.send(ChannelMessage::default())
-        .await
-        .expect("the pipeline accepts the message that fills it");
-    let listener = tokio::spawn(async move {
-        let _ = telegram.listen(tx).await;
-    });
+    let mut burst = held_burst().await;
 
     // The intake has taken the event on: the acknowledgement its parse sent is the durable sign.
     until("the intake takes the event on", || async {
-        fake.count("setMessageReaction") >= 1
+        burst.fake.count("setMessageReaction") >= 1
     })
     .await;
     until("the intake is polling", || async {
-        fake.count("getUpdates") >= 2
+        burst.fake.count("getUpdates") >= 2
     })
     .await;
-    let polls_before = fake.count("getUpdates");
+    let polls_before = burst.fake.count("getUpdates");
 
     let _drain = crate::util::test::DrainGuard::begin();
 
     // The listener cannot finish here: its frame is the collector's, still holding the burst, so an
     // await would hang rather than fail.
     assert_eq!(
-        store.held_ids("700").await,
+        burst.store.held_ids("700").await,
         vec![1],
         "the wind-down must keep the event the intake already took on"
     );
 
-    rx.recv()
+    burst
+        .rx
+        .recv()
         .await
         .expect("the message that filled the pipeline");
-    let msg = next_message(&mut rx, "the event the wind-down flushed").await;
+    let msg = next_message(&mut burst.rx, "the event the wind-down flushed").await;
     assert_eq!(msg.content, "hello");
     assert!(
-        !store.held_ids("700").await.is_empty(),
+        !burst.store.held_ids("700").await.is_empty(),
         "the transport must leave the event held until the pipeline acknowledges it"
     );
-    ack_intake(&store, &msg).await;
+    ack_intake(&burst.store, &msg).await;
     until("the wind-down settles the event", || async {
-        store.held_ids("700").await.is_empty()
+        burst.store.held_ids("700").await.is_empty()
     })
     .await;
 
-    tokio::time::timeout(OBSERVABLE_TIMEOUT, listener)
+    tokio::time::timeout(OBSERVABLE_TIMEOUT, burst.listener)
         .await
         .expect("the listener must stop when the daemon winds down")
         .expect("the listener task must not panic");
 
     assert_eq!(
-        fake.count("getUpdates"),
+        burst.fake.count("getUpdates"),
         polls_before,
         "the intake kept fetching while winding down"
     );
