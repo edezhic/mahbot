@@ -1412,16 +1412,12 @@ mod tests {
     async fn seed_dangling_durable_session(agent_id: &str, ws: &crate::Workspace) -> String {
         let conn = &crate::session::store().conn;
 
-        let frame = crate::providers::reasoning::assistant_replay_payload(
-            Some(""),
-            &[crate::ToolCall {
-                id: "call_worker_e2e".to_string(),
-                name: "send".to_string(),
-                arguments: serde_json::json!({"message": "do the work", "addressee": "worker"}),
-            }],
+        let frame = crate::util::test::assistant_tool_call_frame_json(
             None,
-        )
-        .to_string();
+            "call_worker_e2e",
+            "send",
+            serde_json::json!({"message": "do the work", "addressee": "worker"}),
+        );
         crate::session::store()
             .append_messages(
                 agent_id,

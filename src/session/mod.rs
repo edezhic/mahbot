@@ -3500,18 +3500,12 @@ mod tests {
     }
 
     fn tool_frame(id: &str) -> ChatMessage {
-        ChatMessage::assistant(
-            crate::providers::reasoning::assistant_replay_payload(
-                None,
-                &[ToolCall {
-                    id: id.to_string(),
-                    name: "shell".to_string(),
-                    arguments: serde_json::json!({}),
-                }],
-                None,
-            )
-            .to_string(),
-        )
+        ChatMessage::assistant(crate::util::test::assistant_tool_call_frame_json(
+            None,
+            id,
+            "shell",
+            serde_json::json!({}),
+        ))
     }
 
     #[test]
@@ -3671,16 +3665,12 @@ mod answer_text_tests {
 
     #[test]
     fn an_assistant_answer_text_drops_frames_and_decodes_payloads() {
-        let tool_frame = crate::providers::reasoning::assistant_replay_payload(
+        let tool_frame = crate::util::test::assistant_tool_call_frame_json(
             Some("calling a tool"),
-            &[ToolCall {
-                id: "call_1".to_string(),
-                name: "read".to_string(),
-                arguments: serde_json::json!({"path": "a"}),
-            }],
-            None,
-        )
-        .to_string();
+            "call_1",
+            "read",
+            serde_json::json!({"path": "a"}),
+        );
         assert_eq!(
             SessionStore::assistant_answer_text(ChatRole::Assistant, &tool_frame),
             None,
@@ -3787,16 +3777,12 @@ mod answer_text_tests {
                 .is_none(),
             "an intermediate answer is not the turn's final answer"
         );
-        let tool_frame = crate::providers::reasoning::assistant_replay_payload(
+        let tool_frame = crate::util::test::assistant_tool_call_frame_json(
             Some("calling a tool"),
-            &[ToolCall {
-                id: "call_1".to_string(),
-                name: "read".to_string(),
-                arguments: serde_json::json!({"path": "a"}),
-            }],
-            None,
-        )
-        .to_string();
+            "call_1",
+            "read",
+            serde_json::json!({"path": "a"}),
+        );
         crate::util::test::seed_session_row_with_identity(
             conn,
             &agent,

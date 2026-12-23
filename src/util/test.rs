@@ -5,8 +5,8 @@
 //! Also here: [`TicketBuilder`] and [`TicketFixture`], [`JobRowBuilder`] (mirroring the production
 //! INSERT in [`crate::jobs::spawn_job`]), [`create_test_workspace`],
 //! [`init_management_test_stores`], [`seed_session_row`] (the session store's `batch_append` is
-//! module-private), [`ProbeFile`], [`drain_http_request`], and [`rs_files_under`] with
-//! [`rel_source_path`] for the source-scanning tripwires.
+//! module-private), [`assistant_tool_call_frame_json`], [`ProbeFile`], [`drain_http_request`], and
+//! [`rs_files_under`] with [`rel_source_path`] for the source-scanning tripwires.
 
 #![cfg(test)]
 
@@ -65,6 +65,26 @@ pub(crate) fn stagger_wait_override() -> Option<Duration> {
 
 fn millis(wait: Duration) -> u64 {
     u64::try_from(wait.as_millis()).unwrap_or(u64::MAX - 1)
+}
+
+/// Serialized assistant replay payload carrying one tool call, for seeding or wrapping in a
+/// `ChatMessage`.
+pub(crate) fn assistant_tool_call_frame_json(
+    text: Option<&str>,
+    id: &str,
+    name: &str,
+    arguments: serde_json::Value,
+) -> String {
+    crate::providers::reasoning::assistant_replay_payload(
+        text,
+        &[crate::ToolCall {
+            id: id.to_string(),
+            name: name.to_string(),
+            arguments,
+        }],
+        None,
+    )
+    .to_string()
 }
 
 pub(crate) struct ProbeFile(pub PathBuf);

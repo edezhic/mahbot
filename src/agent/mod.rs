@@ -2941,22 +2941,6 @@ mod tests {
         agent
     }
 
-    /// A native assistant tool-call frame followed by nothing: callers pair it with tool results.
-    fn tool_frame(id: &str, name: &str) -> ChatMessage {
-        ChatMessage::assistant(
-            crate::providers::reasoning::assistant_replay_payload(
-                None,
-                &[ToolCall {
-                    id: id.to_string(),
-                    name: name.to_string(),
-                    arguments: serde_json::json!({}),
-                }],
-                None,
-            )
-            .to_string(),
-        )
-    }
-
     #[test]
     #[serial_test::serial(drain)] // the drain flag is process-global
     fn a_deliberate_cancel_outranks_a_drain() {
@@ -4043,7 +4027,14 @@ mod tests {
             ChatMessage::user("implement the feature"),
         ];
         for i in 0..30 {
-            messages.push(tool_frame(&format!("call_{i}"), "shell"));
+            messages.push(ChatMessage::assistant(
+                crate::util::test::assistant_tool_call_frame_json(
+                    None,
+                    &format!("call_{i}"),
+                    "shell",
+                    serde_json::json!({}),
+                ),
+            ));
             messages.push(ChatMessage::tool_result(
                 &format!("call_{i}"),
                 &format!("result {i}"),

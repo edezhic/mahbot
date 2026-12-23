@@ -2880,16 +2880,12 @@ mod tests {
         let job_id = "sync_analyze_resume_job";
 
         crate::util::test::seed_session_row(conn, pin, "user", "analyze task").await;
-        let frame = crate::providers::reasoning::assistant_replay_payload(
-            Some(""),
-            &[crate::ToolCall {
-                id: "call_analyze_f".to_string(),
-                name: "analyze".to_string(),
-                arguments: json!({"message": "analyze task"}),
-            }],
+        let frame = crate::util::test::assistant_tool_call_frame_json(
             None,
-        )
-        .to_string();
+            "call_analyze_f",
+            "analyze",
+            json!({"message": "analyze task"}),
+        );
         crate::util::test::seed_session_row(conn, pin, "assistant", &frame).await;
         seed_analyze_job(&ws, job_id, pin, Some("RESULT_ONE")).await;
 

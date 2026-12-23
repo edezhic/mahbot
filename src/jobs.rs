@@ -6058,16 +6058,12 @@ mod tests {
             Some(record),
         )
         .await;
-        let frame = crate::providers::reasoning::assistant_replay_payload(
+        let frame = crate::util::test::assistant_tool_call_frame_json(
             Some("working on it"),
-            &[crate::ToolCall {
-                id: "call_1".to_string(),
-                name: "read".to_string(),
-                arguments: serde_json::json!({"path": "a"}),
-            }],
-            None,
-        )
-        .to_string();
+            "call_1",
+            "read",
+            serde_json::json!({"path": "a"}),
+        );
         crate::util::test::seed_session_row_with_identity(
             conn,
             conversation,
