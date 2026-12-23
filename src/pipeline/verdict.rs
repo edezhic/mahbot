@@ -81,7 +81,6 @@ fn synthesis_request(
     role: Role,
     role_name: Option<&str>,
     ws: &Workspace,
-    items: &[Vec<String>],
 ) -> ChatRequest {
     let system = format!(
         "{}\n\n{}",
@@ -89,7 +88,7 @@ fn synthesis_request(
         crate::prompt::load_prompt("synthesis/grouping_contradictions.md"),
     );
     // Scores are deliberately NOT included: grouping needs issue text only.
-    let material = crate::consensus::numbered_items_material(items);
+    let material = crate::consensus::numbered_items_material(&round.issues);
     let user = format!(
         "{}\n\nStage: {}\nAgent issues (id-numbered):\n{}",
         crate::prompt::load_prompt("synthesis/synthesis_input.md"),
@@ -127,7 +126,7 @@ async fn run_synthesis(
     ticket_id: &str,
     ticket_title: &str,
 ) -> crate::consensus::RepairOutcome {
-    let request = synthesis_request(round, role, role_name, ws, &round.issues);
+    let request = synthesis_request(round, role, role_name, ws);
     crate::consensus::run_grouping_repair(
         ws,
         "synthesis",
@@ -144,8 +143,9 @@ async fn run_synthesis(
 
 /// Render the joint comment for a round given the repair-mode synthesis outcome: groups of issue
 /// statements (frozen when synthesis succeeded, raw member dump otherwise; contradiction groups
-/// carry a `— DISPUTED` marker), the ungrouped remainder, the first-accepted LLM summary (or a
-/// deterministic one on the fallback path), and a raw-dump appendix for failed agents.
+/// carry a `— DISPUTED` marker), the ungrouped remainder, the first-accepted LLM summary (or, on
+/// the fallback path with no issues, a deterministic empty-round summary), and a raw-dump appendix
+/// for failed agents.
 #[must_use]
 pub(crate) fn render_joint_comment(
     round: &JointRound,
@@ -177,11 +177,7 @@ pub(crate) fn render_joint_comment(
                 out.push_str("\n\n**Issues**");
                 for id in 0..table.len() {
                     if let Some((_, text)) = table.resolve(id) {
-                        let line = match issue_grade(round, table, id) {
-                            Some(grade) => format!("{}: {}", grade.as_str(), text),
-                            None => text.to_string(),
-                        };
-                        let _ = write!(out, "\n- {line}");
+                        let _ = write!(out, "\n- {}", graded_text(round, table, id, text));
                     }
                 }
             }
@@ -246,15 +242,24 @@ pub(crate) fn issue_grade(
         .flatten()
 }
 
+fn graded_text(
+    round: &JointRound,
+    table: &crate::consensus::ItemTable<'_>,
+    id: usize,
+    text: &str,
+) -> String {
+    match issue_grade(round, table, id) {
+        Some(grade) => format!("{}: {text}", grade.as_str()),
+        None => text.to_string(),
+    }
+}
+
 fn member_bullet(
     round: &JointRound,
     table: &crate::consensus::ItemTable<'_>,
     member: &crate::consensus::GroupingMember,
 ) -> String {
-    match issue_grade(round, table, member.id) {
-        Some(grade) => format!("{}: {}", grade.as_str(), member_text(table, member)),
-        None => member_text(table, member),
-    }
+    graded_text(round, table, member.id, &member_text(table, member))
 }
 
 #[must_use]
@@ -268,8 +273,8 @@ pub(crate) fn review_base_from_signals(total_churn: i64) -> usize {
     }
 }
 
-/// Apply the priority floor: priority-0 tickets never drop below 2 reviewers, still under
-/// [`MAX_REVIEWERS`].
+/// Apply the priority floor: priority-0 tickets never drop below 2 reviewers. For a `base` at most
+/// [`MAX_REVIEWERS`], the result is at most [`MAX_REVIEWERS`].
 #[must_use]
 pub(crate) fn review_agent_count(base: usize, priority: i64) -> usize {
     if priority == 0 { base.max(2) } else { base }
@@ -355,12 +360,26 @@ pub(crate) struct AgentSlot {
     pub outcome: Option<String>,
 }
 
-/// Map a panicked round member's [`tokio::task::JoinError`] to a contained
-/// [`ParallelVerdict::NoResponse`].
-pub(crate) fn round_member_failed(ticket_id: &str, e: tokio::task::JoinError) -> ParallelVerdict {
-    let reason = panic_message(&*e.into_panic());
+/// Map a failed round member's [`tokio::task::JoinError`] to a contained [`MemberOutcome`]: a
+/// panic carries its message, and a cancellation becomes a `NoResponse` that is cut short exactly
+/// when the process is shutting down, so any other cancellation remains a technical failure.
+pub(crate) fn round_member_failed(ticket_id: &str, e: tokio::task::JoinError) -> MemberOutcome {
+    let (reason, cut_short) = if e.is_panic() {
+        (panic_message(&*e.into_panic()), false)
+    } else {
+        (
+            "round member task was cancelled".to_string(),
+            crate::shutdown::aborting(),
+        )
+    };
     tracing::warn!(ticket = %ticket_id, %reason, "round member task failed");
-    ParallelVerdict::NoResponse(reason)
+    MemberOutcome {
+        verdict: ParallelVerdict::NoResponse(reason),
+        paused: false,
+        cut_short,
+        class: None,
+        attempts: None,
+    }
 }
 
 pub(crate) fn validate_verdict_score(v: &Verdict) -> Result<(), String> {

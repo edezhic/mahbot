@@ -134,7 +134,7 @@ pub(crate) enum Produced {
 }
 
 impl Produced {
-    /// The index of this outcome's shape in `stage_failure_participants.md`, counting from the
+    /// The zero-based index of this outcome's shape in `stage_failure_participants.md` after the
     /// intro section, in the asset's order.
     fn section(self) -> usize {
         match self {
@@ -513,9 +513,9 @@ fn details(row: &Notice) -> String {
             terms,
         ),
         Cause::Participants(participants) => participants_block(participants),
-        Cause::Panic(message) => substitute(
+        Cause::Panic(message) => with_terms(
             &load_prompt("pipeline/stage_failure_panic.md"),
-            &[("{{terms}}", &terms_block(&Terms::plain(message)))],
+            &Terms::plain(message),
         ),
     }
 }

@@ -69,6 +69,13 @@ fn board() -> &'static BoardStore {
     crate::pipeline::board::store()
 }
 
+/// Whether git is installed and the workspace is a repository — the prerequisite for git-driven
+/// stage steps.
+pub(crate) async fn git_usable(ws: &Workspace) -> bool {
+    crate::git::commands::git_is_installed().await
+        && crate::git::commands::is_git_repo(ws.as_path())
+}
+
 /// In-memory registry of phase-body job ids with a live spawned body. Runtime transport only —
 /// `tickets.phase` plus the job/roster remain the authority. It closes the sub-second window
 /// between a job's creation and its body's first roster write: the unique `(kind, ticket_id)` index
@@ -1446,9 +1453,7 @@ async fn run_parallel_agents(
                     run_results.push(outcome);
                 }
                 Err(e) => {
-                    run_results.push(MemberOutcome::of_verdict(round_member_failed(
-                        &ticket.id, e,
-                    )));
+                    run_results.push(round_member_failed(&ticket.id, e));
                 }
             }
         }
@@ -1631,16 +1636,8 @@ async fn run_stage_agent(
             .await;
         }
         StageRunKind::Sanitation => {
-            finalize_sanitation_stage(
-                ticket,
-                &mut agent,
-                response.as_deref(),
-                job_id,
-                ws,
-                staffed.name(),
-                paused,
-            )
-            .await;
+            finalize_sanitation_stage(ticket, &mut agent, response.as_deref(), job_id, ws, paused)
+                .await;
         }
     }
 }

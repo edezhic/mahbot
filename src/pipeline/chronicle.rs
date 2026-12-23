@@ -5,10 +5,12 @@
 //! broadcasting, not a lossy channel, so a transition is materialized by the time a [`drain`]
 //! returns.
 //!
-//! Delivery is at-least-once + idempotent: the cursor is the monotonic AUTOINCREMENT `id`, seeded
-//! at service start, and `INSERT OR IGNORE` absorbs a re-drain. Pruning is per-workspace and only
-//! for a seeded cursor, so one lagging workspace cannot drop another's history. Consecutive hops of
-//! one ticket share a `• {id}:` header.
+//! Delivery is at-most-once: `drain` advances the cursor and prunes the workspace's acknowledged
+//! rows before the caller persists or routes the block, so a crash in between loses it. The cursor
+//! is the monotonic AUTOINCREMENT `id`, seeded at service start; `INSERT OR IGNORE` against the
+//! unique transition index absorbs a re-materialized change. Pruning is per-workspace and only for
+//! a seeded cursor, so one lagging workspace cannot drop another's history. Consecutive hops of one
+//! ticket share a `• {ticket_id}:` header.
 
 use std::collections::HashMap;
 use std::fmt::Write;
@@ -203,7 +205,7 @@ pub(crate) async fn drain(workspace_name: &str) -> String {
     let mut cursor = cursor_for(workspace_name);
     if cursor < 0 {
         let service_start = SERVICE_START.get().cloned().unwrap_or_else(crate::db::now);
-        let seed: i64 = conn
+        match conn
             .query_row(
                 "SELECT COALESCE(MAX(id), 0) FROM ticket_chronicle \
                  WHERE workspace_name = ?1 AND at <= ?2",
@@ -211,9 +213,16 @@ pub(crate) async fn drain(workspace_name: &str) -> String {
                 |row| row.get(0),
             )
             .await
-            .unwrap_or(0);
-        cursor = seed;
-        advance_cursor(workspace_name, seed);
+        {
+            Ok(seed) => {
+                cursor = seed;
+                advance_cursor(workspace_name, seed);
+            }
+            Err(e) => {
+                tracing::warn!(workspace = workspace_name, error = %e, "chronicle seed query failed");
+                return String::new();
+            }
+        }
     }
     let rows = match conn
         .query(
@@ -238,7 +247,7 @@ pub(crate) async fn drain(workspace_name: &str) -> String {
         .map(|row| {
             let actor = text_cell(row, 5);
             Hop {
-                id: text_cell(row, 1),
+                ticket_id: text_cell(row, 1),
                 source: text_cell(row, 2),
                 target: text_cell(row, 3),
                 at: text_cell(row, 4),
@@ -262,7 +271,7 @@ pub(crate) async fn drain(workspace_name: &str) -> String {
 
 #[derive(Debug, Clone)]
 struct Hop {
-    id: String,
+    ticket_id: String,
     source: String,
     target: String,
     at: String,
@@ -277,9 +286,9 @@ fn format_chronicle(hops: &[Hop]) -> String {
     let mut out = String::from("<ticket-updates>\n");
     let mut current: Option<&str> = None;
     for hop in hops {
-        if current != Some(hop.id.as_str()) {
-            let _ = writeln!(out, "• {}:", hop.id);
-            current = Some(&hop.id);
+        if current != Some(hop.ticket_id.as_str()) {
+            let _ = writeln!(out, "• {}:", hop.ticket_id);
+            current = Some(&hop.ticket_id);
         }
         let _ = writeln!(
             out,

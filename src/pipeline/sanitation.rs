@@ -10,9 +10,9 @@ use crate::{Agent, Role, Workspace};
 
 use super::{
     BoardStore, StageRunKind, TicketPhase, TransitionCtx, board, bounce_to_development, error,
-    guard_job_phase, guard_stage, info, list_new_or_untracked_files, notice, pause_freezing,
-    reset_phase_attempt, run_git_status, run_stage_agent, sync_phase_job_task, warn,
-    with_comment_and_transition,
+    git_usable, guard_job_phase, guard_stage, info, list_new_or_untracked_files, notice,
+    pause_freezing, reset_phase_attempt, run_git_status, run_stage_agent, sync_phase_job_task,
+    warn, with_comment_and_transition,
 };
 
 pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
@@ -24,12 +24,12 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
 
 /// Done without a comment row, deleting any launched phase jobs: the git fallbacks stay silent in
 /// ticket history.
-async fn transition_ticket_to_done_no_comment(ticket: &Ticket, source: TicketPhase, reason: &str) {
+async fn transition_ticket_to_done_no_comment(ticket: &Ticket, reason: &str) {
     if matches!(
         with_comment_and_transition(
             TransitionCtx::notifying(
                 ticket,
-                source,
+                TicketPhase::InSanitation,
                 TicketPhase::Done,
                 "Finalize",
                 Role::Sanitation.as_str(),
@@ -47,13 +47,14 @@ async fn transition_ticket_to_done_no_comment(ticket: &Ticket, source: TicketPha
 
 /// Why there is no usable repository — git missing, or the root not a repo — or `None`.
 async fn missing_repo_reason(ws: &Workspace) -> Option<&'static str> {
-    if !crate::git::commands::git_is_installed().await {
-        return Some("Git not installed — moving to Done without commit");
+    if git_usable(ws).await {
+        return None;
     }
-    if !crate::git::commands::is_git_repo(ws.as_path()) {
-        return Some("Not a git repo — moving to Done without commit");
+    if crate::git::commands::git_is_installed().await {
+        Some("Not a git repo — moving to Done without commit")
+    } else {
+        Some("Git not installed — moving to Done without commit")
     }
-    None
 }
 
 fn commit_message(ticket: &Ticket) -> String {
@@ -77,10 +78,8 @@ async fn finalize_sanitation_ticket(
             "Failed to clear running agents on stage handoff"
         );
     }
-    let phase = TicketPhase::InSanitation;
-
     if let Some(reason) = missing_repo_reason(ws).await {
-        transition_ticket_to_done_no_comment(ticket, phase, reason).await;
+        transition_ticket_to_done_no_comment(ticket, reason).await;
         return Ok(());
     }
 
@@ -91,7 +90,6 @@ async fn finalize_sanitation_ticket(
     if porcelain.trim().is_empty() {
         transition_ticket_to_done_no_comment(
             ticket,
-            phase,
             "Clean working tree — moving to Done without commit",
         )
         .await;
@@ -103,7 +101,7 @@ async fn finalize_sanitation_ticket(
             // A pipeline auto-commit is a ref-only change the watcher never reports: tell the GUI
             // footer.
             crate::git::commands::notify_git_commit(ws.as_path());
-            finalize_commit_and_transition(ticket, commit_info, phase).await;
+            finalize_commit_and_transition(ticket, commit_info).await;
             Ok(())
         }
         Err(e) => Err(format!("{e:#}")),
@@ -161,9 +159,8 @@ async fn reset_sanitation_attempt(
 async fn finalize_commit_and_transition(
     ticket: &Ticket,
     commit_info: crate::git::commands::CommitInfo,
-    source: TicketPhase,
 ) {
-    let phase_label = source.as_ref();
+    let phase_label = TicketPhase::InSanitation.as_ref();
 
     crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&ticket.id);
 
@@ -176,7 +173,7 @@ async fn finalize_commit_and_transition(
         with_comment_and_transition(
             TransitionCtx::notifying(
                 ticket,
-                source,
+                TicketPhase::InSanitation,
                 TicketPhase::Done,
                 &log_label,
                 Role::Sanitation.as_str(),
@@ -202,15 +199,12 @@ async fn finalize_commit_and_transition(
     }
 }
 
-/// `role_name` is the custom role staffing the stage, written beside the pass comment; `None` for
-/// the shipped agent.
 pub(crate) async fn finalize_sanitation_stage(
     ticket: &Ticket,
     agent: &mut Agent,
     response: Option<&str>,
     job_id: &str,
     ws: &Workspace,
-    role_name: Option<&str>,
     paused: bool,
 ) {
     if guard_stage(
@@ -253,7 +247,7 @@ pub(crate) async fn finalize_sanitation_stage(
         .await
     {
         Ok(verdict) => {
-            process_sanitation_verdict(ticket, job_id, verdict, ws, role_name).await;
+            process_sanitation_verdict(ticket, job_id, verdict, ws).await;
         }
         Err(failure) => {
             warn!(
@@ -331,7 +325,6 @@ async fn process_sanitation_verdict(
     job_id: &str,
     verdict: crate::SanitationVerdict,
     ws: &Workspace,
-    role_name: Option<&str>,
 ) {
     if verdict.pass {
         let passed_suffix = if verdict.garbage_files.is_empty() {
@@ -344,7 +337,7 @@ async fn process_sanitation_verdict(
             rationale = verdict.rationale
         );
         if let Err(e) = board()
-            .add_comment(&ticket.id, Role::Sanitation.as_str(), role_name, &comment)
+            .add_comment(&ticket.id, Role::Sanitation.as_str(), None, &comment)
             .await
         {
             warn!(ticket = %ticket.id, error = %e, "Failed to record sanitation pass comment");
@@ -365,7 +358,7 @@ async fn process_sanitation_verdict(
             "Sanitation",
             super::Author {
                 role: Role::Sanitation.as_str(),
-                name: role_name,
+                name: None,
             },
             Role::Sanitation.as_str(),
             &comment,

@@ -210,7 +210,7 @@ async fn handle_engineer_failure(ticket: &Ticket, agent: &Agent, job_id: &str, p
     if crate::shutdown::aborting() {
         info!(
             ticket = %ticket.id,
-            "Engineer failure cut short by shutdown/drain after the pause — job stays launched for boot resume",
+            "Engineer failure cut short by shutdown/drain — no pause, job stays launched for boot resume",
         );
         return;
     }

@@ -31,7 +31,7 @@ use crate::{DiagnosticsCommands, Role, Workspace};
 use super::{
     AgentSlot, ExtractionMode, MemberOutcome, ParallelVerdict, TicketPhase, TransitionCtx,
     agent_slot_from_roster_row, bounce_to_development, build_agent_slots, build_round_grouping,
-    comment_and_transition, debug, guard_job_phase, info, insert_round_slots, notice,
+    comment_and_transition, debug, git_usable, guard_job_phase, info, insert_round_slots, notice,
     pause_freezing, read_roster_or_bail, rearm_resumed_slots, render_joint_comment,
     reset_phase_attempt, run_parallel_agents, sync_phase_job_task, warn,
 };
@@ -910,16 +910,10 @@ fn round_fails(commands_passed: bool, verdicts: &[ParallelVerdict]) -> bool {
             .any(|verdict| matches!(verdict, ParallelVerdict::Verdict(v) if v.score < PASS_SCORE))
 }
 
-/// Whether git is usable for the reviewer cohort; the tester never consults it.
-async fn git_available(ws: &Workspace) -> bool {
-    crate::git::commands::git_is_installed().await
-        && crate::git::commands::is_git_repo(ws.as_path())
-}
-
 /// Whether the code review may be skipped: the tree is identical to the recorded reviewed base. A
 /// git failure is fail-open.
 async fn skip_review_for_identical_content(ticket: &Ticket, ws: &Workspace) -> bool {
-    if !git_available(ws).await {
+    if !git_usable(ws).await {
         return false;
     }
     match compute_review_skip(ticket, ws.as_path()).await {
@@ -1029,7 +1023,7 @@ pub(crate) async fn compute_reviewer_count(ticket: &Ticket, repo_path: &Path) ->
 /// A verification round reads, so an agent may be editing the tree while it runs, and what is
 /// staged is the tree as it then stands.
 async fn stage_reviewed_tree(ws: &Workspace, ticket_id: &str, review: &CodeReview) -> bool {
-    if !review.ran() || !git_available(ws).await {
+    if !review.ran() || !git_usable(ws).await {
         return false;
     }
     if let Err(e) = run_git_add_all(ws.as_path()).await {
