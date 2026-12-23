@@ -272,8 +272,9 @@ fn action_help(name: &str) -> String {
     out
 }
 
-/// A per-action help request: the first positional names an action, a later `-h`/`--help`; from
-/// `--` on every token is literal text. Returns the action's registry name.
+/// A per-action help request: the first positional names an action, a later `-h`/`--help` counts
+/// until a `--`. A `--` before the action word is skipped like any other flag. Returns the
+/// action's registry name.
 fn action_help_request(args: &[String]) -> Option<&'static str> {
     let (i, word) = first_positional(args)?;
     let d = actions::desc(word)?;
@@ -990,13 +991,16 @@ fn parse_expect(
 }
 
 /// chrome-use 1.5.101 selector-first expect grammar, validated against the safe allowlist.
-#[expect(clippy::too_many_lines)]
 fn parse_expect_cond(ps: &[String]) -> Result<ExpectCond, String> {
     let usage = "expect <selector> <visible|hidden|present> | count <sel> <op> <n> | text|value <sel> <equals|contains|matches> <value> | attr <sel> <name> <pred> <value> | url <pred> <pattern>";
     let first = ps
         .first()
         .map(String::as_str)
         .ok_or_else(|| format!("missing condition — {usage}"))?;
+    let predicate = |raw: &str| {
+        parse_predicate(raw)
+            .ok_or_else(|| format!("invalid predicate '{raw}' — use equals|contains|matches"))
+    };
     match first {
         "count" => {
             if ps.len() != 4 {
@@ -1023,12 +1027,7 @@ fn parse_expect_cond(ps: &[String]) -> Result<ExpectCond, String> {
                     "expect {first} takes: {first} <selector> <equals|contains|matches> <value>"
                 ));
             }
-            let predicate = parse_predicate(&ps[2]).ok_or_else(|| {
-                format!(
-                    "invalid predicate '{}' — use equals|contains|matches",
-                    ps[2]
-                )
-            })?;
+            let predicate = predicate(&ps[2])?;
             let value = ps[3..].join(" ");
             let selector = ps[1].clone();
             Ok(if first == "text" {
@@ -1052,12 +1051,7 @@ fn parse_expect_cond(ps: &[String]) -> Result<ExpectCond, String> {
                         .to_string(),
                 );
             }
-            let predicate = parse_predicate(&ps[3]).ok_or_else(|| {
-                format!(
-                    "invalid predicate '{}' — use equals|contains|matches",
-                    ps[3]
-                )
-            })?;
+            let predicate = predicate(&ps[3])?;
             Ok(ExpectCond::Attr {
                 selector: ps[1].clone(),
                 name: ps[2].clone(),
@@ -1069,12 +1063,7 @@ fn parse_expect_cond(ps: &[String]) -> Result<ExpectCond, String> {
             if ps.len() < 3 {
                 return Err("expect url takes: url <equals|contains|matches> <pattern>".to_string());
             }
-            let predicate = parse_predicate(&ps[1]).ok_or_else(|| {
-                format!(
-                    "invalid predicate '{}' — use equals|contains|matches",
-                    ps[1]
-                )
-            })?;
+            let predicate = predicate(&ps[1])?;
             Ok(ExpectCond::Url {
                 predicate,
                 pattern: ps[2..].join(" "),
@@ -1895,7 +1884,7 @@ impl StepClocks {
 /// ([`spawn_action_step`]).
 async fn spawn_step(
     path: &Path,
-    args: &[&str],
+    args: &[impl AsRef<str>],
     session: Option<&str>,
     clocks: StepClocks,
 ) -> StepOutcome {
@@ -1906,7 +1895,7 @@ async fn spawn_step(
 /// window is brought up rather than refused (`profile_not_open`).
 async fn spawn_action_step(
     path: &Path,
-    args: &[&str],
+    args: &[impl AsRef<str>],
     session: &str,
     clocks: StepClocks,
     input: Option<&[u8]>,
@@ -1925,12 +1914,13 @@ async fn spawn_action_step(
 /// The one spawn funnel; the forms differ only in whether the extension may open a window.
 async fn spawn_step_kind(
     path: &Path,
-    args: &[&str],
+    args: &[impl AsRef<str>],
     session: Option<&str>,
     clocks: StepClocks,
     window: ProfileWindow,
     input: Option<&[u8]>,
 ) -> StepOutcome {
+    let args: Vec<&str> = args.iter().map(AsRef::as_ref).collect();
     // A session-scoped spawn attempt may materialize the ephemeral session.
     if session.is_some() {
         CHROME_USE_SPAWNED.store(true, Ordering::Relaxed);
@@ -1938,10 +1928,10 @@ async fn spawn_step_kind(
     let failed = |kind: OutKind, message: String| Err(StepFailure { kind, message });
     // The session's pin rides EVERY session-scoped page call, so nothing re-binds the session to
     // another profile; read per step, since a process-wide copy could carry a dropped pin.
-    let browser = crate::chrome::profile::browser_arg(args, session);
+    let browser = crate::chrome::profile::browser_arg(&args, session);
     match spawn_cli(CliSpawn {
         path,
-        args,
+        args: &args,
         session,
         browser: browser.as_deref(),
         profile_window: window,
@@ -2359,8 +2349,7 @@ async fn open(
         // The wait forwards its remaining budget as `--timeout`: that IS its chrome-side clock.
         let wait_clocks = StepClocks::forwarded(wait_budget);
         let wargs = wait_args(&target, wait_budget.as_millis());
-        let refs: Vec<&str> = wargs.iter().map(String::as_str).collect();
-        let waited = spawn_step(&path, &refs, Some(session), wait_clocks).await;
+        let waited = spawn_step(&path, &wargs, Some(session), wait_clocks).await;
         // The page is open regardless, so content rides on failure envelopes too.
         let content =
             capture_open_content(&path, session, total.saturating_sub(started.elapsed())).await;
@@ -2450,8 +2439,7 @@ async fn count_via_eval(
 ) -> Result<u64, StepFailure> {
     let js = count_eval_js(selector);
     let args = ["eval".to_string(), js];
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    let resp = spawn_action_step(path, &refs, session, clocks, None).await?;
+    let resp = spawn_action_step(path, &args, session, clocks, None).await?;
     eval_count(&resp).ok_or(StepFailure {
         kind: OutKind::Error,
         message: "count eval returned a non-numeric result".to_string(),
@@ -2488,8 +2476,7 @@ async fn wait(target: &WaitTarget, timeout: Duration, session: &str) -> OutEnvel
     };
     let clocks = StepClocks::forwarded(timeout);
     let args = wait_args(target, timeout.as_millis());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &args, session, clocks, None).await {
         Ok(_) => out_env(
             "wait",
             true,
@@ -2538,8 +2525,7 @@ async fn expect(cond: &ExpectCond, timeout: Duration, session: &str) -> OutEnvel
     // Same rule as wait: the forwarded `--timeout` is chrome-use's own clock.
     let clocks = StepClocks::forwarded(timeout);
     let args = expect_args(cond, timeout.as_millis());
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &args, session, clocks, None).await {
         Ok(resp) => match resp.data.as_ref().and_then(expect_outcome) {
             Some(outcome) => expect_envelope(&condition, outcome),
             None => out_env(
@@ -2634,8 +2620,7 @@ async fn extract(
         "--schema-file".to_string(),
         schema_file.to_string(),
     ];
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &args, session, clocks, None).await {
         Ok(resp) => out_env(
             "extract",
             true,
@@ -2661,9 +2646,8 @@ async fn click(
     if if_present {
         args.push("--if-present".to_string());
     }
-    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &args, session, clocks, None).await {
         Ok(resp) => {
             // A page the click opens is named in the reply, which is why the id rides back.
             let opened = resp
@@ -2765,9 +2749,8 @@ async fn fill(
         }
         TextInput::Inline(_) => None,
     };
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, session, clocks, input.as_deref()).await {
+    match spawn_action_step(&path, &argv, session, clocks, input.as_deref()).await {
         Ok(resp) => text_input_ok_envelope(action, &Value::Object(base.clone()), resp),
         Err(f) => f.envelope(action, Value::Object(base), clocks),
     }
@@ -2793,9 +2776,8 @@ async fn r#type(
     }
     // Leading-dash text rides after the `--` shield; action flags must come before it.
     argv.extend(text_value_argv(text));
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &argv, session, clocks, None).await {
         Ok(resp) => text_input_ok_envelope(action, &Value::Object(base.clone()), resp),
         Err(f) => f.envelope(action, Value::Object(base), clocks),
     }
@@ -2830,9 +2812,8 @@ async fn press(
     if let Some(h) = hold {
         argv.extend(["--hold".to_string(), h.to_string()]);
     }
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &argv, session, clocks, None).await {
         Ok(resp) => text_input_ok_envelope(action, &Value::Object(base.clone()), resp),
         Err(f) => f.envelope(action, Value::Object(base), clocks),
     }
@@ -2938,9 +2919,8 @@ async fn upload(
         OneFileTarget::Proceed => {}
     }
     let argv = crate::chrome::files::upload_argv(selector, &resolved);
-    let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
     let clocks = StepClocks::tool_clock(bound);
-    match spawn_action_step(&path, &refs, session, clocks, None).await {
+    match spawn_action_step(&path, &argv, session, clocks, None).await {
         Ok(resp) => upload_ok_envelope(selector, files, &resolved, &resp, unchecked),
         Err(f) => {
             let note = if f.kind == OutKind::Timeout {

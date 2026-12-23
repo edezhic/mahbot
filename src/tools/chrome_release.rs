@@ -949,30 +949,23 @@ fn dedupe_and_bound_forgotten(names: &mut Vec<(String, u32)>) {
 /// The names one pass is about: the reclaim set first, then every name its records still carry,
 /// once.
 fn pass_names(ask: &ReclaimAsk, pass: Option<&ReleasePass>) -> Vec<String> {
-    let mut names = ask.names.clone();
-    if let Some(pass) = pass {
-        let mut seen: HashSet<String> = names.iter().cloned().collect();
-        for name in record_names(pass) {
-            if seen.insert(name.clone()) {
-                names.push(name);
-            }
-        }
-    }
-    names
+    let records = pass.map(record_names).unwrap_or_default();
+    first_seen(ask.names.iter().chain(records.iter()))
 }
 
 /// Every name the pass's records carry, in first-seen order.
 fn record_names(pass: &ReleasePass) -> Vec<String> {
-    let mut names: Vec<String> = Vec::new();
-    let mut seen: HashSet<String> = HashSet::new();
-    for record in &pass.records {
-        for name in &record.names {
-            if seen.insert(name.clone()) {
-                names.push(name.clone());
-            }
-        }
-    }
+    first_seen(pass.records.iter().flat_map(|record| &record.names))
+}
+
+/// The names in first-seen order without repeats.
+fn first_seen<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    let mut seen: HashSet<&'a str> = HashSet::new();
     names
+        .into_iter()
+        .filter(|name| seen.insert(name.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// What the reclaim sweep's names came to: how many it closed, and the reports the rest owe. A
