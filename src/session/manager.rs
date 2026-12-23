@@ -285,16 +285,7 @@ impl Session {
             user_msg.note = note;
 
             if is_new {
-                let (mut msgs, snapshot) = Self::build_context_messages(
-                    ws,
-                    role,
-                    work,
-                    &self.account,
-                    user_name,
-                    self.launch.as_ref(),
-                    self.staffs_stage,
-                )
-                .await;
+                let (mut msgs, snapshot) = self.context_messages(ws, role, work, user_name).await;
                 msgs.push(user_msg);
 
                 // Batch-write all messages and session context atomically. A launch session's
@@ -419,16 +410,7 @@ impl Session {
                     .count()
             };
         let previous_block_len = previous_block_len.min(self.history.len());
-        let (fresh, _) = Self::build_context_messages(
-            ws,
-            role,
-            work,
-            &self.account,
-            user_name,
-            self.launch.as_ref(),
-            self.staffs_stage,
-        )
-        .await;
+        let (fresh, _) = self.context_messages(ws, role, work, user_name).await;
         let fresh_len = fresh.len();
         let mut rebuilt = fresh;
         rebuilt.extend_from_slice(&self.history[previous_block_len..]);
@@ -690,16 +672,7 @@ impl Session {
         user_name: &str,
         retention: super::SummaryRetention,
     ) -> bool {
-        let (mut compacted, snapshot) = Self::build_context_messages(
-            ws,
-            role,
-            work,
-            &self.account,
-            user_name,
-            self.launch.as_ref(),
-            self.staffs_stage,
-        )
-        .await;
+        let (mut compacted, snapshot) = self.context_messages(ws, role, work, user_name).await;
         let context_block_len = compacted.len();
 
         // Append the summary, then the retained turns in chronological order.
@@ -779,37 +752,38 @@ impl Session {
         Ok(SessionFlush::Flushed)
     }
 
-    /// Build fresh system prompt + the work unit's ticket block for the current turn. `account`
-    /// decides a guest's role prompt and model block; the admin holds every gated tool.
+    /// Build fresh system prompt + the work unit's ticket block for the current turn. The session's
+    /// own account decides a guest's role prompt and model block; the admin holds every gated tool.
     ///
     /// Message order, which the cached prefix depends on: the role's opening, the universal rules,
     /// onboarding guide, active-models opts, then the workspace tail ([`Self::workspace_tail`]):
     /// workspace boilerplate (`<workspace-context>` carries `MEMORY.md` only for the account's own
-    /// Assistant), skills, automations, personal files, workspaces, custom tools, custom
-    /// roles, board context (Manager), ticket block.
+    /// Assistant), skills, the Manager's plans listing, automations, personal files, personal
+    /// notes, workspaces (admin only), custom tools, custom roles (admin only), MCP servers, board
+    /// context (Manager), ticket block.
     ///
-    /// Called by [`Session::apply_summary`] and by [`Self::append_turn_message`]. The Assistant
-    /// block is re-emitted on compaction, so long sessions never lose the capability info.
+    /// Called by [`Session::apply_summary`], [`Self::append_turn_message`] and
+    /// [`Self::refresh_context_block`]. The Assistant block is re-emitted on compaction, so long
+    /// sessions never lose the capability info.
     ///
     /// A [`Role::Custom`] session opens with the fixed [`custom_role_block`], the launch's
     /// authorial text and then the universal rules, plus the `<custom-tools>` catalogue when its
     /// record names scripts. Every other built-in block is deliberately absent — the
     /// administrator's words are the whole definition — unless the role staffs a stage
     /// (`staffs_stage`), which gives it the shared workspace tail.
-    async fn build_context_messages(
+    async fn context_messages(
+        &self,
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
-        account: &AccountTools,
         user_name: &str,
-        launch: Option<&crate::Launch>,
-        staffs_stage: bool,
     ) -> (Vec<ChatMessage>, ModelSnapshot) {
-        let is_admin = account.is_admin();
+        let is_admin = self.account.is_admin();
         // A `Role::Custom` session ALWAYS opens with the custom prompt: a launch without one
         // renders the fixed block with an empty authorial part instead of falling through to the
         // built-in path, which would `load_prompt("role/custom.md")` and panic.
         if role == &Role::Custom {
+            let launch = self.launch.as_ref();
             let mut msgs = vec![ChatMessage::system(role_opening(&custom_role_block(ws)))];
             msgs.push(ChatMessage::system(
                 launch.map_or("", |launch| launch.prompt.as_str()),
@@ -835,13 +809,13 @@ impl Session {
             }
             // A custom role staffing a stage keeps the stage's tail, but the context in it is the
             // general summary: a custom role has no discovered context of its own.
-            if staffs_stage {
-                msgs.extend(Self::workspace_tail(ws, role, user_name, account, work).await);
+            if self.staffs_stage {
+                msgs.extend(Self::workspace_tail(ws, role, user_name, &self.account, work).await);
             }
             return (msgs, ModelSnapshot::default());
         }
 
-        let role_description = role.role_description_for(account);
+        let role_description = role.role_description_for(&self.account);
         let mut msgs = Vec::with_capacity(9);
         msgs.push(ChatMessage::system(role_opening(&role_description)));
         msgs.extend(rule_blocks(*role, is_admin));
@@ -864,19 +838,20 @@ impl Session {
         let mut snapshot = ModelSnapshot::default();
         if matches!(role, Role::Assistant)
             && let Some((block, rendered)) =
-                crate::tools::active_models::render_block(account).await
+                crate::tools::active_models::render_block(&self.account).await
         {
             msgs.push(ChatMessage::system(block));
             snapshot = rendered;
         }
 
-        msgs.extend(Self::workspace_tail(ws, role, user_name, account, work).await);
+        msgs.extend(Self::workspace_tail(ws, role, user_name, &self.account, work).await);
         (msgs, snapshot)
     }
 
     /// The tail every session shares: the workspace boilerplate with the working role's context,
-    /// the skills, the Assistant's own snapshots (never for a custom role), the board context and
-    /// the `<current-ticket>` block.
+    /// the skills, the Manager's plans listing, the Assistant's own snapshots (never for a custom
+    /// role: automations, personal files and notes, workspaces, custom tools and roles, MCP
+    /// servers), the board context and the `<current-ticket>` block.
     async fn workspace_tail(
         ws: &Workspace,
         role: &Role,
@@ -938,8 +913,9 @@ impl Session {
             )));
         }
         // Assistant sessions carry the automation snapshot, the personal folder's shape, the
-        // notes listing, the managed workspace list (admin only), the custom-tool catalogue and
-        // the custom-role listing (admin only) — snapshot at session start.
+        // notes listing, the managed workspace list (admin only), the custom-tool catalogue, the
+        // custom-role listing (admin only) and the MCP servers catalogue — snapshot at session
+        // start.
         if matches!(role, Role::Assistant) {
             let mcp_scope = if is_admin {
                 crate::mcp::McpScope::All
@@ -1372,8 +1348,7 @@ async fn fetch_personal_files(user_name: &str) -> Option<String> {
         crate::session::personal_changes::personal_folder_picture(&root)
     })
     .await
-    .ok()
-    .flatten()
+    .unwrap_or_default()
 }
 
 /// The session-start `<personal-notes>` listing of the user's notes (workspace-relative paths with
@@ -1385,8 +1360,7 @@ async fn fetch_personal_notes(user_name: &str) -> Option<String> {
     let root = crate::users::personal_workspace_path(user_name);
     tokio::task::spawn_blocking(move || crate::personal_notes::listing(&root))
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_default()
 }
 
 /// The session-start `<workspace-plans>` listing of a workspace's plans folder (paths relative to
@@ -1396,8 +1370,7 @@ async fn fetch_plans_listing(ws: &Workspace) -> Option<String> {
     let root = crate::plans::ensure_for(ws).await.ok()??;
     tokio::task::spawn_blocking(move || crate::personal_notes::listing_folder(&root))
         .await
-        .ok()
-        .flatten()
+        .unwrap_or_default()
 }
 
 /// The discovered workspace summary the working role reads; `None` when none exists.
@@ -1664,21 +1637,14 @@ mod tests {
         const SHARED: &str = "the user's folder";
 
         async fn context(ws: &Workspace, role: crate::Role, user_name: &str) -> String {
-            Session::build_context_messages(
-                ws,
-                &role,
-                &crate::work_unit::WorkUnit::Turn,
-                &AccountTools::default(),
-                user_name,
-                None,
-                false,
-            )
-            .await
-            .0
-            .iter()
-            .map(|m| m.content.as_str())
-            .collect::<Vec<_>>()
-            .join("\n")
+            Session::default()
+                .context_messages(ws, &role, &crate::work_unit::WorkUnit::Turn, user_name)
+                .await
+                .0
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
         }
 
         crate::util::test::init_test_stores().await;
@@ -1962,16 +1928,14 @@ mod tests {
         let plans = crate::plans::ensure(&name).await.unwrap();
         std::fs::write(plans.join("feature_plan.md"), "the draft").unwrap();
 
-        let (msgs, _) = Session::build_context_messages(
-            &ws,
-            &crate::Role::Manager,
-            &crate::work_unit::WorkUnit::Turn,
-            &AccountTools::default(),
-            "tester",
-            None,
-            false,
-        )
-        .await;
+        let (msgs, _) = Session::default()
+            .context_messages(
+                &ws,
+                &crate::Role::Manager,
+                &crate::work_unit::WorkUnit::Turn,
+                "tester",
+            )
+            .await;
         let joined = msgs
             .iter()
             .map(|message| message.content.as_str())
