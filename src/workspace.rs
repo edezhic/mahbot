@@ -365,13 +365,6 @@ struct DiscoveryRunError {
 }
 
 impl DiscoveryRunError {
-    fn transient(error: anyhow::Error) -> Self {
-        Self {
-            kind: DiscoveryFailureKind::Transient,
-            error,
-        }
-    }
-
     fn fatal(error: anyhow::Error) -> Self {
         Self {
             kind: DiscoveryFailureKind::Fatal,
@@ -381,7 +374,10 @@ impl DiscoveryRunError {
 
     fn classified(agent: &crate::Agent, error: anyhow::Error) -> Self {
         match classify_discovery_failure(agent, Some(&error)) {
-            DiscoveryFailureKind::Transient => Self::transient(error),
+            DiscoveryFailureKind::Transient => Self {
+                kind: DiscoveryFailureKind::Transient,
+                error,
+            },
             DiscoveryFailureKind::Fatal => Self::fatal(error),
         }
     }
@@ -395,7 +391,7 @@ impl std::fmt::Display for DiscoveryRunError {
 
 /// Default `?` conversion: an unclassified plain error (DB failure, missing global) is genuine.
 /// Agent-run failures go through [`DiscoveryRunError::classified`], the only path yielding
-/// `transient`.
+/// `Transient`.
 impl From<anyhow::Error> for DiscoveryRunError {
     fn from(error: anyhow::Error) -> Self {
         Self::fatal(error)
@@ -480,10 +476,10 @@ const PENDING_PICKUP_COOLDOWN_MAX_MINS: u64 = 240;
 /// Escalating cooldown for the `attempts`-th consecutive provider-class failure: 15 min, 30 min, 1
 /// h, 2 h, then 4 h forever. Memory-only by design: a restart may retry once immediately.
 fn pending_pickup_cooldown_duration(attempts: u32) -> Duration {
-    let exponent = attempts.saturating_sub(1).min(4);
-    let minutes = (PENDING_PICKUP_COOLDOWN_BASE_MINS * 2u64.pow(exponent))
-        .min(PENDING_PICKUP_COOLDOWN_MAX_MINS);
-    Duration::from_mins(minutes)
+    let max_doublings =
+        (PENDING_PICKUP_COOLDOWN_MAX_MINS / PENDING_PICKUP_COOLDOWN_BASE_MINS).ilog2();
+    let exponent = attempts.saturating_sub(1).min(max_doublings);
+    Duration::from_mins(PENDING_PICKUP_COOLDOWN_BASE_MINS * 2u64.pow(exponent))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -523,40 +519,20 @@ pub(crate) fn pending_pickup_cooldown_active(ws_name: &str) -> bool {
         .is_some_and(|c| Instant::now() < c.deadline)
 }
 
-/// Spawn `future` in a panic-guarded sub-task and await it, logging a workspace-level error if it
-/// panics or is cancelled. It only logs: a non-prompt panic leaves the row in `analyzing`, which
-/// `reclassify_analyzing_to_pending` recovers at the next startup.
-async fn spawn_panic_guarded(
-    ws_name: &str,
-    task: &str,
-    future: impl std::future::Future<Output = ()> + Send + 'static,
-) {
-    let inner = tokio::spawn(future);
-    if let Err(e) = inner.await {
-        let kind = if e.is_panic() { "panic" } else { "cancelled" };
-        tracing::error!(
-            workspace_name = %ws_name,
-            kind = kind,
-            error = %e,
-            "{task} task failed",
-        );
-    }
-}
-
 /// Spawn a background task running per-role and general context discovery, and diagnostics
 /// discovery unless `discover_diagnostics` is `false`. `discovery_generation` is captured at spawn
-/// time and guards stale writes.
+/// time and guards stale writes. A panic is caught and logged: it leaves the row in `analyzing`,
+/// which `reclassify_analyzing_to_pending` recovers at the next startup.
 pub fn spawn_workspace_discovery(
     ws: &Workspace,
     discovery_generation: i64,
     discover_diagnostics: bool,
 ) {
     let ws = ws.clone();
+    let label = format!("Workspace discovery ({})", ws.name);
     tokio::spawn(async move {
-        let ws_name = ws.name.clone();
-        let inner_ws_name = ws_name.clone();
-        let inner_ws_path = ws.path.clone();
-        let inner = async move {
+        // Boxed so `caught_round`'s future stays below clippy::large_futures' limit.
+        let pass = Box::pin(async {
             let role_futures: Vec<_> = Role::iter()
                 .filter(|r| crate::agent::role::role_info(r).has_discovery)
                 .map(|role| {
@@ -565,28 +541,26 @@ pub fn spawn_workspace_discovery(
                 })
                 .collect();
 
-            let (role_results, general_result, diagnostics_result) = if discover_diagnostics {
-                // The diagnostics generation for the guard, independent of `discovery_generation`:
-                // `set_diagnostics`/`rediscover_diagnostics` bump one, `rediscover` the other.
-                let diag_gen = match WORKSPACES.get() {
-                    Some(s) => s
-                        .get_generation(&inner_ws_name, GenerationColumn::DIAGNOSTICS)
-                        .await
-                        .unwrap_or(0),
-                    None => 0,
-                };
-                tokio::join!(
-                    join_all(role_futures),
-                    run_general_discovery(&ws, discovery_generation),
-                    run_workspace_diagnostics(&ws, diag_gen),
-                )
-            } else {
-                let (roles, general) = tokio::join!(
-                    join_all(role_futures),
-                    run_general_discovery(&ws, discovery_generation),
-                );
-                (roles, general, Ok(()))
-            };
+            let (role_results, general_result, diagnostics_result) = tokio::join!(
+                join_all(role_futures),
+                run_general_discovery(&ws, discovery_generation),
+                async {
+                    if !discover_diagnostics {
+                        return Ok(());
+                    }
+                    // The diagnostics generation for the guard, independent of
+                    // `discovery_generation`: `set_diagnostics`/`rediscover_diagnostics` bump one,
+                    // `rediscover` the other.
+                    let diag_gen = match WORKSPACES.get() {
+                        Some(s) => s
+                            .get_generation(&ws.name, GenerationColumn::DIAGNOSTICS)
+                            .await
+                            .unwrap_or(0),
+                        None => 0,
+                    };
+                    run_workspace_diagnostics(&ws, diag_gen).await
+                },
+            );
 
             let mut outcome = Outcome::Done;
             let mut errors: Vec<String> = Vec::new();
@@ -610,16 +584,15 @@ pub fn spawn_workspace_discovery(
 
             finalize_discovery(
                 storage,
-                &inner_ws_name,
-                &inner_ws_path,
+                &ws.name,
+                &ws.path,
                 discovery_generation,
                 outcome,
                 &errors,
             )
             .await;
-        };
-
-        spawn_panic_guarded(&ws_name, "spawn_workspace_discovery", Box::pin(inner)).await;
+        });
+        let _ = crate::tools::caught_round(&label, pass).await;
     });
 }
 
@@ -627,10 +600,9 @@ pub fn spawn_workspace_discovery(
 /// by the GUI's "Re-discover diagnostics".
 fn spawn_diagnostics_discovery(ws: &Workspace, diagnostics_generation: i64) {
     let ws = ws.clone();
+    let label = format!("Diagnostics discovery ({})", ws.name);
     tokio::spawn(async move {
-        let ws_name = ws.name.clone();
-
-        let inner = async move {
+        let _ = crate::tools::caught_round(&label, async {
             if let Err(e) = run_workspace_diagnostics(&ws, diagnostics_generation).await {
                 tracing::error!(
                     workspace_name = %ws.name,
@@ -638,9 +610,8 @@ fn spawn_diagnostics_discovery(ws: &Workspace, diagnostics_generation: i64) {
                     "Diagnostics rediscovery failed",
                 );
             }
-        };
-
-        spawn_panic_guarded(&ws_name, "spawn_diagnostics_discovery", inner).await;
+        })
+        .await;
     });
 }
 
@@ -651,11 +622,11 @@ fn validate_name(name: &str) -> Result<()> {
     if name.is_empty() {
         anyhow::bail!("Workspace name must not be empty");
     }
-    if name.len() > MAX_NAME_LEN {
-        anyhow::bail!("Workspace name must not exceed {MAX_NAME_LEN} characters");
-    }
     if !name.chars().all(|c| c.is_ascii_alphabetic() || c == '_') {
         anyhow::bail!("Workspace name must contain only ASCII letters (a-z, A-Z) and underscores");
+    }
+    if name.len() > MAX_NAME_LEN {
+        anyhow::bail!("Workspace name must not exceed {MAX_NAME_LEN} characters");
     }
     if !name.starts_with(|c: char| c.is_ascii_alphabetic()) {
         anyhow::bail!("Workspace name must start with a letter");
@@ -846,8 +817,8 @@ impl WorkspaceStore {
     }
 
     /// Insert a new workspace with status `pending`; the discovery spawn is deferred to the poll's
-    /// pickup step, so "workspace added before the key" no longer flips to Failed. The new row is
-    /// not paused: its `pending` status keeps the pipeline out, so a freeze stays in force. Its
+    /// pickup step. The row starts unpaused; `pending` keeps the pipeline out until discovery, and
+    /// `finalize_discovery` never touches `paused`, so a pause set meanwhile stays in force. Its
     /// shared plans folder is reset to empty.
     pub async fn add(&self, name: &str, path: &str) -> Result<Workspace> {
         validate_name(name)?;
@@ -1302,7 +1273,7 @@ impl WorkspaceStore {
         let ws = self
             .get_by_name(name)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Workspace {name} not found"))?;
+            .ok_or_else(|| no_workspace(name))?;
 
         // Bump the discovery generation so a still-running task sees the mismatch and skips its
         // writes. NOTE: diagnostics is deliberately NOT cleared — user-managed ones survive.
@@ -1335,7 +1306,7 @@ impl WorkspaceStore {
         let ws = self
             .get_by_name(name)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("Workspace {name} not found"))?;
+            .ok_or_else(|| no_workspace(name))?;
 
         // Bump diagnostics_generation and clear diagnostics so the fresh discovery starts from
         // scratch; the bump also cancels in-flight tasks. `discovery_generation` is untouched.
@@ -1407,15 +1378,10 @@ impl WorkspaceStore {
     }
 }
 
-/// The `config_kv` key holding the RFC 3339 UTC timestamp of the last nightly pass start. Not a
-/// `workspaces` column: rows are deleted during rediscovery, so the stamp must outlive that churn.
+/// The `config_kv` key holding the RFC 3339 UTC timestamp of the last nightly pass start. It is one
+/// instance-wide pass timestamp, not a per-workspace property — kept in `config_kv` so a workspace
+/// delete/re-add cannot reset the 7-day schedule.
 pub(crate) const NIGHTLY_DISCOVERY_LAST_PASS_KV_KEY: &str = "nightly_discovery_last_pass_at";
-
-/// Returns `true` when the given local hour falls within the nightly re-analysis window (2:00–3:00
-/// AM, inclusive of 2, exclusive of 3).
-fn is_nightly_check_hour(local_hour: u32) -> bool {
-    (2..3).contains(&local_hour)
-}
 
 /// Whether the rolling 7-day gate allows a nightly pass: no pass recorded yet, an unparseable
 /// timestamp (fail-open — the pass-start write self-heals it), or at least 7 × 24 h of wall-clock
@@ -1481,15 +1447,6 @@ async fn nightly_gate_should_run(config_store: Option<&ConfigStore>) -> bool {
     true
 }
 
-/// Returns `true` when rediscovery should be triggered because the workspace has new git commits
-/// relative to its stored analysis state.
-fn has_new_commits(last_analyzed_commit: Option<&str>, current_hash: &str) -> bool {
-    match last_analyzed_commit {
-        Some(stored) => stored != current_hash,
-        None => true,
-    }
-}
-
 /// Run the nightly re-analysis loop: wake every 30 minutes and, inside the 2:00–3:00 AM local
 /// window, rediscover each Ready workspace whose HEAD differs from the stored analysis commit. The
 /// pass is gated to at most one per 7 days; missed windows do not accumulate. An empty pass still
@@ -1504,7 +1461,8 @@ pub async fn run_nightly_check_loop() {
             break;
         }
 
-        if !is_nightly_check_hour(chrono::Local::now().hour()) {
+        // The nightly window is 2:00–3:00 AM local time.
+        if chrono::Local::now().hour() != 2 {
             continue;
         }
 
@@ -1554,10 +1512,7 @@ pub async fn run_nightly_check_loop() {
                 }
             };
 
-            let should_rediscover =
-                has_new_commits(ws.last_analyzed_commit.as_deref(), &current_hash);
-
-            if !should_rediscover {
+            if ws.last_analyzed_commit.as_deref() == Some(current_hash.as_str()) {
                 tracing::debug!(
                     workspace = %ws.name,
                     "Nightly check: no new commits — skipping",
@@ -1606,7 +1561,8 @@ async fn await_discovery(
         tokio::time::sleep(Duration::from_secs(10)).await;
         match store.get_by_name(name).await {
             Ok(Some(current)) if current.status != WorkspaceStatus::Analyzing => return,
-            Ok(_) => {}
+            Ok(None) => return,
+            Ok(Some(_)) => {}
             Err(e) => {
                 tracing::warn!(
                     workspace = %name,
@@ -1652,7 +1608,7 @@ mod tests {
         maintenance_enabled: bool,
         discovery_generation: i64,
         diagnostics_generation: i64,
-    ) -> Workspace {
+    ) {
         let now = crate::db::now();
         let paused_int: i64 = i64::from(paused);
         let maint_int: i64 = i64::from(maintenance_enabled);
@@ -1665,18 +1621,6 @@ mod tests {
             )
             .await
             .expect("insert workspace");
-        Workspace {
-            name: name.to_string(),
-            path: path.to_string(),
-            status: WorkspaceStatus::Pending,
-            maintenance_enabled,
-            paused,
-            maintainer_last_run_at: None,
-            diagnostics: None,
-            last_analyzed_commit: None,
-            profile_confirmed: true,
-            profile: None,
-        }
     }
 
     #[tokio::test]
