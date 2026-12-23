@@ -884,6 +884,17 @@ impl QueryLedger {
     }
 }
 
+/// Register every query, returning how many were repeats (an empty-normalized query counts as one).
+fn register_queries(ledger: &mut QueryLedger, queries: &[String]) -> usize {
+    let mut repeats = 0;
+    for q in queries {
+        if !ledger.register(q) {
+            repeats += 1;
+        }
+    }
+    repeats
+}
+
 #[derive(Debug, Default)]
 struct RunStats {
     tool_calls: usize,
@@ -996,11 +1007,7 @@ async fn wrap_up_timed_out(
         let (tool_calls, searches, queries) = extract_query_telemetry_from_history(&history);
         run_stats.tool_calls += tool_calls;
         run_stats.searches += searches;
-        for q in &queries {
-            if !ledger.register(q) {
-                run_stats.repeat_queries += 1;
-            }
-        }
+        run_stats.repeat_queries += register_queries(ledger, &queries);
         let has_success = session_has_successful_tool_result(&history);
         if has_success {
             // The wrap-up replays this conversation's prefix, so it continues on the provider that
@@ -1175,17 +1182,31 @@ enum AnalystRun<T> {
     /// queries must reach the ledger).
     ParseFailed {
         raw: String,
-        tool_calls: usize,
-        searches: usize,
-        queries: Vec<String>,
+        telemetry: Telemetry,
     },
 }
 
 struct AnalystRunOutcome<T> {
     value: T,
+    telemetry: Telemetry,
+}
+
+/// Per-analyst telemetry folded into the run stats and the query ledger.
+struct Telemetry {
     tool_calls: usize,
     searches: usize,
     queries: Vec<String>,
+}
+
+impl Telemetry {
+    /// Fold into the run stats and ledger, returning the number of repeated queries.
+    fn fold(&self, ledger: &mut QueryLedger, run_stats: &mut RunStats) -> usize {
+        run_stats.tool_calls += self.tool_calls;
+        run_stats.searches += self.searches;
+        let repeats = register_queries(ledger, &self.queries);
+        run_stats.repeat_queries += repeats;
+        repeats
+    }
 }
 
 /// Run one analyst on `task` and extract `T` while the agent is alive (KV-cache reuse). Telemetry
@@ -1219,22 +1240,17 @@ async fn run_structured_analyst<T: serde::de::DeserializeOwned>(
         return AnalystRun::NoResponse;
     }
     let (tool_calls, searches, queries) = extract_query_telemetry(&agent);
+    let telemetry = Telemetry {
+        tool_calls,
+        searches,
+        queries,
+    };
     match agent
         .extract_verdict::<T>(extraction_prompt, None, None)
         .await
     {
-        Ok(value) => AnalystRun::Findings(AnalystRunOutcome {
-            value,
-            tool_calls,
-            searches,
-            queries,
-        }),
-        Err(_) => AnalystRun::ParseFailed {
-            raw,
-            tool_calls,
-            searches,
-            queries,
-        },
+        Ok(value) => AnalystRun::Findings(AnalystRunOutcome { value, telemetry }),
+        Err(_) => AnalystRun::ParseFailed { raw, telemetry },
     }
 }
 
@@ -1279,37 +1295,19 @@ fn collect_evidence(
                 run_stats.failed_analysts += 1;
                 continue;
             }
-            AnalystRun::ParseFailed {
-                raw,
-                tool_calls,
-                searches,
-                queries,
-            } => {
+            AnalystRun::ParseFailed { raw, telemetry } => {
                 run_stats.failed_analysts += 1;
-                run_stats.tool_calls += tool_calls;
-                run_stats.searches += searches;
                 // Failed analysts' queries still reach the ledger and the summary telemetry; they
                 // do not drive the saturation signal (`round.queries` stays from successful
                 // analysts).
-                for q in queries {
-                    if !ledger.register(q) {
-                        run_stats.repeat_queries += 1;
-                    }
-                }
+                telemetry.fold(ledger, run_stats);
                 round.raw_reports.push(raw.clone());
                 continue;
             }
             AnalystRun::Findings(run) => run,
         };
-        run_stats.tool_calls += run.tool_calls;
-        run_stats.searches += run.searches;
-        for q in &run.queries {
-            round.queries += 1;
-            if !ledger.register(q) {
-                round.repeat_queries += 1;
-                run_stats.repeat_queries += 1;
-            }
-        }
+        round.queries += run.telemetry.queries.len();
+        round.repeat_queries += run.telemetry.fold(ledger, run_stats);
         for claim in &run.value.claims {
             round.claims.push(claim.clone());
             if !claim.source.is_empty() {
@@ -2744,11 +2742,7 @@ async fn research_verification_pass(
     for v in &results {
         run_stats.tool_calls += v.tool_calls;
         run_stats.searches += v.searches;
-        for q in &v.queries {
-            if !ledger.register(q) {
-                run_stats.repeat_queries += 1;
-            }
-        }
+        run_stats.repeat_queries += register_queries(ledger, &v.queries);
     }
     for t in targets
         .iter()
@@ -2889,21 +2883,15 @@ fn render_accumulated_evidence(acc: &AccumulatedEvidence, with_unanswered: bool)
     out
 }
 
-#[expect(clippy::too_many_arguments)]
-fn render_run_summary(
-    run_stats: &RunStats,
-    budget: &ResearchBudget,
-    rounds_used: usize,
-    acc: &AccumulatedEvidence,
-    abstention: Option<&str>,
-    incomplete: Option<&str>,
-    markers: &[String],
-    wall: Duration,
-) -> String {
+fn render_run_summary(report: &RunReport<'_>) -> String {
+    let run_stats = report.run_stats;
+    let budget = report.budget;
+    let acc = &report.state.acc;
+    let markers = &report.state.markers;
     let mut out = String::new();
     let _ = writeln!(out, "## Run Summary");
-    let _ = writeln!(out, "- rounds used: {rounds_used}");
-    if let Some(reason) = incomplete {
+    let _ = writeln!(out, "- rounds used: {}", report.rounds_used);
+    if let Some(reason) = report.state.gap_outcome.incomplete.as_deref() {
         let _ = writeln!(out, "- gap rounds incomplete: {reason}");
     }
     if !markers.is_empty() {
@@ -2927,7 +2915,7 @@ fn render_run_summary(
             run_stats.failed_analysts
         );
     }
-    let _ = writeln!(out, "- wall time: {:.0}s", wall.as_secs_f64());
+    let _ = writeln!(out, "- wall time: {:.0}s", report.wall.as_secs_f64());
     let _ = writeln!(
         out,
         "- evidence: {} claims, {} unique sources",
@@ -2938,7 +2926,7 @@ fn render_run_summary(
     if weak_links > 0 {
         let _ = writeln!(out, "- weak/unconfirmed links: {weak_links}");
     }
-    if let Some(a) = abstention {
+    if let Some(a) = report.state.gap_outcome.abstention.as_deref() {
         let _ = writeln!(out, "- answerability: QUESTION ABSTAINED — {a}");
     }
     out
@@ -3089,16 +3077,7 @@ impl RunReport<'_> {
             let _ = writeln!(out, "- {}", escape_fences(q));
         }
         let _ = writeln!(out);
-        out.push_str(&render_run_summary(
-            self.run_stats,
-            self.budget,
-            self.rounds_used,
-            acc,
-            state.gap_outcome.abstention.as_deref(),
-            state.gap_outcome.incomplete.as_deref(),
-            &state.markers,
-            self.wall,
-        ));
+        out.push_str(&render_run_summary(self));
         out
     }
 }
@@ -3236,6 +3215,17 @@ enum ResearchExit {
     Cancelled,
 }
 
+/// Abort takes precedence over a manual cancel.
+fn halted(job_id: &str) -> Option<ResearchExit> {
+    if crate::shutdown::aborting() {
+        Some(ResearchExit::Aborted)
+    } else if crate::stop::cancelled(job_id) {
+        Some(ResearchExit::Cancelled)
+    } else {
+        None
+    }
+}
+
 /// Run the resumable deep-research orchestrator: round 0, round 1, gap rounds, synthesis,
 /// verification — then the compact answer and the full detail. `job_id` names the durable job whose
 /// checkpoint is loaded on entry and saved at every boundary.
@@ -3340,12 +3330,8 @@ async fn run_deep_research(ws: &Workspace, question: &str, job_id: &str) -> Rese
         state.save(job_id).await;
     }
 
-    if crate::shutdown::aborting() {
-        return ResearchExit::Aborted;
-    }
-
-    if crate::stop::cancelled(job_id) {
-        return ResearchExit::Cancelled;
+    if let Some(exit) = halted(job_id) {
+        return exit;
     }
 
     if state.stage == ResearchStage::Round1 {
@@ -3450,12 +3436,8 @@ async fn run_deep_research(ws: &Workspace, question: &str, job_id: &str) -> Rese
     let rounds_used = 2 + state.gap_outcome.rounds_dispatched;
 
     // The gap loop may have exited early on shutdown/drain — never synthesize or verify then.
-    if crate::shutdown::aborting() {
-        return ResearchExit::Aborted;
-    }
-
-    if crate::stop::cancelled(job_id) {
-        return ResearchExit::Cancelled;
+    if let Some(exit) = halted(job_id) {
+        return exit;
     }
 
     // The run's open questions, fed to synthesis, appended to the answer by the product, and listed
@@ -3627,21 +3609,10 @@ mod tests {
         // resume must reuse it — never re-run verification).
         let mut state = ResearchState {
             stage: ResearchStage::Synthesis,
-            plan: None,
-            gap_list: None,
             acc: AccumulatedEvidence {
-                urls: std::collections::HashSet::new(),
                 claims: vec![claim("alpha is a real project", "s1", "high")],
-                unanswered: vec![],
-                unanswered_keys: std::collections::HashSet::new(),
-                raw_reports: vec![],
-                weak: WeakLinks::default(),
+                ..AccumulatedEvidence::default()
             },
-            ledger: QueryLedger::default(),
-            markers: vec![],
-            gap_outcome: GapRoundsOutcome::default(),
-            budget_spent: 0,
-            round_index: 0,
             verification: vec![crate::tools::analyze::VerificationResult {
                 claim: "alpha is a real project".into(),
                 verdict: "supported".into(),
@@ -3650,11 +3621,7 @@ mod tests {
                 searches: 0,
                 queries: vec![],
             }],
-            commands: vec![],
-            seen_commands: std::collections::HashSet::new(),
-            worker_rounds_done: vec![],
-            examined: vec![],
-            worker_reports: vec![],
+            ..ResearchState::default()
         };
         state.acc.rebuild_keys();
         seed_research_run(job_id, &ws, &state).await;
