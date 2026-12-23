@@ -816,6 +816,11 @@ pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
 pub(crate) const PAUSED_REFUSAL: &str =
     "is paused — ticket rounds, launches and chain steps wait here until it is resumed";
 
+/// The one wording for a workspace name with no row behind it.
+fn no_workspace(name: &str) -> anyhow::Error {
+    anyhow::anyhow!("No managed workspace exists under the name '{name}'.")
+}
+
 impl WorkspaceStore {
     /// UPDATE `workspaces` setting `set_clause` plus `updated_at = now` for one named row. Returns
     /// the affected-row count, so a caller can refuse `0` instead of reporting a write that never
@@ -831,6 +836,23 @@ impl WorkspaceStore {
         params.push(Value::from(db::now()));
         params.push(Value::from(name));
         Ok(self.conn.execute(&sql, params).await?)
+    }
+
+    /// [`Self::exec_update_with_updated_at`] for an owner-facing toggle: a missing row is an error,
+    /// so the caller never reports a write that never happened.
+    async fn exec_update_existing(
+        &self,
+        set_clause: &str,
+        set_params: Vec<db::Value>,
+        name: &str,
+    ) -> Result<u64> {
+        let affected = self
+            .exec_update_with_updated_at(set_clause, set_params, name)
+            .await?;
+        if affected == 0 {
+            return Err(no_workspace(name));
+        }
+        Ok(affected)
     }
 
     /// Insert a new workspace with status `pending`; the discovery spawn is deferred to the poll's
@@ -1079,13 +1101,8 @@ impl WorkspaceStore {
         } else {
             "maintenance = ?"
         };
-        let affected = self
-            .exec_update_with_updated_at(set_clause, vec![Value::from(val)], name)
+        self.exec_update_existing(set_clause, vec![Value::from(val)], name)
             .await?;
-        anyhow::ensure!(
-            affected > 0,
-            "No managed workspace exists under the name '{name}'."
-        );
         if enabled {
             tracing::info!(workspace = name, "Maintainer enabled");
         } else {
@@ -1102,26 +1119,14 @@ impl WorkspaceStore {
     /// Record that the owner accepted this workspace's profile: what is confirmed is the settings
     /// as they stand, not a snapshot of the values.
     pub async fn confirm_profile(&self, name: &str) -> Result<u64> {
-        let affected = self
-            .exec_update_with_updated_at("profile_confirmed = 1", Vec::new(), name)
-            .await?;
-        anyhow::ensure!(
-            affected > 0,
-            "No managed workspace exists under the name '{name}'."
-        );
-        Ok(affected)
+        self.exec_update_existing("profile_confirmed = 1", Vec::new(), name)
+            .await
     }
 
     /// Store the fields the owner customised; `None` returns every field to the default.
     pub async fn set_profile(&self, name: &str, profile: Option<&str>) -> Result<u64> {
-        let affected = self
-            .exec_update_with_updated_at("profile = ?", vec![Value::from(profile)], name)
-            .await?;
-        anyhow::ensure!(
-            affected > 0,
-            "No managed workspace exists under the name '{name}'."
-        );
-        Ok(affected)
+        self.exec_update_existing("profile = ?", vec![Value::from(profile)], name)
+            .await
     }
 
     /// Set or clear the pipeline pause toggle. A name with no row is an error rather than a silent
@@ -1132,22 +1137,15 @@ impl WorkspaceStore {
     pub async fn set_paused(&self, name: &str, paused: bool) -> Result<()> {
         if paused {
             let stopped = self.pause_with_record(name, async |_, _| Ok(())).await?;
-            anyhow::ensure!(
-                stopped.is_some(),
-                "No managed workspace exists under the name '{name}'."
-            );
+            anyhow::ensure!(stopped.is_some(), no_workspace(name));
             return Ok(());
         }
-        let affected = self
-            .exec_update_with_updated_at("paused = ?", vec![Value::from(0)], name)
+        self.exec_update_existing("paused = ?", vec![Value::from(0)], name)
             .await?;
-        anyhow::ensure!(
-            affected > 0,
-            "No managed workspace exists under the name '{name}'."
-        );
-        let ws = self.get_by_name(name).await?.ok_or_else(|| {
-            anyhow::anyhow!("No managed workspace exists under the name '{name}'.")
-        })?;
+        let ws = self
+            .get_by_name(name)
+            .await?
+            .ok_or_else(|| no_workspace(name))?;
         // Clear the cooperative pause-stop flags so a resumed workspace does not freeze them.
         crate::agent::registry::AGENT_REGISTRY
             .clear_workspace_pause(&ws)
@@ -1227,8 +1225,8 @@ impl WorkspaceStore {
         Ok(Some(stopped))
     }
 
-    /// Pause every managed workspace — the `mahbot paused` startup mode. Each row goes through
-    /// [`Self::set_paused`]; rows already paused are untouched. Returns the number paused.
+    /// Pause every managed workspace — the `mahbot paused` startup mode. Every row not already
+    /// paused goes through [`Self::set_paused`]. Returns the number of managed workspaces.
     pub async fn pause_all(&self) -> Result<usize> {
         let workspaces = self.list().await?;
         for ws in &workspaces {
