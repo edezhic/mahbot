@@ -149,8 +149,9 @@ fn legacy_kinds_of(tool: &str) -> &'static [&'static str] {
 }
 
 /// The tool name of a raw entry — everything before the first `:`. A script entry
-/// ([`is_script_entry`]) names a script instead, whose name is [`script_of`]; every reader of a
-/// stored entry checks that first.
+/// ([`is_script_entry`]) names a script instead, whose name is [`script_of`]. A raw
+/// `custom:<script>` is harmless when a caller does not check first: `custom` is the dispatcher's
+/// own name, so refusal rejects the entry as a kind.
 #[must_use]
 pub(crate) fn tool_name(entry: &str) -> &str {
     entry.split(':').next().unwrap_or(entry)
@@ -176,14 +177,13 @@ pub(crate) fn parse(entries: &[String]) -> Result<Vec<Grant>> {
     Ok(out)
 }
 
-/// Parse, dropping only the entries the grammar refuses.
+/// Parse, dropping the entries the grammar refuses and any repeat.
 pub(crate) fn parse_lossy(entries: &[String]) -> Vec<Grant> {
     let mut out: Vec<Grant> = Vec::with_capacity(entries.len());
     for entry in entries {
         let Ok(grant) = parse_entry(entry) else {
             continue;
         };
-        // A repeat is dropped like any other refused entry.
         if !out.iter().any(|held| held.names_the_same(&grant)) {
             out.push(grant);
         }
@@ -266,10 +266,7 @@ fn describe(grant: &Grant) -> String {
     match grant {
         Grant::Script { name } => script_entry(name),
         Grant::Connection { server } => connection_entry(server),
-        Grant::Tool { tool, .. } => encode(&Grant::Tool {
-            tool: tool.clone(),
-            kinds: held_kinds(grant),
-        }),
+        Grant::Tool { tool, .. } => tool_entry(tool, &held_kinds(grant)),
     }
 }
 
@@ -310,17 +307,11 @@ pub(crate) fn toggle(entries: &[String], tool: &str, kind: &str) -> Vec<String> 
         }
         canonical_kinds(tool, &mut kinds);
         if !kinds.is_empty() {
-            out.push(encode(&Grant::Tool {
-                tool: tool.to_string(),
-                kinds,
-            }));
+            out.push(tool_entry(tool, &kinds));
         }
     }
     if !found {
-        out.push(encode(&Grant::Tool {
-            tool: tool.to_string(),
-            kinds: vec![kind.to_string()],
-        }));
+        out.push(tool_entry(tool, &[kind.to_string()]));
     }
     out
 }
@@ -357,13 +348,13 @@ pub(crate) async fn revoke_everywhere(entry: &str) -> Result<()> {
     Ok(())
 }
 
+/// The entry that names one tool and its kinds; no kinds is the bare tool name.
 #[must_use]
-fn encode(grant: &Grant) -> String {
-    match grant {
-        Grant::Script { name } => script_entry(name),
-        Grant::Connection { server } => connection_entry(server),
-        Grant::Tool { tool, kinds } if kinds.is_empty() => tool.clone(),
-        Grant::Tool { tool, kinds } => format!("{tool}:{}", kinds.join(",")),
+fn tool_entry(tool: &str, kinds: &[String]) -> String {
+    if kinds.is_empty() {
+        tool.to_string()
+    } else {
+        format!("{tool}:{}", kinds.join(","))
     }
 }
 

@@ -98,33 +98,29 @@ pub(crate) async fn render_block(account: &AccountTools) -> Option<(String, Mode
         render_side(ModelKind::Video, current.video.as_deref()),
     );
 
-    let mut out = String::from("<active-models-opts>\n");
-    let mut first = true;
-    for (_, section) in [&image, &video].into_iter().flatten() {
-        if !first {
-            out.push('\n');
-        }
-        out.push_str(section);
-        first = false;
-    }
-    if first {
+    let sections: Vec<&str> = [image.as_deref(), video.as_deref()]
+        .into_iter()
+        .flatten()
+        .collect();
+    if sections.is_empty() {
         return None;
     }
-    out.push_str("</active-models-opts>");
+    let snapshot = ModelSnapshot {
+        image: current.image.filter(|_| image.is_some()),
+        video: current.video.filter(|_| video.is_some()),
+    };
     Some((
-        out,
-        ModelSnapshot {
-            image: image.as_ref().map(|(id, _)| id.clone()),
-            video: video.as_ref().map(|(id, _)| id.clone()),
-        },
+        format!(
+            "<active-models-opts>\n{}</active-models-opts>",
+            sections.join("\n")
+        ),
+        snapshot,
     ))
 }
 
 /// One model's section, or `None` when nothing renderable is known about it.
-async fn render_side(kind: ModelKind, model: Option<&str>) -> Option<(String, String)> {
-    let model = model?;
-    let section = render_section(kind, model).await?;
-    Some((model.to_string(), section))
+async fn render_side(kind: ModelKind, model: Option<&str>) -> Option<String> {
+    render_section(kind, model?).await
 }
 
 /// The capability section for one model, used by the block and the change-info. The catalog fetch

@@ -103,8 +103,7 @@ pub(crate) async fn create(
     behavior: CustomRoleBehavior,
 ) -> Result<()> {
     validate_name(name)?;
-    let scripts = available_scripts(tools, &[]).await?;
-    validate_tools_against(tools, &[], &scripts)?;
+    validate_tools(tools, &[]).await?;
     anyhow::ensure!(
         !prompt.trim().is_empty(),
         "a custom role needs a prompt — the administrator's text is the whole definition"
@@ -138,8 +137,7 @@ pub(crate) async fn update(
         "a custom role needs a prompt — the administrator's text is the whole definition"
     );
     let tools = tools.unwrap_or(&existing.tools);
-    let scripts = available_scripts(tools, &existing.tools).await?;
-    validate_tools_against(tools, &existing.tools, &scripts)?;
+    validate_tools(tools, &existing.tools).await?;
     let behavior = behavior.unwrap_or(existing.behavior);
     store()
         .conn
@@ -347,16 +345,24 @@ fn validate_segment(value: &str, max_chars: usize, what: &str) -> Result<()> {
 /// Validate a tool subset against [`crate::Role::custom_role_tool_catalog`] and the scripts usable
 /// now; an empty subset is allowed, and names the record ALREADY holds are exempt, so editing
 /// another field never drops a tool this installation cannot serve.
-pub(crate) fn validate_tools_against(
-    tools: &[String],
-    held: &[String],
-    scripts: &[String],
-) -> Result<()> {
+async fn validate_tools(tools: &[String], held: &[String]) -> Result<()> {
+    let held = crate::tools::grants::parse_lossy(held);
+    // The folder is read only when the new list names a script the record does not hold — a
+    // prompt-only edit must not need it — and before the strict parse so a folder failure keeps
+    // beating a grammar error.
+    let scripts = if crate::tools::grants::parse_lossy(tools)
+        .iter()
+        .any(|grant| {
+            grant.script().is_some() && !held.iter().any(|entry| entry.names_the_same(grant))
+        }) {
+        crate::tools::custom::script_names().await?
+    } else {
+        Vec::new()
+    };
     let catalog = crate::Role::custom_role_tool_catalog();
     // `parse()` validates the grammar: unknown or repeated kinds, a kind on a kindless tool, a bad
     // script name.
     let grants = crate::tools::grants::parse(tools)?;
-    let held = crate::tools::grants::parse_lossy(held);
     for grant in &grants {
         if held.iter().any(|entry| entry.names_the_same(grant)) {
             continue;
@@ -377,22 +383,6 @@ pub(crate) fn validate_tools_against(
         }
     }
     Ok(())
-}
-
-/// The scripts usable now, read only when the new list names one the record does not hold: a
-/// prompt-only edit must not need the folder.
-async fn available_scripts(tools: &[String], held: &[String]) -> Result<Vec<String>> {
-    let held = crate::tools::grants::parse_lossy(held);
-    let needs_folder = crate::tools::grants::parse_lossy(tools)
-        .iter()
-        .any(|grant| {
-            grant.script().is_some() && !held.iter().any(|entry| entry.names_the_same(grant))
-        });
-    if needs_folder {
-        crate::tools::custom::script_names().await
-    } else {
-        Ok(Vec::new())
-    }
 }
 
 #[cfg(test)]
