@@ -625,6 +625,16 @@ pub fn parse_media_marker<'h>(caps: &regex::Captures<'h>) -> (MediaMarkerKind, &
     (kind, path)
 }
 
+/// The raw, untrimmed path of every `[IMAGE:…]` marker in `text`, in order. Matches only what
+/// [`MEDIA_MARKER_RE`] matches, so empty `[IMAGE:]` and unclosed fragments yield nothing — the
+/// same predicate image stripping uses.
+pub fn image_marker_targets(text: &str) -> impl Iterator<Item = &str> {
+    MEDIA_MARKER_RE.captures_iter(text).filter_map(|caps| {
+        let (kind, path) = parse_media_marker(&caps);
+        (kind == MediaMarkerKind::Image).then_some(path)
+    })
+}
+
 /// Everything the product gives a channel, handed over at construction: it looks nothing up itself.
 #[derive(Clone)]
 #[non_exhaustive]
@@ -689,5 +699,18 @@ pub trait Channel: Send + Sync {
     /// The address a known user is reachable at, or `None` when the channel cannot address one.
     fn resolve_recipient(&self, _user_name: &str, _reply_target: &str) -> Option<String> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn image_marker_targets_yields_raw_paths_in_order() {
+        let text = "see [IMAGE: /tmp/a.png] [AUDIO:/tmp/s.mp3] [image:/tmp/b.png] \
+                    [FILE:/tmp/f.txt] [IMAGE:] [IMAGE:unclosed";
+        let paths: Vec<&str> = image_marker_targets(text).collect();
+        assert_eq!(paths, [" /tmp/a.png", "/tmp/b.png"]);
     }
 }

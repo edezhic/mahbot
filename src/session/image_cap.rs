@@ -12,7 +12,9 @@
 //! receives as an image part; a path or link stays text. The count is the same superset the
 //! summarisation trigger counts, so counting costs no decode and can only over-count.
 
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, parse_media_marker};
+use crate::channels::{
+    MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, image_marker_targets, parse_media_marker,
+};
 use crate::{ChatMessage, ChatRole};
 use std::collections::HashSet;
 
@@ -29,14 +31,7 @@ pub(crate) fn user_image_values(messages: &[ChatMessage]) -> impl Iterator<Item 
         .filter(|msg| {
             msg.role == ChatRole::User && has_media_marker(&msg.content, MediaMarkerKind::Image)
         })
-        .flat_map(|msg| {
-            MEDIA_MARKER_RE
-                .captures_iter(&msg.content)
-                .filter_map(|caps| {
-                    let (kind, path) = parse_media_marker(&caps);
-                    (kind == MediaMarkerKind::Image).then_some(path)
-                })
-        })
+        .flat_map(|msg| image_marker_targets(&msg.content))
 }
 
 #[must_use]

@@ -21,7 +21,7 @@ pub use contract::{
     ChannelServices, CredentialOwner, IntakeJournal, IntakeLedger, LocalRelay, MEDIA_MARKER_RE,
     MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp, RefusedMarker, RelayMode,
     ReplyReference, SendFailure, SendMessage, SendOutcome, SenderIdentity, Staging, WindDown,
-    has_media_marker, parse_media_marker,
+    has_media_marker, image_marker_targets, parse_media_marker,
 };
 pub(crate) use enrichment::marked_transcript;
 pub use enrichment::{LinkBudget, enrich_links, enrich_message};

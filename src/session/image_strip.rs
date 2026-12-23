@@ -12,7 +12,7 @@
 //! message with no image markers means the normal failure path applies, and one that carries an
 //! `[IMAGE:` marker is stripped instead.
 
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
+use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, image_marker_targets, parse_media_marker};
 use crate::prompt::{load_prompt, substitute};
 use crate::retry::RetryExhausted;
 use crate::util::INJECTED_IMAGE_TAG;
@@ -60,12 +60,11 @@ pub(crate) fn detect_input_image_rejection(
 /// True when the content carries an IMAGE marker [`strip_image_markers`] would strip — the SAME
 /// predicate, so a detected rejection always changes the content: a no-change rewrite would report
 /// success while the caller's `continue` skips the iteration counter, an unbounded retry loop.
-/// Empty `[IMAGE:]` or unclosed `[IMAGE:...` fragments never match, as the provider-layer parser
-/// ignores them too.
+/// This and [`strip_image_markers`] apply the same regex+kind filter — the latter keeps its own
+/// capture loop because it needs match positions — so the two cannot drift. Empty `[IMAGE:]` or
+/// unclosed `[IMAGE:...` fragments never match, as the provider-layer parser ignores them too.
 fn has_image_marker(content: &str) -> bool {
-    MEDIA_MARKER_RE
-        .captures_iter(content)
-        .any(|caps| parse_media_marker(&caps).0 == MediaMarkerKind::Image)
+    image_marker_targets(content).next().is_some()
 }
 
 /// The provider's reason from the trail: the HttpError display (`{context} API error ({status}):

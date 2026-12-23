@@ -790,11 +790,7 @@ pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec
         return Vec::new();
     }
     let mut payloads = Vec::new();
-    for caps in crate::channels::MEDIA_MARKER_RE.captures_iter(text) {
-        let (kind, path) = crate::channels::parse_media_marker(&caps);
-        if kind != crate::channels::MediaMarkerKind::Image {
-            continue;
-        }
+    for path in crate::channels::image_marker_targets(text) {
         let path = std::path::Path::new(path);
         if !path.is_absolute() {
             continue;
