@@ -261,16 +261,9 @@ fn target_for(workspace: &str, raw: &str) -> Target {
 /// rest appended. `None` when that is the path itself.
 #[cfg(not(windows))]
 fn canonical_ancestor(path: &Path) -> Option<PathBuf> {
-    let mut ancestor = path;
-    let mut rest = PathBuf::new();
-    loop {
-        if let Ok(canonical) = std::fs::canonicalize(ancestor) {
-            let alias = canonical.join(&rest);
-            return (alias != path).then_some(alias);
-        }
-        rest = Path::new(ancestor.file_name()?).join(&rest);
-        ancestor = ancestor.parent()?;
-    }
+    let (canonical, tail) = crate::util::canonical_ancestor_and_tail(path)?;
+    let alias = canonical.join(tail);
+    (alias != path).then_some(alias)
 }
 
 async fn list(target: &Target) -> Result<String> {

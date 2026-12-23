@@ -2555,19 +2555,9 @@ fn is_path_under_temp(path: &std::path::Path, ctx: &CheckContext) -> bool {
         return false;
     }
     // Canonicalize: a symlink inside a temp root pointing outside is not temp.
-    let mut probe = path;
-    loop {
-        if let Ok(canon) = std::fs::canonicalize(probe) {
-            return crate::tools::path::is_path_under_roots(&canon, &ctx.temp_roots);
-        }
-        let Some(parent) = probe.parent() else {
-            return true;
-        };
-        if parent == probe {
-            return true;
-        }
-        probe = parent;
-    }
+    crate::util::canonical_ancestor_and_tail(path).is_none_or(|(canonical, _)| {
+        crate::tools::path::is_path_under_roots(&canonical, &ctx.temp_roots)
+    })
 }
 
 /// True when a variable name is a refused `GIT_*` binding: git reads them as exec vectors

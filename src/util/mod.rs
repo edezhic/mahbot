@@ -441,6 +441,21 @@ pub(crate) fn wide_path(path: &Path) -> Option<Vec<u16>> {
 pub(crate) fn is_within(candidate: &Path, base: &Path) -> bool {
     strip_verbatim_prefix(candidate).starts_with(strip_verbatim_prefix(base))
 }
+/// Canonicalize `path`'s deepest existing ancestor, returning it with the missing tail below it.
+/// `None` when no ancestor resolves. The tail is returned as-is — it may still hold `.` or `..`
+/// components — and the canonical ancestor has the Windows verbatim prefix stripped.
+#[must_use]
+pub(crate) fn canonical_ancestor_and_tail(path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let components: Vec<_> = path.components().collect();
+    for keep in (1..=components.len()).rev() {
+        let prefix: PathBuf = components[..keep].iter().collect();
+        if let Ok(canonical) = std::fs::canonicalize(&prefix) {
+            let tail: PathBuf = components[keep..].iter().collect();
+            return Some((strip_verbatim_prefix(&canonical), tail));
+        }
+    }
+    None
+}
 
 /// Whether this process may create a file in `dir`: `access(2)` answers it, as a shell's `[ -w dir
 /// ]` does, and nothing is written.
@@ -1468,5 +1483,39 @@ mod verify_sha256_tests {
         std::fs::write(&path, b"test data").unwrap();
         assert!(verify_sha256(&path, &digest(b"test data")).is_ok());
         assert!(verify_sha256(&path, &digest(b"other data")).is_err());
+    }
+}
+
+#[cfg(test)]
+mod canonical_ancestor_tests {
+    use super::*;
+
+    fn canonical_base(dir: &tempfile::TempDir) -> PathBuf {
+        strip_verbatim_prefix(&std::fs::canonicalize(dir.path()).unwrap())
+    }
+
+    #[test]
+    fn missing_tail_rides_on_the_canonical_ancestor() {
+        let dir = tempfile::tempdir().unwrap();
+        let (canonical, tail) =
+            canonical_ancestor_and_tail(&dir.path().join("missing/leaf.txt")).expect("tempdir");
+        assert_eq!(canonical, canonical_base(&dir));
+        assert_eq!(tail, Path::new("missing/leaf.txt"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn parent_components_stay_in_the_tail() {
+        let dir = tempfile::tempdir().unwrap();
+        let (canonical, tail) =
+            canonical_ancestor_and_tail(&dir.path().join("missing/../leaf.txt")).expect("tempdir");
+        assert_eq!(canonical, canonical_base(&dir));
+        assert_eq!(tail, Path::new("missing/../leaf.txt"));
+    }
+
+    #[test]
+    fn no_resolving_ancestor_is_none() {
+        let path = Path::new(&format!("mahbot_missing_{}", crate::generate_id())).join("tail");
+        assert!(canonical_ancestor_and_tail(&path).is_none());
     }
 }

@@ -38,24 +38,15 @@ fn checked_folder(workspace: &str) -> anyhow::Result<PathBuf> {
 /// storage-root base still resolves before the plans folder itself exists.
 fn resolved_path(path: &Path) -> PathBuf {
     crate::util::with_block_in_place(|| {
-        let mut suffix = Vec::new();
-        let mut current = path;
-        loop {
-            if let Ok(canonical) = std::fs::canonicalize(current) {
-                let mut resolved = crate::util::strip_verbatim_prefix(&canonical);
-                for part in suffix.iter().rev() {
-                    resolved.push(part);
+        crate::util::canonical_ancestor_and_tail(path).map_or_else(
+            || path.to_path_buf(),
+            |(mut canonical, tail)| {
+                for part in tail.components() {
+                    canonical.push(part);
                 }
-                return resolved;
-            }
-            let Some(parent) = current.parent() else {
-                return path.to_path_buf();
-            };
-            if let Some(name) = current.file_name() {
-                suffix.push(name.to_os_string());
-            }
-            current = parent;
-        }
+                canonical
+            },
+        )
     })
 }
 
