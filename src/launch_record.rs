@@ -275,7 +275,8 @@ pub(crate) async fn session_launch(conn: &Connection, agent_id: &str) -> Result<
 /// The launch a recovered conversation was working on, and where it came from.
 pub(crate) struct RecoveryLaunch {
     pub launch: Option<Launch>,
-    /// The pending envelope bound to the last user message, when it has one.
+    /// The pending envelope of the newest turn's owning message, or the legacy last user message's
+    /// binding when the conversation has no turn id; `None` when neither has one.
     pub pending_id: Option<String>,
     /// The launch is the conversation's own launch envelope (or legacy message binding), so a
     /// recovery keeps its full chain/extract/suppression.
@@ -493,20 +494,20 @@ pub(crate) async fn branches_of_role(conn: &Connection, name: &str) -> Result<Ve
 
 /// The launch of the pending outbox row `id`, when that row carries a launch.
 pub(crate) async fn pending_launch(conn: &Connection, id: &str) -> Result<Option<Launch>> {
-    conn.query_optional(
-        &format!(
-            "SELECT {LAUNCH_COLUMNS} FROM launches l \
-             JOIN pending_jobs p ON p.launch_id = l.id WHERE p.id = ?1"
-        ),
+    Ok(pending_launches(
+        conn,
+        " WHERE p.id = ?1",
         params![id],
-        decode_launch,
+        "read a pending launch record",
     )
-    .await
-    .context("read a pending launch record")
+    .await?
+    .into_iter()
+    .next())
 }
 
 /// Pending launches oldest first; `filter` is an optional ` WHERE ...` clause with its leading
-/// space, empty when every pending launch qualifies.
+/// space, empty when every pending launch qualifies. `context` labels both query and decode
+/// failures.
 async fn pending_launches(
     conn: &Connection,
     filter: &str,
@@ -523,7 +524,9 @@ async fn pending_launches(
         )
         .await
         .context(context)?;
-    rows.iter().map(decode_launch).collect()
+    rows.iter()
+        .map(|row| decode_launch(row).context(context))
+        .collect()
 }
 
 /// Every pending launch of `agent_id`, oldest first.
@@ -563,9 +566,8 @@ pub(crate) async fn branches_asked_by(
     caller: &str,
     agent_ids: &[String],
 ) -> Result<HashSet<String>> {
-    let mut asked = HashSet::new();
     if agent_ids.is_empty() {
-        return Ok(asked);
+        return Ok(HashSet::new());
     }
     let placeholders = db::sql_in_placeholders(agent_ids.len());
     let mut values = vec![Value::Text(caller.to_string())];
@@ -582,12 +584,10 @@ pub(crate) async fn branches_asked_by(
         )
         .await
         .context("read the asker of the branches asked about")?;
-    for row in rows {
-        if let Ok(agent_id) = row.get::<String>(0) {
-            asked.insert(agent_id);
-        }
-    }
-    Ok(asked)
+    Ok(rows
+        .iter()
+        .filter_map(|row| row.get::<String>(0).ok())
+        .collect())
 }
 
 /// The row families whose rows can keep a launch alive. The sweep builds its root reference
@@ -708,6 +708,11 @@ pub(crate) async fn purge_orphans(conn: &Connection) -> Result<u64> {
 mod tests {
     use super::*;
 
+    async fn test_conn() -> &'static Connection {
+        crate::util::test::init_test_stores().await;
+        &crate::session::store().conn
+    }
+
     fn launch_id(launch: &Launch) -> &str {
         launch.id.as_deref().expect("test launch id")
     }
@@ -740,8 +745,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_launch_record_round_trips_and_a_replay_keeps_one_row() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let launch = sample("lr_round_trip");
         let tx = conn.begin_tx().await.expect("begin the round-trip launch");
         save_tx(&tx, &launch).await.expect("save the launch");
@@ -777,8 +781,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_session_points_at_its_launch_and_purge_waits_for_the_last_reference() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let launch = sample("lr_pointer");
         let branch = launch.agent_id.clone();
         crate::util::test::save_launch_on_branch(&launch, &branch).await;
@@ -810,8 +813,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn advancing_a_session_pointer_releases_the_replaced_launch_for_the_sweep() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let first = sample("lr_pointer_replaced");
         let branch = first.agent_id.clone();
         crate::util::test::save_launch_on_branch(&first, &branch).await;
@@ -846,8 +848,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn role_deletion_finds_every_branch_launched_with_that_role() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let role = format!("briefer_{}", crate::generate_suffix());
         let mut first = sample("lr_role_first");
         first.name.clone_from(&role);
@@ -902,8 +903,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn purge_keeps_only_the_latest_user_message_binding() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let branch = crate::address::AgentAddress::worker_branch(format!(
             "lr_latest_binding_{}",
             crate::generate_suffix()
@@ -953,8 +953,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn recovery_falls_back_to_a_delegation_snapshot_of_the_session_launch() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let mut launch = sample("lr_recovery");
         let branch = crate::address::AgentAddress::worker_branch(format!(
             "lr_recovery_{}",
@@ -1010,8 +1009,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn recovery_uses_the_launch_pinned_by_the_recovered_envelope_not_the_current_pointer() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let branch =
             crate::address::AgentAddress::worker_branch(format!("lr_pinned_{suffix}")).id();
@@ -1066,8 +1064,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn recovery_refuses_a_dangling_envelope_launch_instead_of_the_session_pointer() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let branch =
             crate::address::AgentAddress::worker_branch(format!("lr_dangling_{suffix}")).id();
@@ -1110,8 +1107,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn a_queued_non_launch_envelope_keeps_its_pinned_launch_alive() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let launch = sample(&format!("lr_pinned_keep_{suffix}"));
         let envelope_id = format!("lr_pinned_keep_env_{suffix}");
@@ -1146,8 +1142,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn branches_asked_by_hides_an_unreferenced_launch_awaiting_the_sweep() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let caller = format!("lr_asker_{suffix}");
         let mut stale = sample(&format!("lr_asked_stale_{suffix}"));
@@ -1195,8 +1190,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn recovery_skips_a_reclaimed_mid_turn_note_for_the_turns_owning_envelope() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let branch = crate::address::AgentAddress::worker_branch(format!("lr_note_{suffix}")).id();
         let owner_id = format!("lr_owner_{suffix}");
@@ -1254,8 +1248,7 @@ mod tests {
     #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn recovery_recognises_a_reclaimed_pre_flag_note_by_its_frame() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let branch =
             crate::address::AgentAddress::worker_branch(format!("lr_legacy_note_{suffix}")).id();
@@ -1284,10 +1277,10 @@ mod tests {
         );
     }
 
+    #[serial_test::serial(handover_records)]
     #[tokio::test]
     async fn recovery_uses_the_note_envelope_for_a_notes_only_turn() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
+        let conn = test_conn().await;
         let suffix = crate::generate_suffix();
         let branch =
             crate::address::AgentAddress::worker_branch(format!("lr_note_only_{suffix}")).id();

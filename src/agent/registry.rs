@@ -243,12 +243,7 @@ impl AgentRegistry {
     /// readable until the agent drops. The stop is fired after releasing the registry lock so a
     /// cancellation cannot re-enter `AgentRegistry` while it is held.
     pub fn cancel_by_agent_id(&self, agent_id: &str) -> bool {
-        let stops = self.take_stops(|handle| handle.agent_id == agent_id);
-        let cancelled = !stops.is_empty();
-        for stop in stops {
-            stop.fire(crate::stop::StopReason::Cancelled);
-        }
-        cancelled
+        self.cancel_matching(|handle| handle.agent_id == agent_id)
     }
 
     /// Take the stops of every live run matching `predicate` under one lock, publishing when any
@@ -278,11 +273,14 @@ impl AgentRegistry {
     }
 
     /// Cancel every live run matching `predicate`. Follows the take-under-lock, fire-outside rule
-    /// of [`Self::take_stops`].
-    fn cancel_matching(&self, predicate: impl FnMut(&AgentHandle) -> bool) {
-        for stop in self.take_stops(predicate) {
+    /// of [`Self::take_stops`]. Returns whether at least one live run was taken (not
+    /// [`crate::stop::Stop::fire`]'s bool).
+    fn cancel_matching(&self, predicate: impl FnMut(&AgentHandle) -> bool) -> bool {
+        let stops = self.take_stops(predicate);
+        for stop in &stops {
             stop.fire(crate::stop::StopReason::Cancelled);
         }
+        !stops.is_empty()
     }
 
     /// Cancel all agents running for a `ticket_id` — used on ticket phase transitions.
@@ -538,7 +536,8 @@ impl Drop for ActivityGuard {
 
 pub static AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::default);
 
-/// Monotonically increasing entry id — each guard removes exactly its own entry on drop.
+/// Monotonically increasing entry id — a guard removes its own entry on drop, unless
+/// [`NonAgentCallRegistry::remove_by_work`] already removed it.
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Debug)]
