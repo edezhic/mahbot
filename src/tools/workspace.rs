@@ -257,16 +257,16 @@ async fn managed_workspace(name: &str) -> anyhow::Result<Workspace> {
 async fn managed_ticket_id(raw: &str) -> anyhow::Result<String> {
     // Only the full spelling works here: this tool is bound to no workspace, unlike the manager's
     // own ticket tools.
-    let Ok((Some(prefix), full)) = crate::tools::ticket::parse_ticket_id(raw) else {
+    let id = raw.trim();
+    let Ok((Some(prefix), _)) = crate::tools::ticket::parse_ticket_id(id) else {
         return Err(anyhow!(
-            "Ticket id '{}' is not a full '<workspace>-<number>' id — `ticket` and `comment` \
-             are addressed by a ticket's full id, which already carries its workspace.",
-            raw.trim()
+            "Ticket id '{id}' is not a full '<workspace>-<number>' id — `ticket` and `comment` \
+             are addressed by a ticket's full id, which already carries its workspace."
         ));
     };
     // A prefix that is not a managed workspace is refused as an unknown workspace.
     managed_workspace(prefix).await?;
-    Ok(full.to_string())
+    Ok(id.to_string())
 }
 
 /// The managed workspaces, one line each.

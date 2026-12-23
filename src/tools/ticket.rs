@@ -16,9 +16,10 @@ use std::fmt::Write;
 const TICKET_ID_DESC: &str = "The ticket id";
 /// A bare number resolves to `{ws}-{number}`; a foreign prefix is rejected.
 fn resolve_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
-    let (prefix, id) = parse_ticket_id(raw)?;
+    let id = raw.trim();
+    let (prefix, seq) = parse_ticket_id(id)?;
     match prefix {
-        None => Ok(format!("{ws_name}-{id}")),
+        None => Ok(format!("{ws_name}-{seq}")),
         Some(p) if p == ws_name => Ok(id.to_string()),
         Some(_) => anyhow::bail!(
             "Ticket '{id}' belongs to a different workspace — ticket tools only manage \
@@ -29,16 +30,17 @@ fn resolve_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
 
 /// Any well-formed prefixed ID is taken as written: the archive spans the installation.
 fn resolve_any_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
-    let (prefix, id) = parse_ticket_id(raw)?;
+    let id = raw.trim();
+    let (prefix, seq) = parse_ticket_id(id)?;
     match prefix {
-        None => Ok(format!("{ws_name}-{id}")),
+        None => Ok(format!("{ws_name}-{seq}")),
         Some(_) => Ok(id.to_string()),
     }
 }
 
 /// `None` for a bare number, `Some(prefix)` for `{prefix}-{seq}`; the shape mirrors
-/// `workspace::validate_name`. Shared with the admin's `workspace` tool. The second element is the
-/// trimmed raw — the full prefixed ID, not the sequence.
+/// `workspace::validate_name`. Shared with the admin's `workspace` tool. The second element is
+/// always the digit sequence; a prefixed id's full form is the trimmed raw text.
 pub(crate) fn parse_ticket_id(raw: &str) -> Result<(Option<&str>, &str)> {
     let id = raw.trim();
     anyhow::ensure!(!id.is_empty(), "Ticket ID must not be empty");
@@ -50,7 +52,7 @@ pub(crate) fn parse_ticket_id(raw: &str) -> Result<(Option<&str>, &str)> {
         let prefix_ok = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
             && prefix.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
         if prefix_ok && seq_ok(seq) {
-            return Ok((Some(prefix), id));
+            return Ok((Some(prefix), seq));
         }
     }
     anyhow::bail!("Invalid ticket ID '{id}' — expected a bare number or '<workspace>-<number>'")
@@ -813,5 +815,19 @@ mod tests {
             .await
             .expect("a prefixed ID from any workspace is accepted");
         assert_eq!(result, expected);
+    }
+
+    #[test]
+    fn parse_ticket_id_always_yields_the_sequence() {
+        assert_eq!(parse_ticket_id(" 42 ").unwrap(), (None, "42"));
+        assert_eq!(parse_ticket_id("ws-42").unwrap(), (Some("ws"), "42"));
+    }
+
+    #[test]
+    fn resolve_ticket_id_rejects_a_foreign_prefix() {
+        assert_eq!(resolve_ticket_id("ws", " 42 ").unwrap(), "ws-42");
+        assert_eq!(resolve_ticket_id("ws", " ws-42 ").unwrap(), "ws-42");
+        let err = resolve_ticket_id("ws", "other-42").unwrap_err().to_string();
+        assert!(err.contains("'other-42'") && err.contains("'ws'"));
     }
 }
