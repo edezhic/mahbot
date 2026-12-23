@@ -432,20 +432,7 @@ impl EditorBuffer {
             }
             EditorAction::Indent => self.do_indent(),
             EditorAction::Unindent => self.do_unindent(),
-            EditorAction::Move { direction, select } => match direction {
-                CursorMove::Left => self.do_move_left(select),
-                CursorMove::Right => self.do_move_right(select),
-                CursorMove::Up => self.do_move_up(select),
-                CursorMove::Down => self.do_move_down(select),
-                CursorMove::Home => self.do_move_home(select),
-                CursorMove::End => self.do_move_end(select),
-                CursorMove::WordLeft => self.do_move_word_left(select),
-                CursorMove::WordRight => self.do_move_word_right(select),
-                CursorMove::DocStart => self.do_move_doc_start(select),
-                CursorMove::DocEnd => self.do_move_doc_end(select),
-                CursorMove::PageUp => self.do_move_page_up(select),
-                CursorMove::PageDown => self.do_move_page_down(select),
-            },
+            EditorAction::Move { direction, select } => self.do_move(direction, select),
             EditorAction::DeleteWordBack => self.do_delete_word_back(),
             EditorAction::DeleteWordForward => self.do_delete_word_forward(),
             EditorAction::ToggleLineComment => self.do_toggle_line_comment(),
@@ -894,131 +881,45 @@ impl EditorBuffer {
         }
     }
 
-    fn do_move_left(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let (line, col) = (self.cursor_line.get(), self.cursor_col.get());
-            if col > 0 {
-                Some((line, col - 1))
-            } else if line > 0 {
-                let prev_line = line - 1;
-                let prev_len = self.line_char_len(prev_line);
-                Some((prev_line, prev_len))
-            } else {
-                None
-            }
-        });
-    }
-
-    fn do_move_right(&self, extend_selection: bool) {
+    /// Move the cursor in `direction`, clamped or wrapped at the document boundaries.
+    fn do_move(&self, direction: CursorMove, extend_selection: bool) {
         self.with_cursor_movement(extend_selection, || {
             let (line, col) = (self.cursor_line.get(), self.cursor_col.get());
             let max_line = self.line_count().saturating_sub(1);
-            let line_len = self.line_char_len(line);
-            if col < line_len {
-                Some((line, col + 1))
-            } else if line < max_line {
-                Some((line + 1, 0))
-            } else {
-                None
-            }
-        });
-    }
-
-    fn do_move_up(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let (line, col) = (self.cursor_line.get(), self.cursor_col.get());
-            if line > 0 {
-                Some((line - 1, col))
-            } else {
-                None
-            }
-        });
-    }
-
-    fn do_move_down(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let (line, col) = (self.cursor_line.get(), self.cursor_col.get());
-            let max_line = self.line_count().saturating_sub(1);
-            if line < max_line {
-                Some((line + 1, col))
-            } else {
-                None
-            }
-        });
-    }
-
-    fn do_move_home(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let line = self.cursor_line.get();
-            Some((line, 0))
-        });
-    }
-
-    fn do_move_end(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let line = self.cursor_line.get();
-            let line_len = self.line_char_len(line);
-            Some((line, line_len))
-        });
-    }
-
-    fn do_move_word_left(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let text = self.text();
-            let offset =
-                line_col_to_byte_offset(&text, self.cursor_line.get(), self.cursor_col.get());
-            if offset == 0 {
-                None
-            } else {
-                Some(byte_offset_to_line_col(
-                    &text,
-                    find_word_start(&text, offset),
-                ))
-            }
-        });
-    }
-
-    fn do_move_word_right(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let text = self.text();
-            let offset =
-                line_col_to_byte_offset(&text, self.cursor_line.get(), self.cursor_col.get());
-            if offset >= text.len() {
-                None
-            } else {
-                Some(byte_offset_to_line_col(&text, find_word_end(&text, offset)))
-            }
-        });
-    }
-
-    fn do_move_doc_start(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || Some((0, 0)));
-    }
-
-    fn do_move_doc_end(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let max_line = self.line_count().saturating_sub(1);
-            let line_len = self.line_char_len(max_line);
-            Some((max_line, line_len))
-        });
-    }
-
-    fn do_move_page_up(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let line = self.cursor_line.get();
-            let col = self.cursor_col.get();
-            let page_lines = PAGE_SCROLL_LINES;
-            Some((line.saturating_sub(page_lines), col))
-        });
-    }
-
-    fn do_move_page_down(&self, extend_selection: bool) {
-        self.with_cursor_movement(extend_selection, || {
-            let line = self.cursor_line.get();
-            let max_line = self.line_count().saturating_sub(1);
-            let col = self.cursor_col.get();
-            let page_lines = PAGE_SCROLL_LINES;
-            Some((line.saturating_add(page_lines).min(max_line), col))
+            let target = match direction {
+                CursorMove::Left if col > 0 => (line, col - 1),
+                CursorMove::Left if line > 0 => (line - 1, self.line_char_len(line - 1)),
+                CursorMove::Right if col < self.line_char_len(line) => (line, col + 1),
+                CursorMove::Right if line < max_line => (line + 1, 0),
+                CursorMove::Up if line > 0 => (line - 1, col),
+                CursorMove::Down if line < max_line => (line + 1, col),
+                CursorMove::Left | CursorMove::Right | CursorMove::Up | CursorMove::Down => {
+                    return None;
+                }
+                CursorMove::Home => (line, 0),
+                CursorMove::End => (line, self.line_char_len(line)),
+                CursorMove::WordLeft => {
+                    let text = self.text();
+                    let offset = line_col_to_byte_offset(&text, line, col);
+                    if offset == 0 {
+                        return None;
+                    }
+                    byte_offset_to_line_col(&text, find_word_start(&text, offset))
+                }
+                CursorMove::WordRight => {
+                    let text = self.text();
+                    let offset = line_col_to_byte_offset(&text, line, col);
+                    if offset >= text.len() {
+                        return None;
+                    }
+                    byte_offset_to_line_col(&text, find_word_end(&text, offset))
+                }
+                CursorMove::DocStart => (0, 0),
+                CursorMove::DocEnd => (max_line, self.line_char_len(max_line)),
+                CursorMove::PageUp => (line.saturating_sub(PAGE_SCROLL_LINES), col),
+                CursorMove::PageDown => (line.saturating_add(PAGE_SCROLL_LINES).min(max_line), col),
+            };
+            Some(target)
         });
     }
 
@@ -1254,24 +1155,6 @@ impl EditorBuffer {
             Some((new_text, cursor_line)) => (new_text, Some((cursor_line, 0))),
             None => (text.to_string(), None),
         });
-    }
-}
-
-impl super::common::UndoableText for EditorBuffer {
-    fn text(&self) -> String {
-        EditorBuffer::text(self)
-    }
-
-    fn cursor(&self) -> CursorState {
-        EditorBuffer::cursor(self)
-    }
-
-    fn set_text(&mut self, text: &str) {
-        EditorBuffer::set_text(self, text);
-    }
-
-    fn move_to(&mut self, line: usize, col: usize) {
-        EditorBuffer::move_to(self, line, col);
     }
 }
 
@@ -2087,43 +1970,40 @@ impl<'a> EditorWidget<'a> {
         self
     }
 
-    /// With `max_height` the widget lays out at `(total_height + 2·padding).clamp(min, max)` with
-    /// internal scroll instead of filling its container.
+    /// Lower bound for the content-sized height: setting either height bound sizes the widget to
+    /// `(content_height + 2·padding).clamp(min_height, max_height)` with internal scroll instead
+    /// of filling its container.
     #[must_use]
     pub const fn min_height(mut self, min_height: f32) -> Self {
         self.min_height = Some(min_height);
         self
     }
 
-    /// With `min_height` the widget lays out at `(total_height + 2·padding).clamp(min, max)` with
-    /// internal scroll instead of filling its container.
+    /// Upper bound for the content-sized height, also capped by the container height: setting
+    /// either height bound sizes the widget to
+    /// `(content_height + 2·padding).clamp(min_height, max_height)` with internal scroll instead
+    /// of filling its container.
     #[must_use]
     pub const fn max_height(mut self, max_height: f32) -> Self {
         self.max_height = Some(max_height);
         self
     }
 
-    /// Active iff the window is focused, the widget is not masked or ignoring the keyboard, and
-    /// focused or the full-page editor; only the active surface reports `Enabled`.
-    fn is_active_surface(&self, state: &EditorWidgetState) -> bool {
-        if !state.is_window_focused || self.masked || self.ignore_keyboard {
-            return false;
-        }
-        match self.focus_id {
-            Some(_) => state.is_focused,
-            None => self.code_mode,
-        }
+    /// The window is focused, keyboard input is not ignored, and this surface is focused or is
+    /// the full-page code editor.
+    fn owns_keyboard(&self, state: &EditorWidgetState) -> bool {
+        state.is_window_focused
+            && !self.ignore_keyboard
+            && match self.focus_id {
+                Some(_) => state.is_focused,
+                None => self.code_mode,
+            }
     }
 
-    /// Only the keyboard-owning surface draws it: a focused focus-id field, or the code editor.
-    fn should_draw_cursor(&self, state: &EditorWidgetState) -> bool {
-        if !state.is_window_focused || self.ignore_keyboard {
-            return false;
-        }
-        match self.focus_id {
-            Some(_) => state.is_focused,
-            None => self.code_mode,
-        }
+    /// Active iff the widget owns the keyboard and is not masked; only the active surface reports
+    /// `Enabled`.
+    fn is_active_surface(&self, state: &EditorWidgetState) -> bool {
+        !self.masked && self.owns_keyboard(state)
     }
 
     /// Only valid during [`window::Event::RedrawRequested`], when `request_input_method` is
@@ -2546,7 +2426,7 @@ where
                 draw_placeholder(renderer, placeholder.as_ref(), &text_geo);
             }
         }
-        if self.should_draw_cursor(state) {
+        if self.owns_keyboard(state) {
             draw_cursor(renderer, &buffer_for_draw, &text_geo, state, self.buffer);
         }
     }

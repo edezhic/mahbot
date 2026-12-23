@@ -294,19 +294,9 @@ impl DebounceState {
     }
 }
 
-/// Content accessor for the shared undo stack; `cursor` returns the unified [`CursorState`], so a
-/// snapshot restores text and cursor position whatever the buffer.
-pub(crate) trait UndoableText {
-    fn text(&self) -> String;
-    fn cursor(&self) -> CursorState;
-
-    fn set_text(&mut self, text: &str);
-
-    fn move_to(&mut self, line: usize, col: usize);
-}
-
 /// Snapshot-based undo/redo stack of `(String, CursorState)` pairs: `EditorBuffer` has no `Clone`
-/// that preserves the cursor, so a restore replays [`UndoableText::set_text`] and `move_to`.
+/// that preserves the cursor, so a restore replays [`EditorBuffer::set_text`] and
+/// [`EditorBuffer::move_to`].
 #[derive(Debug, Clone)]
 pub(crate) struct UndoStack {
     /// Previous states, newest last.
@@ -333,7 +323,7 @@ impl UndoStack {
     }
 
     /// Snapshot before an edit; large content halves the undo cap.
-    pub(crate) fn snap_before_edit(&mut self, content: &impl UndoableText) {
+    pub(crate) fn snap_before_edit(&mut self, content: &EditorBuffer) {
         let text = content.text();
         let max_depth = if text.len() > Self::LARGE_FILE_UNDO_THRESHOLD {
             Self::MAX_UNDO_DEPTH / 2
@@ -353,7 +343,7 @@ impl UndoStack {
     fn push_and_pop(
         dst: &mut Vec<UndoSnapshot>,
         src: &mut Vec<UndoSnapshot>,
-        content: &impl UndoableText,
+        content: &EditorBuffer,
     ) -> Option<UndoSnapshot> {
         dst.push(UndoSnapshot {
             text: content.text(),
@@ -363,12 +353,12 @@ impl UndoStack {
     }
 
     /// Saves the current state to the redo stack.
-    pub(crate) fn undo(&mut self, content: &impl UndoableText) -> Option<UndoSnapshot> {
+    pub(crate) fn undo(&mut self, content: &EditorBuffer) -> Option<UndoSnapshot> {
         Self::push_and_pop(&mut self.redo, &mut self.undo, content)
     }
 
     /// Saves the current state to the undo stack.
-    pub(crate) fn redo(&mut self, content: &impl UndoableText) -> Option<UndoSnapshot> {
+    pub(crate) fn redo(&mut self, content: &EditorBuffer) -> Option<UndoSnapshot> {
         Self::push_and_pop(&mut self.undo, &mut self.redo, content)
     }
 

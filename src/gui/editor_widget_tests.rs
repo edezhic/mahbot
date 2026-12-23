@@ -193,39 +193,230 @@ fn test_masked_render_buffer_single_line_does_not_wrap() {
 }
 
 #[test]
+fn test_cursor_move_boundaries_and_selection() {
+    // Each case starts from `start` in "ab\ncd\nef" and applies one Move.
+    type Case = (
+        &'static str,
+        (usize, usize),
+        CursorMove,
+        bool,
+        (usize, usize),
+        Option<(usize, usize)>,
+    );
+    let cases: &[Case] = &[
+        (
+            "left at doc start",
+            (0, 0),
+            CursorMove::Left,
+            false,
+            (0, 0),
+            None,
+        ),
+        (
+            "left wraps to previous line",
+            (1, 0),
+            CursorMove::Left,
+            false,
+            (0, 2),
+            None,
+        ),
+        (
+            "right at doc end",
+            (2, 2),
+            CursorMove::Right,
+            false,
+            (2, 2),
+            None,
+        ),
+        (
+            "right wraps to next line",
+            (0, 2),
+            CursorMove::Right,
+            false,
+            (1, 0),
+            None,
+        ),
+        (
+            "up at first line",
+            (0, 1),
+            CursorMove::Up,
+            false,
+            (0, 1),
+            None,
+        ),
+        (
+            "down at last line",
+            (2, 1),
+            CursorMove::Down,
+            false,
+            (2, 1),
+            None,
+        ),
+        (
+            "up keeps column",
+            (2, 1),
+            CursorMove::Up,
+            false,
+            (1, 1),
+            None,
+        ),
+        (
+            "down keeps column",
+            (0, 1),
+            CursorMove::Down,
+            false,
+            (1, 1),
+            None,
+        ),
+        ("home", (1, 2), CursorMove::Home, false, (1, 0), None),
+        ("end", (1, 0), CursorMove::End, false, (1, 2), None),
+        (
+            "word left",
+            (0, 2),
+            CursorMove::WordLeft,
+            false,
+            (0, 0),
+            None,
+        ),
+        (
+            "word right to next line start",
+            (0, 0),
+            CursorMove::WordRight,
+            false,
+            (1, 0),
+            None,
+        ),
+        (
+            "word left at doc start",
+            (0, 0),
+            CursorMove::WordLeft,
+            false,
+            (0, 0),
+            None,
+        ),
+        (
+            "word right at doc end",
+            (2, 2),
+            CursorMove::WordRight,
+            false,
+            (2, 2),
+            None,
+        ),
+        (
+            "doc start",
+            (2, 2),
+            CursorMove::DocStart,
+            false,
+            (0, 0),
+            None,
+        ),
+        ("doc end", (0, 0), CursorMove::DocEnd, false, (2, 2), None),
+        (
+            "page up clamps to top",
+            (2, 1),
+            CursorMove::PageUp,
+            false,
+            (0, 1),
+            None,
+        ),
+        (
+            "page down clamps to bottom",
+            (0, 1),
+            CursorMove::PageDown,
+            false,
+            (2, 1),
+            None,
+        ),
+        (
+            "extend right anchors",
+            (1, 1),
+            CursorMove::Right,
+            true,
+            (1, 2),
+            Some((1, 1)),
+        ),
+        (
+            "extend left anchors",
+            (1, 1),
+            CursorMove::Left,
+            true,
+            (1, 0),
+            Some((1, 1)),
+        ),
+        (
+            "extend at boundary keeps no selection",
+            (0, 0),
+            CursorMove::Left,
+            true,
+            (0, 0),
+            None,
+        ),
+    ];
+    for &(name, (line, col), direction, select, (want_line, want_col), want_anchor) in cases {
+        let buf = EditorBuffer::with_text("ab\ncd\nef", None);
+        buf.move_to(line, col);
+        buf.perform_action(EditorAction::Move { direction, select });
+        let cursor = buf.cursor();
+        assert_eq!(
+            (cursor.line, cursor.column),
+            (want_line, want_col),
+            "{name}"
+        );
+        let anchor = cursor.selection.map(|sel| (sel.line, sel.column));
+        assert_eq!(anchor, want_anchor, "{name}");
+    }
+
+    // Extending twice keeps the original anchor.
+    let buf = EditorBuffer::with_text("ab\ncd", None);
+    buf.move_to(1, 1);
+    buf.perform_action(EditorAction::Move {
+        direction: CursorMove::Left,
+        select: true,
+    });
+    buf.perform_action(EditorAction::Move {
+        direction: CursorMove::Up,
+        select: true,
+    });
+    let cursor = buf.cursor();
+    assert_eq!((cursor.line, cursor.column), (0, 0));
+    let anchor = cursor.selection.expect("selection should persist");
+    assert_eq!((anchor.line, anchor.column), (1, 1));
+}
+
+#[test]
 fn test_cursor_follows_focus_state() {
     let buf = EditorBuffer::with_text("", None);
     let field = EditorWidget::new(&buf).single_line(true).id("field");
     let state = EditorWidgetState::default();
-    assert!(!field.should_draw_cursor(&state));
+    assert!(!field.owns_keyboard(&state));
     let focused = EditorWidgetState {
         is_focused: true,
         ..EditorWidgetState::default()
     };
-    assert!(field.should_draw_cursor(&focused));
+    assert!(field.owns_keyboard(&focused));
     // Masked fields still show the caret when focused; the IME predicate would suppress it.
     let masked = EditorWidget::new(&buf)
         .single_line(true)
         .masked(true)
         .id("pw");
-    assert!(masked.should_draw_cursor(&focused));
+    assert!(masked.owns_keyboard(&focused));
     let blurred = EditorWidgetState {
         is_focused: true,
         is_window_focused: false,
         ..EditorWidgetState::default()
     };
-    assert!(!field.should_draw_cursor(&blurred));
+    assert!(!field.owns_keyboard(&blurred));
     let code = EditorWidget::new(&buf);
-    assert!(code.should_draw_cursor(&EditorWidgetState::default()));
+    assert!(code.owns_keyboard(&EditorWidgetState::default()));
     assert!(
         !code
             .ignore_keyboard(true)
-            .should_draw_cursor(&EditorWidgetState::default())
+            .owns_keyboard(&EditorWidgetState::default())
     );
     assert!(
         !EditorWidget::new(&buf)
             .code_mode(false)
-            .should_draw_cursor(&EditorWidgetState::default())
+            .owns_keyboard(&EditorWidgetState::default())
     );
 }
 

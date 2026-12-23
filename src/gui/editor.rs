@@ -1169,7 +1169,7 @@ pub struct EditorState {
     goto_line_input: SingleLineEditorState,
 }
 
-/// The open modal overlay, in Escape-dismissal priority order (GlobalSearch highest).
+/// A modal overlay; `active_modal` holds at most one at a time.
 enum ModalKind {
     GlobalSearch(GlobalSearchState),
     GotoLine,
@@ -1260,9 +1260,9 @@ impl EditorState {
     }
 
     /// Forget `dir_path` and its descendants from every tree cache and drop the stale entry from
-    /// the parent's listing, then call [`Self::rebuild_tree`]. Open tabs stay untouched
-    /// deliberately: an externally deleted file keeps its unsaved work, while a GUI delete closes
-    /// its tab first.
+    /// the parent's listing. Open tabs stay untouched deliberately: an externally deleted file
+    /// keeps its unsaved work, while a GUI delete closes its tab first. Callers must call
+    /// [`Self::rebuild_tree`] afterwards.
     fn forget_directory(&mut self, dir_path: &str) {
         let is_root = dir_path.is_empty();
         let rel_prefix = format!("{dir_path}/");
@@ -1652,7 +1652,8 @@ impl EditorState {
         }
     }
 
-    /// Close all tabs except `keep_idx`, discarding changes; does not update `active_tab_index`.
+    /// Close all tabs except `keep_idx`, discarding changes; `active_tab_index` is kept valid by
+    /// [`Self::remove_tab_at`].
     fn remove_all_tabs_except(&mut self, keep_idx: usize) {
         let mut to_remove: Vec<usize> = (0..self.tabs.len()).collect();
         to_remove.retain(|&i| i != keep_idx);
@@ -1675,7 +1676,7 @@ impl EditorState {
         self.save_current_tabs()
     }
 
-    /// Apply an owned undo/redo snapshot to tab `idx`, doing a fresh O(1) hash.
+    /// Apply an owned undo/redo snapshot to tab `idx` and recompute its dirty flag.
     fn apply_undo_snapshot(&mut self, idx: usize, snapshot: Option<UndoSnapshot>) {
         let Some(snapshot) = snapshot else {
             return;
