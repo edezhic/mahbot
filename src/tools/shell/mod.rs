@@ -231,10 +231,6 @@ fn apply_env_pairs(cmd: &mut std::process::Command, pairs: &[(OsString, OsString
     cmd.envs(pairs.iter().map(|(name, value)| (name, value)));
 }
 
-pub(crate) fn apply_agent_env(cmd: &mut tokio::process::Command) {
-    apply_env_pairs(cmd.as_std_mut(), &agent_env_pairs());
-}
-
 /// Start `program` with `env` as the child's whole environment and `dir` as its directory.
 ///
 /// On macOS the program is named by the absolute path its search list resolves to
@@ -443,7 +439,9 @@ fn program_command_with(
 /// commands doing his work, so his environment goes over whole; the product's own work goes through
 /// [`internal_program_command`] instead.
 fn build_program_command(program: &Path, args: &[String], cwd: &Path) -> tokio::process::Command {
-    program_command_with(program, args, cwd, apply_agent_env)
+    program_command_with(program, args, cwd, |process| {
+        apply_env_pairs(process.as_std_mut(), &agent_env_pairs());
+    })
 }
 
 /// [`build_program_command`] with `extra` variables applied last — the product's own facts.
@@ -2787,23 +2785,18 @@ fn prepend_path_entries(base: impl AsRef<str>, extras: &[PathBuf]) -> String {
         }
     };
 
+    let mut add = |s: &str| {
+        if !s.is_empty() && seen.insert(normalize(s)) {
+            parts.push(s.to_string());
+        }
+    };
+
     for p in extras {
-        let s = p.to_string_lossy().to_string();
-        if s.is_empty() {
-            continue;
-        }
-        if seen.insert(normalize(&s)) {
-            parts.push(s);
-        }
+        add(&p.to_string_lossy());
     }
 
     for part in base.split(sep) {
-        if part.is_empty() {
-            continue;
-        }
-        if seen.insert(normalize(part)) {
-            parts.push(part.to_string());
-        }
+        add(part);
     }
 
     parts.join(sep)
@@ -3629,7 +3622,6 @@ fn combine_output(
     if stderr_trimmed.is_empty() {
         return stdout.to_string();
     }
-    let filtered = keep_stderr.and_then(|patterns| filter_keep_stderr(stderr, patterns));
     let with_stderr_section = |body: &str| {
         if stdout.is_empty() {
             format!("stderr:\n{body}")
@@ -3637,19 +3629,18 @@ fn combine_output(
             format!("{stdout}\nstderr:\n{body}")
         }
     };
-    match (exit_code == 0, filtered) {
-        (_, Some(relevant)) => with_stderr_section(&relevant),
-        (false, None) if keep_stderr.is_none() => with_stderr_section(stderr_trimmed),
-        _ => stdout.to_string(),
+    match keep_stderr {
+        Some(patterns) => {
+            let relevant: Vec<&str> = stderr.lines().filter(|l| patterns.is_match(l)).collect();
+            if relevant.is_empty() {
+                stdout.to_string()
+            } else {
+                with_stderr_section(&relevant.join("\n"))
+            }
+        }
+        None if exit_code != 0 => with_stderr_section(stderr_trimmed),
+        None => stdout.to_string(),
     }
-}
-
-fn filter_keep_stderr<'a>(stderr: &'a str, patterns: &RegexSet) -> Option<String> {
-    let relevant: Vec<&'a str> = stderr.lines().filter(|l| patterns.is_match(l)).collect();
-    if relevant.is_empty() {
-        return None;
-    }
-    Some(relevant.join("\n"))
 }
 
 /// Shared tail: append elapsed timing (if ≥1s), then spill to file. `full_output_for_spill` is the
@@ -3701,31 +3692,15 @@ fn collapse_blank_lines(input: &str) -> String {
     result
 }
 
-/// Drop passing test lines from cargo test output, keeping only failure blocks and the summary.
+/// Drop passing test lines from cargo test output. Failure blocks and the summary are kept when
+/// tests failed; compile errors keep the last 15 non-empty lines; other output passes through.
 pub(super) fn filter_cargo_test_output(output: &str, exit_code: i32) -> String {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        Normal,
-        InFailures,
-    }
-
-    struct CargoTestFilter {
-        section: Section,
-        has_failures: bool,
-        has_compile_errors: bool,
-        summary_lines: Vec<String>,
-        output_lines: Vec<String>,
-    }
-
     let exit_ok = exit_code == 0;
-
-    let mut f = CargoTestFilter {
-        section: Section::Normal,
-        has_failures: false,
-        has_compile_errors: false,
-        summary_lines: Vec::new(),
-        output_lines: Vec::new(),
-    };
+    let mut in_failures = false;
+    let mut has_failures = false;
+    let mut has_compile_errors = false;
+    let mut summary_lines: Vec<&str> = Vec::new();
+    let mut output_lines: Vec<&str> = Vec::new();
 
     for line in output.lines() {
         let trimmed = line.trim_start();
@@ -3746,56 +3721,44 @@ pub(super) fn filter_cargo_test_output(output: &str, exit_code: i32) -> String {
         }
 
         if trimmed.starts_with("error[") || trimmed.starts_with("error:") {
-            f.has_compile_errors = true;
+            has_compile_errors = true;
         }
 
         if trimmed == "failures:" {
-            f.section = Section::InFailures;
+            in_failures = true;
             continue;
         }
 
         if trimmed.starts_with("test result:") {
-            f.summary_lines.push(line.to_string());
-            f.section = Section::Normal;
+            summary_lines.push(line);
+            in_failures = false;
             continue;
         }
 
-        if f.section != Section::Normal {
-            f.has_failures = true;
-            f.output_lines.push(line.to_string());
-            continue;
+        if in_failures {
+            has_failures = true;
         }
-
-        f.output_lines.push(line.to_string());
+        output_lines.push(line);
     }
 
-    if f.has_failures {
-        let mut result = f.output_lines.join("\n");
-        if !f.summary_lines.is_empty() {
-            push_line(&mut result, &f.summary_lines.join("\n"));
+    if has_failures {
+        let mut result = output_lines.join("\n");
+        if !summary_lines.is_empty() {
+            push_line(&mut result, &summary_lines.join("\n"));
         }
         return result;
     }
 
-    if f.has_compile_errors && !exit_ok {
-        let lines: Vec<&str> = f
-            .output_lines
-            .iter()
-            .map(String::as_str)
+    if has_compile_errors && !exit_ok {
+        let lines: Vec<&str> = output_lines
+            .into_iter()
             .filter(|l| !l.trim().is_empty())
             .collect();
-        let last = lines
-            .iter()
-            .rev()
-            .take(15)
-            .rev()
-            .copied()
-            .collect::<Vec<_>>();
-        return last.join("\n");
+        return lines[lines.len().saturating_sub(15)..].join("\n");
     }
 
-    if !f.summary_lines.is_empty() {
-        return f.summary_lines.join("\n");
+    if !summary_lines.is_empty() {
+        return summary_lines.join("\n");
     }
 
     let result = output.to_string();
@@ -3808,9 +3771,6 @@ pub(super) fn filter_cargo_test_output(output: &str, exit_code: i32) -> String {
 
 /// An `ls -l` line as a listing entry; `None` for anything else.
 fn parse_ls_line(line: &str) -> Option<ListingEntry> {
-    if line.starts_with("total ") || line.trim().is_empty() {
-        return None;
-    }
     let mut parts = line.split_whitespace();
     let permissions = parts.next()?;
     if permissions.len() < 10
@@ -3834,20 +3794,20 @@ fn parse_ls_line(line: &str) -> Option<ListingEntry> {
     parts.next(); // month
     parts.next(); // day
     parts.next(); // time or year
-    let name = parts.collect::<Vec<_>>().join(" ").trim().to_string();
+    let joined = parts.collect::<Vec<_>>().join(" ");
+    let name = joined.trim();
     if name.is_empty() || name == "." || name == ".." {
         return None;
     }
     let name = name
         .split(" -> ")
         .next()
-        .expect("split always yields at least one element")
-        .to_string();
+        .expect("split always yields at least one element");
     if name.is_empty() {
         return None;
     }
     Some(ListingEntry {
-        name,
+        name: name.to_string(),
         is_dir,
         size: if is_dir { None } else { Some(size) },
     })
@@ -3898,12 +3858,10 @@ fn apply_strip_lines(output: &str, profile: &Profile) -> String {
     output
         .lines()
         .filter(|l| {
-            if let Some(ref set) = profile.strip_lines
-                && set.is_match(l)
-            {
-                return false;
-            }
-            true
+            profile
+                .strip_lines
+                .as_ref()
+                .is_none_or(|set| !set.is_match(l))
         })
         .collect::<Vec<_>>()
         .join("\n")
@@ -3923,12 +3881,9 @@ fn format_sandwich(output: &str, head: usize, tail: usize, marker_verb: &str) ->
     let omitted = total - head - tail;
 
     let mut result = lines[..head].join("\n");
-    if !result.is_empty() {
-        result.push('\n');
-    }
-    result.push_str(&omitted_lines(omitted, marker_verb));
+    push_line(&mut result, &omitted_lines(omitted, marker_verb));
     if tail > 0 {
-        let _ = write!(result, "\n{}", lines[total - tail..].join("\n"));
+        push_line(&mut result, &lines[total - tail..].join("\n"));
     }
     result
 }
@@ -3944,17 +3899,11 @@ fn apply_line_truncation(output: &str, profile: &Profile) -> (String, Option<Str
         return (output.to_string(), None);
     }
 
-    let line_count = output.lines().count();
-
     let should_sandwich = (head > 0 || tail > 0)
-        && line_count > head + tail
+        && output.lines().count() > head + tail
         && output.len() > TOOL_OUTPUT_BUDGET_BYTES;
 
-    let pre_truncation = if should_sandwich {
-        Some(output.to_string())
-    } else {
-        None
-    };
+    let pre_truncation = should_sandwich.then(|| output.to_string());
 
     let result = if should_sandwich {
         format_sandwich(output, head, tail, "omitted")
@@ -4058,13 +4007,10 @@ fn truncate_line_width(input: &str, max_line_len: usize) -> String {
 }
 
 fn format_spill_header(path: &Path, byte_count: usize, line_count: usize) -> String {
+    let display = path.display();
     format!(
-        "[Output saved to {} ({} bytes, {} lines)]\n\
-         [view with: read {}]\n",
-        path.display(),
-        byte_count,
-        line_count,
-        path.display(),
+        "[Output saved to {display} ({byte_count} bytes, {line_count} lines)]\n\
+         [view with: read {display}]\n",
     )
 }
 
@@ -4080,11 +4026,9 @@ const SPILL_PREVIEW_LINE_BYTES: usize = 380;
 /// A spill summary: the header for `bytes`/`lines`, then `body` with each line kept to
 /// [`SPILL_PREVIEW_LINE_BYTES`]. The header is exempt, so a deep path still resolves.
 fn bounded_body(path: &Path, bytes: usize, lines: usize, body: &str) -> String {
-    format!(
-        "{}{}",
-        format_spill_header(path, bytes, lines),
-        truncate_line_width(body, SPILL_PREVIEW_LINE_BYTES),
-    )
+    let mut result = format_spill_header(path, bytes, lines);
+    result.push_str(&truncate_line_width(body, SPILL_PREVIEW_LINE_BYTES));
+    result
 }
 
 /// A head/tail preview for large output that was spilled to a file, counted as the output itself.
@@ -4102,47 +4046,39 @@ fn format_spill_preview(output: &str, path: &Path) -> String {
 /// their tail stops at the capture cap. Both branches count the file's own bytes and lines.
 fn file_spill_preview(spilled: &Spilled) -> String {
     let bytes = spilled.bytes as u64;
-    if bytes <= SPILL_PREVIEW_EDGE_BYTES * 2 {
+    let body = if bytes <= SPILL_PREVIEW_EDGE_BYTES * 2 {
         let Some(whole) = read_window(&spilled.path, 0, bytes) else {
             return format_spill_header(&spilled.path, spilled.bytes, spilled.lines());
         };
-        return bounded_body(
-            &spilled.path,
-            spilled.bytes,
-            spilled.lines(),
-            &format_sandwich(&whole, SPILL_PREVIEW_LINES, SPILL_PREVIEW_LINES, "omitted"),
-        );
-    }
-    let head = read_window(&spilled.path, 0, SPILL_PREVIEW_EDGE_BYTES).unwrap_or_default();
-    let tail = read_window(
-        &spilled.path,
-        bytes - SPILL_PREVIEW_EDGE_BYTES,
-        SPILL_PREVIEW_EDGE_BYTES,
-    )
-    .unwrap_or_default();
-    let head: String = head
-        .lines()
-        .take(SPILL_PREVIEW_LINES)
-        .collect::<Vec<_>>()
-        .join("\n");
-    let tail_lines: Vec<&str> = tail.lines().collect();
-    let tail = tail_lines[tail_lines.len().saturating_sub(SPILL_PREVIEW_LINES)..].join("\n");
-    // The edges are byte windows, so a line can arrive partial at either seam: it then counts as
-    // shown, and its "more chars" note counts only what the window holds.
-    let omitted = spilled
-        .lines()
-        .saturating_sub(head.lines().count() + tail.lines().count());
-    let marker = if omitted == 0 {
-        "...".to_string()
+        format_sandwich(&whole, SPILL_PREVIEW_LINES, SPILL_PREVIEW_LINES, "omitted")
     } else {
-        omitted_lines(omitted, "omitted")
+        let head = read_window(&spilled.path, 0, SPILL_PREVIEW_EDGE_BYTES).unwrap_or_default();
+        let tail = read_window(
+            &spilled.path,
+            bytes - SPILL_PREVIEW_EDGE_BYTES,
+            SPILL_PREVIEW_EDGE_BYTES,
+        )
+        .unwrap_or_default();
+        let head: String = head
+            .lines()
+            .take(SPILL_PREVIEW_LINES)
+            .collect::<Vec<_>>()
+            .join("\n");
+        let tail_lines: Vec<&str> = tail.lines().collect();
+        let tail = tail_lines[tail_lines.len().saturating_sub(SPILL_PREVIEW_LINES)..].join("\n");
+        // The edges are byte windows, so a line can arrive partial at either seam: it then counts
+        // as shown, and its "more chars" note counts only what the window holds.
+        let omitted = spilled
+            .lines()
+            .saturating_sub(head.lines().count() + tail.lines().count());
+        let marker = if omitted == 0 {
+            "...".to_string()
+        } else {
+            omitted_lines(omitted, "omitted")
+        };
+        format!("{head}\n{marker}\n{tail}")
     };
-    bounded_body(
-        &spilled.path,
-        spilled.bytes,
-        spilled.lines(),
-        &format!("{head}\n{marker}\n{tail}"),
-    )
+    bounded_body(&spilled.path, spilled.bytes, spilled.lines(), &body)
 }
 
 fn read_window(path: &Path, start: u64, len: u64) -> Option<String> {
@@ -4168,19 +4104,14 @@ pub(crate) fn write_owned_spill(path: &std::path::Path, bytes: &[u8]) -> std::io
     Ok(())
 }
 
-fn write_to_spill(content: &str, filename: &str) -> Option<std::path::PathBuf> {
+fn spill_output(output: &str) -> Option<std::path::PathBuf> {
     let dir = agent_temp_dir()?;
-    let path = dir.join(filename);
-    if let Err(e) = write_owned_spill(&path, content.as_bytes()) {
+    let path = dir.join(crate::tools::path::format_spill_filename());
+    if let Err(e) = write_owned_spill(&path, output.as_bytes()) {
         tracing::debug!("spill write to {} failed: {e}", path.display());
         return None;
     }
     Some(path)
-}
-
-fn spill_output(output: &str) -> Option<std::path::PathBuf> {
-    let filename = crate::tools::path::format_spill_filename();
-    write_to_spill(output, &filename)
 }
 
 /// Spill output past `threshold_bytes` to a temp file and return a short preview.

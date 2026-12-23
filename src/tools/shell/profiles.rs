@@ -106,8 +106,7 @@ impl Profile {
 }
 
 /// Cargo compilation noise prefixes: the single source of truth for the regexes below and for
-/// `filter_cargo_test_output`'s skips. `Running` is included for build output, though tests skip
-/// it.
+/// `filter_cargo_test_output`'s skips, which exempts `Running` from the skip list.
 pub(super) const CARGO_COMPILE_PREFIXES: &[&str] = &[
     "Compiling",
     "Checking",
