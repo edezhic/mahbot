@@ -16,7 +16,8 @@ use std::borrow::Cow;
 
 const PNG_SIGNATURE: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-/// SOI plus the next marker's introducer: a bare `FF D8` does not claim a JPEG.
+/// JPEG start-of-image marker; the next marker's introducer (`FF`) is checked at the sniff in
+/// [`strip_image_provenance`].
 const JPEG_SOI: &[u8; 2] = &[0xFF, 0xD8];
 
 const RIFF_MAGIC: &[u8; 4] = b"RIFF";

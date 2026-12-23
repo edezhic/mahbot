@@ -853,13 +853,15 @@ pub fn make_executable(path: &Path) {
     std::fs::set_permissions(path, PermissionsExt::from_mode(0o755)).unwrap();
 }
 
-/// Wait, briefly, for a pid to stop existing; `kill(pid, 0)` probes existence and sends no signal.
+/// Wait, briefly, for a pid to stop existing.
 #[cfg(unix)]
 pub async fn wait_for_death(pid: i32) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    let Ok(pid) = u32::try_from(pid) else {
+        return;
+    };
     while std::time::Instant::now() < deadline {
-        // SAFETY: signal 0 performs the permission/existence check only.
-        if unsafe { libc::kill(pid, 0) } != 0 {
+        if !crate::util::process_alive(pid) {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;

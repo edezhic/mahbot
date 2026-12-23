@@ -331,7 +331,6 @@ pub(crate) fn hex_string(bytes: &[u8]) -> String {
     bytes
         .iter()
         .fold(String::with_capacity(bytes.len() * 2), |mut acc, b| {
-            use std::fmt::Write;
             let _ = write!(acc, "{b:02x}");
             acc
         })
@@ -649,9 +648,13 @@ pub(crate) async fn local_image_to_data_uri(path: &std::path::Path) -> anyhow::R
     Ok(data_uri_of(path, &bytes))
 }
 
+fn base64_data_uri(mime: &str, bytes: &[u8]) -> String {
+    format!("data:{mime};base64,{}", STANDARD.encode(bytes))
+}
+
 fn data_uri_of(path: &std::path::Path, bytes: &[u8]) -> String {
     let mime = mime_for_raster_bytes(bytes).unwrap_or_else(|| mime_for_extension(path).to_owned());
-    format!("data:{mime};base64,{}", STANDARD.encode(bytes))
+    base64_data_uri(&mime, bytes)
 }
 
 /// Longest-side cap for each bounded-JPEG re-encode in this module, aspect-preserving.
@@ -801,11 +804,9 @@ const MAX_TOTAL_REFERENCE_INPUT_BYTES: u64 = 100 * 1024 * 1024;
 /// could otherwise block forever. The tool call errors visibly instead of hanging.
 const REFERENCE_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(1);
 
-const JPEG_DATA_URI_PREFIX: &str = "data:image/jpeg;base64,";
-
 #[must_use]
 pub(crate) fn jpeg_data_uri(bytes: &[u8]) -> String {
-    format!("{JPEG_DATA_URI_PREFIX}{}", STANDARD.encode(bytes))
+    base64_data_uri("image/jpeg", bytes)
 }
 
 /// Compression ladder: (downscale factor, JPEG quality) steps, mildest first. A same-format PNG
@@ -895,11 +896,7 @@ pub(crate) async fn load_reference_image(
 
     if bytes.len() as u64 <= max_bytes {
         return Ok(ReferenceImage {
-            data_uri: format!(
-                "data:{};base64,{}",
-                format.to_mime_type(),
-                STANDARD.encode(&bytes)
-            ),
+            data_uri: base64_data_uri(format.to_mime_type(), &bytes),
             source_bytes: bytes,
             next_step: 0,
         });
@@ -957,10 +954,7 @@ pub(crate) async fn check_reference_total_input(paths: &[PathBuf]) -> anyhow::Re
 /// Deliberately its own list rather than [`DELIVERABLE_IMAGE_EXTENSIONS`]: a widening of the
 /// delivery set must not silently widen this gate.
 fn check_reference_extension(path: &Path) -> anyhow::Result<()> {
-    let ext = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
+    let ext = extension_of(path);
     if !matches!(ext.as_deref(), Some("png" | "jpg" | "jpeg" | "webp")) {
         anyhow::bail!(
             "Reference image {}: unsupported format ({}). Only PNG, JPEG, or WebP \
@@ -1110,11 +1104,7 @@ pub(crate) fn is_image_extension(path: &std::path::Path) -> bool {
 }
 
 pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
-    let extension = path
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    match extension.as_deref() {
+    match extension_of(path).as_deref() {
         Some("png") => "image/png",
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("webp") => "image/webp",

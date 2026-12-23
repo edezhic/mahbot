@@ -97,7 +97,6 @@ pub(crate) async fn release_page(
     let url = format!("{url}{separator}per_page={LISTING_PAGE_SIZE}&page={page}");
     let response = download_client()?
         .get(&url)
-        .header(reqwest::header::USER_AGENT, crate::util::http::USER_AGENT)
         .timeout(METADATA_TIMEOUT)
         .send()
         .await

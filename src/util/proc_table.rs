@@ -1,5 +1,5 @@
-//! The raw process table the shell's watchdog and `stray_processes` share: one platform walk, so a
-//! fix to either backend reaches both.
+//! The raw process-table pieces the shell's watchdog and `stray_processes` share: the Windows
+//! snapshot walk and the Linux `/proc/<pid>/stat` parsing, so a fix to either reaches both.
 
 /// The fields of one `/proc/<pid>/stat`.
 #[cfg(target_os = "linux")]

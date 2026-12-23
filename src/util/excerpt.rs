@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 
 use regex::RegexSet;
 
-use super::{TRUNCATED_MIDDLE, omitted_lines, push_line};
+use super::{TRUNCATED_MIDDLE, omitted_lines, push_line, truncate_bytes};
 
 const FAILURE_EXCERPT_CHARS: usize = 12_000;
 
@@ -261,7 +261,7 @@ fn cut_line(line: &str, chars: usize) -> String {
         .char_indices()
         .nth(chars)
         .map_or(line.len(), |(index, _)| index);
-    let head = &line[..head_end];
+    let head = truncate_bytes(line, head_end);
     format!(
         "{head}… ({} more chars on this line)",
         line[head_end..].chars().count()

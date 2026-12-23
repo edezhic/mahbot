@@ -88,11 +88,7 @@ pub(crate) fn get_opt_named_str<'a>(val: &'a Value, key: &str) -> anyhow::Result
 }
 
 pub(crate) fn get_bool(val: &Value, key: &str, default: bool) -> anyhow::Result<bool> {
-    match val.get(key) {
-        None | Some(Value::Null) => Ok(default),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(v) => Err(wrong_type(key, "a boolean", v)),
-    }
+    Ok(get_opt_bool(val, key)?.unwrap_or(default))
 }
 
 pub(crate) fn get_opt_i64(val: &Value, key: &str) -> anyhow::Result<Option<i64>> {

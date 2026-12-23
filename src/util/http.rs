@@ -105,6 +105,17 @@ async fn provider_request(
     check_response(response, error_context).await
 }
 
+async fn provider_json(
+    response: reqwest::Response,
+    error_context: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let body_text = response
+        .text()
+        .await
+        .map_err(|e| anyhow::anyhow!("{error_context} failed to read response body: {e}"))?;
+    parse_json_response(&body_text, error_context)
+}
+
 /// POST JSON to a provider endpoint and parse the answer.
 pub async fn post_json_to_provider(
     url: &str,
@@ -112,13 +123,7 @@ pub async fn post_json_to_provider(
     error_context: &str,
 ) -> anyhow::Result<serde_json::Value> {
     let response = provider_request(error_context, |client| client.post(url).json(body)).await?;
-
-    let body_text = response
-        .text()
-        .await
-        .map_err(|e| anyhow::anyhow!("{error_context} failed to read response body: {e}"))?;
-
-    parse_json_response(&body_text, error_context)
+    provider_json(response, error_context).await
 }
 
 /// GET JSON from a provider endpoint and parse the answer.
@@ -127,13 +132,7 @@ pub async fn get_json_from_provider(
     error_context: &str,
 ) -> anyhow::Result<serde_json::Value> {
     let response = provider_request(error_context, |client| client.get(url)).await?;
-
-    let body_text = response
-        .text()
-        .await
-        .map_err(|e| anyhow::anyhow!("{error_context} failed to read response body: {e}"))?;
-
-    parse_json_response(&body_text, error_context)
+    provider_json(response, error_context).await
 }
 
 /// GET raw bytes; `request_timeout` overrides the client's 2-minute cap per request.
@@ -217,8 +216,8 @@ fn build_http_client_with(
 
 /// IP networks [`validate_url`] refuses: link-local (including the 169.254.169.254 cloud-metadata
 /// endpoint), the 0.0.0.0/8 source-address space, the IPv6 loopback and all IPv4-mapped IPv6.
-/// Loopback and RFC1918 are deliberately NOT blocked: this is a local-first product whose agents
-/// drive the owner's own browser and render pages from the same machine and LAN.
+/// IPv4 loopback and RFC1918 are deliberately NOT blocked: this is a local-first product whose
+/// agents drive the owner's own browser and render pages from the same machine and LAN.
 static DENIED_IP_NETS: std::sync::LazyLock<[ipnet::IpNet; 4]> = std::sync::LazyLock::new(|| {
     use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     [
@@ -281,8 +280,8 @@ pub(crate) fn address_of(target: &str) -> Option<Address<'_>> {
 /// Screen an address for a daemon-side fetch — the check shared by navigation and file delivery.
 ///
 /// Deliberately narrow: only the metadata/link-local targets are refused (see [`DENIED_IP_NETS`]),
-/// leaving loopback and RFC1918 reachable by policy. It screens the address as written; a redirect
-/// hop is a second address and must be screened again.
+/// leaving IPv4 loopback and RFC1918 reachable by policy. It screens the address as written; a
+/// redirect hop is a second address and must be screened again.
 pub fn validate_url(url: &str) -> anyhow::Result<()> {
     validate_url_with(url, false)
 }
@@ -377,6 +376,7 @@ pub fn build_download_client(total_timeout: Duration) -> anyhow::Result<reqwest:
     reqwest::Client::builder()
         .timeout(total_timeout)
         .connect_timeout(Duration::from_secs(30))
+        .default_headers(identity_headers())
         .build()
         .map_err(anyhow::Error::from)
 }

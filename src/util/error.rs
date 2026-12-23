@@ -68,12 +68,7 @@ pub(crate) fn retry_after_header(headers: &reqwest::header::HeaderMap) -> Option
 /// Parse a numeric `Retry-After` value (delta-seconds) into milliseconds. HTTP-date values and
 /// out-of-range numbers yield `None`.
 fn parse_retry_after_value(value: &str) -> Option<u64> {
-    let num_str: String = value
-        .trim()
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let secs = num_str.parse::<f64>().ok()?;
+    let secs = value.trim().parse::<f64>().ok()?;
     let millis = Duration::try_from_secs_f64(secs).ok()?.as_millis();
     u64::try_from(millis).ok()
 }
