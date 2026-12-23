@@ -119,7 +119,7 @@ pub(crate) fn arguments(schema: &serde_json::Value) -> String {
     out
 }
 
-const SPILL_BUDGET: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES;
+const SPILL_BUDGET_CHARS: usize = crate::util::TOOL_OUTPUT_BUDGET_CHARS;
 
 /// The most one media block may decode to: the inbound decode budget, checked on the encoded length
 /// before anything is allocated.
@@ -314,7 +314,7 @@ async fn write_media(
 /// the words; [`MEDIA_MARKER_RE`](crate::channels::MEDIA_MARKER_RE) is generated from
 /// [`MediaMarkerKind`], so none can be forgotten.
 async fn spill(spill_dir: &Path, server: &str, label: &str, text: &str) -> String {
-    if text.len() <= SPILL_BUDGET {
+    if text.chars().count() <= SPILL_BUDGET_CHARS {
         return text.to_string();
     }
     // A server's own text is defused at the block boundary, so it cannot make a marker.
@@ -333,9 +333,9 @@ async fn spill(spill_dir: &Path, server: &str, label: &str, text: &str) -> Strin
     let mut answer = match write_unique(spill_dir, &name, body.as_bytes()).await {
         Ok(path) => {
             let mut sentence = format!(
-                "the result's text is {} bytes, over the tool output budget, so it was written to \
-                 {} — read it with the `read` tool",
-                body.len(),
+                "the result's text is {} characters, over the tool output budget, so it was written \
+                 to {} — read it with the `read` tool",
+                body.chars().count(),
                 path.display()
             );
             if !media.is_empty() {

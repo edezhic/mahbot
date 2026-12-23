@@ -9,6 +9,7 @@ pub(super) struct Profile {
     pub(super) match_command: Regex,
     pub(super) strip_lines: Option<RegexSet>,
     pub(super) keep_stderr: Option<RegexSet>,
+    /// Longest a kept line may be, in characters.
     pub(super) max_line_len: Option<usize>,
     pub(super) head_lines: Option<usize>,
     pub(super) tail_lines: Option<usize>,

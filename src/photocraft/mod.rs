@@ -12,7 +12,7 @@
 //! document the tool opened is never saved over in place; a chain command that writes files itself
 //! writes where it is told.
 //!
-//! Every generated answer is capped at [`MAX_ANSWER_BYTES`] before the product's own tool-output
+//! Every generated answer is capped at [`MAX_ANSWER_CHARS`] before the product's own tool-output
 //! cut, so what a model receives is the product's own shortened answer rather than a raw omission
 //! marker; the reference document is returned whole.
 
@@ -25,15 +25,15 @@ mod install;
 /// The most of one vendor answer the product keeps — a registry listing, a batch's report or an
 /// inspection: the product's own tool-output budget, which is what a model receives. Every builder
 /// here keeps its answer inside it, note included.
-pub(crate) const MAX_ANSWER_BYTES: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES;
+pub(crate) const MAX_ANSWER_CHARS: usize = crate::util::TOOL_OUTPUT_BUDGET_CHARS;
 
 /// The most a note saying what an answer left out may take: [`capped_lines`], [`capped_rows`] and
 /// [`capped_batch_answer`] keep it back out of their budget.
-const NOTE_ROOM: usize = 96;
+const NOTE_ROOM_CHARS: usize = 96;
 
 /// The most of a failed run's output one answer quotes. Cut as a head and a tail: a fatal error is
 /// the last thing the vendor says.
-const MAX_FAILURE_BYTES: usize = 2_000;
+const MAX_FAILURE_CHARS: usize = 2_000;
 
 /// One step of a chain: the vendor's own command id and its parameters.
 pub(crate) struct Step {
@@ -194,7 +194,7 @@ fn inspection_answer(answer: &str, input: &Path) -> String {
         let line = format!("format: {format}");
         let text = capped_lines(
             answer.trim_end(),
-            MAX_ANSWER_BYTES.saturating_sub(line.len() + 1),
+            MAX_ANSWER_CHARS.saturating_sub(line.chars().count() + 1),
             "line",
             "",
         );
@@ -205,8 +205,8 @@ fn inspection_answer(answer: &str, input: &Path) -> String {
         };
     };
     fields.insert("format".to_string(), serde_json::Value::String(format));
-    let beside = capped_lines(beside, MAX_ANSWER_BYTES / 4, "line", "");
-    let room = MAX_ANSWER_BYTES.saturating_sub(beside.len() + 1);
+    let beside = capped_lines(beside, MAX_ANSWER_CHARS / 4, "line", "");
+    let room = MAX_ANSWER_CHARS.saturating_sub(beside.chars().count() + 1);
     let document = capped_document(fields, room);
     if beside.is_empty() {
         document
@@ -215,9 +215,9 @@ fn inspection_answer(answer: &str, input: &Path) -> String {
     }
 }
 
-/// One inspection document cut to `room` bytes. A document that fits is answered exactly as the
-/// engine wrote it; past that, its own fields are kept whole and an array keeps the whole entries
-/// that fit, with the count of those left out as its last element. Every choice is made by
+/// One inspection document cut to `room` characters. A document that fits is answered exactly as
+/// the engine wrote it; past that, its own fields are kept whole and an array keeps the whole
+/// entries that fit, with the count of those left out as its last element. Every choice is made by
 /// measuring the text that will be emitted.
 ///
 /// The cheapest array is filled first and each one still to come keeps its floor, so a layer tree
@@ -225,7 +225,7 @@ fn inspection_answer(answer: &str, input: &Path) -> String {
 fn capped_document(fields: serde_json::Map<String, serde_json::Value>, room: usize) -> String {
     let total = fields.len();
     if let Ok(text) = serde_json::to_string(&fields)
-        && text.len() <= room
+        && text.chars().count() <= room
     {
         return text;
     }
@@ -248,14 +248,14 @@ fn capped_document(fields: serde_json::Map<String, serde_json::Value>, room: usi
         facts.insert(name.clone(), serde_json::Value::Array(kept));
     }
     match serde_json::to_string(&facts) {
-        Ok(text) if text.len() <= room => text,
+        Ok(text) if text.chars().count() <= room => text,
         _ => crowded_document(&facts, total),
     }
 }
 
-/// The whole entries of `entries` that fit beside `facts` in `room` bytes, with the count of those
-/// left out as the last element. `later` are the arrays still to be filled: each keeps its floor in
-/// every measurement.
+/// The whole entries of `entries` that fit beside `facts` in `room` characters, with the count of
+/// those left out as the last element. `later` are the arrays still to be filled: each keeps its
+/// floor in every measurement.
 fn kept_entries(
     facts: &serde_json::Map<String, serde_json::Value>,
     name: &str,
@@ -306,7 +306,7 @@ fn kept(entries: &[serde_json::Value], count: usize) -> Vec<serde_json::Value> {
 }
 
 fn fits(document: &serde_json::Map<String, serde_json::Value>, room: usize) -> bool {
-    serde_json::to_string(document).is_ok_and(|text| text.len() <= room)
+    serde_json::to_string(document).is_ok_and(|text| text.chars().count() <= room)
 }
 
 /// How long an array is as JSON. Only the order the arrays are filled in depends on it — never a
@@ -365,7 +365,7 @@ fn registry_answer(filter: Option<&str>, output: &str) -> String {
     if output.contains(crate::util::TRUNCATED_MIDDLE) {
         return format!("… the registry answer was too large to capture whole; {NARROWER}");
     }
-    if output.len() <= MAX_ANSWER_BYTES {
+    if output.chars().count() <= MAX_ANSWER_CHARS {
         return output.to_string();
     }
     match filter {
@@ -483,7 +483,7 @@ fn batch_answer(output: &str, written: &FilesWritten, output_dir: &Path) -> Stri
     for line in &summary {
         crate::util::push_line(&mut answer, line);
     }
-    if answer.len() <= MAX_ANSWER_BYTES {
+    if answer.chars().count() <= MAX_ANSWER_CHARS {
         return answer;
     }
     let mut notes = 0;
@@ -506,13 +506,14 @@ fn capped_batch_answer(
     notes: usize,
 ) -> (String, usize) {
     let mut used = 0;
-    let mut left = MAX_ANSWER_BYTES
-        .saturating_sub(header.len() + 1 + lines_bytes(summary) + notes * NOTE_ROOM);
+    let mut left = MAX_ANSWER_CHARS.saturating_sub(
+        header.chars().count() + 1 + lines_chars(summary) + notes * NOTE_ROOM_CHARS,
+    );
     let kept_failures = lines_within(failures.iter().copied(), left);
     if kept_failures < failures.len() {
         used += 1;
     }
-    left = left.saturating_sub(lines_bytes(&failures[..kept_failures]));
+    left = left.saturating_sub(lines_chars(&failures[..kept_failures]));
     let side = left / 2;
     let head = lines_within(results.iter().copied(), side);
     let tail = lines_within(results[head..].iter().rev().copied(), side);
@@ -521,7 +522,7 @@ fn capped_batch_answer(
         used += 1;
     }
     left = left.saturating_sub(
-        lines_bytes(&results[..head]) + lines_bytes(&results[results.len() - tail..]),
+        lines_chars(&results[..head]) + lines_chars(&results[results.len() - tail..]),
     );
     let kept_warnings = lines_within(warnings.iter().map(String::as_str), left);
     if kept_warnings < warnings.len() {
@@ -721,9 +722,9 @@ fn is_warning(line: &str) -> bool {
     line.starts_with(WARNING_PREFIX)
 }
 
-/// How many bytes `lines` take with their line breaks.
-fn lines_bytes(lines: &[&str]) -> usize {
-    lines.iter().map(|line| line.len() + 1).sum()
+/// How many characters `lines` take with their line breaks.
+fn lines_chars(lines: &[&str]) -> usize {
+    lines.iter().map(|line| line.chars().count() + 1).sum()
 }
 
 /// Count the files in a folder. A batch writes into a folder that is new or empty, so this is what
@@ -780,12 +781,12 @@ impl FilesWritten {
     }
 }
 
-/// How many whole lines of `lines` fit in `budget` bytes, counting from the start.
+/// How many whole lines of `lines` fit in `budget` characters, counting from the start.
 fn lines_within<'a>(lines: impl Iterator<Item = &'a str>, budget: usize) -> usize {
     let mut used = 0;
     let mut count = 0;
     for line in lines {
-        used += line.len() + 1;
+        used += line.chars().count() + 1;
         if used > budget {
             break;
         }
@@ -1047,7 +1048,7 @@ fn recipe_json(chain: &[Step]) -> String {
 /// What a capped listing says about reaching the rest.
 const NARROWER: &str = "a narrower filter shows the rest";
 
-/// A narrowed registry answer past [`MAX_ANSWER_BYTES`]: the vendor's JSON, one object per matching
+/// A narrowed registry answer past [`MAX_ANSWER_CHARS`]: the vendor's JSON, one object per matching
 /// command, cut to the rows that fit with a note saying how many were left out, so the answer stays
 /// a JSON array that parses. The JSON is found inside the answer, since a warning the engine wrote
 /// beside it is not part of it; an answer with no JSON array is cut on line boundaries.
@@ -1055,17 +1056,18 @@ fn capped_rows(text: &str) -> String {
     let Some(rows) = registry_rows(text) else {
         return capped_listing(text);
     };
-    let room = MAX_ANSWER_BYTES.saturating_sub(NOTE_ROOM);
+    let room = MAX_ANSWER_CHARS.saturating_sub(NOTE_ROOM_CHARS);
     let total = rows.len();
     let mut kept: Vec<String> = Vec::new();
     let mut used = 2; // the enclosing brackets
     for row in &rows {
         let row = row.to_string();
+        let row_chars = row.chars().count();
         let separator = if kept.is_empty() { 0 } else { 2 }; // ",\n" between commands
-        if used + separator + row.len() > room {
+        if used + separator + row_chars > room {
             break;
         }
-        used += separator + row.len();
+        used += separator + row_chars;
         kept.push(row);
     }
     if kept.is_empty() && !rows.is_empty() {
@@ -1092,7 +1094,7 @@ fn registry_rows(text: &str) -> Option<Vec<serde_json::Value>> {
 
 /// The unfiltered registry answer cut on line boundaries: the vendor prints one command per line.
 fn capped_listing(text: &str) -> String {
-    capped_lines(text, MAX_ANSWER_BYTES, "command", NARROWER)
+    capped_lines(text, MAX_ANSWER_CHARS, "command", NARROWER)
 }
 
 /// An answer cut on whole lines: the lines from the start that fit `budget` less the room the note
@@ -1100,21 +1102,24 @@ fn capped_listing(text: &str) -> String {
 /// A line that does not fit on its own is dropped whole rather than cut inside, `noun` being what
 /// one line is, and an answer never opens with blank lines.
 ///
-/// The cut is byte-bounded, so the product's own tool-output truncation never re-cuts it.
+/// The cut is character-bounded, so the product's own tool-output truncation never re-cuts it.
 pub(crate) fn capped_lines(text: &str, budget: usize, noun: &str, remedy: &str) -> String {
     let text = text.trim_start();
     if text.is_empty() {
         return String::new();
     }
-    let room = budget.saturating_sub(NOTE_ROOM);
+    let room = budget.saturating_sub(NOTE_ROOM_CHARS);
     let total = text.lines().count();
     let mut kept = String::new();
+    let mut kept_chars = 0usize;
     let mut kept_lines = 0;
     for line in text.split_inclusive('\n') {
-        if kept.len() + line.len() > room {
+        let line_chars = line.chars().count();
+        if kept_chars + line_chars > room {
             break;
         }
         kept.push_str(line);
+        kept_chars += line_chars;
         kept_lines += 1;
     }
     let withheld = total - kept_lines;
@@ -1153,7 +1158,7 @@ fn failure(what: &str, outcome: &ProgramOutcome) -> String {
         detail
     };
     let output =
-        crate::util::truncate_sandwich(outcome.output.trim(), MAX_FAILURE_BYTES, "vendor output");
+        crate::util::truncate_sandwich(outcome.output.trim(), MAX_FAILURE_CHARS, "vendor output");
     if output.is_empty() {
         return format!("photocraft {what} failed ({detail})");
     }
@@ -1492,7 +1497,7 @@ mod tests {
     #[test]
     fn a_layered_inspection_leaves_a_later_array_its_own_count() {
         let warnings: Vec<serde_json::Value> = (0..300)
-            .map(|index| json!(format!("layer {index} has no colour profile")))
+            .map(|index| json!(format!("layer {index} has no colour profile — café")))
             .collect();
         let layers: Vec<serde_json::Value> = (0..400)
             .map(|index| {
@@ -1515,7 +1520,11 @@ mod tests {
         })
         .to_string();
         let answer = inspection_answer(&document, Path::new("/work/plate.psd"));
-        assert!(answer.len() <= MAX_ANSWER_BYTES, "{}", answer.len());
+        assert!(
+            answer.chars().count() <= MAX_ANSWER_CHARS,
+            "{} characters",
+            answer.chars().count()
+        );
         let document: serde_json::Value =
             serde_json::from_str(&answer).expect("still one whole JSON document");
         assert_eq!(document["mode"], "Rgb", "{answer}");
@@ -1533,10 +1542,13 @@ mod tests {
     #[test]
     fn a_narrowed_answer_drops_whole_commands_and_says_how_many_it_left_out() {
         let rows: Vec<serde_json::Value> = (0..500)
-            .map(|index| json!({"id": format!("image.command{index}"), "params": "x".repeat(40)}))
+            .map(|index| json!({"id": format!("image.command{index}"), "params": "é".repeat(40)}))
             .collect();
         let text = serde_json::to_string_pretty(&rows).expect("the answer serializes");
-        assert!(text.len() > MAX_ANSWER_BYTES, "the fixture must not fit");
+        assert!(
+            text.chars().count() > MAX_ANSWER_CHARS,
+            "the fixture must not fit"
+        );
         let capped = capped_rows(&text);
         let body = capped
             .lines()
@@ -1564,7 +1576,11 @@ mod tests {
             "{note}"
         );
         assert!(note.contains("a narrower filter shows the rest"), "{note}");
-        assert!(capped.len() <= MAX_ANSWER_BYTES, "{}", capped.len());
+        assert!(
+            capped.chars().count() <= MAX_ANSWER_CHARS,
+            "{} characters",
+            capped.chars().count()
+        );
         assert_eq!(crate::util::truncate_tool_output(&capped), capped);
     }
 
@@ -1662,18 +1678,21 @@ mod tests {
             "batch",
             &outcome(
                 "exit status 1",
-                &format!("{}broken.png: unreadable\n", "noise line\n".repeat(1000)),
+                &format!(
+                    "{}broken.png: unreadable\n",
+                    "noise line — ü\n".repeat(1000)
+                ),
                 None,
             ),
         );
         assert!(
-            message.chars().count() <= MAX_FAILURE_BYTES + 256,
+            message.chars().count() <= MAX_FAILURE_CHARS + 256,
             "{}",
             message.chars().count()
         );
         assert!(message.ends_with("broken.png: unreadable"), "{message}");
         assert!(
-            message.contains("bytes omitted"),
+            message.contains("characters omitted"),
             "the cut says so: {message}"
         );
     }

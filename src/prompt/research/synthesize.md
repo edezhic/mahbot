@@ -1,4 +1,4 @@
-Write the answer to the question below from the accumulated research evidence. It is compact — roughly {{min}}–{{max}} KB — and has two jobs: what was established, and what follows from it.
+Write the answer to the question below from the accumulated research evidence. It is compact — roughly {{min}}–{{max}} characters — and has two jobs: what was established, and what follows from it.
 
 # Original Question
 

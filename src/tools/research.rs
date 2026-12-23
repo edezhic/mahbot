@@ -37,14 +37,17 @@ const DECOMPOSE_FAN_OUT: usize = 2;
 const GAP_ROUND_WIDTHS: &[usize] = &[4, 3, 2];
 /// The answer's size target and ceiling, covering the whole delivered answer; the rest lives in the
 /// detail file.
-const ANSWER_MIN_BYTES: usize = 10 * 1024;
-const ANSWER_MAX_BYTES: usize = 20 * 1024;
+const ANSWER_MIN_CHARS: usize = 10 * 1024;
+const ANSWER_MAX_CHARS: usize = 20 * 1024;
+/// Hard byte ceiling on an answer persisted into a pending job: the character ceiling allows at
+/// most four bytes per character, so this guard can never cut a valid character-budgeted answer.
+const ANSWER_MAX_STORED_BYTES: usize = ANSWER_MAX_CHARS * 4;
 /// How many claims the product-built answer names before deferring to the detail file.
 const ANSWER_LIST_CAP: usize = 25;
 /// How many open questions the answer names — tighter than [`ANSWER_LIST_CAP`] (fixed overhead).
 const ANSWER_OPEN_CAP: usize = 10;
-/// Byte cap on one product-built answer line, so one long finding cannot crowd the list out.
-const ANSWER_LINE_MAX_BYTES: usize = 400;
+/// Character cap on one product-built answer line, so one long finding cannot crowd the list out.
+const ANSWER_LINE_MAX_CHARS: usize = 400;
 const GAP_EXTRACTION_FAILED: &str = "gap extraction failed — remaining gaps unknown";
 /// The merge failed — every valid plan is concatenated and fitted, so no direction is lost.
 const PLAN_MERGE_FAILED: &str =
@@ -653,7 +656,13 @@ pub(crate) async fn resume_research_run(job_id: &str, ws: &Workspace) {
 /// Build the `<analyze-tool-result>` envelope both depths use; the caller's `job_id` is embedded so
 /// the answer correlates with the ack.
 fn build_async_research_message(job_id: &str, answer: &anyhow::Result<String>) -> String {
-    build_async_result_envelope(job_id, answer, None)
+    match answer {
+        Ok(text) if text.len() > ANSWER_MAX_STORED_BYTES => {
+            let bounded = crate::util::truncate_bytes(text, ANSWER_MAX_STORED_BYTES).to_string();
+            build_async_result_envelope(job_id, &Ok(bounded), None)
+        }
+        _ => build_async_result_envelope(job_id, answer, None),
+    }
 }
 
 #[derive(Debug, Default)]
@@ -2454,23 +2463,20 @@ fn record_synthesis_failure(
 fn reject_answer_size(
     loop_state: &mut crate::retry::RetryLoop,
     resp: &crate::ChatResponse,
-    bytes: usize,
+    chars: usize,
     floor: usize,
     ceiling: usize,
     feedback_key: &str,
 ) -> String {
-    let reason = format!(
-        "synthesis answer is {bytes} bytes (target {}–{} KB)",
-        floor / 1024,
-        ceiling / 1024
-    );
+    let reason =
+        format!("synthesis answer is {chars} characters (target {floor}–{ceiling} characters)");
     record_synthesis_failure(loop_state, FailureClass::ValidationOther, resp, &reason);
     substitute(
         &load_prompt(feedback_key),
         &[
-            ("{{bytes}}", &bytes.to_string()),
-            ("{{min}}", &(floor / 1024).to_string()),
-            ("{{max}}", &(ceiling / 1024).to_string()),
+            ("{{chars}}", &chars.to_string()),
+            ("{{min}}", &floor.to_string()),
+            ("{{max}}", &ceiling.to_string()),
         ],
     )
 }
@@ -2479,7 +2485,7 @@ fn reject_answer_size(
 /// idle timeout is the only per-attempt bound). A truncated, empty, over-long or failed attempt is
 /// re-produced with feedback — never trimmed. The answer is delivered only from a clean attempt
 /// within `ceiling`, so a reader never gets an over-ceiling or half-sentence answer; `ceiling` is
-/// [`ANSWER_MAX_BYTES`] less the room the open-questions section and detail reference need.
+/// [`ANSWER_MAX_CHARS`] less the room the open-questions section and detail reference need.
 #[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn synthesize(
     ws: &Workspace,
@@ -2504,15 +2510,16 @@ async fn synthesize(
     if open_list.is_empty() {
         open_list.push_str("- none recorded");
     }
-    let floor = ANSWER_MIN_BYTES.min(ceiling);
+    let floor = ANSWER_MIN_CHARS.min(ceiling);
+    let evidence_chars = evidence.chars().count();
     let mut base_user = substitute(
         &load_prompt("research/synthesize.md"),
         &[
             ("{{question}}", question),
             ("{{evidence}}", &evidence),
             ("{{open_questions}}", &open_list),
-            ("{{min}}", &(floor / 1024).to_string()),
-            ("{{max}}", &(ceiling / 1024).to_string()),
+            ("{{min}}", &floor.to_string()),
+            ("{{max}}", &ceiling.to_string()),
         ],
     );
     if let Some(abstain) = abstention {
@@ -2578,30 +2585,30 @@ async fn synthesize(
                 }
                 // An over-long attempt is re-produced, not trimmed: the detail is in the companion
                 // file.
-                if text.len() > ceiling {
+                let text_chars = text.chars().count();
+                if text_chars > ceiling {
                     feedback = reject_answer_size(
                         &mut loop_state,
                         &resp,
-                        text.len(),
+                        text_chars,
                         floor,
                         ceiling,
                         "research/synthesize_feedback_over_length.md",
                     );
                     last = Some(text);
                     last_problem = Some(format!(
-                        "the last attempt was over the {} KB answer ceiling",
-                        ceiling / 1024
+                        "the last attempt was over the {ceiling} character answer ceiling"
                     ));
                     continue;
                 }
                 // Below the target: one re-ask, then accept — thin evidence legitimately answers
                 // briefly.
-                if text.len() < floor && !asked_for_more && evidence.len() >= floor {
+                if text_chars < floor && !asked_for_more && evidence_chars >= floor {
                     asked_for_more = true;
                     feedback = reject_answer_size(
                         &mut loop_state,
                         &resp,
-                        text.len(),
+                        text_chars,
                         floor,
                         ceiling,
                         "research/synthesize_feedback_below_target.md",
@@ -2972,8 +2979,8 @@ struct RunReport<'a> {
     verification: &'a [VerificationResult],
     run_stats: &'a RunStats,
     budget: &'a ResearchBudget,
-    /// The run's open questions and their rendered compact section, computed once so the bytes
-    /// measured into the ceiling are the bytes the answer carries.
+    /// The run's open questions and their rendered compact section, computed once so the
+    /// characters measured into the ceiling are the characters the answer carries.
     open: &'a [String],
     open_section: &'a str,
     rounds_used: usize,
@@ -3002,14 +3009,21 @@ impl RunReport<'_> {
     fn answer(&self, reason: &str, ceiling: usize) -> String {
         let acc = &self.state.acc;
         let mut out = String::new();
+        let mut used = 0usize;
         // The reason can be an entire error chain: cap it rather than let the header be refused.
         let header = format!("## Deep Analysis Answer (incomplete — {reason})");
         push_answer_line(
             &mut out,
-            &cap_answer_line(&header, ANSWER_LINE_MAX_BYTES),
+            &mut used,
+            &cap_answer_line(&header, ANSWER_LINE_MAX_CHARS),
             ceiling,
         );
-        push_answer_line(&mut out, "\n### Evidence Gathered So Far\n\n", ceiling);
+        push_answer_line(
+            &mut out,
+            &mut used,
+            "\n### Evidence Gathered So Far\n\n",
+            ceiling,
+        );
         let claims: Vec<&Claim> = acc
             .claims
             .iter()
@@ -3023,7 +3037,7 @@ impl RunReport<'_> {
                 "- structured findings could not be extracted; the analysts' raw reports are in the \
                  detail file\n"
             };
-            push_answer_line(&mut out, line, ceiling);
+            push_answer_line(&mut out, &mut used, line, ceiling);
         } else {
             render_capped_answer_list(&mut out, &claims, ANSWER_LIST_CAP, Some(ceiling), |c| {
                 let mut line = String::new();
@@ -3099,11 +3113,13 @@ fn render_capped_answer_list<T>(
     render: impl Fn(&T) -> String,
 ) {
     let ceiling = bound.unwrap_or(usize::MAX);
+    let mut used = out.chars().count();
     let mut shown = 0usize;
     for item in items.iter().take(cap) {
         if !push_answer_line(
             out,
-            &cap_answer_line(&render(item), ANSWER_LINE_MAX_BYTES),
+            &mut used,
+            &cap_answer_line(&render(item), ANSWER_LINE_MAX_CHARS),
             ceiling,
         ) {
             break;
@@ -3113,6 +3129,7 @@ fn render_capped_answer_list<T>(
     if items.len() > shown {
         push_answer_line(
             out,
+            &mut used,
             &format!(
                 "- …and {} more, listed in full in the detail file\n",
                 items.len() - shown
@@ -3123,17 +3140,19 @@ fn render_capped_answer_list<T>(
 }
 
 /// Appends `line` if it fits `ceiling`; every answer line comes through here, the closing one too.
-fn push_answer_line(out: &mut String, line: &str, ceiling: usize) -> bool {
-    if out.len() + line.len() > ceiling {
+fn push_answer_line(out: &mut String, used: &mut usize, line: &str, ceiling: usize) -> bool {
+    let line_chars = line.chars().count();
+    if *used + line_chars > ceiling {
         return false;
     }
     out.push_str(line);
+    *used += line_chars;
     true
 }
 
-/// Cap one answer line at `max` bytes *including* its newline, marking the cut.
+/// Cap one answer line at `max` characters *including* its newline, marking the cut.
 fn cap_answer_line(line: &str, max: usize) -> String {
-    let mut capped = crate::util::cut_bytes(line.trim_end_matches('\n'), max.saturating_sub(1));
+    let mut capped = crate::util::cut_chars(line.trim_end_matches('\n'), max.saturating_sub(1));
     capped.push('\n');
     capped
 }
@@ -3147,11 +3166,11 @@ fn detail_reference(path: &Path) -> String {
     )
 }
 
-/// Bytes [`detail_reference`] occupies — reserved out of the ceiling; zero when there is no results
-/// directory.
+/// Characters [`detail_reference`] occupies — reserved out of the ceiling; zero when there is no
+/// results directory.
 fn detail_reference_len(job_id: &str) -> usize {
     crate::research_cleanup::detail_archive_path(job_id)
-        .map_or(0, |path| detail_reference(&path).len())
+        .map_or(0, |path| detail_reference(&path).chars().count())
 }
 
 /// The compact "Questions This Run Could Not Settle" section every answer ends with: the most
@@ -3169,10 +3188,10 @@ fn render_open_section(open: &[String]) -> String {
     out
 }
 
-/// Bytes the answer text may occupy: the ceiling less the open-questions section and the detail
-/// reference.
+/// Characters the answer text may occupy: the ceiling less the open-questions section and the
+/// detail reference.
 fn answer_text_ceiling(open_section: &str, job_id: &str) -> usize {
-    ANSWER_MAX_BYTES.saturating_sub(open_section.len() + detail_reference_len(job_id))
+    ANSWER_MAX_CHARS.saturating_sub(open_section.chars().count() + detail_reference_len(job_id))
 }
 
 /// Every question the run did not settle: the plan directions round 1 never examined, the gaps the
@@ -3595,7 +3614,7 @@ mod tests {
         crate::util::test::init_management_test_stores().await;
         let report = format!(
             "final synthesized report for the resumed run {}",
-            "r".repeat(ANSWER_MIN_BYTES)
+            "r".repeat(ANSWER_MIN_CHARS)
         );
         let fake = crate::util::test::FakeProvider::new().ok(&report);
         let _seam = crate::util::test::install_retry_seam(fake);
@@ -3686,7 +3705,7 @@ mod tests {
     #[serial_test::serial(provider, drain)] // serializes the process-global fake provider (providers::PROVIDER) + shutdown drain flag
     async fn an_over_long_synthesis_is_kept_in_the_detail_file_and_the_answer_still_ships() {
         crate::util::test::init_management_test_stores().await;
-        let over_long = format!("{} OVER-LONG-SYNTHESIS", "z".repeat(ANSWER_MAX_BYTES));
+        let over_long = format!("{} OVER-LONG-SYNTHESIS", "é".repeat(ANSWER_MAX_CHARS));
         let fake = crate::util::test::FakeProvider::new()
             .ok(&over_long)
             .ok(&over_long)
@@ -3729,7 +3748,7 @@ mod tests {
             serde_json::from_str(&envelope_json).unwrap();
         assert!(
             envelope.content.contains("over the")
-                && envelope.content.contains("KB answer ceiling")
+                && envelope.content.contains("character answer ceiling")
                 && envelope
                     .content
                     .contains("### Questions This Run Could Not Settle"),
@@ -3741,9 +3760,9 @@ mod tests {
             "an over-ceiling synthesis is never delivered as the answer"
         );
         assert!(
-            envelope.content.len() <= ANSWER_MAX_BYTES + 256,
-            "the delivered answer stays within its ceiling, framing aside: {} bytes",
-            envelope.content.len()
+            envelope.content.chars().count() <= ANSWER_MAX_CHARS + 256,
+            "the delivered answer stays within its ceiling, framing aside: {} characters",
+            envelope.content.chars().count()
         );
         let detail_path = crate::research_cleanup::detail_archive_path(job_id)
             .expect("the detail file is written next to the answer");
@@ -4102,7 +4121,7 @@ mod tests {
             ..ResearchState::default()
         };
         state.acc.claims = (0..200)
-            .map(|i| claim(&format!("{i} {}", "x".repeat(2000)), "s", "high"))
+            .map(|i| claim(&format!("{i} {}", "é".repeat(2000)), "s", "high"))
             .collect();
         let open = open_questions(&state, &[], "the question");
         let open_section = render_open_section(&open);
@@ -4122,10 +4141,10 @@ mod tests {
             AnswerSource::ProductBuilt("no evidence was gathered".to_string()),
             "job",
         );
-        let delivered_len = out.answer.len() + detail_reference_len("job");
+        let delivered_len = out.answer.chars().count() + detail_reference_len("job");
         assert!(
-            delivered_len <= ANSWER_MAX_BYTES,
-            "the answer stays at its own size, reference included: {delivered_len} bytes"
+            delivered_len <= ANSWER_MAX_CHARS,
+            "the answer stays at its own size, reference included: {delivered_len} characters"
         );
         assert!(
             out.answer
@@ -4134,8 +4153,8 @@ mod tests {
             out.answer
         );
         assert!(
-            out.answer.contains("0 xxxx")
-                && !out.answer.contains(&"x".repeat(ANSWER_LINE_MAX_BYTES)),
+            out.answer.contains("0 éééé")
+                && !out.answer.contains(&"é".repeat(ANSWER_LINE_MAX_CHARS)),
             "every shown line is capped"
         );
         assert!(
@@ -4145,7 +4164,7 @@ mod tests {
             "the open questions are named compactly, the rest deferred"
         );
         assert!(
-            out.detail.contains("open question 199") && out.detail.contains("199 xxxx"),
+            out.detail.contains("open question 199") && out.detail.contains("199 éééé"),
             "the detail file keeps everything"
         );
     }

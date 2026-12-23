@@ -49,7 +49,7 @@ use self::core::{
     AppInfo, Backend, Capture, ElementAct, MouseButton, Region, ScrollDirection, TargetSpec,
     describe_kind_name,
 };
-use crate::util::{TOOL_OUTPUT_BUDGET_BYTES, UnwrapPoison};
+use crate::util::{TOOL_OUTPUT_BUDGET_CHARS, UnwrapPoison};
 use crate::{Tool, Workspace};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -2056,7 +2056,7 @@ async fn wait_condition(cond: &WaitCondition) -> anyhow::Result<WaitOutcome> {
                 forget_gone_surface(cond.target.as_deref(), Some(&surface));
                 return Err(err);
             }
-            Err(err) => last_error = Some(crate::util::cut_bytes(&err.to_string(), 200)),
+            Err(err) => last_error = Some(crate::util::cut_chars(&err.to_string(), 200)),
         }
         if !within(deadline) {
             return Ok(WaitOutcome {
@@ -2137,7 +2137,7 @@ async fn wait_screen_change(cond: &WaitCondition) -> anyhow::Result<WaitOutcome>
                     return Ok(outcome(true, started.elapsed().as_secs_f64(), last_error));
                 }
             }
-            Ok(Err(err)) => last_error = Some(crate::util::cut_bytes(&err.to_string(), 200)),
+            Ok(Err(err)) => last_error = Some(crate::util::cut_chars(&err.to_string(), 200)),
             Err(_) => return Ok(outcome(false, started.elapsed().as_secs_f64(), last_error)),
         }
     }
@@ -2351,7 +2351,7 @@ async fn delivered_for_app(app: AppInfo, mut text: String) -> anyhow::Result<Del
             } else {
                 format!(
                     "its focused window could not be resolved: {}",
-                    crate::util::cut_bytes(&err.to_string(), 200)
+                    crate::util::cut_chars(&err.to_string(), 200)
                 )
             };
             Ok(Delivered::Read(format!(
@@ -2632,13 +2632,13 @@ fn render_and_record(surface: &TargetSpec, obs: core::Observation, budget: usize
 /// Fit a prefix and the refreshed observation that follows it into one tool output, keeping the
 /// observation intact by giving it whatever budget the prefix leaves.
 fn observation_report(prefix: String, surface: &TargetSpec, obs: core::Observation) -> String {
-    let max_prefix = TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(800);
-    let prefix = if prefix.len() > max_prefix {
-        crate::util::cut_bytes(&prefix, max_prefix)
+    let max_prefix = TOOL_OUTPUT_BUDGET_CHARS.saturating_sub(800);
+    let prefix = if prefix.chars().count() > max_prefix {
+        crate::util::cut_chars(&prefix, max_prefix)
     } else {
         prefix
     };
-    let budget = TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(prefix.len());
+    let budget = TOOL_OUTPUT_BUDGET_CHARS.saturating_sub(prefix.chars().count());
     format!("{prefix}{}", render_and_record(surface, obs, budget))
 }
 
@@ -2652,7 +2652,7 @@ async fn post_action_observe(surface: &TargetSpec) -> Result<core::Observation, 
             if core::is_surface_gone(&err) {
                 forget_gone_surface(None, Some(surface));
             }
-            Err(crate::util::cut_bytes(&err.to_string(), 400))
+            Err(crate::util::cut_chars(&err.to_string(), 400))
         }
     }
 }
@@ -2850,7 +2850,7 @@ async fn refresh_stale_ref(target: Option<&str>, reference: &str, err: anyhow::E
             }
             format!(
                 "{reason} — nothing was sent; the surface could not be observed to refresh refs: {}",
-                crate::util::cut_bytes(&refresh_err.to_string(), 300)
+                crate::util::cut_chars(&refresh_err.to_string(), 300)
             )
         }
     }
@@ -3164,7 +3164,7 @@ fn ensure_ref_target_match(
     Ok(())
 }
 
-/// Bytes reserved for a combined observation's screenshot summary line.
+/// Characters reserved for a combined observation's screenshot summary line.
 const SCREENSHOT_NOTE_RESERVE: usize = 640;
 
 /// Read a surface — the whole of it, part of what is already known, or what changed.
@@ -3206,12 +3206,12 @@ async fn observe(
                  it now",
                 no_look()
             );
-            return Ok(Delivered::Read(crate::util::cut_bytes(
+            return Ok(Delivered::Read(crate::util::cut_chars(
                 &message,
-                TOOL_OUTPUT_BUDGET_BYTES,
+                TOOL_OUTPUT_BUDGET_CHARS,
             )));
         };
-        let answer = core::render_narrow(&look, &narrow, refs_valid, TOOL_OUTPUT_BUDGET_BYTES)?;
+        let answer = core::render_narrow(&look, &narrow, refs_valid, TOOL_OUTPUT_BUDGET_CHARS)?;
         return Ok(Delivered::Read(answer));
     }
 
@@ -3219,21 +3219,21 @@ async fn observe(
     let counts = core::counts(&obs.root);
     // Rendered before the observation is remembered: the record owns the tree.
     let budget = if screenshot {
-        TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(SCREENSHOT_NOTE_RESERVE)
+        TOOL_OUTPUT_BUDGET_CHARS.saturating_sub(SCREENSHOT_NOTE_RESERVE)
     } else {
-        TOOL_OUTPUT_BUDGET_BYTES
+        TOOL_OUTPUT_BUDGET_CHARS
     };
     let mut full = render_full(&obs, counts, budget);
     if screenshot {
         let mark_obs = mark.then_some(&obs);
         match capture_on(&surface, None, mark_obs).await {
-            Ok(summary) => append_note_bounded(&mut full, &summary, TOOL_OUTPUT_BUDGET_BYTES),
+            Ok(summary) => append_note_bounded(&mut full, &summary, TOOL_OUTPUT_BUDGET_CHARS),
             Err(err) => {
                 let note = format!(
                     "[screenshot failed: {}]",
-                    crate::util::cut_bytes(&err.to_string(), 400)
+                    crate::util::cut_chars(&err.to_string(), 400)
                 );
-                append_note_bounded(&mut full, &note, TOOL_OUTPUT_BUDGET_BYTES);
+                append_note_bounded(&mut full, &note, TOOL_OUTPUT_BUDGET_CHARS);
             }
         }
     }
@@ -3251,7 +3251,7 @@ async fn observe_changed(surface: &TargetSpec) -> anyhow::Result<String> {
             &obs,
             counts,
             false,
-            TOOL_OUTPUT_BUDGET_BYTES,
+            TOOL_OUTPUT_BUDGET_CHARS,
         ));
     }
     let note = format!(
@@ -3261,9 +3261,9 @@ async fn observe_changed(surface: &TargetSpec) -> anyhow::Result<String> {
     let mut output = render_full(
         &obs,
         counts,
-        TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(note.len() + 2),
+        TOOL_OUTPUT_BUDGET_CHARS.saturating_sub(note.chars().count() + 2),
     );
-    append_note_bounded(&mut output, &note, TOOL_OUTPUT_BUDGET_BYTES);
+    append_note_bounded(&mut output, &note, TOOL_OUTPUT_BUDGET_CHARS);
     record_observation(surface, obs, counts);
     Ok(output)
 }
@@ -3285,7 +3285,9 @@ fn record_observation_unpinned(surface: &TargetSpec, obs: core::Observation, cou
 fn append_note_bounded(output: &mut String, note: &str, budget: usize) {
     let needs_newline = !output.is_empty() && !output.ends_with('\n');
     let prefix = usize::from(needs_newline);
-    if output.len() + prefix + note.len() <= budget {
+    let output_chars = output.chars().count();
+    let note_chars = note.chars().count();
+    if output_chars + prefix + note_chars <= budget {
         if needs_newline {
             output.push('\n');
         }
@@ -3293,12 +3295,12 @@ fn append_note_bounded(output: &mut String, note: &str, budget: usize) {
         output.push('\n');
         return;
     }
-    let available = budget.saturating_sub(output.len() + prefix);
+    let available = budget.saturating_sub(output_chars + prefix);
     if available >= 4 {
         if needs_newline {
             output.push('\n');
         }
-        output.push_str(&crate::util::cut_bytes(note, available.saturating_sub(1)));
+        output.push_str(&crate::util::cut_chars(note, available.saturating_sub(1)));
     }
 }
 
@@ -3323,13 +3325,13 @@ fn render_full(obs: &core::Observation, counts: core::Counts, budget: usize) -> 
             }
         )
     });
-    let hint_reserve = hint.as_ref().map_or(0, |hint| hint.len() + 2);
+    let hint_reserve = hint.as_ref().map_or(0, |hint| hint.chars().count() + 2);
     let mut output = core::render_tree_bounded(obs, counts, budget.saturating_sub(hint_reserve));
     if let Some(hint) = hint {
         append_note_bounded(&mut output, &hint, budget);
     }
-    if output.len() > budget {
-        return crate::util::cut_bytes(&output, budget);
+    if output.chars().count() > budget {
+        return crate::util::cut_chars(&output, budget);
     }
     output
 }

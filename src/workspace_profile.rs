@@ -32,12 +32,12 @@ pub(crate) const NONE: &str = "none";
 /// as its shipped role or a dropped slot.
 pub(crate) const PROFILE_TOKENS: [&str; 2] = [BUILTIN, NONE];
 
-/// The most a stored profile may occupy: the poll round reads it every tick. Sized so two criteria
-/// texts at [`MAX_CRITERIA_BYTES`] always fit, JSON escaping included.
-const MAX_STORED_PROFILE_BYTES: usize = 2 * MAX_CRITERIA_BYTES * 6 + 4_096;
+/// The most a stored profile may occupy, in serialized bytes: the poll round reads it every tick.
+/// Sized so two criteria texts at [`MAX_CRITERIA_CHARS`] always fit, JSON escaping included.
+const MAX_STORED_PROFILE_BYTES: usize = 2 * MAX_CRITERIA_CHARS * 6 + 4_096;
 
-/// The most one role's criteria may occupy, in bytes of the trimmed text.
-pub(crate) const MAX_CRITERIA_BYTES: usize = 20_480;
+/// The most one role's criteria may occupy, in characters of the trimmed text.
+pub(crate) const MAX_CRITERIA_CHARS: usize = 20_480;
 
 /// One staffable dispatch point: development plus verification's tester (never dropped) and
 /// reviewer (may be).
@@ -364,10 +364,10 @@ fn criteria_for(slot: Slot, criteria: &str) -> Result<(), EditError> {
             slot.token()
         )));
     }
-    let len = criteria.trim().len();
-    if len > MAX_CRITERIA_BYTES {
+    let len = criteria.trim().chars().count();
+    if len > MAX_CRITERIA_CHARS {
         return Err(EditError::Refused(format!(
-            "criteria may occupy {MAX_CRITERIA_BYTES} bytes, this text is {len}"
+            "criteria may occupy {MAX_CRITERIA_CHARS} characters, this text is {len} characters"
         )));
     }
     Ok(())
@@ -1054,17 +1054,18 @@ mod tests {
                 },
                 Edit::Criteria {
                     slot: Slot::Tester,
-                    text: "t".repeat(MAX_CRITERIA_BYTES + 1),
+                    text: "😀".repeat(MAX_CRITERIA_CHARS + 1),
                 },
             ],
         )
         .await
         .expect_err("a text over the bound refuses the batch");
         assert!(
-            refused
-                .to_string()
-                .contains(&MAX_CRITERIA_BYTES.to_string()),
-            "the refusal names the bound: {refused}"
+            refused.to_string().contains(&format!(
+                "{MAX_CRITERIA_CHARS} characters, this text is {} characters",
+                MAX_CRITERIA_CHARS + 1
+            )),
+            "the refusal names the bound in characters: {refused}"
         );
         assert!(
             stored.is_empty(),

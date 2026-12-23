@@ -1645,7 +1645,7 @@ async fn run_cargo_with_timeout(
             let stderr = String::from_utf8_lossy(&output.stderr);
             let stdout = String::from_utf8_lossy(&output.stdout);
             let combined = format!("stdout:\n{stdout}\nstderr:\n{stderr}");
-            let truncated = truncate_to_last_64k(&combined);
+            let truncated = truncate_to_last_64k_chars(&combined);
             Err(step.failure(format!(":\n```\n{truncated}\n```")))
         }
         Ok(Ok(_)) => {
@@ -1928,23 +1928,55 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
     }
 }
 
-fn truncate_to_last_64k(s: &str) -> String {
-    const MAX: usize = 64 * 1024;
-    if s.len() <= MAX {
+/// The most failure output kept, in characters.
+const TAIL_CHARS: usize = 64 * 1024;
+
+/// Hard byte guard for the kept tail: UTF-8 takes at most four bytes per character, so a tail
+/// within [`TAIL_CHARS`] always fits.
+const TAIL_BYTES: usize = TAIL_CHARS * 4;
+
+/// Keep the last [`TAIL_CHARS`] characters of a failing command's output, marking the cut.
+fn truncate_to_last_64k_chars(s: &str) -> String {
+    let total = s.chars().count();
+    if total <= TAIL_CHARS {
         return s.to_string();
     }
-    let start = s.ceil_char_boundary(s.len() - MAX);
-    format!(
-        "[…output truncated; showing last {} bytes…]\n{}",
-        MAX,
-        &s[start..]
-    )
+    let start = s
+        .char_indices()
+        .nth(total - TAIL_CHARS)
+        .map_or(s.len(), |(index, _)| index);
+    let mut tail = &s[start..];
+    // Hard byte guard: a tail within TAIL_CHARS characters always fits.
+    if tail.len() > TAIL_BYTES {
+        tail = crate::util::truncate_bytes(tail, TAIL_BYTES);
+    }
+    format!("[…output truncated; showing last {TAIL_CHARS} characters…]\n{tail}")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::util::lock::{lock_file_path, try_flock};
+
+    #[test]
+    fn the_failure_tail_is_budgeted_in_characters() {
+        let at_budget = "😀".repeat(TAIL_CHARS);
+        assert_eq!(
+            truncate_to_last_64k_chars(&at_budget),
+            at_budget,
+            "a tail at the character budget is kept whole"
+        );
+        let over = format!("{}tail", "😀".repeat(TAIL_CHARS));
+        let truncated = truncate_to_last_64k_chars(&over);
+        assert!(
+            truncated.contains(&format!("showing last {TAIL_CHARS} characters")),
+            "the marker states characters: {truncated}"
+        );
+        let tail = truncated.rsplit_once('\n').expect("marker and tail").1;
+        assert_eq!(tail.chars().count(), TAIL_CHARS);
+        assert!(tail.ends_with("tail"), "the last characters are kept");
+        assert!(tail.len() <= TAIL_BYTES, "the byte guard holds");
+    }
 
     #[test]
     fn test_try_acquire_lock_held_free() {

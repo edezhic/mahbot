@@ -375,7 +375,7 @@ impl Tool for GetTicketTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // Ticket content can exceed the ~5 KB tool-output trigger — the LLM needs it in full.
+        // Ticket content can exceed the ~5000-character tool-output trigger — the LLM needs it in full.
         true
     }
 

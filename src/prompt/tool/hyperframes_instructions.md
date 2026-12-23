@@ -107,7 +107,7 @@ The product sets no overall time limit on a render, and a long one is not a stal
 - `normalize_audio`: sets one clip's `data-volume` to an LUFS target or matches a reference clip's loudness; `write: false` reports the gain without changing `index.html`.
 - `remove_background`: cuts a subject out of a video or image to a transparent WebM, ProRes 4444 MOV or PNG.
 
-A long `timeline`, `transcribe`, `audio` or `normalize_audio` answer is shortened to its head and tail with the omitted byte count.
+A long `timeline`, `transcribe`, `audio` or `normalize_audio` answer is shortened to its head and tail with the omitted character count.
 
 ## Before you deliver
 

@@ -915,7 +915,7 @@ impl Tool for WebSearchTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // Results can exceed the 5 KB budget — the LLM needs the passages in full.
+        // Results can exceed the 5000-character budget — the LLM needs the passages in full.
         true
     }
 

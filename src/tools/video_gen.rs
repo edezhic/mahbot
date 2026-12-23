@@ -772,7 +772,7 @@ impl Tool for VideoGenTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // The result is the marker plus the clip's timeline, which can exceed the 5 KB budget.
+        // The result is the marker plus the clip's timeline, which can exceed the ~5000-character budget.
         true
     }
 

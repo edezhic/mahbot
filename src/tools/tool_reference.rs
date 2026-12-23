@@ -187,7 +187,7 @@ impl Tool for ReferenceTool {
         )
     }
 
-    /// A reference is read to be followed: the ~5 KB budget would cut it.
+    /// A reference is read to be followed: the ~5000-character budget would cut it.
     fn preserve_full_output(&self) -> bool {
         true
     }

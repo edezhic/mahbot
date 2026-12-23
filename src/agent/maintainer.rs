@@ -16,9 +16,11 @@ use crate::db;
 /// Pre-dev tickets past which the maintainer stops filing.
 const MAX_PRE_DEV_TICKETS: i64 = 5;
 
-/// UTF-8 byte budget for the serialized recommendations array: cut at save time, never at
-/// injection time.
-const MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES: usize = 2048;
+/// Character budget for the recommendations kept at save time, never at injection time.
+const MAINTAINER_RECOMMENDATIONS_BUDGET_CHARS: usize = 2048;
+/// Hard byte guard for the serialized recommendations array: UTF-8 takes at most four bytes per
+/// character, so a char-budgeted array always fits.
+const MAINTAINER_RECOMMENDATIONS_STORED_BYTES: usize = MAINTAINER_RECOMMENDATIONS_BUDGET_CHARS * 4;
 /// Older recommendations are not injected, and are cleared at dispatch.
 const MAINTAINER_RECOMMENDATIONS_MAX_AGE_DAYS: i64 = 7;
 
@@ -220,20 +222,27 @@ async fn extract_and_store_recommendations(agent: &mut Agent, ws: &Workspace) {
     }
 }
 
-/// Bound the recommendations to [`MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES`] of serialized UTF-8
-/// bytes: drop empty items, keep whole items while the array fits — an oversized item is dropped,
-/// not split.
+/// Bound the recommendations to [`MAINTAINER_RECOMMENDATIONS_BUDGET_CHARS`] characters: drop empty
+/// items, keep whole items while their text fits — an oversized item is dropped, not split. The
+/// serialized array is also held under [`MAINTAINER_RECOMMENDATIONS_STORED_BYTES`] as a hard
+/// storage guard.
 #[must_use]
 fn cap_recommendations(recs: Vec<String>) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
+    let mut chars = 0usize;
     for item in recs {
         let trimmed = item.trim().to_string();
         if trimmed.is_empty() {
             continue;
         }
+        let item_chars = trimmed.chars().count();
+        if chars + item_chars > MAINTAINER_RECOMMENDATIONS_BUDGET_CHARS {
+            break;
+        }
+        chars += item_chars;
         kept.push(trimmed);
         let fits = serde_json::to_string(&kept)
-            .is_ok_and(|s| s.len() <= MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES);
+            .is_ok_and(|s| s.len() <= MAINTAINER_RECOMMENDATIONS_STORED_BYTES);
         if !fits {
             kept.pop();
             break;
@@ -454,12 +463,24 @@ mod tests {
 
         let recs: Vec<String> = (0..20).map(|_| "x".repeat(100)).collect();
         let out = cap_recommendations(recs);
-        assert_eq!(out.len(), 19);
+        assert_eq!(out.len(), 20);
         assert!(
-            serde_json::to_string(&out).unwrap().len() <= MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES
+            out.iter().map(|item| item.chars().count()).sum::<usize>()
+                <= MAINTAINER_RECOMMENDATIONS_BUDGET_CHARS
+        );
+        assert!(
+            serde_json::to_string(&out).unwrap().len() <= MAINTAINER_RECOMMENDATIONS_STORED_BYTES
         );
 
         assert!(cap_recommendations(vec!["y".repeat(3000)]).is_empty());
+
+        // Multibyte items are budgeted in characters: 21 × 100 characters keeps 20, not 2.
+        let recs: Vec<String> = (0..21).map(|_| "😀".repeat(100)).collect();
+        let out = cap_recommendations(recs);
+        assert_eq!(out.len(), 20);
+        assert!(
+            serde_json::to_string(&out).unwrap().len() <= MAINTAINER_RECOMMENDATIONS_STORED_BYTES
+        );
     }
 
     #[test]

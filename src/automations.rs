@@ -1235,7 +1235,7 @@ fn trigger_notification(
             let shown = if !outcome.output.is_empty() {
                 crate::util::truncate_sandwich(
                     &outcome.output,
-                    crate::util::TOOL_OUTPUT_BUDGET_BYTES,
+                    crate::util::TOOL_OUTPUT_BUDGET_CHARS,
                     "check output",
                 )
             } else if outcome.has_output {
@@ -1258,7 +1258,7 @@ fn trigger_notification(
                 "\n\n{}",
                 crate::util::truncate_sandwich(
                     answer,
-                    crate::util::TOOL_OUTPUT_BUDGET_BYTES,
+                    crate::util::TOOL_OUTPUT_BUDGET_CHARS,
                     "check output",
                 )
             ),

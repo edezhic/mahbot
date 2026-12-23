@@ -580,9 +580,9 @@ mod tests {
         }
         let text = article_text(&message(&json!([block]))).expect("the outer blocks still read");
         assert!(
-            text.len() < 4096,
-            "the cap must bound the text, got {} bytes",
-            text.len()
+            text.chars().count() < 4096,
+            "the cap must bound the text, got {} characters",
+            text.chars().count()
         );
     }
 

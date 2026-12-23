@@ -302,7 +302,7 @@ impl Tool for PhotocraftTool {
     }
 
     fn preserve_full_output(&self) -> bool {
-        // The reference document arrives whole; every other answer is capped at MAX_ANSWER_BYTES.
+        // The reference document arrives whole; every other answer is capped at MAX_ANSWER_CHARS.
         true
     }
 
@@ -430,7 +430,7 @@ impl PhotocraftTool {
         // The vendor answers one JSON line per step; the marker is appended after the answer.
         let answer = crate::photocraft::capped_lines(
             &answer,
-            crate::photocraft::MAX_ANSWER_BYTES.saturating_sub(marker.len() + 1),
+            crate::photocraft::MAX_ANSWER_CHARS.saturating_sub(marker.chars().count() + 1),
             "step",
             "",
         );

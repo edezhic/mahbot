@@ -385,9 +385,9 @@ fn required_without_value(package: &Value) -> Vec<String> {
     missing
 }
 
-/// The connection name a registry entry suggests: the whole name with `/` as `-`, capped at 64 with
-/// the tail kept, because that is what tells one server from another. The registry name is unique,
-/// the last segment is not (`.../mcp` is common, and `add` refuses a duplicate).
+/// The connection name a registry entry suggests: the whole name with `/` as `-`, capped at 64
+/// characters with the tail kept, because that is what tells one server from another. The registry
+/// name is unique, the last segment is not (`.../mcp` is common, and `add` refuses a duplicate).
 fn short_name(name: &str) -> String {
     let mut reduced: String = name
         .chars()
@@ -399,8 +399,13 @@ fn short_name(name: &str) -> String {
             }
         })
         .collect();
-    if reduced.len() > 64 {
-        reduced = reduced.split_off(reduced.len() - 64);
+    let chars = reduced.chars().count();
+    if chars > 64 {
+        let start = reduced
+            .char_indices()
+            .nth(chars - 64)
+            .map_or(reduced.len(), |(index, _)| index);
+        reduced = reduced[start..].to_string();
     }
     match reduced.trim_start_matches('.') {
         "" => "mcp-server".to_string(),

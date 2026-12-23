@@ -35,7 +35,7 @@ const PROBE_REQUEST_TIMEOUT_SECS: u64 = 60;
 
 const PROBE_MAX_TOKENS: u32 = 16;
 
-const PROBE_DETAIL_MAX_BYTES: usize = 300;
+const PROBE_DETAIL_MAX_CHARS: usize = 300;
 
 /// A 32×32 solid-colour PNG as a data URI: large enough for vision encoders that reject 1×1
 /// images, small enough that the probe costs a fraction of a cent.
@@ -322,7 +322,7 @@ fn classify_probe_response(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(body) else {
             return ProbeResult::Unknown(format!(
                 "unparseable response body: {}",
-                truncate(body.trim(), PROBE_DETAIL_MAX_BYTES)
+                truncate(body.trim(), PROBE_DETAIL_MAX_CHARS)
             ));
         };
         if let Some(serving) = value.get("provider").and_then(serde_json::Value::as_str)
@@ -340,7 +340,7 @@ fn classify_probe_response(
         {
             return ProbeResult::Unknown(format!(
                 "response body has no choices: {}",
-                truncate(body.trim(), PROBE_DETAIL_MAX_BYTES)
+                truncate(body.trim(), PROBE_DETAIL_MAX_CHARS)
             ));
         }
         let cost = value
@@ -380,7 +380,7 @@ fn classify_provider_error(error: &serde_json::Value, body: &str) -> ProbeResult
         let message = message.trim();
         let detail = format!(
             "provider error: {}",
-            truncate(message, PROBE_DETAIL_MAX_BYTES)
+            truncate(message, PROBE_DETAIL_MAX_CHARS)
         );
         return classify_failure(None, detail, Some(message));
     }
@@ -393,15 +393,15 @@ fn classify_provider_error(error: &serde_json::Value, body: &str) -> ProbeResult
         || {
             format!(
                 "provider error: {}",
-                truncate(body.trim(), PROBE_DETAIL_MAX_BYTES)
+                truncate(body.trim(), PROBE_DETAIL_MAX_CHARS)
             )
         },
         |m| match code {
             Some(code) => format!(
                 "provider error {code}: {}",
-                truncate(m, PROBE_DETAIL_MAX_BYTES)
+                truncate(m, PROBE_DETAIL_MAX_CHARS)
             ),
-            None => format!("provider error: {}", truncate(m, PROBE_DETAIL_MAX_BYTES)),
+            None => format!("provider error: {}", truncate(m, PROBE_DETAIL_MAX_CHARS)),
         },
     );
     classify_failure(code, detail, message.as_deref())
@@ -446,7 +446,7 @@ fn detail_from_body(status: reqwest::StatusCode, body: &str) -> String {
                 .or_else(|| error_message(&value))
         })
         .unwrap_or_else(|| trimmed.to_string());
-    let message = truncate(message.trim(), PROBE_DETAIL_MAX_BYTES);
+    let message = truncate(message.trim(), PROBE_DETAIL_MAX_CHARS);
     let code = status.as_u16();
     if message.is_empty() {
         format!("HTTP {code}")

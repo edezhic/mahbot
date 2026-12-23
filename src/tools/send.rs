@@ -1596,7 +1596,7 @@ mod tests {
         let before = pending().await;
         let oversized = format!(
             "{{\"type\":\"string\",\"description\":\"{}\"}}",
-            "x".repeat(crate::extract::MAX_TEXT_BYTES)
+            "😀".repeat(crate::extract::MAX_TEXT_CHARS)
         );
         for bad in [
             // A keyword this product cannot enforce is refused rather than silently ignored.

@@ -371,9 +371,18 @@ mod tests {
             );
         }
 
-        let long = DRIFT.to_string().repeat(1_000);
+        let long = format!("{DRIFT}{}", "😀".repeat(MAX_SCAN_CHARS));
         let step = line_for_step("", Some(&long)).expect("the step carries text");
-        assert!(step.hover.is_some_and(|t| t.len() <= MAX_SCAN_CHARS));
+        let hover = step.hover.expect("the step carries hover text");
+        assert!(
+            hover.chars().count() <= MAX_SCAN_CHARS,
+            "hover is bounded in characters, got {}",
+            hover.chars().count()
+        );
+        assert!(
+            hover.len() > MAX_SCAN_CHARS,
+            "the multibyte fixture exercises the character bound, not a byte one"
+        );
 
         // Abbreviations, file names and decimals do not split sentences.
         let text = format!("{SPLIT_HEAD} {TAIL}");

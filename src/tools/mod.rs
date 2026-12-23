@@ -410,8 +410,8 @@ pub(crate) fn action_entry_schema(
 /// Prefix of a failed tool result — shared so the research wrap-up checks the marker this produces.
 pub(crate) const TOOL_FAILURE_MARKER: &str = "Tool call failed.";
 
-/// Byte cap for the argument preview, so a multi-byte argument cannot eat the reason's budget.
-const TOOL_FAILURE_ARGS_PREVIEW_BYTES: usize = 1_000;
+/// Character cap for the argument preview inside the failure envelope.
+const TOOL_FAILURE_ARGS_PREVIEW_CHARS: usize = 1_000;
 
 /// What the caller wraps a tool's own fault text with before it reaches
 /// [`format_tool_failure_feedback`] — see [`tool_failure_reason`].
@@ -423,15 +423,16 @@ pub(crate) fn tool_failure_reason(tool_name: &str, fault: &str) -> String {
 }
 
 /// The room a fault may NOT take inside the delivered result: the wrapper plus everything the
-/// formatter spends — the marker, the labels, the tool name, the capped preview.
-pub(crate) const fn tool_failure_envelope_bytes(tool_name_len: usize) -> usize {
+/// formatter spends — the marker, the labels, the tool name, the capped preview. Every constant
+/// counted here is ASCII, so `.len()` is its character count.
+pub(crate) const fn tool_failure_envelope_chars(tool_name_chars: usize) -> usize {
     TOOL_FAILURE_REASON_PREFIX.len()
-        + tool_name_len
+        + tool_name_chars
         + ": ".len()
         + TOOL_FAILURE_MARKER.len()
         + "\ntool: \narguments: \nreason:\n".len()
-        + tool_name_len
-        + TOOL_FAILURE_ARGS_PREVIEW_BYTES
+        + tool_name_chars
+        + TOOL_FAILURE_ARGS_PREVIEW_CHARS
 }
 
 #[must_use]
@@ -441,7 +442,7 @@ pub(crate) fn format_tool_failure_feedback(
     reason: &str,
 ) -> String {
     let args = tool_args.to_string();
-    let args_preview = crate::util::cut_bytes(&args, TOOL_FAILURE_ARGS_PREVIEW_BYTES);
+    let args_preview = crate::util::cut_chars(&args, TOOL_FAILURE_ARGS_PREVIEW_CHARS);
     format!(
         "{TOOL_FAILURE_MARKER}\n\
          tool: {tool_name}\n\
@@ -1432,7 +1433,7 @@ mod tests {
         let fault = "Image generation failed: no picture was produced.";
         let args = serde_json::json!({ "prompt": "生成".repeat(600) });
         let args_str = args.to_string();
-        assert!(args_str.len() > TOOL_FAILURE_ARGS_PREVIEW_BYTES);
+        assert!(args_str.chars().count() > TOOL_FAILURE_ARGS_PREVIEW_CHARS);
         // The fault reaches the formatter in the caller's wrapper, as it does in production.
         let reason = tool_failure_reason(tool, fault);
         let feedback = format_tool_failure_feedback(tool, &args, &reason);
@@ -1443,22 +1444,23 @@ mod tests {
         assert!(
             preview.ends_with('…'),
             "a cut preview says so: {}",
-            preview.len()
+            preview.chars().count()
         );
         assert!(
-            preview.len() <= TOOL_FAILURE_ARGS_PREVIEW_BYTES,
+            preview.chars().count() <= TOOL_FAILURE_ARGS_PREVIEW_CHARS,
             "{preview}"
         );
         assert!(
             args_str.starts_with(preview.trim_end_matches('…')),
             "the preview is the head of the arguments"
         );
-        // The reserve covers wrapper and envelope, leaving the fault text a byte or two of slack.
+        // The reserve covers wrapper and envelope, leaving the fault text a character or two of slack.
         assert!(
-            feedback.len() <= tool_failure_envelope_bytes(tool.len()) + fault.len(),
-            "{} bytes for a fault text of {}",
-            feedback.len(),
-            fault.len()
+            feedback.chars().count()
+                <= tool_failure_envelope_chars(tool.chars().count()) + fault.chars().count(),
+            "{} characters for a fault text of {}",
+            feedback.chars().count(),
+            fault.chars().count()
         );
         assert_eq!(crate::util::truncate_tool_output(&feedback), feedback);
     }

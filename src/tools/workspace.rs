@@ -16,15 +16,16 @@ use crate::workspace_profile;
 use crate::workspace_profile::{Profile, Runs, Slot, SlotRole};
 use crate::{Role, Tool, Workspace, WorkspaceStatus};
 
-/// The tool's own byte budget, because the framework's ~5 KB truncation is off for it: `board` and
-/// the shortened `ticket` view bound themselves, and a byte cap is needed alongside
-/// [`BOARD_LINE_LIMIT`] since a title, a description and a comment are all unbounded. `ticket` with
-/// `full: true` is exempt.
-const OUTPUT_BYTE_LIMIT: usize = 24_000;
+/// The tool's own character budget, because the framework's ~5000-character truncation is off for
+/// it: `board` and the shortened `ticket` view bound themselves, and a character cap is needed
+/// alongside [`BOARD_LINE_LIMIT`] since a title, a description and a comment are all unbounded.
+/// `ticket` with `full: true` is exempt.
+const OUTPUT_CHAR_LIMIT: usize = 24_000;
 const BOARD_LINE_LIMIT: usize = 100;
 
-/// The most of one criteria text the read-back prints; a longer one is omitted with a pointer.
-const CRITERIA_SHOWN_BYTES: usize = 1_800;
+/// The most of one criteria text the read-back prints, in characters; a longer one is omitted with
+/// a pointer.
+const CRITERIA_SHOWN_CHARS: usize = 1_800;
 
 /// The one wording for an empty managed set, so `list` and a fleet-wide pause agree.
 const NO_WORKSPACE: &str = "No managed workspaces exist.";
@@ -424,12 +425,12 @@ fn criteria_line(profile: &Profile, slot: Slot, role: &SlotRole) -> String {
         out
     };
     // Never cut a list short: one too long is omitted, with a pointer to where it reads whole.
-    if rendered.len() > CRITERIA_SHOWN_BYTES {
+    if rendered.chars().count() > CRITERIA_SHOWN_CHARS {
         return format!(
-            "- {} criteria{head}: omitted — {} bytes, too long for this answer; read it in full in \
-             the desktop window's Settings → Workspaces → profile",
+            "- {} criteria{head}: omitted — {} characters, too long for this answer; read it in \
+             full in the desktop window's Settings → Workspaces → profile",
             slot.token(),
-            read.text.len()
+            read.text.chars().count()
         );
     }
     rendered
@@ -885,18 +886,23 @@ async fn list_board(only: Option<&str>, phase: Option<&str>) -> anyhow::Result<S
     }
     let total = tickets.len();
     let mut lines = Vec::new();
-    let mut bytes = 0;
+    let mut chars = 0;
     for t in &tickets {
         let mut line = t.short_display();
+        let line_chars = line.chars().count();
         if !lines.is_empty()
-            && (lines.len() == BOARD_LINE_LIMIT || bytes + line.len() > OUTPUT_BYTE_LIMIT)
+            && (lines.len() == BOARD_LINE_LIMIT || chars + line_chars > OUTPUT_CHAR_LIMIT)
         {
             break;
         }
         // The first line is always shown — never "the first 0 of N tickets" — so a line over the
         // whole budget is cut.
-        line = crate::util::cut_bytes(&line, OUTPUT_BYTE_LIMIT);
-        bytes += line.len() + 1;
+        if line_chars > OUTPUT_CHAR_LIMIT {
+            line = crate::util::cut_chars(&line, OUTPUT_CHAR_LIMIT);
+            chars += OUTPUT_CHAR_LIMIT + 1;
+        } else {
+            chars += line_chars + 1;
+        }
         lines.push(line);
     }
     let shown = lines.len();
@@ -926,12 +932,12 @@ async fn show_ticket(ticket_id: &str, full: bool) -> anyhow::Result<String> {
     let shortened = ticket.detailed_display_limited();
     // The newest comments come back in full, so this still bounds a huge one; `full: true` is the
     // unbounded read.
-    if shortened.len() <= OUTPUT_BYTE_LIMIT {
+    if shortened.chars().count() <= OUTPUT_CHAR_LIMIT {
         return Ok(shortened);
     }
     Ok(format!(
-        "{}…\n(shortened view cut short — pass `full: true` for the ticket whole and unclipped.)",
-        crate::util::truncate_bytes(&shortened, OUTPUT_BYTE_LIMIT)
+        "{}\n(shortened view cut short — pass `full: true` for the ticket whole and unclipped.)",
+        crate::util::cut_chars(&shortened, OUTPUT_CHAR_LIMIT)
     ))
 }
 
@@ -1487,12 +1493,17 @@ mod tests {
             .expect("confirm");
 
         let mut text = String::new();
-        while text.len() + 101 <= crate::workspace_profile::MAX_CRITERIA_BYTES {
-            text.push_str(&"x".repeat(100));
+        while text.chars().count() + 101 <= crate::workspace_profile::MAX_CRITERIA_CHARS {
+            text.push_str(&"😀".repeat(100));
             text.push('\n');
         }
-        text.push_str(&"x".repeat(crate::workspace_profile::MAX_CRITERIA_BYTES - text.len()));
-        assert_eq!(text.len(), crate::workspace_profile::MAX_CRITERIA_BYTES);
+        text.push_str(
+            &"😀".repeat(crate::workspace_profile::MAX_CRITERIA_CHARS - text.chars().count()),
+        );
+        assert_eq!(
+            text.chars().count(),
+            crate::workspace_profile::MAX_CRITERIA_CHARS
+        );
         for stage in ["reviewer", "tester"] {
             tool.execute(
                 &ws,
@@ -1515,12 +1526,16 @@ mod tests {
         )
         .expect("two texts at the bound make one readable profile");
         assert_eq!(
-            profile.criteria(Slot::Reviewer).map(str::len),
-            Some(crate::workspace_profile::MAX_CRITERIA_BYTES)
+            profile
+                .criteria(Slot::Reviewer)
+                .map(|text| text.chars().count()),
+            Some(crate::workspace_profile::MAX_CRITERIA_CHARS)
         );
         assert_eq!(
-            profile.criteria(Slot::Tester).map(str::len),
-            Some(crate::workspace_profile::MAX_CRITERIA_BYTES)
+            profile
+                .criteria(Slot::Tester)
+                .map(|text| text.chars().count()),
+            Some(crate::workspace_profile::MAX_CRITERIA_CHARS)
         );
 
         let read = tool
@@ -1529,7 +1544,10 @@ mod tests {
             .expect("profile");
         for stage in ["reviewer", "tester"] {
             assert!(
-                read.contains(&format!("- {stage} criteria: omitted — 20480 bytes")),
+                read.contains(&format!(
+                    "- {stage} criteria: omitted — {} characters",
+                    crate::workspace_profile::MAX_CRITERIA_CHARS
+                )),
                 "a text too long for the answer is omitted whole: {read}"
             );
         }
@@ -1538,9 +1556,9 @@ mod tests {
             "the owner is told where to read it in full: {read}"
         );
         assert!(
-            read.len() < crate::util::TOOL_OUTPUT_BUDGET_BYTES,
-            "the answer stays inside the tool-output budget, so nothing is cut: {}",
-            read.len()
+            read.chars().count() < crate::util::TOOL_OUTPUT_BUDGET_CHARS,
+            "the answer stays inside the tool-output budget, so nothing is cut: {} characters",
+            read.chars().count()
         );
     }
 }

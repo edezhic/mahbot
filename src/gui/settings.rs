@@ -18,7 +18,7 @@ use crate::telegram_bot_api::{self, Health, Mode};
 use crate::tools::custom::ToolListing;
 use crate::users::telegram;
 use crate::util::model_state::ModelState;
-use crate::workspace_profile::MAX_CRITERIA_BYTES;
+use crate::workspace_profile::MAX_CRITERIA_CHARS;
 
 use iced::widget::Text;
 use iced::widget::text::IntoFragment;
@@ -2491,16 +2491,16 @@ impl SettingsState {
         if let Some(field) = &slot.criteria {
             // The limit is judged on the trimmed text, so the counter measures the same thing — a
             // trailing newline must not read as over the bound.
-            let bytes = field.buffer.text().trim().len();
+            let chars = field.buffer.text().trim().chars().count();
             block = block.push(
                 row![
                     text(format!("criteria — {}", field.origin))
                         .size(theme::TEXT_11)
                         .color(theme::TEXT_MUTED)
                         .width(Length::Fill),
-                    text(format!("{bytes}/{MAX_CRITERIA_BYTES}"))
+                    text(format!("{chars}/{MAX_CRITERIA_CHARS}"))
                         .size(theme::TEXT_11)
-                        .color(if bytes > MAX_CRITERIA_BYTES {
+                        .color(if chars > MAX_CRITERIA_CHARS {
                             theme::STATUS_ERROR
                         } else {
                             theme::TEXT_SECONDARY

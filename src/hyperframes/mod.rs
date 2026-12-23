@@ -516,7 +516,7 @@ fn after_write_failure(failure: &Envelope) -> PostWrite {
     let named = if named.trim().is_empty() {
         "no diagnosis".to_string()
     } else {
-        crate::util::cut_bytes(&named, NOTE_BUDGET_BYTES)
+        crate::util::cut_chars(&named, NOTE_BUDGET_CHARS)
     };
     PostWrite {
         sentence: format!(
@@ -605,7 +605,7 @@ fn render_failure(outcome: &ProgramOutcome, output: &Path) -> String {
     if !tail.is_empty() {
         let _ = write!(message, "\n{tail}");
     }
-    crate::util::cut_bytes(&message, MESSAGE_BUDGET_BYTES)
+    crate::util::cut_chars(&message, MESSAGE_BUDGET_CHARS)
 }
 
 pub(crate) struct CheckReport {
@@ -1255,7 +1255,7 @@ fn run_failure(outcome: &ProgramOutcome, subject: &str, ceiling: Option<Duration
         } else {
             format!("{subject} failed: {}\n{tail}", outcome.detail)
         };
-        return crate::util::cut_bytes(&text, MESSAGE_BUDGET_BYTES);
+        return crate::util::cut_chars(&text, MESSAGE_BUDGET_CHARS);
     };
     envelope_failure(&failure, subject)
 }
@@ -1266,7 +1266,7 @@ fn run_failure(outcome: &ProgramOutcome, subject: &str, ceiling: Option<Duration
 /// `code` and `message` lead, then `hint`, where a throwing composition script or a missing asset
 /// is explained. Remedy lines are removed and a machine-side gap is named in this module's voice.
 ///
-/// The result is held to [`MESSAGE_BUDGET_BYTES`], and the hint pays for itself first: it is the
+/// The result is held to [`MESSAGE_BUDGET_CHARS`], and the hint pays for itself first: it is the
 /// one line that says what to do.
 fn envelope_failure(failure: &Envelope, subject: &str) -> String {
     let message = without_remedies(&failure.message);
@@ -1286,13 +1286,13 @@ fn envelope_failure(failure: &Envelope, subject: &str) -> String {
         .map(without_remedies)
         .filter(|hint| !hint.is_empty())
         .map(|hint| {
-            let hint = crate::util::cut_bytes(&hint, HINT_BUDGET_BYTES);
+            let hint = crate::util::cut_chars(&hint, HINT_BUDGET_CHARS);
             format!("\n  hint: {hint}")
         })
         .unwrap_or_default();
-    let head = crate::util::cut_bytes(
+    let head = crate::util::cut_chars(
         &head,
-        MESSAGE_BUDGET_BYTES.saturating_sub(note.len() + hint.len()),
+        MESSAGE_BUDGET_CHARS.saturating_sub(note.chars().count() + hint.chars().count()),
     );
     let message = format!("{head}{note}{hint}");
     if message.trim().is_empty() {
@@ -1344,7 +1344,7 @@ fn late_failure(output: &str) -> Option<PostWrite> {
     Some(PostWrite {
         sentence: format!(
             "the file was written; a step after the render failed: {}",
-            crate::util::cut_bytes(&message, NOTE_BUDGET_BYTES)
+            crate::util::cut_chars(&message, NOTE_BUDGET_CHARS)
         ),
         message,
     })
@@ -1693,13 +1693,13 @@ fn opens_with_command(clause: &str) -> bool {
 
 /// How much of a failure message an agent is handed: enough to act on, short enough to stay one
 /// message.
-const MESSAGE_BUDGET_BYTES: usize = 1200;
+const MESSAGE_BUDGET_CHARS: usize = 1200;
 
 /// How much of that budget the vendor's `hint` may take: it outranks the message but leaves room
 /// for the code and the first line of what went wrong.
-const HINT_BUDGET_BYTES: usize = 800;
+const HINT_BUDGET_CHARS: usize = 800;
 
-const NOTE_BUDGET_BYTES: usize = 400;
+const NOTE_BUDGET_CHARS: usize = 400;
 
 /// The boot task: bring an installed copy to the newest npm release. Nothing is installed when the
 /// tool has never been used, and a failure never invalidates the working copy.
@@ -1898,7 +1898,7 @@ mod tests {
     /// product never gives — is dropped however long the message runs.
     #[test]
     fn the_note_and_the_hint_are_paid_for_before_the_prose_is_cut() {
-        let prose = "prose ".repeat(400);
+        let prose = "prose é ".repeat(400);
 
         let output = format!(
             "{{\"ok\":false,\"error\":{{\"code\":\"runtime_error\",\"message\":\"{prose}\
@@ -1907,9 +1907,9 @@ mod tests {
         let message = run_failure(&failed(&output), RENDER, None);
         assert!(message.contains("machine-side gap"), "got: {message}");
         assert!(
-            message.len() <= MESSAGE_BUDGET_BYTES + '…'.len_utf8(),
-            "got {} bytes",
-            message.len()
+            message.chars().count() <= MESSAGE_BUDGET_CHARS + 1,
+            "got {} characters",
+            message.chars().count()
         );
 
         let output = format!(
@@ -1928,9 +1928,9 @@ mod tests {
         );
         assert!(!message.contains("--docker"), "got: {message}");
         assert!(
-            message.len() <= MESSAGE_BUDGET_BYTES + '…'.len_utf8(),
-            "got {} bytes",
-            message.len()
+            message.chars().count() <= MESSAGE_BUDGET_CHARS + 1,
+            "got {} characters",
+            message.chars().count()
         );
     }
 

@@ -187,13 +187,20 @@ pub(crate) fn injected_image_user_message(markers: &[String]) -> String {
     message
 }
 
+/// Cut `text` to at most `max_chars` characters, marking the cut with an ellipsis.
 #[must_use]
-pub(crate) fn cut_bytes(text: &str, max_bytes: usize) -> String {
-    if text.len() <= max_bytes {
+pub(crate) fn cut_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
         return text.to_string();
     }
-    match max_bytes.checked_sub('…'.len_utf8()) {
-        Some(room) => format!("{}…", truncate_bytes(text, room)),
+    match max_chars.checked_sub(1) {
+        Some(room) => {
+            let end = text
+                .char_indices()
+                .nth(room)
+                .map_or(text.len(), |(index, _)| index);
+            format!("{}…", &text[..end])
+        }
         None => String::new(),
     }
 }
@@ -557,7 +564,7 @@ pub(crate) fn log_join_failures(
     }
 }
 
-/// Byte trigger for failure-detail dumps (error chains, raw verdict responses): retry-exhaustion
+/// Character trigger for failure-detail dumps (error chains, raw verdict responses): retry-exhaustion
 /// chains embed up to 13 per-attempt errors, so the sandwich keeps the head (outermost context) and
 /// tail (last attempt's cause).
 pub(crate) const FAILURE_DETAIL_CAP: usize = 24_000;
@@ -591,41 +598,45 @@ pub(crate) fn push_line(body: &mut String, line: &str) {
 pub(crate) const TRUNCATED_MIDDLE: &str =
     "... (the middle of this output was not captured: it exceeded the capture limit)";
 
-/// Truncate a string using a head/tail "sandwich": the first ~2/3 and last ~1/3 of `max_bytes` with
-/// an omission marker between them, or the input unchanged if it fits.
+/// Truncate a string using a head/tail "sandwich": the first ~2/3 and last ~1/3 of `max_chars`
+/// with an omission marker between them, or the input unchanged if it fits.
 ///
-/// `max_bytes` is a trigger, not a bound: head + tail + marker exceeds it by the marker's own
-/// length. The head cut floors and the tail cut ceils, so a multi-byte character the tail lands
-/// inside moves into the omitted span, never split.
+/// `max_chars` is a trigger, not a bound: head + tail + marker exceeds it by the marker's own
+/// length. Both cuts land on character boundaries, so no character is ever split.
 #[must_use]
-pub(crate) fn truncate_sandwich(s: &str, max_bytes: usize, label: &str) -> String {
-    if s.len() <= max_bytes {
+pub(crate) fn truncate_sandwich(s: &str, max_chars: usize, label: &str) -> String {
+    let count = s.chars().count();
+    if count <= max_chars {
         return s.to_string();
     }
-    let head_bytes = max_bytes * 2 / 3;
-    let tail_bytes = max_bytes / 3;
-    let head_end = s.floor_char_boundary(head_bytes);
-    let tail_start = s.ceil_char_boundary(s.len() - tail_bytes);
-    // `head_bytes + tail_bytes <= max_bytes < s.len()`, and flooring the head only shrinks it while
-    // ceiling the tail only grows it, so the cuts stay ordered.
+    let head_chars = max_chars * 2 / 3;
+    let tail_chars = max_chars / 3;
+    let head_end = s
+        .char_indices()
+        .nth(head_chars)
+        .map_or(s.len(), |(index, _)| index);
+    let tail_start = s
+        .char_indices()
+        .nth(count - tail_chars)
+        .map_or(s.len(), |(index, _)| index);
     debug_assert!(
-        head_end < tail_start,
-        "sandwich cuts overlap: head_end={head_end} tail_start={tail_start} max_bytes={max_bytes}"
+        head_end <= tail_start,
+        "sandwich cuts overlap: head_end={head_end} tail_start={tail_start} max_chars={max_chars}"
     );
-    let omitted = tail_start.saturating_sub(head_end);
+    let omitted = count - head_chars - tail_chars;
     format!(
-        "{}... ({} bytes omitted at {label} truncation)\n{}",
+        "{}... ({} characters omitted at {label} truncation)\n{}",
         &s[..head_end],
         omitted,
         &s[tail_start..]
     )
 }
 
-pub(crate) const TOOL_OUTPUT_BUDGET_BYTES: usize = 5_000;
+pub(crate) const TOOL_OUTPUT_BUDGET_CHARS: usize = 5_000;
 
 #[must_use]
 pub(crate) fn truncate_tool_output(output: &str) -> String {
-    truncate_sandwich(output, TOOL_OUTPUT_BUDGET_BYTES, "tool output")
+    truncate_sandwich(output, TOOL_OUTPUT_BUDGET_CHARS, "tool output")
 }
 
 fn mime_for_raster_bytes(bytes: &[u8]) -> Option<String> {
@@ -1430,11 +1441,17 @@ mod truncate_tests {
     #[test]
     fn sandwich_large_input() {
         let line = "hello world\n".repeat(200_000);
-        assert!(line.len() > 1_048_576, "input should exceed 1MB");
-        let result = truncate_sandwich(&line, 1_048_576, "output");
-        assert!(result.len() < line.len(), "should truncate");
         assert!(
-            result.contains("bytes omitted at output truncation"),
+            line.chars().count() > 1_048_576,
+            "input should exceed 1M chars"
+        );
+        let result = truncate_sandwich(&line, 1_048_576, "output");
+        assert!(
+            result.chars().count() < line.chars().count(),
+            "should truncate"
+        );
+        assert!(
+            result.contains("characters omitted at output truncation"),
             "should contain label in omission marker"
         );
         assert!(
@@ -1443,6 +1460,25 @@ mod truncate_tests {
         );
         let last_line = result.lines().last().unwrap_or("");
         assert_eq!(last_line, "hello world", "tail should be preserved");
+    }
+
+    #[test]
+    fn budgets_count_characters_not_bytes() {
+        // 60 emoji are 240 bytes but only 60 characters: they fit a 60-character budget whole.
+        let text = "😀".repeat(60);
+        assert_eq!(text.len(), 240);
+        assert_eq!(truncate_sandwich(&text, 60, "output"), text);
+        assert_eq!(cut_chars(&text, 60), text);
+
+        // 100 emoji over a 60-character budget: 40 head, 20 tail, 40 omitted characters.
+        let over = "😀".repeat(100);
+        let result = truncate_sandwich(&over, 60, "output");
+        assert!(result.starts_with(&"😀".repeat(40)));
+        assert!(result.ends_with(&"😀".repeat(20)));
+        assert!(result.contains("40 characters omitted at output truncation"));
+
+        let cut = cut_chars(&over, 10);
+        assert_eq!(cut, format!("{}…", "😀".repeat(9)));
     }
 }
 

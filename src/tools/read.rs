@@ -20,7 +20,7 @@ use crate::document::{UnitRange, Wanted};
 use crate::tools::chrome::ChromeRunSessions;
 use crate::tools::search::SearchTool;
 use crate::tools::shell::try_spill_to_file;
-use crate::util::{TOOL_OUTPUT_BUDGET_BYTES, omitted_lines};
+use crate::util::{TOOL_OUTPUT_BUDGET_CHARS, omitted_lines};
 use crate::{Tool, Workspace};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -1138,7 +1138,7 @@ impl Tool for ReadTool {
     }
 
     fn format_output(&self, output: &str) -> String {
-        if output.len() <= TOOL_OUTPUT_BUDGET_BYTES {
+        if output.chars().count() <= TOOL_OUTPUT_BUDGET_CHARS {
             return output.to_string();
         }
 
@@ -1153,10 +1153,16 @@ impl Tool for ReadTool {
             return crate::util::truncate_tool_output(output);
         }
 
-        let marker_budget = format!("\n{}", omitted_lines(expected, "omitted")).len();
-        let body_budget = TOOL_OUTPUT_BUDGET_BYTES.saturating_sub(header.len() + marker_budget + 1);
+        let marker_budget = format!("\n{}", omitted_lines(expected, "omitted"))
+            .chars()
+            .count();
+        let body_budget =
+            TOOL_OUTPUT_BUDGET_CHARS.saturating_sub(header.chars().count() + marker_budget + 1);
 
-        let cut = body.floor_char_boundary(body_budget.min(body.len()));
+        let cut = body
+            .char_indices()
+            .nth(body_budget)
+            .map_or(body.len(), |(index, _)| index);
         let last_nl = body[..cut].rfind('\n').unwrap_or(cut);
         let kept_body = &body[..last_nl];
 
@@ -1647,7 +1653,7 @@ async fn list_directory(dir: &Path, bounded: bool) -> anyhow::Result<String> {
     entries.sort_by(|a, b| a.name.cmp(&b.name));
     let listing = format_listing(&entries);
     Ok(if bounded {
-        try_spill_to_file(listing, TOOL_OUTPUT_BUDGET_BYTES)
+        try_spill_to_file(listing, TOOL_OUTPUT_BUDGET_CHARS)
     } else {
         listing
     })

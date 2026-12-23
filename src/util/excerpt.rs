@@ -14,17 +14,17 @@ use regex::RegexSet;
 
 use super::{TRUNCATED_MIDDLE, omitted_lines, push_line};
 
-const FAILURE_EXCERPT_BYTES: usize = 12_000;
+const FAILURE_EXCERPT_CHARS: usize = 12_000;
 
-/// Bytes the body may carry; the other 600 of [`FAILURE_EXCERPT_BYTES`] are header and trailing
-/// marker.
-const BODY_BUDGET: usize = FAILURE_EXCERPT_BYTES - 600;
+/// Characters the body may carry; the other 600 of [`FAILURE_EXCERPT_CHARS`] are header and
+/// trailing marker.
+const BODY_BUDGET_CHARS: usize = FAILURE_EXCERPT_CHARS - 600;
 
-/// Bytes the selected lines may carry; the other 800 of [`BODY_BUDGET`] are markers.
-const LINE_BUDGET: usize = BODY_BUDGET - 800;
+/// Characters the selected lines may carry; the other 800 of [`BODY_BUDGET_CHARS`] are markers.
+const LINE_BUDGET_CHARS: usize = BODY_BUDGET_CHARS - 800;
 
-/// Bytes one kept line may carry: a minified output prints a whole document on one line.
-const MAX_LINE_BYTES: usize = 2_000;
+/// Characters one kept line may carry: a minified output prints a whole document on one line.
+const MAX_LINE_CHARS: usize = 2_000;
 
 /// Lines kept before a marked line: a captured-output header sits above its assertion.
 const LEAD_LINES: usize = 2;
@@ -97,16 +97,17 @@ static LOOSE_LINES: LazyLock<RegexSet> = LazyLock::new(|| {
         .expect("the loose failure-line pattern is valid")
 });
 
-/// The part of `output` that names the failure, with context, bounded by [`FAILURE_EXCERPT_BYTES`],
+/// The part of `output` that names the failure, with context, bounded by [`FAILURE_EXCERPT_CHARS`],
 /// or `output` when it fits; stored verbatim.
 #[must_use]
 pub(crate) fn failure_excerpt(output: &str) -> String {
-    if output.len() <= FAILURE_EXCERPT_BYTES {
+    if output.chars().count() <= FAILURE_EXCERPT_CHARS {
         return output.to_string();
     }
     let lines: Vec<&str> = output.lines().collect();
     let accepted = select(&lines);
     let mut body = String::new();
+    let mut body_chars = 0usize;
     let mut shown = 0usize;
     let mut omitted = 0usize;
     for kept in accepted {
@@ -116,15 +117,21 @@ pub(crate) fn failure_excerpt(output: &str) -> String {
         };
         // A gap's marker costs the record too, so a marker-dense excerpt keeps fewer lines.
         let marker = (omitted > 0).then(|| omitted_lines(omitted, "omitted"));
-        let cost = text.len() + 1 + marker.as_ref().map_or(0, |marker| marker.len() + 1);
-        if body.len() + cost > BODY_BUDGET {
+        let cost = text.chars().count()
+            + 1
+            + marker
+                .as_ref()
+                .map_or(0, |marker| marker.chars().count() + 1);
+        if body_chars + cost > BODY_BUDGET_CHARS {
             omitted += 1;
             continue;
         }
         if let Some(marker) = marker {
+            body_chars += marker.chars().count() + 1;
             push_line(&mut body, &marker);
         }
         omitted = 0;
+        body_chars += text.chars().count() + 1;
         push_line(&mut body, &text);
         shown += 1;
     }
@@ -155,7 +162,7 @@ fn select<'a>(lines: &[&'a str]) -> Vec<Option<Cow<'a, str>>> {
     for (index, line) in lines.iter().enumerate() {
         if line.trim() == TRUNCATED_MIDDLE {
             accepted[index] = Some(Cow::Borrowed(*line));
-            used += line.len() + 1;
+            used += line.chars().count() + 1;
         }
     }
     let verdict = if names || points {
@@ -224,35 +231,40 @@ fn accept<'a>(
             continue;
         }
         let line = lines[index];
-        let text = if line.len() > MAX_LINE_BYTES {
-            Cow::Owned(cut_line(line, MAX_LINE_BYTES))
+        let text = if line.chars().count() > MAX_LINE_CHARS {
+            Cow::Owned(cut_line(line, MAX_LINE_CHARS))
         } else {
             Cow::Borrowed(line)
         };
-        let remaining = LINE_BUDGET.saturating_sub(*used);
-        if text.len() < remaining {
-            *used += text.len() + 1;
+        let remaining = LINE_BUDGET_CHARS.saturating_sub(*used);
+        let text_chars = text.chars().count();
+        if text_chars < remaining {
+            *used += text_chars + 1;
             accepted[index] = Some(text);
             continue;
         }
         // A marked line the budget cannot hold keeps its head: dropping it loses the
         // identification.
-        let head_bytes = remaining.saturating_sub(1);
-        if line.floor_char_boundary(head_bytes) == 0 {
+        let head_chars = remaining.saturating_sub(1);
+        if head_chars == 0 {
             break;
         }
-        accepted[index] = Some(Cow::Owned(cut_line(line, head_bytes)));
-        *used = LINE_BUDGET;
+        accepted[index] = Some(Cow::Owned(cut_line(line, head_chars)));
+        *used = LINE_BUDGET_CHARS;
         break;
     }
 }
 
-/// The head of `line` up to `bytes`, then what the reader cannot see.
-fn cut_line(line: &str, bytes: usize) -> String {
-    let head = &line[..line.floor_char_boundary(bytes)];
+/// The head of `line` up to `chars` characters, then what the reader cannot see.
+fn cut_line(line: &str, chars: usize) -> String {
+    let head_end = line
+        .char_indices()
+        .nth(chars)
+        .map_or(line.len(), |(index, _)| index);
+    let head = &line[..head_end];
     format!(
         "{head}… ({} more chars on this line)",
-        line[head.len()..].chars().count()
+        line[head_end..].chars().count()
     )
 }
 
@@ -261,8 +273,8 @@ fn tail_mask(lines: &[&str], count: usize) -> Vec<bool> {
     let mut mask = vec![false; lines.len()];
     let mut used = 0usize;
     for (index, line) in lines.iter().enumerate().rev().take(count) {
-        used += line.len().min(MAX_LINE_BYTES) + 1;
-        if used > LINE_BUDGET {
+        used += line.chars().count().min(MAX_LINE_CHARS) + 1;
+        if used > LINE_BUDGET_CHARS {
             break;
         }
         mask[index] = true;
@@ -345,9 +357,9 @@ mod tests {
         ] {
             let excerpt = failure_excerpt(&output);
             assert!(
-                excerpt.len() <= FAILURE_EXCERPT_BYTES,
-                "{} bytes",
-                excerpt.len()
+                excerpt.chars().count() <= FAILURE_EXCERPT_CHARS,
+                "{} chars",
+                excerpt.chars().count()
             );
             assert!(excerpt.contains("error: failure 1"), "{excerpt}");
             assert!(excerpt.contains(last), "{excerpt} lacks {last:?}");
@@ -421,7 +433,7 @@ mod tests {
 
     #[test]
     fn a_line_too_long_for_the_budget_keeps_its_head() {
-        let long = format!("error: the module failed to load: {}", "x".repeat(20_000));
+        let long = format!("error: the module failed to load: {}", "ж".repeat(20_000));
         let output = format!(
             "{}\n{long}\n\nerror: the second thing that broke\n{}",
             noise("Compiling", 300),
@@ -441,9 +453,9 @@ mod tests {
             "the cut says how much: {excerpt}"
         );
         assert!(
-            excerpt.len() <= FAILURE_EXCERPT_BYTES,
-            "{} bytes",
-            excerpt.len()
+            excerpt.chars().count() <= FAILURE_EXCERPT_CHARS,
+            "{} chars",
+            excerpt.chars().count()
         );
     }
 

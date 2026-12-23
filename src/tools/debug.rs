@@ -4,7 +4,7 @@
 use super::string_property;
 use crate::db::debug;
 use crate::db::ipc;
-use crate::util::TOOL_OUTPUT_BUDGET_BYTES;
+use crate::util::TOOL_OUTPUT_BUDGET_CHARS;
 use crate::{Tool, Workspace};
 use anyhow::anyhow;
 
@@ -45,7 +45,7 @@ impl Tool for DebugTool {
         // Spilled past the budget so the agent reads the full output on demand.
         Ok(crate::tools::shell::try_spill_to_file(
             output,
-            TOOL_OUTPUT_BUDGET_BYTES,
+            TOOL_OUTPUT_BUDGET_CHARS,
         ))
     }
 }

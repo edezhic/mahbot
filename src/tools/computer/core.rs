@@ -2619,30 +2619,34 @@ fn count_values_cut(root: &UiNode) -> usize {
     walk(root)
 }
 
-/// Render an observation within `budget` bytes: the full tree when it fits, else a compact list
-/// of interactive elements with their refs (focused and visible first), saying how to narrow.
+/// Render an observation within `budget` characters: the full tree when it fits, else a compact
+/// list of interactive elements with their refs (focused and visible first), saying how to narrow.
 #[expect(clippy::too_many_lines)] // the compact fallback reads as one block
 #[must_use]
 pub(crate) fn render_tree_bounded(obs: &Observation, counts: Counts, budget: usize) -> String {
     let mut tree = String::new();
     let mut counter = 0usize;
     let mut values_cut = 0usize;
+    let mut tree_chars = 0usize;
     let fits = render_node(
         &obs.root,
         0,
         &mut tree,
         &mut counter,
         &mut values_cut,
+        &mut tree_chars,
         budget,
     );
     if fits {
         let mut out = observation_header(obs, counts, values_cut);
+        let out_chars = out.chars().count() + tree_chars;
         out.push_str(&tree);
-        if out.len() <= budget {
+        if out_chars <= budget {
             return out;
         }
     }
     let mut out = observation_header(obs, counts, count_values_cut(&obs.root));
+    let mut out_chars = out.chars().count();
     let nodes = placed(&obs.root);
     let mut candidates = nodes
         .iter()
@@ -2671,43 +2675,49 @@ pub(crate) fn render_tree_bounded(obs: &Observation, counts: Counts, budget: usi
         "interactive elements"
     };
     let footer = "[Narrow with observe ref=<eN>, depth=<levels> or kind=<role> — refs match the full tree]\n";
+    let footer_chars = footer.chars().count();
     let note_max = format!(
         "[Compact: showing {total} of {total} {noun} — {} interactive of {} nodes; the full tree \
          did not fit]\n",
         counts.interactive, counts.nodes
     )
-    .len();
+    .chars()
+    .count();
     let kinds = kinds_present(nodes.iter().map(|placed| placed.node));
     let kinds_line = format!("[Kinds: {kinds}]\n");
-    let reserve = note_max + footer.len() + 1;
-    let mut list_budget = budget.saturating_sub(out.len() + reserve);
-    let include_kinds = !kinds.is_empty() && kinds_line.len() + 80 <= list_budget;
+    let kinds_chars = kinds_line.chars().count();
+    let reserve = note_max + footer_chars + 1;
+    let mut list_budget = budget.saturating_sub(out_chars + reserve);
+    let include_kinds = !kinds.is_empty() && kinds_chars + 80 <= list_budget;
     if include_kinds {
-        list_budget = list_budget.saturating_sub(kinds_line.len());
+        list_budget = list_budget.saturating_sub(kinds_chars);
     }
     let mut body = String::new();
+    let mut body_chars = 0usize;
     let mut shown = 0usize;
     for placed in &candidates {
-        let remaining = list_budget.saturating_sub(body.len());
+        let remaining = list_budget.saturating_sub(body_chars);
         if remaining <= 1 {
             break;
         }
         let mut line = String::new();
         push_node_line(&mut line, placed.node, 0, Some(placed.index + 1));
-        let line = if line.len() + 1 > remaining {
+        let line = if line.chars().count() + 1 > remaining {
             if shown == 0 {
-                crate::util::cut_bytes(&line, remaining.saturating_sub(1))
+                crate::util::cut_chars(&line, remaining.saturating_sub(1))
             } else {
                 break;
             }
         } else {
             line
         };
-        if line.len() + 1 > remaining {
+        let line_chars = line.chars().count();
+        if line_chars + 1 > remaining {
             break;
         }
         body.push_str(&line);
         body.push('\n');
+        body_chars += line_chars + 1;
         shown += 1;
     }
     let note = format!(
@@ -2715,14 +2725,18 @@ pub(crate) fn render_tree_bounded(obs: &Observation, counts: Counts, budget: usi
          did not fit]\n",
         counts.interactive, counts.nodes
     );
+    out_chars += note.chars().count();
     out.push_str(&note);
     if include_kinds {
         out.push_str(&kinds_line);
+        out_chars += kinds_chars;
     }
     out.push_str(&body);
+    out_chars += body_chars;
     out.push_str(footer);
-    if out.len() > budget {
-        return crate::util::cut_bytes(&out, budget);
+    out_chars += footer_chars;
+    if out_chars > budget {
+        return crate::util::cut_chars(&out, budget);
     }
     out
 }
@@ -2796,18 +2810,21 @@ fn render_node(
     out: &mut String,
     counter: &mut usize,
     values_cut: &mut usize,
+    chars: &mut usize,
     limit: usize,
 ) -> bool {
     *counter += 1;
+    let start = out.len();
     if push_node_line(out, node, depth, Some(*counter)) {
         *values_cut += 1;
     }
     out.push('\n');
-    if out.len() > limit {
+    *chars += out[start..].chars().count();
+    if *chars > limit {
         return false;
     }
     for child in &node.children {
-        if !render_node(child, depth + 1, out, counter, values_cut, limit) {
+        if !render_node(child, depth + 1, out, counter, values_cut, chars, limit) {
             return false;
         }
     }
@@ -2897,9 +2914,9 @@ const NO_REFS_NOTE: &str =
 
 const NARROW_FOOTER_RESERVE: usize = 320;
 
-/// Render a narrow look over a remembered tree within `budget` bytes: the subtree beneath a ref,
-/// the levels to a depth, or a flat list of one kind — always stating that it covers part of the
-/// surface. Lines stop before the budget and say how many were shown and how to narrow further.
+/// Render a narrow look over a remembered tree within `budget` characters: the subtree beneath a
+/// ref, the levels to a depth, or a flat list of one kind — always stating that it covers part of
+/// the surface. Lines stop before the budget and say how many were shown and how to narrow further.
 /// Without valid refs none is printed and the answer says acting needs a fresh observation.
 pub(crate) fn render_narrow(
     look: &Look,
@@ -2925,8 +2942,8 @@ pub(crate) fn render_narrow(
             budget,
         )?,
     }
-    if out.len() > budget {
-        return Ok(crate::util::cut_bytes(&out, budget));
+    if out.chars().count() > budget {
+        return Ok(crate::util::cut_chars(&out, budget));
     }
     Ok(out)
 }
@@ -2996,7 +3013,11 @@ fn render_kind_list(
          surface only]",
         covered.len()
     );
-    let reserve = if refs_valid { 0 } else { NO_REFS_NOTE.len() } + NARROW_FOOTER_RESERVE;
+    let reserve = if refs_valid {
+        0
+    } else {
+        NO_REFS_NOTE.chars().count()
+    } + NARROW_FOOTER_RESERVE;
     push_bounded_lines(
         out,
         total,
@@ -3040,7 +3061,11 @@ fn render_subtree(
             None => "the surface root".to_string(),
         }
     );
-    let reserve = if refs_valid { 0 } else { NO_REFS_NOTE.len() } + NARROW_FOOTER_RESERVE;
+    let reserve = if refs_valid {
+        0
+    } else {
+        NO_REFS_NOTE.chars().count()
+    } + NARROW_FOOTER_RESERVE;
     push_bounded_lines(
         out,
         total_shown,
@@ -3067,13 +3092,16 @@ fn push_bounded_lines(
     reserve: usize,
     lines: impl Iterator<Item = String>,
 ) {
+    let mut used = out.chars().count();
     let mut shown = 0usize;
     for line in lines {
-        if out.len() + line.len() + 1 + reserve > budget {
+        let line_chars = line.chars().count();
+        if used + line_chars + 1 + reserve > budget {
             break;
         }
         out.push_str(&line);
         out.push('\n');
+        used += line_chars + 1;
         shown += 1;
     }
     if shown < total {
@@ -3081,14 +3109,15 @@ fn push_bounded_lines(
             "[Narrow: showing {shown} of {total} — narrow further with observe ref=<eN>, \
              depth=<levels> or kind=<role>]\n"
         );
-        if out.len() + hint.len() <= budget {
+        let hint_chars = hint.chars().count();
+        if used + hint_chars <= budget {
             out.push_str(&hint);
         }
     }
 }
 
 fn push_refs_note(out: &mut String, refs_valid: bool, budget: usize) {
-    if !refs_valid && out.len() + NO_REFS_NOTE.len() <= budget {
+    if !refs_valid && out.chars().count() + NO_REFS_NOTE.chars().count() <= budget {
         out.push_str(NO_REFS_NOTE);
     }
 }
@@ -3291,16 +3320,19 @@ pub(crate) fn render_changes(
             },
             look_age(look.taken_at)
         );
+        let mut out_chars = out.chars().count();
         let footer = if with_refs {
             "[Refs refreshed — the tree is unchanged, so earlier refs still match]\n"
         } else {
             no_refs_footer
         };
-        if out.len() + footer.len() <= budget {
+        let footer_chars = footer.chars().count();
+        if out_chars + footer_chars <= budget {
             out.push_str(footer);
+            out_chars += footer_chars;
         }
-        if out.len() > budget {
-            return crate::util::cut_bytes(&out, budget);
+        if out_chars > budget {
+            return crate::util::cut_chars(&out, budget);
         }
         return out;
     }
@@ -3310,21 +3342,26 @@ pub(crate) fn render_changes(
     } else {
         no_refs_footer
     };
-    let limit = budget.saturating_sub(footer.len() + CHANGES_TRUNCATION_RESERVE);
+    let footer_chars = footer.chars().count();
+    let limit = budget.saturating_sub(footer_chars + CHANGES_TRUNCATION_RESERVE);
     if let Some(omitted) = push_changes(&mut out, &changes, with_refs, limit) {
         let line = format!(
             "[Changes truncated: {omitted} entries omitted — output budget reached; run observe \
              changed or narrow with depth/kind]\n"
         );
-        if out.len() + line.len() <= budget.saturating_sub(footer.len()) {
+        let line_chars = line.chars().count();
+        let out_chars = out.chars().count();
+        if out_chars + line_chars <= budget.saturating_sub(footer_chars) {
             out.push_str(&line);
         }
     }
-    if out.len() + footer.len() <= budget {
+    let mut out_chars = out.chars().count();
+    if out_chars + footer_chars <= budget {
         out.push_str(footer);
+        out_chars += footer_chars;
     }
-    if out.len() > budget {
-        return crate::util::cut_bytes(&out, budget);
+    if out_chars > budget {
+        return crate::util::cut_chars(&out, budget);
     }
     out
 }
@@ -3336,6 +3373,7 @@ fn push_changes(
     with_refs: bool,
     limit: usize,
 ) -> Option<usize> {
+    let mut out_chars = out.chars().count();
     let counts = [
         changes.appeared.len(),
         changes.disappeared.len(),
@@ -3357,11 +3395,13 @@ fn push_changes(
             continue;
         }
         let header = format!("{title}:\n");
-        if out.len() + header.len() + SECTION_OMISSION_RESERVE > limit {
+        let header_chars = header.chars().count();
+        if out_chars + header_chars + SECTION_OMISSION_RESERVE > limit {
             let omitted: usize = counts[index..].iter().sum();
             return Some(omitted);
         }
         out.push_str(&header);
+        out_chars += header_chars;
         let lines: Vec<String> = match index {
             0 => changes
                 .appeared
@@ -3434,11 +3474,13 @@ fn push_changes(
         let mut shown = 0usize;
         let mut budget_stopped = false;
         for line in lines.iter().take(MAX_LISTED) {
-            if out.len() + line.len() + 3 + SECTION_OMISSION_RESERVE > limit {
+            let line_chars = line.chars().count();
+            if out_chars + line_chars + 3 + SECTION_OMISSION_RESERVE > limit {
                 budget_stopped = true;
                 break;
             }
             let _ = writeln!(out, "  {line}");
+            out_chars += line_chars + 3;
             shown += 1;
         }
         let omitted = lines.len() - shown;
@@ -3448,8 +3490,10 @@ fn push_changes(
             } else {
                 format!("  … and {omitted} more\n")
             };
-            if out.len() + note.len() <= limit {
+            let note_chars = note.chars().count();
+            if out_chars + note_chars <= limit {
                 out.push_str(&note);
+                out_chars += note_chars;
             }
         }
     }
@@ -4706,7 +4750,11 @@ mod tests {
         }
         let budget = 1200;
         let text = render_tree_bounded(&obs, counts(&obs.root), budget);
-        assert!(text.len() <= budget, "len {} > {budget}", text.len());
+        assert!(
+            text.chars().count() <= budget,
+            "chars {} > {budget}",
+            text.chars().count()
+        );
         assert!(text.contains("[Compact:"), "{text}");
         assert!(text.contains("interactive elements"), "{text}");
         assert!(text.contains("[e2]"), "the first button is ref e2: {text}");
@@ -4717,15 +4765,19 @@ mod tests {
         let small = sample_observation();
         let full = render_tree_bounded(&small, counts(&small.root), usize::MAX);
         assert_eq!(
-            render_tree_bounded(&small, counts(&small.root), full.len()),
+            render_tree_bounded(&small, counts(&small.root), full.chars().count()),
             full
         );
 
         let mut huge = sample_observation();
-        huge.root.children[0].name = Some("N".repeat(4000));
-        huge.root.children[0].value = Some("V".repeat(4000));
+        huge.root.children[0].name = Some("Né".repeat(2000));
+        huge.root.children[0].value = Some("Vü".repeat(2000));
         let text = render_tree_bounded(&huge, counts(&huge.root), 300);
-        assert!(text.len() <= 300, "len {} > 300", text.len());
+        assert!(
+            text.chars().count() <= 300,
+            "chars {} > 300",
+            text.chars().count()
+        );
     }
 
     #[test]
@@ -4785,12 +4837,16 @@ mod tests {
 
         let mut big = after.clone();
         for i in 0..200 {
-            let mut node = leaf("AXButton", &format!("Added {i}"));
+            let mut node = leaf("AXButton", &format!("Added é{i}"));
             node.frame = Some((f64::from(i), 0.0, 10.0, 10.0));
             big.root.children.push(node);
         }
         let text = render_changes(&look, &big, counts(&big.root), true, 1000);
-        assert!(text.len() <= 1000, "len {} > 1000", text.len());
+        assert!(
+            text.chars().count() <= 1000,
+            "chars {} > 1000",
+            text.chars().count()
+        );
         assert!(
             text.contains("omitted") || text.contains("more"),
             "an honest omitted count: {text}"
@@ -4824,7 +4880,7 @@ mod tests {
         let mut obs = sample_observation();
         obs.root.children.clear();
         for i in 0..100 {
-            let mut child = leaf("AXButton", &format!("Button {i}"));
+            let mut child = leaf("AXButton", &format!("Button é{i}"));
             child.frame = Some((10.0, 10.0 + f64::from(i) * 10.0, 80.0, 20.0));
             obs.root.children.push(child);
         }
@@ -4841,7 +4897,11 @@ mod tests {
         };
         let budget = 1200;
         let text = render_narrow(&look, &narrow, true, budget).unwrap();
-        assert!(text.len() <= budget, "len {} > {budget}", text.len());
+        assert!(
+            text.chars().count() <= budget,
+            "chars {} > {budget}",
+            text.chars().count()
+        );
         assert!(text.contains("elements of kind \"button\""), "{text}");
         assert!(
             text.contains("showing ") && text.contains("of 100"),
@@ -4850,7 +4910,7 @@ mod tests {
         assert!(text.contains("narrow further"), "{text}");
         assert!(text.contains("[e2]"), "refs are kept: {text}");
         let text = render_narrow(&look, &narrow, false, budget).unwrap();
-        assert!(text.len() <= budget);
+        assert!(text.chars().count() <= budget);
         assert!(!text.contains("[e"), "{text}");
         assert!(text.contains("No refs"), "{text}");
     }

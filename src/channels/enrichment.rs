@@ -898,8 +898,8 @@ impl LinkBudget {
 /// [`LinkBudget`] across every part of an incoming message, so a burst cannot multiply the pages
 /// fetched.
 pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<'a, str> {
-    // The cap is in bytes: the only bound on page text reaching the model.
-    const MAX_TEXT_BYTES: usize = 5000;
+    // The cap is in characters: the only bound on page text reaching the model.
+    const MAX_TEXT_CHARS: usize = 5000;
     let mut urls = extract_urls(content);
     if urls.is_empty() {
         return Cow::Borrowed(content);
@@ -950,7 +950,7 @@ pub async fn enrich_links<'a>(content: &'a str, budget: &mut LinkBudget) -> Cow<
                     tracing::debug!(url, "Link enricher: page text is empty, skipping snippet");
                     continue;
                 }
-                let snippet = crate::util::cut_bytes(&body_text, MAX_TEXT_BYTES);
+                let snippet = crate::util::cut_chars(&body_text, MAX_TEXT_CHARS);
                 enrichments.push(format!("📄 [{url}]\n{snippet}"));
             }
             Ok((url, Err(e))) => {

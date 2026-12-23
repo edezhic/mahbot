@@ -222,7 +222,7 @@ impl Tool for ConfigTool {
     }
 
     /// The `reference` and `about` answers reach the model whole; every other answer keeps the
-    /// ~5 KB budget.
+    /// ~5000-character budget.
     async fn execute_with_payloads(
         &self,
         ws: &Workspace,
@@ -645,7 +645,7 @@ mod tests {
             "`about` answers with the shipped README, not a copy of it"
         );
         assert!(
-            about.text.len() > crate::util::TOOL_OUTPUT_BUDGET_BYTES,
+            about.text.chars().count() > crate::util::TOOL_OUTPUT_BUDGET_CHARS,
             "the README is longer than an ordinary answer, so the flag is what delivers it"
         );
         // Embedded as the repository holds it: `.gitattributes` pins this one to LF.

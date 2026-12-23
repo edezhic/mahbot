@@ -19,8 +19,13 @@ use crate::work_unit::WorkUnit;
 /// `agents` `dispatch`'s argument carrying the schema, declared by the Assistant and its CLI twin.
 pub(crate) const ARG: &str = "extract";
 
-/// The longest schema text accepted: as supplied, or the canonical text of an object.
-pub(crate) const MAX_TEXT_BYTES: usize = 64 * 1024;
+/// The longest schema text accepted, in characters: as supplied, or the canonical text of an
+/// object.
+pub(crate) const MAX_TEXT_CHARS: usize = 64 * 1024;
+
+/// Hard byte guard for the serialized schema stored in `launches.extract`: UTF-8 takes at most four
+/// bytes per character, so a schema within [`MAX_TEXT_CHARS`] always fits.
+const MAX_STORED_BYTES: usize = MAX_TEXT_CHARS * 4;
 
 /// The deepest a schema may nest: the root plus one per `properties`/`items` level.
 pub(crate) const MAX_DEPTH: usize = 8;
@@ -107,7 +112,7 @@ impl Extract {
 
     /// Read a schema given as text: the command line's form.
     pub(crate) fn from_text(text: &str) -> Result<Self> {
-        ensure_text_cap(text.len())?;
+        ensure_text_cap(text)?;
         let text = text.trim();
         if text.is_empty() {
             bail!("usage: `{ARG}` is empty — give the JSON schema the answer must match");
@@ -121,7 +126,7 @@ impl Extract {
     fn parse(value: &Value) -> Result<Self> {
         let schema = Self(value.clone());
         let canonical = schema.canonical();
-        ensure_text_cap(canonical.len())?;
+        ensure_text_cap(&canonical)?;
         validate_node(&schema.0, 1)?;
         Ok(schema)
     }
@@ -370,13 +375,11 @@ fn declared_types(object: &Map<String, Value>) -> Result<Vec<&'static str>> {
         .collect()
 }
 
-/// Refuse schema text over [`MAX_TEXT_BYTES`].
-fn ensure_text_cap(len: usize) -> Result<()> {
-    if len > MAX_TEXT_BYTES {
-        bail!(
-            "usage: an `{ARG}` schema is at most {} KiB of text",
-            MAX_TEXT_BYTES / 1024
-        );
+/// Refuse schema text over [`MAX_TEXT_CHARS`], and guard the serialized form against
+/// [`MAX_STORED_BYTES`] — a text within the character budget always fits the byte guard.
+fn ensure_text_cap(text: &str) -> Result<()> {
+    if text.chars().count() > MAX_TEXT_CHARS || text.len() > MAX_STORED_BYTES {
+        bail!("usage: an `{ARG}` schema is at most {MAX_TEXT_CHARS} characters of text");
     }
     Ok(())
 }
@@ -563,12 +566,31 @@ mod tests {
     fn the_text_cap_applies_to_every_form() {
         let oversized = json!({
             "type": "string",
-            "description": "x".repeat(MAX_TEXT_BYTES),
+            "description": "😀".repeat(MAX_TEXT_CHARS),
         });
         // The text form, the object form and an envelope value obey one cap.
-        assert!(Extract::from_text(&oversized.to_string()).is_err());
+        let refused = Extract::from_text(&oversized.to_string())
+            .expect_err("over the character cap")
+            .to_string();
+        assert!(
+            refused.contains(&format!("{MAX_TEXT_CHARS} characters")),
+            "the refusal names the character bound: {refused}"
+        );
         assert!(Extract::from_arg(&oversized).is_err());
         assert!(serde_json::from_value::<Extract>(oversized).is_err());
+
+        // A multibyte schema within the character budget fits, though its bytes run past it.
+        let fits = format!(
+            r#"{{"type":"string","description":"{}"}}"#,
+            "😀".repeat(MAX_TEXT_CHARS - 40)
+        );
+        assert!(fits.chars().count() <= MAX_TEXT_CHARS);
+        assert!(
+            fits.len() > MAX_TEXT_CHARS,
+            "the multibyte fixture exercises the character bound, not a byte one"
+        );
+        assert!(Extract::from_text(&fits).is_ok());
+
         assert!(Extract::from_text("  ").is_err(), "empty is refused");
         assert!(Extract::from_text("not json").is_err());
     }

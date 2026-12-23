@@ -183,12 +183,12 @@ impl ImageGenTool {
     /// The report: one line per generation — a marker with its pixel size, or why nothing was
     /// produced.
     fn report(&self, outcomes: &[Produced]) -> String {
-        let line_bytes = line_bytes(outcomes.len(), 0);
+        let line_chars = line_chars(outcomes.len(), 0);
         outcomes
             .iter()
             .enumerate()
             .map(|(index, outcome)| {
-                crate::util::cut_bytes(&self.line(index + 1, outcome), line_bytes)
+                crate::util::cut_chars(&self.line(index + 1, outcome), line_chars)
             })
             .collect::<Vec<_>>()
             .join("\n")
@@ -198,17 +198,17 @@ impl ImageGenTool {
     fn failure(outcomes: &[Produced]) -> String {
         if let [Produced::Failed { short, full }] = outcomes {
             let wording = full.as_deref().unwrap_or(short);
-            return crate::util::cut_bytes(&format!("1. {wording}"), line_bytes(1, 0));
+            return crate::util::cut_chars(&format!("1. {wording}"), line_chars(1, 0));
         }
         let header = "Image generation failed: no picture was produced.";
-        let line_bytes = line_bytes(outcomes.len(), header.len());
+        let line_chars = line_chars(outcomes.len(), header.chars().count());
         let mut out = String::from(header);
         for (index, outcome) in outcomes.iter().enumerate() {
             if let Produced::Failed { short, .. } = outcome {
                 out.push('\n');
-                out.push_str(&crate::util::cut_bytes(
+                out.push_str(&crate::util::cut_chars(
                     &format!("{}. {short}", index + 1).replace('\n', " "),
-                    line_bytes,
+                    line_chars,
                 ));
             }
         }
@@ -400,10 +400,11 @@ fn generations_arg(args: &serde_json::Value) -> anyhow::Result<&[serde_json::Val
     Ok(entries)
 }
 
-/// The room one line of the tool's text has, counted in bytes so a name cannot eat its neighbour's.
-fn line_bytes(lines: usize, fixed: usize) -> usize {
+/// The room one line of the tool's text has, counted in characters so a name cannot eat its
+/// neighbour's.
+fn line_chars(lines: usize, fixed: usize) -> usize {
     let lines = lines.max(1);
-    FAILURE_MESSAGE_BYTES
+    FAILURE_MESSAGE_CHARS
         .saturating_sub(fixed)
         .saturating_sub(lines)
         / lines
@@ -634,11 +635,11 @@ fn request_aspect_ratio(
     }
 }
 
-const FAILURE_ENVELOPE_BYTES: usize =
-    crate::tools::tool_failure_envelope_bytes(ImageGenTool::NAME.len());
+const FAILURE_ENVELOPE_CHARS: usize =
+    crate::tools::tool_failure_envelope_chars(ImageGenTool::NAME.len());
 
 /// The room the tool's text has: the result truncation less everything wrapped around it.
-const FAILURE_MESSAGE_BYTES: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES - FAILURE_ENVELOPE_BYTES;
+const FAILURE_MESSAGE_CHARS: usize = crate::util::TOOL_OUTPUT_BUDGET_CHARS - FAILURE_ENVELOPE_CHARS;
 
 /// A generation cut short by process shutdown, on the outer race and mid-request alike.
 const SHUTDOWN_ABORTED: &str = "Shutting down — image generation aborted";
@@ -1966,8 +1967,8 @@ mod tests {
         );
         assert!(
             crate::util::truncate_tool_output(&output.text) == output.text,
-            "the report fits what a tool result may return: {}",
-            output.text.len()
+            "the report fits what a tool result may return: {} characters",
+            output.text.chars().count()
         );
     }
 
@@ -2033,7 +2034,7 @@ mod tests {
         let _config = batch_config(own);
         let (_dir, ws, _) = uploads_ws(0);
         let picture = STANDARD.encode(crate::util::test::noisy_png(4, 4));
-        let refusal = format!(r#"{{"error":{{"message":"{}"}}}}"#, "x".repeat(400));
+        let refusal = format!(r#"{{"error":{{"message":"{}"}}}}"#, "生".repeat(400));
         let ten: Vec<serde_json::Value> = (0..MAX_GENERATIONS)
             .map(|_| generation(&[], None, None))
             .collect();
@@ -2053,8 +2054,8 @@ mod tests {
         assert_eq!(
             crate::util::truncate_tool_output(&output.text),
             output.text,
-            "the report survives the tool-result budget whole: {} bytes",
-            output.text.len()
+            "the report survives the tool-result budget whole: {} characters",
+            output.text.chars().count()
         );
         let lines: Vec<&str> = output.text.lines().collect();
         assert_eq!(lines.len(), MAX_GENERATIONS, "{}", output.text);
@@ -2083,8 +2084,8 @@ mod tests {
         assert_eq!(
             crate::util::truncate_tool_output(&delivered),
             delivered,
-            "the failure survives the tool-result budget whole: {} bytes",
-            delivered.len()
+            "the failure survives the tool-result budget whole: {} characters",
+            delivered.chars().count()
         );
         for position in 1..=MAX_GENERATIONS {
             assert!(

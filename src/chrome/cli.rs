@@ -49,7 +49,7 @@ use crate::tools::chrome_daemon::{
     readiness, recover_unresponsive_session, run_cli_bounded_at,
 };
 use crate::tools::chrome_groups::{self, Opened};
-use crate::util::{TOOL_OUTPUT_BUDGET_BYTES, truncate_sandwich};
+use crate::util::{TOOL_OUTPUT_BUDGET_CHARS, truncate_sandwich};
 use serde_json::{Value, json};
 
 /// Product-side bound on the daemon-free `session list` enumerate, well under chrome-use's budget.
@@ -2425,7 +2425,7 @@ async fn capture_open_content(path: &Path, session: &str, budget: Duration) -> O
     }
     Some(truncate_sandwich(
         text,
-        TOOL_OUTPUT_BUDGET_BYTES,
+        TOOL_OUTPUT_BUDGET_CHARS,
         "page content",
     ))
 }

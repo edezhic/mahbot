@@ -28,7 +28,7 @@ Word, Excel and PowerPoint pages are drawn like PDF pages: `pictures` returns th
 
 ## Text
 
-- Line-numbered, with `[N lines total]` or `[Lines a-b of N]` as its first line, and cut to a ~5 KB budget: a bigger answer is truncated by line with `(N lines omitted)`.
+- Line-numbered, with `[N lines total]` or `[Lines a-b of N]` as its first line, and cut to ~5000 characters: a bigger answer is truncated by line with `(N lines omitted)`.
 - A misspelled path that matches one file closely is recovered, with a `[Recovered path: …]` note; several matches are listed under `Did you mean:`.
 - A text file is read as its own text: valid UTF-8 as it is, UTF-16 decoded to its characters (a byte-order mark, or the nulls a UTF-16 file of Latin text is made of), and a file the caller named as text — `.md`, `.txt`, `.csv`, `.json`, `.toml`, a log — read lossily when one line of it is not UTF-8.
 - A file that is neither text nor an archive is `[<path>: binary file, 1.2M]`: never its lossy bytes written out as text.

@@ -921,7 +921,7 @@ fn refuse_remote_only_credentials(kind: ServerKind, args: &Value) -> Result<()> 
 /// A connection name: what a grant and a catalogue line can spell unambiguously.
 pub(crate) fn validate_name(name: &str) -> Result<()> {
     anyhow::ensure!(
-        !name.is_empty() && name.len() <= 64,
+        !name.is_empty() && name.chars().count() <= 64,
         "a connection's name is 1–64 characters"
     );
     anyhow::ensure!(
@@ -1207,7 +1207,7 @@ mod tests {
         );
         let result = CallToolResult::success(vec![
             ContentBlock::Text(TextContent::new(
-                "y".repeat(crate::util::TOOL_OUTPUT_BUDGET_BYTES + 1),
+                "😀".repeat(crate::util::TOOL_OUTPUT_BUDGET_CHARS + 1),
             )),
             ContentBlock::Image(ImageContent::new(png, "image/png")),
         ]);

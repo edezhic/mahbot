@@ -75,7 +75,7 @@ Bracketed fields are the ones the action reads.
   drop the reviewer (the only slot that may be dropped), or one of your custom roles by name — the
   slot then runs that role's own instructions and tools, and a name that does not exist is refused.
   `criteria` is what the reviewer or tester judges by: it replaces the shipped list, empty text
-  restores it, it is refused for any other slot, and it may occupy at most 20480 bytes of the text
+  restores it, it is refused for any other slot, and it may occupy at most 20480 characters of the text
   as written, trimmed (a longer text is refused, never truncated). A slot staffed by a custom role
   that is later deleted runs the shipped role, and recreating a role under the same name re-attaches
   it.

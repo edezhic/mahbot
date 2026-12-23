@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use super::listing::{ListingEntry, format_listing, human_readable_size};
 use super::with_note;
-use crate::util::TOOL_OUTPUT_BUDGET_BYTES;
+use crate::util::TOOL_OUTPUT_BUDGET_CHARS;
 use crate::util::TRUNCATED_MIDDLE;
 use crate::util::UnwrapPoison;
 use crate::util::excerpt::failure_excerpt;
@@ -743,9 +743,14 @@ impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for TeeReader<R> {
     }
 }
 
-/// Where a direct run's complete output goes once it outgrows the inline budget
-/// ([`TOOL_OUTPUT_BUDGET_BYTES`]): a file in the caller's directory holding every byte both streams
-/// delivered, recorded in [`SPILL_OWNERS`] and deleted when the run ends.
+/// The buffered complete-output byte ceiling: worst-case UTF-8 bytes for the inline character
+/// budget, so a run within [`TOOL_OUTPUT_BUDGET_CHARS`] never spills to a file.
+const COMPLETE_OUTPUT_BUFFER_BYTES: usize = TOOL_OUTPUT_BUDGET_CHARS * 4;
+
+/// Where a direct run's complete output goes once it outgrows the buffered byte ceiling
+/// ([`COMPLETE_OUTPUT_BUFFER_BYTES`], the worst-case UTF-8 size of [`TOOL_OUTPUT_BUDGET_CHARS`]):
+/// a file in the caller's directory holding every byte both streams delivered, recorded in
+/// [`SPILL_OWNERS`] and deleted when the run ends.
 #[derive(Clone)]
 struct CompleteOutput(std::sync::Arc<CompleteOutputInner>);
 
@@ -794,7 +799,7 @@ impl CompleteOutput {
             }
             SpillState::Buffered(buffered) => {
                 buffered.extend_from_slice(bytes);
-                if buffered.len() > TOOL_OUTPUT_BUDGET_BYTES {
+                if buffered.len() > COMPLETE_OUTPUT_BUFFER_BYTES {
                     next = Some(
                         if let Some(spilled) = Self::start_file(&self.0.dir, buffered) {
                             record_spill_owner_as(&self.0.owner, spilled.path.clone());
@@ -3631,11 +3636,10 @@ fn finish_shell_output(
     }
 
     if let Some(pre) = full_output_for_spill {
+        let pre_chars = pre.chars().count();
         debug_assert!(
-            pre.len() > TOOL_OUTPUT_BUDGET_BYTES,
-            "invariant: pre-truncation output ({}) must exceed threshold ({})",
-            pre.len(),
-            TOOL_OUTPUT_BUDGET_BYTES,
+            pre_chars > TOOL_OUTPUT_BUDGET_CHARS,
+            "invariant: pre-truncation output ({pre_chars} characters) must exceed threshold ({TOOL_OUTPUT_BUDGET_CHARS})",
         );
         let byte_count = pre.len();
         let line_count = pre.lines().count();
@@ -3647,7 +3651,7 @@ fn finish_shell_output(
         return combined;
     }
 
-    try_spill_to_file(combined, TOOL_OUTPUT_BUDGET_BYTES)
+    try_spill_to_file(combined, TOOL_OUTPUT_BUDGET_CHARS)
 }
 
 fn collapse_blank_lines(input: &str) -> String {
@@ -3863,7 +3867,7 @@ fn format_sandwich(output: &str, head: usize, tail: usize, marker_verb: &str) ->
     result
 }
 
-/// Head/tail sandwich (byte-gated), `max_lines`-only cap, or passthrough. Returns
+/// Head/tail sandwich (character-gated), `max_lines`-only cap, or passthrough. Returns
 /// `(truncated_output, pre_truncation_copy)` for `finish_shell_output`'s spill.
 fn apply_line_truncation(output: &str, profile: &Profile) -> (String, Option<String>) {
     let head = profile.head_lines.unwrap_or(0);
@@ -3876,7 +3880,7 @@ fn apply_line_truncation(output: &str, profile: &Profile) -> (String, Option<Str
 
     let should_sandwich = (head > 0 || tail > 0)
         && output.lines().count() > head + tail
-        && output.len() > TOOL_OUTPUT_BUDGET_BYTES;
+        && output.chars().count() > TOOL_OUTPUT_BUDGET_CHARS;
 
     let pre_truncation = should_sandwich.then(|| output.to_string());
 
@@ -3966,13 +3970,17 @@ pub(super) fn format_exit_status_note(exit_code: Option<i32>) -> String {
 fn truncate_line_width(input: &str, max_line_len: usize) -> String {
     let mut result = String::with_capacity(input.len());
     for line in input.lines() {
-        if line.len() > max_line_len {
-            let cut = line.floor_char_boundary(max_line_len);
+        let char_count = line.chars().count();
+        if char_count > max_line_len {
+            let cut = line
+                .char_indices()
+                .nth(max_line_len)
+                .map_or(line.len(), |(index, _)| index);
             push_line(&mut result, &line[..cut]);
             let _ = write!(
                 result,
                 "\n... ({} more chars on this line)",
-                line[cut..].chars().count()
+                char_count - max_line_len
             );
         } else {
             push_line(&mut result, line);
@@ -3994,15 +4002,15 @@ const SPILL_PREVIEW_LINES: usize = 5;
 const SPILL_PREVIEW_EDGE_BYTES: u64 = 8 * 1024;
 
 /// Widest line a summarised body keeps: ten of them plus their notes and the marker stay inside
-/// [`TOOL_OUTPUT_BUDGET_BYTES`], so the summary is not truncated again — which would cut away its
+/// [`TOOL_OUTPUT_BUDGET_CHARS`], so the summary is not truncated again — which would cut away its
 /// own omitted-lines marker. The header is not counted: a clipped path would stop resolving.
-const SPILL_PREVIEW_LINE_BYTES: usize = 380;
+const SPILL_PREVIEW_LINE_CHARS: usize = 380;
 
 /// A spill summary: the header for `bytes`/`lines`, then `body` with each line kept to
-/// [`SPILL_PREVIEW_LINE_BYTES`]. The header is exempt, so a deep path still resolves.
+/// [`SPILL_PREVIEW_LINE_CHARS`]. The header is exempt, so a deep path still resolves.
 fn bounded_body(path: &Path, bytes: usize, lines: usize, body: &str) -> String {
     let mut result = format_spill_header(path, bytes, lines);
-    result.push_str(&truncate_line_width(body, SPILL_PREVIEW_LINE_BYTES));
+    result.push_str(&truncate_line_width(body, SPILL_PREVIEW_LINE_CHARS));
     result
 }
 
@@ -4089,9 +4097,9 @@ fn spill_output(output: &str) -> Option<std::path::PathBuf> {
     Some(path)
 }
 
-/// Spill output past `threshold_bytes` to a temp file and return a short preview.
-pub(crate) fn try_spill_to_file(output: String, threshold_bytes: usize) -> String {
-    if output.len() <= threshold_bytes {
+/// Spill output past `threshold_chars` characters to a temp file and return a short preview.
+pub(crate) fn try_spill_to_file(output: String, threshold_chars: usize) -> String {
+    if output.chars().count() <= threshold_chars {
         return output;
     }
 
@@ -4150,7 +4158,7 @@ mod tests {
         );
 
         // `mahbot audio transcribe` prints the transcript as ONE line, so the same cap would cut it
-        // off after 500 bytes — the harm the chrome case exists to prevent.
+        // off after 500 characters — the harm the chrome case exists to prevent.
         let transcript = "x".repeat(600);
         let result = process_shell_output(
             "mahbot audio transcribe --input voice.wav",
@@ -4201,7 +4209,7 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n");
-        assert!(answer.len() < TOOL_OUTPUT_BUDGET_BYTES);
+        assert!(answer.chars().count() < TOOL_OUTPUT_BUDGET_CHARS);
         let result = process_shell_output(
             "mahbot agents result --job-id abcdefghij",
             &answer,
@@ -5213,18 +5221,13 @@ mod tests {
     #[test]
     fn truncate_head_tail_triggers_sandwich_large_output() {
         let p = Profile::new("test").head(2).tail(2);
-        let lines: Vec<String> = (0..100)
-            .map(|i| {
-                format!(
-                    "line {i} aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-                )
-            })
-            .collect();
+        let filler = "é".repeat(72);
+        let lines: Vec<String> = (0..100).map(|i| format!("line {i} {filler}")).collect();
         let output = lines.join("\n");
         assert!(
-            output.len() > TOOL_OUTPUT_BUDGET_BYTES,
-            "test output must exceed threshold (got {} bytes)",
-            output.len()
+            output.chars().count() > TOOL_OUTPUT_BUDGET_CHARS,
+            "test output must exceed threshold (got {} characters)",
+            output.chars().count()
         );
 
         let (result, pre) = apply_line_truncation(&output, &p);
@@ -5234,13 +5237,10 @@ mod tests {
             "should have omission marker"
         );
         assert!(
-            result.starts_with("line 0 aaaaaaaa"),
+            result.starts_with("line 0 éééééééé"),
             "should start with head"
         );
-        assert!(
-            result.ends_with("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
-            "should end with tail"
-        );
+        assert!(result.ends_with(&"é".repeat(53)), "should end with tail");
         let p2 = Profile::new("test").head(2).tail(2).max(100);
         let (result2, pre2) = apply_line_truncation(&output, &p2);
         assert!(pre2.is_some(), "should capture pre-truncation output");

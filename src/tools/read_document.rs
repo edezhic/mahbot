@@ -175,8 +175,12 @@ async fn converted(display: &str, reading: Converted, out_dir: &Path, bounded: b
     }
 
     // The whole answer must fit the tool output budget, or `format_output` truncates it mid-answer.
-    let composed = text_block.len() + notes.iter().map(|note| note.len() + 1).sum::<usize>();
-    if bounded && composed > crate::util::TOOL_OUTPUT_BUDGET_BYTES && !reading.text.is_empty() {
+    let composed = text_block.chars().count()
+        + notes
+            .iter()
+            .map(|note| note.chars().count() + 1)
+            .sum::<usize>();
+    if bounded && composed > crate::util::TOOL_OUTPUT_BUDGET_CHARS && !reading.text.is_empty() {
         text_block = spill_text(out_dir, display, &reading.text).await;
     }
 
@@ -432,9 +436,9 @@ mod tests {
 
         let out = read(&owner, &ws, serde_json::json!({"path": "long.docx"})).await;
         assert!(
-            out.text.len() <= crate::util::TOOL_OUTPUT_BUDGET_BYTES,
-            "the answer must fit the budget it is formatted against: {} bytes",
-            out.text.len()
+            out.text.chars().count() <= crate::util::TOOL_OUTPUT_BUDGET_CHARS,
+            "the answer must fit the budget it is formatted against: {} characters",
+            out.text.chars().count()
         );
         assert!(
             !out.text.contains("FIRST-MARKER"),

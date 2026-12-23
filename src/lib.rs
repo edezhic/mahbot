@@ -1049,7 +1049,7 @@ pub trait Tool: Send + Sync {
         format!("{marker_prefix}{}]", output_path.to_string_lossy())
     }
 
-    /// Whether tool output must bypass the default ~5 KB truncation.
+    /// Whether tool output must bypass the default ~5000-character truncation.
     fn preserve_full_output(&self) -> bool {
         false
     }

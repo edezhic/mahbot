@@ -143,7 +143,7 @@ async fn write_reading(
         .cloned()
         .collect::<Vec<_>>()
         .join("\n");
-    let text = if full.len() <= crate::util::TOOL_OUTPUT_BUDGET_BYTES {
+    let text = if full.chars().count() <= crate::util::TOOL_OUTPUT_BUDGET_CHARS {
         full
     } else {
         // Only the listing collapses, to the folder once: every file is written, the counts stay.
@@ -403,11 +403,11 @@ mod tests {
         let folder = destination.path().join("many");
         let images = files_with_extension(&folder, "png").len();
         assert_eq!(images, 120, "every image is written, with no cap");
-        let text = std::fs::read(folder.join("many.txt")).expect("the text is written");
+        let text = std::fs::read_to_string(folder.join("many.txt")).expect("the text is written");
         assert!(
-            text.len() > crate::util::TOOL_OUTPUT_BUDGET_BYTES,
-            "the whole text is written: {} bytes",
-            text.len()
+            text.chars().count() > crate::util::TOOL_OUTPUT_BUDGET_CHARS,
+            "the whole text is written: {} characters",
+            text.chars().count()
         );
         assert!(
             !answer.text.contains("saved to "),
@@ -425,9 +425,9 @@ mod tests {
             answer.text
         );
         assert!(
-            answer.text.len() <= crate::util::TOOL_OUTPUT_BUDGET_BYTES,
-            "the collapsed answer fits the shared budget: {} bytes",
-            answer.text.len()
+            answer.text.chars().count() <= crate::util::TOOL_OUTPUT_BUDGET_CHARS,
+            "the collapsed answer fits the shared budget: {} characters",
+            answer.text.chars().count()
         );
     }
 

@@ -41,17 +41,19 @@ const KEY_CHECK_TIMEOUT: Duration = Duration::from_secs(10);
 /// state, the warning and the URL inside it.
 const ENDPOINT_MENTIONS: usize = 5;
 
-/// The most a provider write's answer says besides the endpoint. The worst case measures about 1 KB
-/// today, so one more honest sentence has room instead of silently tightening the cap.
-const REPORT_PROSE_BYTES: usize = 1800;
+/// The most a provider write's answer says besides the endpoint, in characters. The worst case
+/// measures about 1 KB today, so one more honest sentence has room instead of silently tightening
+/// the cap.
+const REPORT_PROSE_CHARS: usize = 1800;
 
-/// The longest custom endpoint a run accepts: one read-back's worth less the report's prose, split
-/// across the mentions above. The settings route's answer carries the value and the report whole,
-/// and its worst case stays inside this allowance. The reference states the number, so a caller
-/// refused for it has somewhere to look. An error carries the URL percent-encoded, so an answer
-/// that would not fit is refused rather than cut.
-pub(crate) const MAX_ENDPOINT_BYTES: usize =
-    (crate::settings::MAX_READ_BACK_BYTES - REPORT_PROSE_BYTES) / ENDPOINT_MENTIONS;
+/// The longest custom endpoint a run accepts, in characters: one read-back's worth less the
+/// report's prose, split across the mentions above. The settings route's answer carries the value
+/// and the report whole, and its worst case stays inside this allowance. The reference states the
+/// number, so a caller refused for it has somewhere to look. An error carries the URL
+/// percent-encoded (up to 12 characters per 4-byte UTF-8 character), so a report that would not fit
+/// is cut to the read-back budget rather than left to overflow it.
+pub(crate) const MAX_ENDPOINT_CHARS: usize =
+    (crate::settings::MAX_READ_BACK_CHARS - REPORT_PROSE_CHARS) / ENDPOINT_MENTIONS;
 
 /// The arguments of one run: exactly the command line's flags.
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -97,11 +99,11 @@ impl SetupArgs {
              is saved with the endpoint it belongs to"
         );
         if let Some(endpoint) = &parsed.provider_endpoint {
+            let len = endpoint.chars().count();
             anyhow::ensure!(
-                endpoint.len() <= MAX_ENDPOINT_BYTES,
-                "usage: \"provider_endpoint\" takes at most {MAX_ENDPOINT_BYTES} bytes — got {} \
-                 (see the `reference` action)",
-                endpoint.len()
+                len <= MAX_ENDPOINT_CHARS,
+                "usage: \"provider_endpoint\" takes at most {MAX_ENDPOINT_CHARS} characters — got \
+                 {len} (see the `reference` action)"
             );
         }
         anyhow::ensure!(
@@ -318,7 +320,7 @@ impl Report {
         for step in self.next_steps() {
             let _ = writeln!(out, "  - {step}");
         }
-        out
+        crate::util::cut_chars(&out, crate::settings::MAX_READ_BACK_CHARS)
     }
 }
 
@@ -605,22 +607,66 @@ mod tests {
     #[test]
     fn an_endpoint_too_long_for_one_read_back_is_refused() {
         let prefix = "https://acme.invalid/";
-        let long = format!("{prefix}{}", "p".repeat(MAX_ENDPOINT_BYTES));
+        let longest = format!(
+            "{prefix}{}",
+            "😀".repeat(MAX_ENDPOINT_CHARS - prefix.chars().count())
+        );
+        assert_eq!(longest.chars().count(), MAX_ENDPOINT_CHARS);
+        assert!(
+            longest.len() > MAX_ENDPOINT_CHARS,
+            "the multibyte fixture exercises the character bound, not a byte one"
+        );
+        assert!(SetupArgs::parse(&json!({ "provider_endpoint": longest })).is_ok());
+        let long = format!("{longest}😀");
         let refused = SetupArgs::parse(&json!({ "provider_endpoint": long }))
             .unwrap_err()
             .to_string();
         assert!(
-            refused.contains(&format!("at most {MAX_ENDPOINT_BYTES} bytes"))
+            refused.contains(&format!("at most {MAX_ENDPOINT_CHARS} characters"))
                 && refused.contains("`reference` action"),
             "the refusal says the limit and where it is written down: {refused}"
         );
-        let longest = format!("{prefix}{}", "p".repeat(MAX_ENDPOINT_BYTES - prefix.len()));
-        assert_eq!(longest.len(), MAX_ENDPOINT_BYTES);
-        assert!(SetupArgs::parse(&json!({ "provider_endpoint": longest })).is_ok());
         assert!(
             crate::settings::config_reference()
-                .contains(&format!("capped at {MAX_ENDPOINT_BYTES} bytes")),
-            "the reference never states the custom endpoint's {MAX_ENDPOINT_BYTES} bytes"
+                .contains(&format!("capped at {MAX_ENDPOINT_CHARS} characters")),
+            "the reference never states the custom endpoint's {MAX_ENDPOINT_CHARS} characters"
+        );
+    }
+
+    #[test]
+    fn a_worst_case_report_stays_within_one_read_back() {
+        let prefix = "https://acme.invalid/";
+        let endpoint = format!(
+            "{prefix}{}",
+            "😀".repeat(MAX_ENDPOINT_CHARS - prefix.chars().count())
+        );
+        // A percent-encoded 4-byte UTF-8 character is 12 characters in an error message.
+        let encoded = "%F0%9F%98%80".repeat(MAX_ENDPOINT_CHARS);
+        let rendered_report = Report {
+            endpoint: endpoint.clone(),
+            warnings: vec![format!("could not reach {encoded}")],
+            ..report()
+        }
+        .render();
+        assert!(
+            rendered_report.chars().count() <= crate::settings::MAX_READ_BACK_CHARS,
+            "the report stays inside one read-back: {} characters",
+            rendered_report.chars().count()
+        );
+        assert!(
+            rendered_report.ends_with('…'),
+            "a report cut for the budget is marked: {rendered_report}"
+        );
+        let answer =
+            crate::settings::answer_with_report("provider_endpoint", &endpoint, &rendered_report);
+        assert!(
+            answer.chars().count() <= crate::settings::MAX_READ_BACK_CHARS,
+            "the settings answer stays inside one read-back: {} characters",
+            answer.chars().count()
+        );
+        assert!(
+            answer.ends_with('…'),
+            "the composed answer is cut to fit and marked: {answer}"
         );
     }
 

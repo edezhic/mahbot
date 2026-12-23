@@ -632,7 +632,11 @@ fn diff(previous: &Snapshot, current: &Snapshot, rules: &Rules) -> Changes {
 
 const MAX_LISTED_ENTRIES: usize = 40;
 
-const MAX_BLOCK_BYTES: usize = 2 * 1024;
+const MAX_BLOCK_CHARS: usize = 2 * 1024;
+
+/// Hard byte guard for the rendered lines: UTF-8 takes at most four bytes per character, so a
+/// block within [`MAX_BLOCK_CHARS`] always fits.
+const MAX_BLOCK_BYTES: usize = MAX_BLOCK_CHARS * 4;
 
 /// Render the change block with `asset`, or `None` when nothing changed.
 fn render(changes: &Changes, asset: &str) -> Option<String> {
@@ -647,18 +651,24 @@ fn render(changes: &Changes, asset: &str) -> Option<String> {
     }
 
     let mut lines = String::new();
+    let mut chars = 0usize;
     let mut shown = 0usize;
     let mut capped = false;
     for (label, list) in groups {
         let mut names: Vec<&str> = Vec::new();
-        let mut cost = lines.len();
+        let mut cost = chars;
         for name in list {
             if shown >= MAX_LISTED_ENTRIES {
                 capped = true;
                 break;
             }
-            let add = name.len() + if names.is_empty() { label.len() } else { 2 };
-            if cost + add > MAX_BLOCK_BYTES {
+            let add = name.chars().count()
+                + if names.is_empty() {
+                    label.chars().count() + 1
+                } else {
+                    2
+                };
+            if cost + add > MAX_BLOCK_CHARS {
                 capped = true;
                 break;
             }
@@ -667,11 +677,17 @@ fn render(changes: &Changes, asset: &str) -> Option<String> {
             shown += 1;
         }
         if !names.is_empty() {
-            let _ = writeln!(lines, "{label}{}", names.join(", "));
+            let line = format!("{label}{}", names.join(", "));
+            chars += line.chars().count() + 1;
+            let _ = writeln!(lines, "{line}");
         }
         if capped {
             break;
         }
+    }
+    // Hard byte guard: a block within MAX_BLOCK_CHARS characters always fits.
+    if lines.len() > MAX_BLOCK_BYTES {
+        lines = crate::util::truncate_bytes(&lines, MAX_BLOCK_BYTES).to_string();
     }
     if total > shown {
         let _ = write!(lines, "…and {} more", total - shown);
@@ -988,6 +1004,44 @@ async fn store_baseline(agent_id: &str, json: &str) {
 mod tests {
     use super::*;
     use crate::util::test::{init_git_repo, init_temp_repo};
+
+    #[test]
+    fn the_changes_block_budgets_characters_not_bytes() {
+        // Each name is 100 multibyte characters: a byte budget would keep only a handful.
+        let changes = Changes {
+            added: (0..21)
+                .map(|index| format!("😀{index:03}{}", "😀".repeat(96)))
+                .collect(),
+            changed: Vec::new(),
+            removed: Vec::new(),
+        };
+        let block = render(&changes, "context/personal_changes.md").expect("a non-empty block");
+        let added = block
+            .lines()
+            .find(|line| line.starts_with("added: "))
+            .expect("the added line");
+        assert_eq!(
+            added.trim_start_matches("added: ").split(", ").count(),
+            20,
+            "a character budget keeps twenty multibyte names: {added}"
+        );
+        assert!(
+            block.contains("…and 1 more"),
+            "the rest is reported as omitted: {block}"
+        );
+        let content = block
+            .trim_start_matches("<personal-changes>\n")
+            .trim_end_matches("\n</personal-changes>");
+        assert!(
+            content.chars().count() <= MAX_BLOCK_CHARS + "…and 1 more".chars().count(),
+            "the block is bounded in characters: {}",
+            content.chars().count()
+        );
+        assert!(
+            content.len() > MAX_BLOCK_CHARS,
+            "the multibyte fixture exercises the character bound, not a byte one"
+        );
+    }
 
     fn pictured_folders(picture: &str) -> (BTreeMap<String, usize>, usize) {
         let count_of = |rest: &str| {

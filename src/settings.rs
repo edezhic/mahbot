@@ -273,7 +273,7 @@ pub(crate) async fn get(name: &str) -> anyhow::Result<String> {
 }
 
 /// Every non-secret setting's effective value, one line each, credentials named in a closing line.
-/// A summary: no line runs past [`SUMMARY_LINE_BYTES`].
+/// A summary: no line runs past [`SUMMARY_LINE_CHARS`].
 pub(crate) async fn list() -> String {
     summary(&CONFIG.snapshot()).await
 }
@@ -283,7 +283,7 @@ async fn summary(config: &ConfigData) -> String {
     let mut out = String::new();
     for setting in Setting::all().filter(|setting| !setting.is_secret()) {
         let line = read_back_line(setting.name(), &setting.describe(config, false).await);
-        let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
+        let _ = writeln!(out, "{}", crate::util::cut_chars(&line, SUMMARY_LINE_CHARS));
     }
     for slot in ModelSlot::ALL {
         let model = config.slot_model(slot);
@@ -291,7 +291,7 @@ async fn summary(config: &ConfigData) -> String {
             &format!("{}{model}", OrderTarget::Slot(slot).prefix()),
             &slot_order_answer(config, slot, &model),
         );
-        let _ = writeln!(out, "{}", crate::util::cut_bytes(&line, SUMMARY_LINE_BYTES));
+        let _ = writeln!(out, "{}", crate::util::cut_chars(&line, SUMMARY_LINE_CHARS));
     }
     let secrets: Vec<&str> = Setting::all()
         .filter(|setting| setting.is_secret())
@@ -362,40 +362,44 @@ fn routing_answer(name: &str, cleared: bool, order: &str) -> String {
     }
 }
 
-/// The longest line [`list`] prints for one setting, in bytes — the unit the tool-output budget
-/// uses, so [`crate::util::cut_bytes`] holds the bound and the whole summary arrives uncut.
-const SUMMARY_LINE_BYTES: usize = 200;
+/// The longest line [`list`] prints for one setting, in characters — the unit the tool-output budget
+/// uses, so [`crate::util::cut_chars`] holds the bound and the whole summary arrives uncut.
+const SUMMARY_LINE_CHARS: usize = 200;
 
-/// The most a single read-back may run: the tool-output budget [`get`]'s promise must fit.
-pub(crate) const MAX_READ_BACK_BYTES: usize = crate::util::TOOL_OUTPUT_BUDGET_BYTES;
+/// The most a single read-back may run, in characters: the tool-output budget [`get`]'s promise must fit.
+pub(crate) const MAX_READ_BACK_CHARS: usize = crate::util::TOOL_OUTPUT_BUDGET_CHARS;
 
+/// The value line followed by the setup report, cut to the room the line leaves so the whole
+/// answer stays within [`MAX_READ_BACK_CHARS`].
 pub(crate) fn answer_with_report(name: &str, shown: &str, report: &str) -> String {
-    format!("{}\n{report}", read_back_line(name, shown))
+    let line = read_back_line(name, shown);
+    let room = MAX_READ_BACK_CHARS.saturating_sub(line.chars().count() + 1);
+    format!("{line}\n{}", crate::util::cut_chars(report, room))
 }
 
-/// Refuse an answer longer than [`MAX_READ_BACK_BYTES`], past which the framework cuts.
+/// Refuse an answer longer than [`MAX_READ_BACK_CHARS`], past which the framework cuts.
 fn ensure_answer_fits(name: &str, len: usize) -> anyhow::Result<()> {
     anyhow::ensure!(
-        len <= MAX_READ_BACK_BYTES,
-        "usage: `{}` cannot be stored — its answer would run past the {MAX_READ_BACK_BYTES} bytes \
-         one read-back carries; shorten it (see the `reference` action)",
-        crate::util::cut_bytes(name, 64)
+        len <= MAX_READ_BACK_CHARS,
+        "usage: `{}` cannot be stored — its answer would run past the {MAX_READ_BACK_CHARS} \
+         characters one read-back carries; shorten it (see the `reference` action)",
+        crate::util::cut_chars(name, 64)
     );
     Ok(())
 }
 
 fn ensure_reads_back_whole(name: &str, value: &str) -> anyhow::Result<()> {
-    ensure_answer_fits(name, read_back_line(name, value).len())
+    ensure_answer_fits(name, read_back_line(name, value).chars().count())
 }
 
 /// Refuse a read whose answer would not fit: a row another surface stored can be longer than this
 /// one writes, and a refusal that says so beats a value cut in half.
 fn whole_read(name: &str, line: String) -> anyhow::Result<String> {
     anyhow::ensure!(
-        line.len() <= MAX_READ_BACK_BYTES,
-        "`{}` answers longer than one read-back — `get` delivers at most {MAX_READ_BACK_BYTES} \
-         bytes; shorten it with `set` (see the `reference` action)",
-        crate::util::cut_bytes(name, 64)
+        line.chars().count() <= MAX_READ_BACK_CHARS,
+        "`{}` answers longer than one read-back — `get` delivers at most {MAX_READ_BACK_CHARS} \
+         characters; shorten it with `set` (see the `reference` action)",
+        crate::util::cut_chars(name, 64)
     );
     Ok(line)
 }
@@ -404,11 +408,11 @@ fn whole_read(name: &str, line: String) -> anyhow::Result<String> {
 /// report's tail.
 fn whole_answer(name: &str, answer: String) -> anyhow::Result<String> {
     anyhow::ensure!(
-        answer.len() <= MAX_READ_BACK_BYTES,
-        "`{}` was written, but its answer runs past the {MAX_READ_BACK_BYTES} bytes one read-back \
-         carries — the report's own prose is unbounded (an error chain, a stored endpoint the \
-         window left long); `get` reports the setting itself (see the `reference` action)",
-        crate::util::cut_bytes(name, 64)
+        answer.chars().count() <= MAX_READ_BACK_CHARS,
+        "`{}` was written, but its answer runs past the {MAX_READ_BACK_CHARS} characters one \
+         read-back carries — the report's own prose is unbounded (an error chain, a stored endpoint \
+         the window left long); `get` reports the setting itself (see the `reference` action)",
+        crate::util::cut_chars(name, 64)
     );
     Ok(answer)
 }
@@ -631,7 +635,7 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
                     clearing,
                     &media_order_answer(model, if clearing { "" } else { value }),
                 );
-                ensure_answer_fits(name, planned.len())?;
+                ensure_answer_fits(name, planned.chars().count())?;
                 let stored = crate::config::persist_settled_routing_order(model, value).await?;
                 // The effective order, not the row: a cleared row falls back to the product's own
                 // order.
@@ -653,7 +657,7 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
                     }
                 };
                 let planned = routing_answer(name, clearing, &planned_order);
-                ensure_answer_fits(name, planned.len())?;
+                ensure_answer_fits(name, planned.chars().count())?;
                 let stored =
                     crate::config::persist_settled_slot_routing_order(slot, model, value).await?;
                 routing_answer(
@@ -1020,15 +1024,15 @@ mod tests {
 
     #[tokio::test]
     async fn the_summary_fits_the_tool_output_budget() {
-        // Four bytes per character: a character-measured budget would pass while the bytes
-        // overflowed.
+        // Four bytes per character: a byte-measured cut would stop far earlier, so these
+        // assertions exercise the character budget.
         let wide = "😀";
         assert_eq!(
             wide.len(),
             4,
             "the widest character is what this test needs"
         );
-        let long = wide.repeat(128);
+        let long = wide.repeat(SUMMARY_LINE_CHARS + 1);
         let config = ConfigData {
             image_gen_model: Some(long.clone()),
             video_model: Some(format!("{long}w")),
@@ -1045,15 +1049,15 @@ mod tests {
             "the summary must arrive whole — the framework's own cut must not touch it"
         );
         assert!(
-            listing.len() <= crate::util::TOOL_OUTPUT_BUDGET_BYTES,
-            "the summary must arrive whole, got {} bytes",
-            listing.len()
+            listing.chars().count() <= crate::util::TOOL_OUTPUT_BUDGET_CHARS,
+            "the summary must arrive whole, got {} characters",
+            listing.chars().count()
         );
         for line in listing.lines() {
             assert!(
-                line.len() <= SUMMARY_LINE_BYTES,
-                "every line is bounded in bytes, got {}: {line}",
-                line.len()
+                line.chars().count() <= SUMMARY_LINE_CHARS,
+                "every line is bounded in characters, got {}: {line}",
+                line.chars().count()
             );
         }
         for key in ["image_gen_model", "video_model"] {
@@ -1075,7 +1079,8 @@ mod tests {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         set("manager_model", "").await.expect("settle the slot");
 
-        let long = "😀".repeat(MAX_READ_BACK_BYTES / 4);
+        let long = "😀".repeat(MAX_READ_BACK_CHARS);
+        assert_eq!(long.chars().count(), MAX_READ_BACK_CHARS);
         for name in ["manager_model", "video_model"] {
             let refused = set(name, &long).await.unwrap_err().to_string();
             assert!(
@@ -1089,7 +1094,10 @@ mod tests {
             .await
             .expect("a credential is never read back whole");
         let hint = get("exa_key").await.expect("a masked read-back");
-        assert!(hint.len() < 64, "a credential reads back as a hint: {hint}");
+        assert!(
+            hint.chars().count() < 64,
+            "a credential reads back as a hint: {hint}"
+        );
         set("exa_key", "").await.expect("settle the key");
 
         assert!(
@@ -1257,7 +1265,7 @@ mod tests {
         let model = "settings/length-model";
         let name = format!("manager_provider_order:{model}");
 
-        let refused = set(&name, &"p".repeat(MAX_READ_BACK_BYTES))
+        let refused = set(&name, &"p".repeat(MAX_READ_BACK_CHARS))
             .await
             .unwrap_err()
             .to_string();
@@ -1267,7 +1275,7 @@ mod tests {
             "the refused list never lands"
         );
 
-        let near = "p".repeat(MAX_READ_BACK_BYTES - name.len() - " = ".len());
+        let near = "p".repeat(MAX_READ_BACK_CHARS - name.chars().count() - " = ".len());
         set(&name, &near).await.expect("a near-limit list fits");
         set(&name, "").await.expect("clearing it fits");
         assert!(get(&name).await.expect("read").contains("no override"));

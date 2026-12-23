@@ -282,8 +282,8 @@ impl Ticket {
     /// every field plus [`Self::format_comments`], with `commit_hash` and the line counts omitted.
     ///
     /// The result can be arbitrarily large; `GetTicketTool` uses
-    /// [`Self::detailed_display_limited`], and `preserve_full_output` disables the default ~5 KB
-    /// tool-output truncation for it. Agent tool calls depend on this exact format.
+    /// [`Self::detailed_display_limited`], and `preserve_full_output` disables the default
+    /// ~5000-character tool-output truncation for it. Agent tool calls depend on this exact format.
     #[must_use]
     pub fn detailed_display(&self) -> String {
         let mut out = self.header(&self.description);
