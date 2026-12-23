@@ -167,10 +167,6 @@ pub enum SettingsMessage {
         key: &'static str,
         action: EditorAction,
     },
-    PasswordFieldAction {
-        key: &'static str,
-        action: EditorAction,
-    },
     TogglePasswordVisibility(PasswordTarget),
     AutolaunchToggle(bool),
     /// The system's answer to a read of its login registration, tagged with the click count it was
@@ -493,16 +489,16 @@ impl SettingsState {
         }
     }
 
-    /// Push the canonical value for a field id into its editor. An identical value is not rewritten
-    /// — that would snap the caret and drop the undo stack.
+    /// Push the canonical value for a field id into its editor, treating an absent snapshot value
+    /// as empty. An identical value is not rewritten — that would snap the caret and drop the undo
+    /// stack.
     fn resync_field_editor(&mut self, field: &str) {
-        if let Some(value) = self.staged_value(field) {
-            if let Some(editor) = self.field_editors.get_mut(field) {
-                if editor.text() == value {
-                    return;
-                }
-                editor.set_text(&value);
+        let value = self.staged_value(field).unwrap_or_default();
+        if let Some(editor) = self.field_editors.get_mut(field) {
+            if editor.text() == value {
+                return;
             }
+            editor.set_text(&value);
         }
     }
 
@@ -735,8 +731,8 @@ impl SettingsState {
         self.resync_field_editor(field);
     }
 
-    /// Whether a failed persist rolls the control back: discrete controls revert, free text keeps
-    /// the typed value for correction.
+    /// Whether a failed persist rolls the control back: the discrete controls and the custom
+    /// endpoint revert; the other free-text fields keep the typed value for correction.
     fn field_reverts_on_error(field: &str) -> bool {
         matches!(
             field,
@@ -897,27 +893,20 @@ impl SettingsState {
                 }
                 let field = routing_field(slot, &model);
                 self.field_errors.remove(&field);
-                let submit = matches!(action, EditorAction::Submit);
                 let (order, changed) = self.apply_field_action(&field, action);
-                if changed || submit {
-                    // Stage in the snapshot so the row renders the typed order before the persist.
-                    let order_opt = Some(order.clone())
-                        .filter(|s| !crate::config::parse_provider_order(s).is_empty());
-                    ModelRouting::upsert(&mut self.config.model_routings, &model, |mr| {
-                        *mr.slot_order_mut(slot) = order_opt;
-                    });
-                    self.config.model_routings.retain(ModelRouting::has_order);
+                if !changed {
+                    return Task::none();
                 }
-                if submit {
-                    self.settle_now(&field, order)
-                } else if changed {
-                    self.schedule_settle(&field, order, SETTLE_MS)
-                } else {
-                    Task::none()
-                }
+                // Stage in the snapshot so the row renders the typed order before the persist.
+                let order_opt = Some(order.clone())
+                    .filter(|s| !crate::config::parse_provider_order(s).is_empty());
+                ModelRouting::upsert(&mut self.config.model_routings, &model, |mr| {
+                    *mr.slot_order_mut(slot) = order_opt;
+                });
+                self.config.model_routings.retain(ModelRouting::has_order);
+                self.schedule_settle(&field, order, SETTLE_MS)
             }
-            SettingsMessage::ConfigFieldAction { key, action }
-            | SettingsMessage::PasswordFieldAction { key, action } => {
+            SettingsMessage::ConfigFieldAction { key, action } => {
                 self.handle_field_action(key, action)
             }
             SettingsMessage::TogglePasswordVisibility(target) => {
@@ -993,7 +982,7 @@ impl SettingsState {
             }
             SettingsMessage::SubmitTelegramCredentials => {
                 // One switch at a time: a second would interleave two journaled migrations.
-                if self.telegram_switch_busy {
+                if self.telegram_switch_active(&telegram_bot_api::status()) {
                     return Task::none();
                 }
                 let api_id = self.telegram_api_id_input.text();
@@ -1014,7 +1003,7 @@ impl SettingsState {
                 )
             }
             SettingsMessage::RequestSwitchToCloud => {
-                if !self.telegram_switch_busy {
+                if !self.telegram_switch_active(&telegram_bot_api::status()) {
                     self.confirm_switch_to_cloud = true;
                 }
                 Task::none()
@@ -1025,7 +1014,7 @@ impl SettingsState {
             }
             SettingsMessage::ConfirmSwitchToCloud => {
                 self.confirm_switch_to_cloud = false;
-                if self.telegram_switch_busy {
+                if self.telegram_switch_active(&telegram_bot_api::status()) {
                     return Task::none();
                 }
                 self.telegram_switch_busy = true;
@@ -1043,7 +1032,7 @@ impl SettingsState {
                 )
             }
             SettingsMessage::RetrySwitch => {
-                if self.telegram_switch_busy {
+                if self.telegram_switch_active(&telegram_bot_api::status()) {
                     return Task::none();
                 }
                 // The direction comes from the journal, so a retry repeats what was asked for.
@@ -2596,15 +2585,15 @@ impl SettingsState {
             )
         } else if let Some(roles_modal) = self.custom_roles_modal() {
             roles_modal
-        } else if self.models_popup_open {
-            let dialog = self.models_dialog();
-            modal_overlay(dialog, SettingsMessage::CloseModelsPopup)
         } else if self.telegram_credentials_open {
             let dialog = self.telegram_credentials_dialog();
             modal_overlay(dialog, SettingsMessage::CloseTelegramCredentials)
         } else if self.confirm_switch_to_cloud {
             let dialog = Self::switch_to_cloud_dialog();
             modal_overlay(dialog, SettingsMessage::DismissSwitchToCloud)
+        } else if self.models_popup_open {
+            let dialog = self.models_dialog();
+            modal_overlay(dialog, SettingsMessage::CloseModelsPopup)
         } else {
             widgets::no_dialog()
         }
@@ -2768,7 +2757,7 @@ impl SettingsState {
                 Length::Fill,
                 highlight,
                 Id::from(field.clone()),
-                move |action| SettingsMessage::PasswordFieldAction { key, action },
+                move |action| SettingsMessage::ConfigFieldAction { key, action },
                 SettingsMessage::TogglePasswordVisibility(target),
             ),
             None,
@@ -3294,12 +3283,15 @@ impl SettingsState {
         section("MCP servers", column).into()
     }
 
+    /// Whether a Telegram switch is in flight or retrying; a blocked switch is not busy.
+    fn telegram_switch_active(&self, status: &telegram_bot_api::Status) -> bool {
+        self.telegram_switch_busy || (status.migrating && status.blocked.is_none())
+    }
+
     fn telegram_bot_api_area(&self) -> Option<Element<'_, SettingsMessage>> {
         CONFIG.telegram_bot_token()?;
         let status = telegram_bot_api::status();
-        // `busy` disables the controls that would start a second switch; a blocked switch is not
-        // busy.
-        let busy = self.telegram_switch_busy || (status.migrating && status.blocked.is_none());
+        let busy = self.telegram_switch_active(&status);
 
         let state = telegram_line(&status)?;
 
@@ -3316,11 +3308,13 @@ impl SettingsState {
         if busy {
             line = line.push(super::activity_dot());
         }
-        Some(line.push(self.telegram_line_controls(&status, busy)).into())
+        Some(
+            line.push(Self::telegram_line_controls(&status, busy))
+                .into(),
+        )
     }
 
     fn telegram_line_controls(
-        &self,
         status: &telegram_bot_api::Status,
         busy: bool,
     ) -> Element<'static, SettingsMessage> {
@@ -3372,7 +3366,7 @@ impl SettingsState {
         if telegram_escape(status) {
             controls = controls.push(control(
                 "Return to the cloud",
-                (!self.telegram_switch_busy).then_some(SettingsMessage::RequestSwitchToCloud),
+                (!busy).then_some(SettingsMessage::RequestSwitchToCloud),
             ));
         }
         controls.into()
@@ -3384,7 +3378,7 @@ impl SettingsState {
         let api_id = self.telegram_api_id_input.text();
         let api_hash = self.telegram_api_hash_input.text();
         let (id_error, hash_error) = telegram_bot_api::credential_problems(&api_id, &api_hash);
-        let busy = self.telegram_switch_busy;
+        let busy = self.telegram_switch_active(&telegram_bot_api::status());
         // The shape check only gates the button: nothing starts until the owner submits.
         let ready = !busy && id_error.is_none() && hash_error.is_none();
 
@@ -4182,6 +4176,35 @@ mod tests {
             "the reopened popup carries the inline error"
         );
         let _ = state.models_dialog(); // must not panic
+    }
+
+    /// Toggling the custom endpoint off clears both editor buffers, so re-revealing the section
+    /// cannot resurrect the cleared endpoint or its key.
+    #[test]
+    fn toggling_custom_endpoint_off_clears_both_field_editors() {
+        let mut state = SettingsState::new();
+        state.config.provider_endpoint = Some("http://127.0.0.1:8080/v1".into());
+        state.config.provider_endpoint_key = Some("secret".into());
+        state.custom_revealed = true;
+        state.upsert_field_editor(
+            CONFIG_FIELD_PROVIDER_ENDPOINT.to_string(),
+            "http://127.0.0.1:8080/v1",
+        );
+        state.upsert_field_editor(CONFIG_FIELD_PROVIDER_ENDPOINT_KEY.to_string(), "secret");
+
+        let _ = state.update(SettingsMessage::CustomEndpointToggle(false));
+
+        assert_eq!(
+            state.field_editor(CONFIG_FIELD_PROVIDER_ENDPOINT).text(),
+            ""
+        );
+        assert_eq!(
+            state
+                .field_editor(CONFIG_FIELD_PROVIDER_ENDPOINT_KEY)
+                .text(),
+            ""
+        );
+        assert!(!state.custom_revealed);
     }
 
     /// Both slots get their own provider-priority row even when they share a model, showing the
