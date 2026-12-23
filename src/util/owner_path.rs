@@ -111,7 +111,7 @@ fn same_entry(entry: &Path, dir: &Path) -> bool {
     names(entry, dir, TRAILING_SEPARATORS, cfg!(not(unix)))
 }
 
-/// Whether a Windows `Path` entry names `dir`, both separators ignored.
+/// Whether a Windows `Path` entry names `dir`, trailing `/` or `\` ignored and case folded.
 #[cfg(any(windows, test))]
 #[must_use]
 fn same_entry_windows(entry: &Path, dir: &Path) -> bool {
@@ -209,7 +209,8 @@ enum Written {
     Nothing,
     /// A directory is on his search path because of this write and from nowhere else.
     Added,
-    /// Nothing added: the write only changed the product's own block.
+    /// Nothing added: the write only changed the product's own block, or on Windows took
+    /// duplicate entries naming the product's directories out of the `Path` value.
     Removed,
 }
 
@@ -278,7 +279,11 @@ mod unix {
         let target = target_file(shell, home, env)?;
         remove_leftover_temp(&target);
         // A missing file is an empty one; an unreadable one is as good a reason to stop here.
-        let existing = read_startup_file(&target, FILE_UNREADABLE)?.unwrap_or_default();
+        let existing = match fs::read_to_string(&target) {
+            Ok(content) => content,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+            Err(e) => return Err(io_reason(FILE_UNREADABLE, &e)),
+        };
         let regions = block_regions(&existing);
         let mut made = vec![0; dirs.len()];
         add_contributions(&existing, &regions, dirs, home, &mut made);
@@ -318,15 +323,6 @@ mod unix {
 
     /// The reason a startup file that could not be read is recorded with.
     const FILE_UNREADABLE: &str = "the owner's startup file could not be read";
-
-    /// One startup file's content, or `None` when it does not exist.
-    fn read_startup_file(path: &Path, what: &str) -> Result<Option<String>, String> {
-        match fs::read_to_string(path) {
-            Ok(content) => Ok(Some(content)),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
-            Err(e) => Err(io_reason(what, &e)),
-        }
-    }
 
     /// The file his terminal really reads for `shell`; an unknown shell is refused
     /// ([`knows_shell`]).
@@ -507,7 +503,7 @@ mod unix {
                     regions.push(from..offset);
                 }
             } else if let Some(open) = opened.as_mut() {
-                open.1 = if open.1 == 0 && is_product_body(text) {
+                open.1 = if open.1 == 0 && !body_entries(text).is_empty() {
                     1
                 } else {
                     2
@@ -515,10 +511,6 @@ mod unix {
             }
         }
         regions
-    }
-
-    fn is_product_body(text: &str) -> bool {
-        !body_entries(text).is_empty()
     }
 
     /// The directories one body line names, in either form; empty for a line that is not one.
@@ -1241,8 +1233,7 @@ mod windows {
     /// Store the value with the type it already has, then tell running programs.
     fn store(key: HKEY, kind: REG_VALUE_TYPE, text: &str) -> Result<(), String> {
         let name = wide(PATH_NAME);
-        let mut data: Vec<u16> = text.encode_utf16().collect();
-        data.push(0);
+        let data = wide(text);
         let Ok(bytes) = u32::try_from(data.len() * std::mem::size_of::<u16>()) else {
             return Err("the owner's own Path value is too long to store".to_string());
         };

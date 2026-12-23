@@ -348,11 +348,7 @@ pub(crate) fn verify_sha256(path: &Path, expected: &str) -> Result<()> {
 pub(crate) fn process_identity(pid: u32) -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        // `comm` (field 2) is a parenthesised name that may contain spaces and parentheses, so
-        // everything after the last `)` is positional. `starttime` (field 22) is the twentieth.
-        let rest = stat.rsplit_once(')')?.1;
-        rest.split_whitespace().nth(19)?.parse().ok()
+        Some(crate::util::proc_table::stat_fields(pid)?.start_ticks)
     }
     #[cfg(target_os = "macos")]
     {

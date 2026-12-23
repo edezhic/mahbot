@@ -1,7 +1,8 @@
-//! The speech engines' lazy-load lifecycle as one atomic state, plus [`ModelLoadGuard`], the
-//! Loading→Failed Drop guard that keeps a panicking background load from leaving the state stuck in
-//! `Loading`. `crate::speech::load` is its only user. `Acquire` loads, `Release` stores,
-//! `AcqRel`/`Acquire` compare-exchange.
+//! A lazy-load lifecycle as one atomic state: [`ModelState`] is shared by speech, audio, settings
+//! and the GUI, while [`AtomicModelState`] and [`ModelLoadGuard`] — the Loading→Failed Drop guard
+//! that keeps a panicking background load from leaving the state stuck in `Loading` — are
+//! `crate::speech::load`'s alone. `Acquire` loads, `Release` stores, `AcqRel`/`Acquire`
+//! compare-exchange.
 use std::sync::atomic::{AtomicU8, Ordering};
 
 #[repr(u8)]
@@ -83,14 +84,7 @@ impl<'a> ModelLoadGuard<'a> {
 
 impl Drop for ModelLoadGuard<'_> {
     fn drop(&mut self) {
-        self.0
-            .compare_exchange(
-                ModelState::Loading,
-                ModelState::Failed,
-                Ordering::AcqRel,
-                Ordering::Acquire,
-            )
-            .ok();
+        let _ = self.0.transition(ModelState::Loading, ModelState::Failed);
     }
 }
 
