@@ -989,6 +989,25 @@ use std::time::Duration;
 
 use super::theme;
 
+/// Convert a buffer-space point into a character-based `(line, col)`.
+fn hit_line_col(buffer: &cosmic_text::Buffer, x: f32, y: f32) -> Option<(usize, usize)> {
+    let hit = buffer.hit(x, y)?;
+    let line_text = buffer.lines.get(hit.line).map_or("", |l| l.text());
+    Some((hit.line, byte_col_to_char_col_in_line(line_text, hit.index)))
+}
+
+/// The x position of `col` within a visual run: the first glyph ending past `col`, or the last
+/// glyph's right edge when `col` is past the end of the run, else `0.0`.
+fn glyph_x(run: &cosmic_text::LayoutRun<'_>, col: usize) -> f32 {
+    run.glyphs
+        .iter()
+        .find(|g| col < byte_col_to_char_col_in_line(run.text, g.end))
+        .map_or_else(
+            || run.glyphs.last().map_or(0.0, |last| last.x + last.w),
+            |g| g.x,
+        )
+}
+
 /// `None` when the mouse is outside the text area (in the padding).
 fn hit_test(
     buffer: &EditorBuffer,
@@ -1000,10 +1019,7 @@ fn hit_test(
     let (buf_x, buf_y) = cursor_to_buffer_coords(layout, cursor, 0.0, padding, padding)?;
     let buf = buffer.borrow_buffer();
     // `buf_x` is viewport-relative while glyph positions are unscrolled, so add `scroll_x`.
-    let hit = buf.hit(buf_x + scroll_x, buf_y)?;
-    let line_text = buf.lines.get(hit.line).map_or("", |l| l.text());
-    let col = byte_col_to_char_col_in_line(line_text, hit.index);
-    Some((hit.line, col))
+    hit_line_col(&buf, buf_x + scroll_x, buf_y)
 }
 
 /// The visual row containing `cursor_col` on a wrapped line, else the line's last run.
@@ -1525,14 +1541,7 @@ where
             if state.auto_scroll_enabled {
                 if let Some(run) = find_cursor_run(buffer.layout_runs(), cursor.line, cursor.column)
                 {
-                    let cursor_x = run
-                        .glyphs
-                        .iter()
-                        .find(|g| cursor.column < byte_col_to_char_col_in_line(run.text, g.end))
-                        .map_or_else(
-                            || run.glyphs.last().map_or(0.0, |last| last.x + last.w),
-                            |g| g.x,
-                        );
+                    let cursor_x = glyph_x(&run, cursor.column);
                     if cursor_x < state.scroll_x {
                         state.scroll_x = cursor_x;
                     }
@@ -1887,53 +1896,29 @@ where
                             let cursor = self.buffer.cursor();
                             let metrics = font_metrics();
 
-                            let cursor_run =
-                                find_cursor_run(buffer.layout_runs(), cursor.line, cursor.column);
-
-                            if let Some(run) = cursor_run {
-                                let cursor_x = run
-                                    .glyphs
-                                    .iter()
-                                    .find(|g| {
-                                        cursor.column
-                                            < byte_col_to_char_col_in_line(run.text, g.end)
-                                    })
-                                    .map_or_else(
-                                        || run.glyphs.last().map_or(0.0, |last| last.x + last.w),
-                                        |g| g.x,
-                                    );
-
+                            let (x, target_y) = if let Some(run) =
+                                find_cursor_run(buffer.layout_runs(), cursor.line, cursor.column)
+                            {
                                 // Target y is one line above/below the current visual row
                                 let target_y = if is_arrow_up {
                                     run.line_top - 1.0
                                 } else {
                                     run.line_top + run.line_height + 1.0
                                 };
-
-                                buffer.hit(cursor_x, target_y).map(|hit| {
-                                    let line_text =
-                                        buffer.lines.get(hit.line).map_or("", |l| l.text());
-                                    let col = byte_col_to_char_col_in_line(line_text, hit.index);
-                                    (hit.line, col)
-                                })
+                                (glyph_x(&run, cursor.column), target_y)
                             } else {
                                 // Cursor not in any shaped run — use estimated y position
                                 #[expect(clippy::cast_precision_loss)]
                                 let est_y =
                                     cursor.line as f32 * metrics.line_height - state.scroll_y;
-                                let run_h = metrics.line_height;
                                 let target_y = if is_arrow_up {
                                     est_y - 1.0
                                 } else {
-                                    est_y + run_h + 1.0
+                                    est_y + metrics.line_height + 1.0
                                 };
-                                buffer.hit(0.0, target_y).map(|hit| {
-                                    let line_text =
-                                        buffer.lines.get(hit.line).map_or("", |l| l.text());
-                                    let col = byte_col_to_char_col_in_line(line_text, hit.index);
-                                    (hit.line, col)
-                                })
-                            }
+                                (0.0, target_y)
+                            };
+                            hit_line_col(buffer, x, target_y)
                         });
 
                         if let Some((target_line, target_col)) = result {
@@ -2301,13 +2286,8 @@ fn cursor_rect(
 ) -> Rectangle {
     let metrics = font_metrics();
     if let Some(run) = find_cursor_run(buffer.layout_runs(), line, col) {
-        let found_x = run
-            .glyphs
-            .iter()
-            .find(|g| col < byte_col_to_char_col_in_line(run.text, g.end))
-            .map(|g| g.x);
         Rectangle {
-            x: geo.x + found_x.unwrap_or_else(|| run.glyphs.last().map_or(0.0, |l| l.x + l.w)),
+            x: geo.x + glyph_x(&run, col),
             y: geo.y + run.line_top,
             width: 1.5,
             height: run.line_height,
