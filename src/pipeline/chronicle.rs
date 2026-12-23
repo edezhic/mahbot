@@ -52,24 +52,26 @@ pub fn init_global() {
     CURSORS.get_or_init(|| Mutex::new(HashMap::new()));
 }
 
-fn cursor_for(workspace_name: &str) -> Cursor {
+/// Run `f` over the workspace cursor map, panicking if [`init_global`] has not run.
+fn with_cursors<R>(f: impl FnOnce(&mut HashMap<String, Cursor>) -> R) -> R {
     let mut map = CURSORS
         .get()
         .expect("chronicle not initialized — call init_global() first")
         .lock()
         .unwrap_poison();
-    *map.entry(workspace_name.to_string()).or_insert(-1)
+    f(&mut map)
+}
+
+fn cursor_for(workspace_name: &str) -> Cursor {
+    with_cursors(|map| *map.entry(workspace_name.to_string()).or_insert(-1))
 }
 
 fn advance_cursor(workspace_name: &str, last_id: i64) {
-    let mut map = CURSORS
-        .get()
-        .expect("chronicle not initialized — call init_global() first")
-        .lock()
-        .unwrap_poison();
-    if let Some(cursor) = map.get_mut(workspace_name) {
-        *cursor = last_id;
-    }
+    with_cursors(|map| {
+        if let Some(cursor) = map.get_mut(workspace_name) {
+            *cursor = last_id;
+        }
+    });
 }
 
 /// Register the CDC subscriber once per process. Synchronous, so a transition is materialized by
@@ -93,6 +95,15 @@ pub fn start_subscriber() {
     });
 }
 
+/// A text column from the event's after-record, or `None` when absent or non-text.
+fn after_text<'a>(event: &'a crate::db::cdc::ChangeEvent, column: &str) -> Option<&'a str> {
+    event
+        .after
+        .as_ref()
+        .and_then(|r| r.get(column))
+        .and_then(crate::db::cdc::CdcValue::as_text)
+}
+
 /// Materialize one phase change into a `ticket_chronicle` row — the only write path. Returns
 /// whether a row was actually inserted.
 async fn apply_change(
@@ -107,11 +118,7 @@ async fn apply_change(
         .as_ref()
         .and_then(|r| r.get("phase"))
         .and_then(crate::db::cdc::CdcValue::as_text);
-    let after_phase = event
-        .after
-        .as_ref()
-        .and_then(|r| r.get("phase"))
-        .and_then(crate::db::cdc::CdcValue::as_text);
+    let after_phase = after_text(event, "phase");
     let (Some(before), Some(after)) = (before_phase, after_phase) else {
         return Ok(false);
     };
@@ -121,33 +128,17 @@ async fn apply_change(
     let ticket_id = event.ticket_id().unwrap_or_default();
     let source: TicketPhase = before.parse()?;
     let target: TicketPhase = after.parse()?;
-    let workspace = event
-        .after
-        .as_ref()
-        .and_then(|r| r.get("workspace_name"))
-        .and_then(crate::db::cdc::CdcValue::as_text)
-        .unwrap_or_default();
+    let workspace = after_text(event, "workspace_name").unwrap_or_default();
     // The transition's own RFC 3339 `updated_at` (microsecond precision, stable across a re-drain)
     // keeps two same-second hops apart; falls back to the CDC commit time.
-    let at = event
-        .after
-        .as_ref()
-        .and_then(|r| r.get("updated_at"))
-        .and_then(crate::db::cdc::CdcValue::as_text)
-        .map_or_else(
-            || {
-                chrono::DateTime::<chrono::Utc>::from_timestamp(event.change_time, 0)
-                    .map_or_else(crate::db::now, |dt| dt.to_rfc3339())
-            },
-            str::to_string,
-        );
-    let actor = attributed_actor(
-        event
-            .after
-            .as_ref()
-            .and_then(|r| r.get("last_transition_actor"))
-            .and_then(crate::db::cdc::CdcValue::as_text),
+    let at = after_text(event, "updated_at").map_or_else(
+        || {
+            chrono::DateTime::<chrono::Utc>::from_timestamp(event.change_time, 0)
+                .map_or_else(crate::db::now, |dt| dt.to_rfc3339())
+        },
+        str::to_string,
     );
+    let actor = attributed_actor(after_text(event, "last_transition_actor"));
     let rows = conn
         .execute(
             "INSERT OR IGNORE INTO ticket_chronicle (ticket_id, workspace_name, source_phase, \
@@ -168,17 +159,12 @@ async fn apply_change(
 /// Delete acked rows strictly per-workspace; an unseeded cursor keeps its whole table, since
 /// deleting would drop entries the manager never saw.
 async fn prune_acked(conn: &Connection) -> anyhow::Result<()> {
-    let pairs: Vec<(String, i64)> = {
-        let map = CURSORS
-            .get()
-            .expect("chronicle not initialized — call init_global() first")
-            .lock()
-            .unwrap_poison();
+    let pairs: Vec<(String, i64)> = with_cursors(|map| {
         map.iter()
             .filter(|(_, c)| **c >= 0)
             .map(|(ws, c)| (ws.clone(), *c))
             .collect()
-    };
+    });
     for (workspace, last_id) in pairs {
         conn.execute(
             "DELETE FROM ticket_chronicle WHERE workspace_name = ?1 AND id <= ?2",
@@ -303,7 +289,7 @@ fn format_chronicle(hops: &[Hop]) -> String {
 #[cfg(test)]
 pub fn reset() {
     init_global();
-    CURSORS.get().unwrap().lock().unwrap_poison().clear();
+    with_cursors(HashMap::clear);
 }
 
 #[cfg(test)]

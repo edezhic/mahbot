@@ -233,28 +233,20 @@ pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
             .iter()
             .filter(|row| row.kind == REVIEWER.kind.as_str());
         let testers = roster.iter().filter(|row| row.kind == TESTER.kind.as_str());
-        if !super::roster_matches_staffing(reviewers, staffing.reviewer_name())
-            || !super::roster_matches_staffing(testers, staffing.tester.name())
-        {
-            warn!(
-                ticket = %ticket.id,
-                job = %job_id,
-                "Roster written by another staffing — re-driving the round from scratch",
-            );
-            let _ = crate::jobs::terminalize_job(&crate::session::store().conn, &job_id).await;
-            return;
-        }
-        let Some(plan) = RoundPlan::from_roster(&roster) else {
-            // A roster of another shape is never resumed: dropping the job makes the poller
-            // re-create it and re-run the round whole.
-            warn!(
-                ticket = %ticket.id,
-                job = %job_id,
-                rows = roster.len(),
-                kinds = %roster.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>().join(","),
-                "Unreadable verification roster — re-driving the round from scratch",
-            );
-            let _ = crate::jobs::terminalize_job(&crate::session::store().conn, &job_id).await;
+        let staffing_ok = super::roster_matches_staffing(reviewers, staffing.reviewer_name())
+            && super::roster_matches_staffing(testers, staffing.tester.name());
+        let plan = if staffing_ok {
+            RoundPlan::from_roster(&roster)
+        } else {
+            None
+        };
+        let Some(plan) = plan else {
+            let reason = if staffing_ok {
+                "Unreadable verification roster — re-driving the round from scratch"
+            } else {
+                "Roster written by another staffing — re-driving the round from scratch"
+            };
+            super::drop_unresumable_round(&ticket.id, &job_id, reason, &roster).await;
             return;
         };
         plan

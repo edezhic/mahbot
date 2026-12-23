@@ -10,9 +10,9 @@ use crate::{Agent, Role, Workspace};
 
 use super::{
     BoardStore, StageRunKind, TicketPhase, TransitionCtx, board, bounce_to_development, error,
-    git_usable, guard_job_phase, guard_stage, info, list_new_or_untracked_files, notice,
-    pause_freezing, reset_phase_attempt, run_git_status, run_stage_agent, sync_phase_job_task,
-    warn, with_comment_and_transition,
+    guard_job_phase, guard_stage, info, list_new_or_untracked_files, notice, pause_freezing,
+    reset_phase_attempt, run_git_status, run_stage_agent, sync_phase_job_task, warn,
+    with_comment_and_transition,
 };
 
 pub(crate) async fn run(ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
@@ -47,14 +47,13 @@ async fn transition_ticket_to_done_no_comment(ticket: &Ticket, reason: &str) {
 
 /// Why there is no usable repository — git missing, or the root not a repo — or `None`.
 async fn missing_repo_reason(ws: &Workspace) -> Option<&'static str> {
-    if git_usable(ws).await {
-        return None;
+    if !crate::git::commands::git_is_installed().await {
+        return Some("Git not installed — moving to Done without commit");
     }
-    if crate::git::commands::git_is_installed().await {
-        Some("Not a git repo — moving to Done without commit")
-    } else {
-        Some("Git not installed — moving to Done without commit")
+    if !crate::git::commands::is_git_repo(ws.as_path()) {
+        return Some("Not a git repo — moving to Done without commit");
     }
+    None
 }
 
 fn commit_message(ticket: &Ticket) -> String {

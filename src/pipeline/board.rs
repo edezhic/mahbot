@@ -401,26 +401,35 @@ impl TicketLabel {
     }
 }
 
-/// Valid label names, pre-computed once for the refusal message.
-static ALL_TICKET_LABEL_NAMES: LazyLock<String> = LazyLock::new(|| {
-    <TicketLabel as strum::IntoEnumIterator>::iter()
-        .map(|label| label.to_string())
+/// Comma-joined display names of every enum variant, for `FromStr` refusal messages.
+fn enum_names<T: strum::IntoEnumIterator + std::fmt::Display>() -> String {
+    T::iter()
+        .map(|value| value.to_string())
         .collect::<Vec<_>>()
         .join(", ")
-});
+}
+
+/// Parse an enum variant by its string token, with a refusal message naming the kind and the valid
+/// tokens.
+fn parse_enum<T: strum::IntoEnumIterator + AsRef<str>>(
+    s: &str,
+    kind: &str,
+    valid: &str,
+    names: &str,
+) -> anyhow::Result<T> {
+    T::iter()
+        .find(|value| value.as_ref() == s)
+        .ok_or_else(|| anyhow::anyhow!("Invalid {kind} '{s}'. Valid {valid}: {names}"))
+}
+
+/// Valid label names, pre-computed once for the refusal message.
+static ALL_TICKET_LABEL_NAMES: LazyLock<String> = LazyLock::new(enum_names::<TicketLabel>);
 
 impl std::str::FromStr for TicketLabel {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
-        <TicketLabel as strum::IntoEnumIterator>::iter()
-            .find(|label| label.as_ref() == s)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid ticket label '{s}'. Valid labels: {}",
-                    *ALL_TICKET_LABEL_NAMES
-                )
-            })
+        parse_enum(s, "ticket label", "labels", &ALL_TICKET_LABEL_NAMES)
     }
 }
 
@@ -487,26 +496,14 @@ impl TicketPhase {
 }
 
 /// Valid phase names, pre-computed once to avoid re-iteration in error paths.
-static ALL_TICKET_PHASE_NAMES: LazyLock<String> = LazyLock::new(|| {
-    <TicketPhase as strum::IntoEnumIterator>::iter()
-        .map(|p| p.to_string())
-        .collect::<Vec<_>>()
-        .join(", ")
-});
+static ALL_TICKET_PHASE_NAMES: LazyLock<String> = LazyLock::new(enum_names::<TicketPhase>);
 
 impl std::str::FromStr for TicketPhase {
     type Err = anyhow::Error;
 
     fn from_str(s: &str) -> Result<Self, Self::Err> {
         // Case-sensitive.
-        <TicketPhase as strum::IntoEnumIterator>::iter()
-            .find(|p| p.as_ref() == s)
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "Invalid phase '{s}'. Valid phases: {}",
-                    *ALL_TICKET_PHASE_NAMES
-                )
-            })
+        parse_enum(s, "phase", "phases", &ALL_TICKET_PHASE_NAMES)
     }
 }
 
@@ -1617,7 +1614,7 @@ impl BoardStore {
             } else if ticket.phase.is_pipeline_occupied() || ticket.phase == TicketPhase::Queued {
                 pipeline.push(ticket);
             } else {
-                // Unknown future phases silently default to pending — the safe bucket.
+                // Backlog, Analysis, Planning, Failed, and any future phase fall to pending.
                 pending.push(ticket);
             }
         }
@@ -1695,15 +1692,13 @@ impl BoardStore {
         );
         match self
             .conn
-            .query_map(&sql, db::params![sanitized.clone()], |row| {
+            .query_map_strict(&sql, db::params![sanitized.clone()], |row| {
                 let id: String = row.get(0)?;
                 Ok::<_, anyhow::Error>(id)
             })
             .await
         {
-            Ok(items) => Ok(items
-                .into_iter()
-                .collect::<std::result::Result<Vec<_>, _>>()?),
+            Ok(items) => Ok(items),
             Err(e) => {
                 tracing::warn!(
                     query = %sanitized,
@@ -1768,14 +1763,6 @@ fn phase_emoji(phase: TicketPhase) -> &'static str {
     }
 }
 
-/// Whether a ticket's `/board` line carries its workspace's uncommitted working-tree diff stat.
-fn is_wip_phase(phase: TicketPhase) -> bool {
-    matches!(
-        phase,
-        TicketPhase::InDevelopment | TicketPhase::Verification | TicketPhase::InSanitation
-    )
-}
-
 /// The recorded commit stats of a Done ticket, or `None` when the ticket has no recorded commit or
 /// line counts.
 fn done_commit_stats(ticket: &Ticket) -> Option<(i64, i64)> {
@@ -1790,11 +1777,11 @@ fn done_commit_stats(ticket: &Ticket) -> Option<(i64, i64)> {
 }
 
 /// The diff stat shown after a ticket's title: a Done ticket's recorded commit counts, or a WIP
-/// ticket's workspace working-tree counts.
+/// ticket's workspace working-tree counts. WIP means the phase occupies the pipeline.
 fn board_diff_stat(ticket: &Ticket, wip_stats: &HashMap<String, (i64, i64)>) -> Option<(i64, i64)> {
     if ticket.phase == TicketPhase::Done {
         done_commit_stats(ticket)
-    } else if is_wip_phase(ticket.phase) {
+    } else if ticket.phase.is_pipeline_occupied() {
         wip_stats.get(&ticket.workspace_name).copied()
     } else {
         None
@@ -1807,7 +1794,7 @@ fn board_diff_stat(ticket: &Ticket, wip_stats: &HashMap<String, (i64, i64)>) -> 
 pub(crate) async fn wip_workspace_stats(tickets: &[&Ticket]) -> HashMap<String, (i64, i64)> {
     let names: HashSet<&str> = tickets
         .iter()
-        .filter(|ticket| is_wip_phase(ticket.phase))
+        .filter(|ticket| ticket.phase.is_pipeline_occupied())
         .map(|ticket| ticket.workspace_name.as_str())
         .collect();
     if names.is_empty() {

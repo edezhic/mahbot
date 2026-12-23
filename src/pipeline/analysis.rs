@@ -487,7 +487,6 @@ async fn dispatch_backlog_analysts(
 ) {
     let message = super::analyst_task_prompt(&ticket);
 
-    let conn = &crate::session::store().conn;
     let Some(roster) = super::read_roster_or_bail(&ticket.id, job_id).await else {
         return;
     };
@@ -498,27 +497,19 @@ async fn dispatch_backlog_analysts(
         run_analysis_round(&ticket, &ws, job_id, &slots, false, staffed).await;
         return;
     }
-    if !super::roster_matches_staffing(&roster, staffed.name()) {
-        warn!(
-            ticket = %ticket.id,
-            job = %job_id,
-            "Roster written by another staffing — re-driving the round from scratch",
-        );
-        let _ = crate::jobs::terminalize_job(conn, job_id).await;
-        return;
-    }
-
-    let Some(plan) = RoundPlan::from_roster(&roster) else {
-        // A roster that is not an analysis round is never resumed as one: dropping the job re-runs
-        // the round whole.
-        warn!(
-            ticket = %ticket.id,
-            job = %job_id,
-            rows = roster.len(),
-            kinds = %roster.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>().join(","),
-            "Unreadable analysis roster — re-driving the round from scratch",
-        );
-        let _ = crate::jobs::terminalize_job(conn, job_id).await;
+    let staffing_ok = super::roster_matches_staffing(&roster, staffed.name());
+    let plan = if staffing_ok {
+        RoundPlan::from_roster(&roster)
+    } else {
+        None
+    };
+    let Some(plan) = plan else {
+        let reason = if staffing_ok {
+            "Unreadable analysis roster — re-driving the round from scratch"
+        } else {
+            "Roster written by another staffing — re-driving the round from scratch"
+        };
+        super::drop_unresumable_round(&ticket.id, job_id, reason, &roster).await;
         return;
     };
     if plan.escalation.is_empty() {
@@ -736,9 +727,8 @@ async fn finalize_analysis_round(
     if guard_job_phase(&ticket.id, TicketPhase::Analysis, job_id).await {
         return;
     }
-    if crate::shutdown::aborting() {
-        return;
-    }
+    // `process_analyst_verdicts` re-checks `aborting()` with no await in between; the check below
+    // runs after it returns.
     process_analyst_verdicts(ticket, verdicts, job_id, staffed).await;
     if crate::shutdown::aborting() {
         return;

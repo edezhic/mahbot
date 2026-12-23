@@ -810,15 +810,12 @@ fn pause_status_sentence(paused: bool) -> String {
 
 /// Pause the workspace after a technical/agent failure so queued development tickets are not
 /// claimed and do not cascade identically.
-///
-/// Returns `true` when this call paused it, `false` when it was already paused (the freeze is still
-/// signalled), could not be resolved, or the service is shutting down.
-pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) -> bool {
+pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) {
     if crate::shutdown::aborting() {
-        return false;
+        return;
     }
     let Some(ws) = resolve_ticket_workspace(ticket, "auto-pause skipped").await else {
-        return false;
+        return;
     };
     if ws.paused {
         // Already frozen — the owner's pause, or a stage death's that landed without signalling the
@@ -827,7 +824,7 @@ pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) ->
         crate::agent::registry::AGENT_REGISTRY
             .cancel_by_workspace_pause(&ws)
             .await;
-        return false;
+        return;
     }
     match crate::workspace::store().set_paused(&ws.name, true).await {
         Ok(()) => {
@@ -837,7 +834,6 @@ pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) ->
                 reason,
                 "Workspace auto-paused after failure"
             );
-            true
         }
         Err(e) => {
             warn!(
@@ -847,7 +843,6 @@ pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) ->
                 error = %e,
                 "Failed to auto-pause workspace after technical failure",
             );
-            false
         }
     }
 }
@@ -1132,6 +1127,24 @@ fn roster_matches_staffing<'a>(
 ) -> bool {
     rows.into_iter()
         .all(|row| row.role_name.as_deref() == role_name)
+}
+
+/// Log a roster that cannot be resumed and terminalize its job, so the poller re-drives the round
+/// from scratch.
+async fn drop_unresumable_round(
+    ticket_id: &str,
+    job_id: &str,
+    reason: &str,
+    roster: &[crate::jobs::AgentRow],
+) {
+    warn!(
+        ticket = %ticket_id,
+        job = %job_id,
+        rows = roster.len(),
+        kinds = %roster.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>().join(","),
+        "{reason}",
+    );
+    let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
 }
 
 #[must_use]
