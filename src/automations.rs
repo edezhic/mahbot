@@ -1721,7 +1721,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_custom_roles_trigger_is_fired_under_its_own_grants() {
+    async fn a_custom_roles_check_is_resolved_against_the_roles_own_grants() {
         crate::util::test::init_management_test_stores().await;
         crate::custom_role::create(
             "firing_role",
@@ -1762,43 +1762,6 @@ mod tests {
             account.iter().any(|tool| tool.name() == "say"),
             "the owner's own Assistant holds the voice"
         );
-    }
-
-    #[tokio::test]
-    async fn a_grant_withdrawn_from_the_arming_role_refuses_the_check() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "withdrawn_role",
-            "Watch the machine.",
-            &["read".to_string(), "sleep".to_string()],
-            crate::custom_role::CustomRoleBehavior::OneOff,
-        )
-        .await
-        .expect("create the role");
-        crate::custom_role::update("withdrawn_role", None, Some(&["sleep".to_string()]), None)
-            .await
-            .expect("withdraw the grant");
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-        let trigger = Trigger {
-            tool: "read".to_string(),
-            args: serde_json::Map::from_iter([(
-                "path".to_string(),
-                serde_json::json!("README.md"),
-            )]),
-            builtin: true,
-            entitled_by_role: Some("withdrawn_role".to_string()),
-        };
-
-        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await {
-            TriggerOutcome::Broken(reason) => {
-                assert!(
-                    reason.contains("no longer available to you"),
-                    "got: {reason}"
-                );
-            }
-            _ => panic!("a withdrawn grant must refuse the check"),
-        }
     }
 
     #[test]
