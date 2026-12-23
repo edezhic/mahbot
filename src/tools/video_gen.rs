@@ -581,28 +581,23 @@ fn produced_video_seconds(bytes: &[u8], requested: Option<i64>) -> f64 {
 }
 
 fn mp4_duration_ms_reader<R: Read + Seek>(file: &mut R, file_len: u64) -> Option<i64> {
-    // Pass 1: scan the top-level layout for fragmentation — a moof AFTER moov must fail open too.
+    let mut duration: Option<i64> = None;
     let mut offset: u64 = 0;
+    // One pass over the top-level layout: keep scanning past a moov so a later moof still fails
+    // open, and keep the first moov that yields a duration.
     while offset.checked_add(8).is_some_and(|o| o <= file_len) {
         let span = read_box(file, offset, file_len)?;
-        if matches!(&span.box_type, b"moof") {
+        match &span.box_type {
             // The real duration lives in moof/traf, not mvhd.
-            return None;
+            b"moof" => return None,
+            b"moov" if duration.is_none() => {
+                duration = parse_moov_duration(file, span.payload_start, span.payload_end);
+            }
+            _ => {}
         }
         offset = span.payload_end;
     }
-    // Pass 2: parse any moov boxes.
-    let mut offset: u64 = 0;
-    while offset.checked_add(8).is_some_and(|o| o <= file_len) {
-        let span = read_box(file, offset, file_len)?;
-        if matches!(&span.box_type, b"moov")
-            && let Some(ms) = parse_moov_duration(file, span.payload_start, span.payload_end)
-        {
-            return Some(ms);
-        }
-        offset = span.payload_end;
-    }
-    None
+    duration
 }
 
 /// Walk the children of a `moov` box for a usable `mvhd`; `mvex` marks a fragmented movie, so the
@@ -1198,6 +1193,27 @@ mod tests {
             box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 8_000)),
         ]);
         assert_eq!(mp4_duration_ms(&path), Some(8_000));
+    }
+
+    #[test]
+    fn mp4_duration_keeps_first_usable_moov() {
+        // A moov that yields no duration (mvex) lets a later moov be tried; the first usable one
+        // wins.
+        let mut bytes = box_bytes(*b"ftyp", b"isom");
+        bytes.extend_from_slice(&box_bytes(
+            *b"moov",
+            &box_bytes(*b"mvex", &box_bytes(*b"trex", &[0u8; 24])),
+        ));
+        bytes.extend_from_slice(&box_bytes(
+            *b"moov",
+            &box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 35_000)),
+        ));
+        bytes.extend_from_slice(&box_bytes(
+            *b"moov",
+            &box_bytes(*b"mvhd", &mvhd_payload(0, 1000, 9_000)),
+        ));
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(mp4_duration_ms(&write_raw(&dir, &bytes)), Some(35_000));
     }
 
     #[test]
