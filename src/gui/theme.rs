@@ -71,15 +71,15 @@ pub fn log_level_color(level: &str) -> (Color, Color) {
     }
 }
 
-/// Role badge colors from [`crate::agent::role::role_info()`], the single source of truth, so an
-/// unnamed role cannot fall through to black.
+/// The 0.1-alpha badge background for a foreground colour; shared by role and workspace status
+/// badges.
 const fn badge_bg(fg: Color) -> Color {
     Color::from_rgba(fg.r, fg.g, fg.b, 0.1)
 }
 
-/// The badge (foreground, background) color for a role name: canonical names, derivative names with
-/// a trailing `_<digits>` suffix, and the joint-comment stage roles. Unknown strings — LLM API roles
-/// included — fall back to a muted grey.
+/// The badge (foreground, background) color for a [`crate::Role`], read from
+/// [`crate::agent::role::role_info()`], the single source of truth, so an unnamed role cannot fall
+/// through to black.
 #[must_use]
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub const fn role_badge_color_for(role: &crate::Role) -> (Color, Color) {
@@ -431,9 +431,8 @@ pub fn format_relative_time(ts: &str, now: chrono::DateTime<chrono::Local>) -> S
     }
 }
 
-/// Compact session length: raw below 1,000, one decimal in the k-range, one decimal above a
-/// million. A value that would round up past a unit boundary renders in the next unit (999_999 →
-/// "1.0M").
+/// Compact token count: raw below 1,000, one decimal in the k-, M- and G-ranges. A value that
+/// would round up past a unit boundary renders in the next unit (999_999 → "1.0M").
 #[expect(clippy::cast_precision_loss)] // token counts are far below f64's 2^53 exact range
 pub(crate) fn format_compact_tokens(tokens: u64) -> String {
     if tokens < 1_000 {
@@ -993,7 +992,7 @@ mod tests {
             ("earlier today", "2026-08-28", "09:15"),
             ("yesterday", "2026-08-27", "yesterday"),
             ("three days ago", "2026-08-25", "3 days ago"),
-            ("future today", "2026-08-29", "09:15"),
+            ("future counts as today", "2026-08-29", "09:15"),
             ("not a timestamp", "", ""),
         ];
         for &(name, date, expected) in cases {
