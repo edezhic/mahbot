@@ -54,10 +54,9 @@ enum VideoModel {
 
 fn classify_model(model: &str) -> VideoModel {
     let m = model.to_ascii_lowercase();
-    // Substring match (not exact) so vendor-prefixed IDs like "minimax/hailuo-3" resolve.
     if m.contains("gemini-omni-1.2") {
         VideoModel::Omni
-    } else if m.contains("hailuo") {
+    } else if m == "minimax/hailuo-3" {
         VideoModel::Hailuo3
     } else if m.contains("aleph") {
         VideoModel::Aleph2
@@ -959,6 +958,25 @@ mod tests {
             shape(&json!({"prompt": "p", "video_url": "c.mp4", "images": nine})),
             Shape::Edit
         );
+    }
+
+    #[test]
+    fn only_hailuo_3_takes_the_hailuo_3_rules() {
+        let hailuo: Vec<&str> = crate::tools::media_catalog::KNOWN_MEDIA_MODELS
+            .iter()
+            .copied()
+            .filter(|id| id.contains("hailuo"))
+            .collect();
+        assert!(hailuo.contains(&"minimax/hailuo-3"), "{hailuo:?}");
+        for id in hailuo {
+            let expected = if id == "minimax/hailuo-3" {
+                VideoModel::Hailuo3
+            } else {
+                VideoModel::Unknown
+            };
+            assert_eq!(classify_model(id), expected, "{id}");
+        }
+        assert_eq!(classify_model("openai/sora-2"), VideoModel::Unknown);
     }
 
     #[test]
