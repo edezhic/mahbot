@@ -47,6 +47,7 @@ mod stub;
 
 use self::core::{
     AppInfo, Backend, Capture, ElementAct, MouseButton, Region, ScrollDirection, TargetSpec,
+    describe_kind_name,
 };
 use crate::util::{TOOL_OUTPUT_BUDGET_BYTES, UnwrapPoison};
 use crate::{Tool, Workspace};
@@ -233,8 +234,7 @@ impl WaitCondition {
         let matcher = match (&self.reference, &self.kind, &self.name) {
             (Some(reference), _, _) => format!("ref {reference}"),
             (None, kind, name) => match (kind, name) {
-                (Some(kind), Some(name)) => format!("{kind} \"{name}\""),
-                (Some(kind), None) => kind.clone(),
+                (Some(kind), name) => describe_kind_name(kind, name.as_deref()),
                 (None, Some(name)) => format!("\"{name}\""),
                 (None, None) => "the surface".to_string(),
             },
@@ -242,13 +242,7 @@ impl WaitCondition {
         match self.what {
             WaitFor::Appear => format!("{matcher} appears"),
             WaitFor::Disappear => format!("{matcher} disappears"),
-            WaitFor::Change => {
-                if self.reference.is_some() || self.kind.is_some() || self.name.is_some() {
-                    format!("{matcher} changes")
-                } else {
-                    "the surface changes".to_string()
-                }
-            }
+            WaitFor::Change => format!("{matcher} changes"),
         }
     }
 }

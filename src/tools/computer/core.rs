@@ -3093,11 +3093,16 @@ fn push_refs_note(out: &mut String, refs_valid: bool, budget: usize) {
     }
 }
 
-fn locator_describe(locator: &Locator) -> String {
-    match &locator.name {
-        Some(name) => format!("{} \"{name}\"", normalized_role(&locator.role)),
-        None => normalized_role(&locator.role).to_string(),
+/// `kind "name"`, or the bare kind when the element has no name.
+pub(crate) fn describe_kind_name(kind: &str, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{kind} \"{name}\""),
+        None => kind.to_string(),
     }
+}
+
+fn locator_describe(locator: &Locator) -> String {
+    describe_kind_name(normalized_role(&locator.role), locator.name.as_deref())
 }
 
 /// One element as the observation prints it — the comparison key of a change answer: kind and name.
@@ -3113,10 +3118,7 @@ struct PrintedNode<'a> {
 
 impl PrintedNode<'_> {
     fn describe(&self) -> String {
-        match &self.node.name {
-            Some(name) => format!("{} \"{name}\"", self.kind),
-            None => self.kind.to_string(),
-        }
+        describe_kind_name(self.kind, self.node.name.as_deref())
     }
 
     /// The element's label, with its current ref when the view hands refs out.
@@ -3670,10 +3672,7 @@ fn same_target(a: Option<&UiNode>, b: Option<&UiNode>) -> bool {
 fn describe_target(node: Option<&UiNode>) -> String {
     match node {
         None => "nothing".to_string(),
-        Some(node) => match &node.name {
-            Some(name) => format!("{} \"{name}\"", normalized_role(&node.role)),
-            None => normalized_role(&node.role).to_string(),
-        },
+        Some(node) => describe_kind_name(normalized_role(&node.role), node.name.as_deref()),
     }
 }
 
@@ -3895,8 +3894,8 @@ impl FocusedElement {
     #[must_use]
     pub(crate) fn describe(&self) -> String {
         let kind = normalized_role(&self.kind);
-        match &self.name {
-            Some(name) if !name.is_empty() => format!("{kind} \"{name}\""),
+        match self.name.as_deref() {
+            Some(name) if !name.is_empty() => describe_kind_name(kind, Some(name)),
             _ => format!("an unnamed {kind}"),
         }
     }
