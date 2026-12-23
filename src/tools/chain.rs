@@ -131,10 +131,7 @@ fn as_object(value: &serde_json::Value) -> Result<serde_json::Map<String, serde_
     let object = match value {
         serde_json::Value::Object(map) => Some(map.clone()),
         // The command line carries the value as one flag: JSON text is the same value.
-        serde_json::Value::String(text) => match serde_json::from_str(text) {
-            Ok(serde_json::Value::Object(map)) => Some(map),
-            _ => None,
-        },
+        serde_json::Value::String(text) => serde_json::from_str(text).ok(),
         _ => None,
     };
     object.ok_or_else(|| anyhow::anyhow!(SHAPE))
@@ -659,7 +656,7 @@ async fn consume(chain: &Chain) {
 /// Re-deliver a settled chain's final answer when the stop came between settling the chain record
 /// and delivering it: the answer is already stored, so nothing re-runs. `false` when the notice
 /// could not be queued durably and the step record must stay for a later replay.
-pub(crate) async fn redeliver_final(chain: &Chain, answer: &str) -> bool {
+async fn redeliver_final(chain: &Chain, answer: &str) -> bool {
     if chain.suppressed || answer.trim().is_empty() {
         return true;
     }
@@ -675,7 +672,7 @@ async fn deliver(chain: &Chain, message: &str) -> bool {
         path: chain.workspace.clone(),
         ..Workspace::default()
     });
-    let (folder, root) = step_place(&chain.current, Some(chain), &origin).await;
+    let (folder, root) = step_place(&chain.current, chain, &origin).await;
     // The envelope names the branch the step actually ran on, which an unnamed step only learns
     // from its chain.
     let mut step = chain.current.clone();
@@ -765,8 +762,8 @@ pub(crate) async fn reconcile_settled(
 
 /// The folder an envelope names and its workspace: the step's `place`, else the inherited one, else
 /// `origin`.
-async fn step_place(step: &Step, chain: Option<&Chain>, origin: &Workspace) -> (String, String) {
-    let inherited = chain.and_then(|chain| chain.inherited.as_deref());
+async fn step_place(step: &Step, chain: &Chain, origin: &Workspace) -> (String, String) {
+    let inherited = chain.inherited.as_deref();
     // Its refusal is never shown — the durable address below is the answer.
     match place_of(step, inherited, Provenance::Named).await {
         Ok(Some(ws)) => (ws.path, ws.name),
@@ -775,14 +772,6 @@ async fn step_place(step: &Step, chain: Option<&Chain>, origin: &Workspace) -> (
             None => (origin.path.clone(), origin.name.clone()),
         },
     }
-}
-
-/// The one failure sentence: where in the chain it stopped, and why.
-fn failure_message(position: &str, reason: &str) -> String {
-    crate::prompt::substitute(
-        &crate::prompt::load_prompt("chain_failure.md"),
-        &[("{{position}}", position), ("{{reason}}", reason)],
-    )
 }
 
 /// End a chain with one step-numbered failure in the addressee's envelope; a stop or a caller that
@@ -794,7 +783,16 @@ pub(crate) async fn fail(chain: &Chain, reason: &str) -> bool {
     }
     crate::jobs::settle_record(&chain.id, Outcome::Failed, Some(reason)).await;
     if !chain.suppressed {
-        let message = failure_message(&format!("Step {} of {}", chain.step, chain.total()), reason);
+        let message = crate::prompt::substitute(
+            &crate::prompt::load_prompt("chain_failure.md"),
+            &[
+                (
+                    "{{position}}",
+                    &format!("Step {} of {}", chain.step, chain.total()),
+                ),
+                ("{{reason}}", reason),
+            ],
+        );
         if !deliver(chain, &message).await {
             return false;
         }
@@ -903,11 +901,6 @@ mod tests {
             id,
             id_of("draft it", "ws", &outer, &next, false),
             "the same call is the same chain"
-        );
-        assert_eq!(
-            step_branch(&id, 1),
-            step_branch(&id, 1),
-            "one name per (chain, step)"
         );
         assert_ne!(
             step_branch(&id, 1),
@@ -1029,22 +1022,14 @@ mod tests {
     /// back as a delegation.
     #[test]
     fn an_unknown_field_makes_a_record_unreadable() {
-        let job = crate::agent::message_router::AgentJob {
-            delivered_bindings: Vec::new(),
-            legacy_urgent: false,
-            content: "draft it".to_string(),
-            workspace_name: "ws".to_string(),
-            user_name: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            kind: crate::agent::message_router::MessageKind::UserMessage,
-            role: crate::Role::Worker,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
-            launch_id: None,
-            launch_own: false,
-        };
+        let job = crate::agent::message_router::AgentJob::new(
+            "draft it",
+            "ws",
+            crate::users::ADMIN_USER_NAME,
+            "gui",
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Worker,
+        );
         let mut value = serde_json::to_value(&job).expect("an envelope serializes");
         value["unknown"] = json!(1);
         assert!(
@@ -1292,20 +1277,16 @@ mod tests {
                 .await
                 .expect("save the queued step's launch");
             let job = crate::agent::message_router::AgentJob {
-                delivered_bindings: Vec::new(),
-                legacy_urgent: false,
-                content: "queued".to_string(),
-                workspace_name: ws.name.clone(),
-                user_name: chain.user.clone(),
-                channel: "gui".to_string(),
-                kind: crate::agent::message_router::MessageKind::UserMessage,
-                role: crate::Role::Worker,
-                reply_target: None,
-                pending_job_id: None,
-                pause_notice_id: None,
-                originating_workspace: None,
                 launch_id: launch.id.clone(),
                 launch_own: true,
+                ..crate::agent::message_router::AgentJob::new(
+                    "queued",
+                    ws.name.clone(),
+                    chain.user.clone(),
+                    "gui",
+                    crate::agent::message_router::MessageKind::UserMessage,
+                    crate::Role::Worker,
+                )
             };
             let params = crate::jobs::pending_job_params(
                 &record,
@@ -1437,22 +1418,14 @@ mod tests {
             Some(false),
             "a chain nothing was written for is not in flight"
         );
-        let job = crate::agent::message_router::AgentJob {
-            delivered_bindings: Vec::new(),
-            legacy_urgent: false,
-            content: "queued".to_string(),
-            workspace_name: ws.name.clone(),
-            user_name: chain.user.clone(),
-            channel: chain.channel.clone(),
-            kind: crate::agent::message_router::MessageKind::UserMessage,
-            role: crate::Role::Worker,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
-            launch_id: None,
-            launch_own: false,
-        };
+        let job = crate::agent::message_router::AgentJob::new(
+            "queued",
+            ws.name.clone(),
+            chain.user.clone(),
+            chain.channel.clone(),
+            crate::agent::message_router::MessageKind::UserMessage,
+            crate::Role::Worker,
+        );
         let target =
             crate::jobs::delivery_asker(None, None, &job.user_name, job.role, &job.workspace_name);
         crate::agent::message_router::persist_pending(&job, record_id(&chain.id, 1), &target)

@@ -437,7 +437,6 @@ impl AgentsTool {
     /// A custom role: the granted kinds, plus `list` that every holder has.
     #[must_use]
     pub fn granted(kinds: &[AgentsKind]) -> Self {
-        let kinds = kinds.to_vec();
         let depths: Vec<AnalyzeDepth> = kinds
             .iter()
             .flat_map(|kind| match kind {
@@ -533,11 +532,10 @@ impl AgentsTool {
             return name == mine;
         }
         // A guest sees the work of its own account only.
-        let caller_user = caller_user(&caller);
-        !caller_user.is_empty()
-            && target
-                .and_then(|address| address.user_name().map(str::to_string))
-                .is_some_and(|user| user == caller_user)
+        caller_user(&caller).is_some_and(|caller_user| {
+            target
+                .is_some_and(|address| address.user_name().is_some_and(|user| user == caller_user))
+        })
     }
 
     /// Whether this holder may see, stop or read `agent_id`: the work [`Self::visible`] names, and
@@ -589,8 +587,7 @@ impl AgentsTool {
         if caller_agent_id == caller || self.visible(target_agent_id) {
             return true;
         }
-        let caller_user = caller_user(&caller);
-        !caller_user.is_empty() && user_name == caller_user
+        caller_user(&caller).is_some_and(|caller_user| user_name == caller_user)
     }
 
     /// Whether a non-agent call belongs to this holder. Only a holder confined to its own work is
@@ -599,9 +596,9 @@ impl AgentsTool {
         let Some(caller) = self.confined() else {
             return true;
         };
-        let caller_user = caller_user(&caller);
-        !caller_user.is_empty()
-            && crate::users::personal_user_name(workspace).is_some_and(|user| user == caller_user)
+        caller_user(&caller).is_some_and(|caller_user| {
+            crate::users::personal_user_name(workspace).is_some_and(|user| user == caller_user)
+        })
     }
 
     /// Resolve an address a call names — a live agent id, a branch name, a custom role name — to the
@@ -757,7 +754,7 @@ impl AgentsTool {
                     activity: state.action,
                     branch,
                     ticket: handle.work.ticket_id().map(str::to_string),
-                    account: crate::util::none_if_empty(&caller_user(&handle.agent_id)),
+                    account: caller_user(&handle.agent_id),
                     activity_at: state.at,
                     started_at: Some(handle.started_at),
                     agent_id: handle.agent_id.clone(),
@@ -856,10 +853,7 @@ impl AgentsTool {
     /// `stop` — end a branch, a research round or a dispatched job at its next round boundary; a
     /// `job_id` also withdraws what the record has not delivered.
     async fn stop(&self, args: &Value) -> Result<String> {
-        if let Some(job_id) = get_opt_str(args, "job_id")
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
+        if let Some(job_id) = Self::spelling(args, &["job_id"]) {
             return self.stop_job(job_id).await;
         }
         let agent_id = self.resolve_named(args, "stop", "result").await?;
@@ -1045,11 +1039,7 @@ impl AgentsTool {
         let conn = &crate::session::store().conn;
         let queued = Queued::measure(conn, &crate::jobs::chain_report_ids(job_id), None).await?;
         let settled = record_settled(&job.status);
-        anyhow::ensure!(
-            !settled || !queued.reports.is_empty(),
-            "usage: job `{job_id}` is already {} — `stop` does not end a finished record",
-            state_phrase(&job.status)
-        );
+        Self::ensure_stoppable(job, settled, &queued)?;
         // A finished chain has no step left to stop and nothing left to tear down: only the rows of
         // a report still on its way are `stop`'s.
         if settled {
@@ -1120,12 +1110,7 @@ impl AgentsTool {
                     .join(", ")
             );
         }
-        // A finished record has nothing left to end: only a report waiting to be dropped is `stop`'s.
-        anyhow::ensure!(
-            !settled || !queued.reports.is_empty(),
-            "usage: job `{job_id}` is already {} — `stop` does not end a finished record",
-            state_phrase(&job.status)
-        );
+        Self::ensure_stoppable(job, settled, &queued)?;
         if !settled {
             for agent_id in &stoppable {
                 Self::stop_conversation(agent_id).await?;
@@ -1160,6 +1145,17 @@ impl AgentsTool {
                 queued.clause("report")
             )
         })
+    }
+
+    /// A finished record has nothing left to end: only a report still waiting makes it stoppable.
+    fn ensure_stoppable(job: &crate::jobs::JobRow, settled: bool, queued: &Queued) -> Result<()> {
+        anyhow::ensure!(
+            !settled || !queued.reports.is_empty(),
+            "usage: job `{}` is already {} — `stop` does not end a finished record",
+            job.id,
+            state_phrase(&job.status)
+        );
+        Ok(())
     }
 
     /// Whether a conversation is work the record itself started — a named branch, or a one-off
@@ -1247,10 +1243,7 @@ impl AgentsTool {
 
     /// `result` — a branch's or a job's state, and the answer once it is finished. Never waits.
     async fn result(&self, args: &Value) -> Result<String> {
-        if let Some(job_id) = get_opt_str(args, "job_id")
-            .map(str::trim)
-            .filter(|id| !id.is_empty())
-        {
+        if let Some(job_id) = Self::spelling(args, &["job_id"]) {
             return self.job_result(job_id).await;
         }
         let agent_id = self.resolve_named(args, "result", "answer").await?;
@@ -1835,12 +1828,12 @@ fn state_phrase(status: &str) -> &'static str {
     }
 }
 
-/// The account segment an agent id belongs to: the owner's own, a guest's, or empty where the id
+/// The account segment an agent id belongs to: the owner's own, a guest's, or `None` where the id
 /// does not decide it.
-fn caller_user(agent_id: &str) -> String {
+fn caller_user(agent_id: &str) -> Option<String> {
     crate::address::AgentAddress::parse(agent_id)
         .and_then(|address| address.user_name().map(str::to_string))
-        .unwrap_or_default()
+        .filter(|user| !user.is_empty())
 }
 
 /// Append a clause to a property's description, inserting the property when it is not declared
@@ -2054,20 +2047,24 @@ impl Tool for AgentsTool {
                 }
             }
             if send.caller_role.is_owner_assistant() {
-                properties.insert(
-                    crate::tools::send::FOR_ARG.to_string(),
-                    json!({
-                        "type": ["object", "string"],
-                        "description": crate::prompt::load_prompt("tool/agents_for_schema.md").trim(),
-                    }),
-                );
-                properties.insert(
-                    crate::extract::ARG.to_string(),
-                    json!({
-                        "type": ["object", "string"],
-                        "description": crate::prompt::load_prompt("tool/agents_extract_schema.md").trim(),
-                    }),
-                );
+                for (key, description) in [
+                    (
+                        crate::tools::send::FOR_ARG,
+                        crate::prompt::load_prompt("tool/agents_for_schema.md"),
+                    ),
+                    (
+                        crate::extract::ARG,
+                        crate::prompt::load_prompt("tool/agents_extract_schema.md"),
+                    ),
+                ] {
+                    properties.insert(
+                        key.to_string(),
+                        json!({
+                            "type": ["object", "string"],
+                            "description": description.trim(),
+                        }),
+                    );
+                }
             }
         }
         // `message` starts a custom role that has never run from its name; the property may
@@ -2484,20 +2481,16 @@ mod tests {
             .await
             .expect("save the branch launch");
         let envelope = crate::agent::message_router::AgentJob {
-            delivered_bindings: Vec::new(),
-            legacy_urgent: false,
-            content: "do the thing".to_string(),
-            workspace_name: "agents_ws".to_string(),
-            user_name: "owner".to_string(),
-            channel: "gui".to_string(),
-            kind: crate::agent::message_router::MessageKind::UserMessage,
-            role: Role::Worker,
-            reply_target: None,
-            pending_job_id: None,
-            pause_notice_id: None,
-            originating_workspace: None,
             launch_id: branch_launch.id.clone(),
             launch_own: true,
+            ..crate::agent::message_router::AgentJob::new(
+                "do the thing",
+                "agents_ws",
+                "owner",
+                "gui",
+                crate::agent::message_router::MessageKind::UserMessage,
+                Role::Worker,
+            )
         };
         let params = crate::jobs::pending_job_params(
             "agents_launched_not_run",
@@ -2763,20 +2756,15 @@ mod tests {
     /// once its `jobs` row is gone.
     async fn queue_result(id: &str, target: &str, kind: crate::agent::message_router::MessageKind) {
         let envelope = crate::agent::message_router::AgentJob {
-            delivered_bindings: Vec::new(),
-            legacy_urgent: false,
-            content: "the round's findings".to_string(),
-            workspace_name: "agents_ws".to_string(),
-            user_name: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            kind,
-            role: Role::Assistant,
-            reply_target: None,
             pending_job_id: Some(id.to_string()),
-            pause_notice_id: None,
-            originating_workspace: None,
-            launch_id: None,
-            launch_own: false,
+            ..crate::agent::message_router::AgentJob::new(
+                "the round's findings",
+                "agents_ws",
+                crate::users::ADMIN_USER_NAME,
+                "gui",
+                kind,
+                Role::Assistant,
+            )
         };
         let params =
             crate::jobs::pending_job_params(id, &envelope, target, None, &crate::db::now())
