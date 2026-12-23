@@ -213,7 +213,9 @@ impl DiffParser {
         // e.g. "\ No newline at end of file"
         {
             // Safe to skip: `diff --git` captured the b-path and `rename from` set the status.
-        } else if line.starts_with("--- ") || line.starts_with("+++ ") {
+        } else if self.current_hunk.is_none()
+            && (line.starts_with("--- ") || line.starts_with("+++ "))
+        {
             if let Some(ref mut f) = self.current_file {
                 if line.starts_with("--- /dev/null") {
                     f.status = DiffFileStatus::Added;
@@ -236,6 +238,11 @@ impl DiffParser {
 }
 
 /// Parse unified diff output (from `git diff HEAD` or `git show -m`).
+///
+/// Relies on every file section starting with `diff --git`, and on `current_hunk` being cleared
+/// only by `diff --git` or `@@`: `--- `/`+++ ` lines are file headers only while no hunk is open,
+/// so removed lines whose content starts with `-- ` and added lines starting with `++ ` stay
+/// hunk content.
 #[must_use]
 pub fn parse_git_diff(diff_output: &str) -> Vec<DiffFile> {
     let mut parser = DiffParser::default();
@@ -514,5 +521,89 @@ index abc123..def456 100644
         assert_eq!(output[0].hunks[1].lines.len(), 2);
         assert_eq!(output[0].hunks[1].lines[0].old_line_number, Some(10));
         assert_eq!(output[0].hunks[1].lines[1].old_line_number, Some(11));
+    }
+
+    #[test]
+    fn test_hunk_content_lines_starting_with_triple_dash_or_plus() {
+        let diff = r"diff --git a/foo.rs b/foo.rs
+--- a/foo.rs
++++ b/foo.rs
+@@ -1,4 +1,4 @@
+ keep
+--- comment
++++ flag
+ keep2
+";
+        let output = parse_git_diff(diff);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].status, DiffFileStatus::Modified);
+        let lines = &output[0].hunks[0].lines;
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].kind, DiffLineKind::Context);
+        assert_eq!(lines[0].old_line_number, Some(1));
+        assert_eq!(lines[0].new_line_number, Some(1));
+        assert_eq!(lines[1].kind, DiffLineKind::Removed);
+        assert_eq!(lines[1].content, "-- comment");
+        assert_eq!(lines[1].old_line_number, Some(2));
+        assert_eq!(lines[1].new_line_number, None);
+        assert_eq!(lines[2].kind, DiffLineKind::Added);
+        assert_eq!(lines[2].content, "++ flag");
+        assert_eq!(lines[2].old_line_number, None);
+        assert_eq!(lines[2].new_line_number, Some(2));
+        assert_eq!(lines[3].kind, DiffLineKind::Context);
+        assert_eq!(lines[3].old_line_number, Some(3));
+        assert_eq!(lines[3].new_line_number, Some(3));
+    }
+
+    #[test]
+    fn test_removed_dev_null_content_line_stays_modified() {
+        let diff = r"diff --git a/foo.rs b/foo.rs
+--- a/foo.rs
++++ b/foo.rs
+@@ -1,3 +1,2 @@
+ keep
+--- /dev/null
+ keep2
+";
+        let output = parse_git_diff(diff);
+        assert_eq!(output.len(), 1);
+        assert_eq!(output[0].status, DiffFileStatus::Modified);
+        let lines = &output[0].hunks[0].lines;
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[1].kind, DiffLineKind::Removed);
+        assert_eq!(lines[1].content, "-- /dev/null");
+        assert_eq!(lines[1].old_line_number, Some(2));
+        assert_eq!(lines[2].old_line_number, Some(3));
+        assert_eq!(lines[2].new_line_number, Some(2));
+    }
+
+    #[test]
+    fn test_headers_after_hunk_still_set_added_and_deleted() {
+        let diff = r"diff --git a/gone.rs b/gone.rs
+--- a/gone.rs
++++ b/gone.rs
+@@ -1 +1 @@
+-old
++new
+diff --git a/added.rs b/added.rs
+--- /dev/null
++++ b/added.rs
+@@ -0,0 +1 @@
++hello
+diff --git a/deleted.rs b/deleted.rs
+--- a/deleted.rs
++++ /dev/null
+@@ -1 +0,0 @@
+-bye
+";
+        let output = parse_git_diff(diff);
+        assert_eq!(output.len(), 3);
+        assert_eq!(output[0].status, DiffFileStatus::Modified);
+        assert_eq!(output[1].status, DiffFileStatus::Added);
+        assert_eq!(output[1].path, "added.rs");
+        assert_eq!(output[1].hunks[0].lines[0].new_line_number, Some(1));
+        assert_eq!(output[2].status, DiffFileStatus::Deleted);
+        assert_eq!(output[2].path, "deleted.rs");
+        assert_eq!(output[2].hunks[0].lines[0].old_line_number, Some(1));
     }
 }
