@@ -16,7 +16,8 @@ use crate::db;
 /// Pre-dev tickets past which the maintainer stops filing.
 const MAX_PRE_DEV_TICKETS: i64 = 5;
 
-/// Char budget for the persisted blob: cut at save time, never at injection time.
+/// UTF-8 byte budget for the serialized recommendations array: cut at save time, never at
+/// injection time.
 const MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES: usize = 2048;
 /// Older recommendations are not injected, and are cleared at dispatch.
 const MAINTAINER_RECOMMENDATIONS_MAX_AGE_DAYS: i64 = 7;
@@ -219,8 +220,9 @@ async fn extract_and_store_recommendations(agent: &mut Agent, ws: &Workspace) {
     }
 }
 
-/// Bound the recommendations to [`MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES`]: drop empty items, keep
-/// whole items while the blob fits — an oversized item is dropped, not split.
+/// Bound the recommendations to [`MAINTAINER_RECOMMENDATIONS_BUDGET_BYTES`] of serialized UTF-8
+/// bytes: drop empty items, keep whole items while the array fits — an oversized item is dropped,
+/// not split.
 #[must_use]
 fn cap_recommendations(recs: Vec<String>) -> Vec<String> {
     let mut kept: Vec<String> = Vec::new();
