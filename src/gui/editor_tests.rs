@@ -349,6 +349,47 @@ fn test_rename_stale_generation_discarded() {
     assert_eq!(state.selected_file, None);
 }
 
+#[test]
+fn test_open_file_in_editor_relative_selection_and_generation() {
+    let mut state = make_editor_with_tree();
+    let abs = "/tmp/src/main.rs";
+
+    // Quick-open and global-search pass the workspace-relative tree key.
+    let _ = state.open_file_in_editor("src/main.rs", None);
+    assert_eq!(state.selected_file.as_deref(), Some("src/main.rs"));
+    let first_gen = state.file_generations.get(abs).copied().unwrap();
+    assert_eq!(state.generation, first_gen);
+
+    // A second load for the same path supersedes the first generation.
+    let _ = state.open_file_in_editor("src/main.rs", None);
+    let second_gen = state.file_generations.get(abs).copied().unwrap();
+    assert_ne!(first_gen, second_gen);
+    assert_eq!(state.generation, second_gen);
+
+    let _ = state.update(EditorMessage::FileLoaded {
+        path: abs.to_string(),
+        r#gen: first_gen,
+        result: Err("stale".to_string()),
+    });
+    assert!(state.tabs.is_empty(), "stale generation must be discarded");
+
+    let _ = state.update(EditorMessage::FileLoaded {
+        path: abs.to_string(),
+        r#gen: second_gen,
+        result: Ok(FileLoadData {
+            path: abs.to_string(),
+            text: "fn main() {}\n".to_string(),
+            line_ending: LineEnding::Lf,
+        }),
+    });
+    assert_eq!(state.tabs.len(), 1);
+
+    // Reopening an already-open tab still selects its tree node.
+    state.selected_file = None;
+    let _ = state.open_file_in_editor("src/main.rs", None);
+    assert_eq!(state.selected_file.as_deref(), Some("src/main.rs"));
+}
+
 /// The absolute helpers are component-wise: a trailing base separator matches.
 #[test]
 fn test_abs_path_helpers_are_component_wise() {

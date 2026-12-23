@@ -174,7 +174,6 @@ enum GlobalSearchStatus {
 
 #[derive(Debug, Clone)]
 struct OwnedGrepMatch {
-    abs_path: String,
     rel_path: String,
     line_number: u64,
     line_content: String,
@@ -813,8 +812,7 @@ async fn load_file_data(full_path: String, r#gen: u64) -> EditorMessage {
     file_loaded_msg(data.path.clone(), r#gen, Ok(data))
 }
 
-/// Spawn a file load that answers with [`EditorMessage::FileLoaded`]; callers bump generations
-/// differently.
+/// Spawn a file load that answers with [`EditorMessage::FileLoaded`] under `file_gen`.
 fn spawn_file_load(abs_path: String, file_gen: u64) -> Task<EditorMessage> {
     Task::perform(load_file_data(abs_path, file_gen), |msg| msg)
 }
@@ -1037,7 +1035,6 @@ async fn run_global_search(
 
     let entry_for_blocking = Arc::clone(&entry);
     let query_for_blocking = query.clone();
-    let base_path = ws_path.clone();
 
     let result = tokio::task::spawn_blocking(move || {
         let guard = entry_for_blocking.picker.read().unwrap();
@@ -1074,18 +1071,15 @@ async fn run_global_search(
             return (Vec::new(), None);
         }
 
-        let base = Path::new(&base_path);
         let mut owned: Vec<OwnedGrepMatch> = Vec::with_capacity(grep_result.matches.len());
 
         for m in &grep_result.matches {
             let file = grep_result.files[m.file_index];
             let rel_path = file.relative_path(picker);
-            let abs_path = base.join(&rel_path).to_string_lossy().to_string();
             let offsets: Vec<(u32, u32)> =
                 m.match_byte_offsets.iter().map(|&(s, e)| (s, e)).collect();
 
             owned.push(OwnedGrepMatch {
-                abs_path,
                 rel_path,
                 line_number: m.line_number,
                 line_content: m.line_content.clone(),
@@ -1122,6 +1116,8 @@ pub struct EditorState {
     loading_dirs: HashSet<String>,
     dir_entries: HashMap<String, Vec<FsEntry>>,
     file_tree: FileTree,
+    /// Workspace-relative, `/`-separated path of the highlighted tree node; the same key form as
+    /// `TreeNode::full_path`.
     selected_file: Option<String>,
     tabs: Vec<Tab>,
     active_tab_index: usize,
@@ -1237,12 +1233,6 @@ impl EditorState {
         }
     }
 
-    /// The filesystem root of the selected workspace, always absolute.
-    #[inline]
-    fn workspace_root(&self) -> Option<&str> {
-        self.selected_workspace_path.as_deref()
-    }
-
     fn abs_path(&self, rel_path: &str) -> Option<String> {
         self.selected_workspace_path
             .as_ref()
@@ -1295,10 +1285,8 @@ impl EditorState {
         self.file_mtimes.retain(|p, _| !within_abs(p));
         self.deleted_file_toasted.retain(|p| !within_abs(p));
 
-        if let Some(ref sel) = self.selected_file {
-            if within_rel(sel) || within_abs(sel) {
-                self.selected_file = None;
-            }
+        if self.selected_file.as_deref().is_some_and(within_rel) {
+            self.selected_file = None;
         }
         if self.pending_enter_dir.as_deref().is_some_and(within_rel) {
             self.pending_enter_dir = None;
@@ -1610,32 +1598,45 @@ impl EditorState {
             .collect()
     }
 
-    fn open_file_in_editor(&mut self, path: &str) -> Task<EditorMessage> {
-        let Some(ws) = self.workspace_root() else {
+    /// Register a fresh generation for `abs_path` and spawn its load. `goto_line` (1-based) is
+    /// latched into `pending_goto` for the spawned load to consume on success.
+    fn begin_file_load(
+        &mut self,
+        abs_path: String,
+        goto_line: Option<usize>,
+    ) -> Task<EditorMessage> {
+        let file_gen = self.bump_generation();
+        if let Some(line) = goto_line {
+            self.pending_goto = Some((abs_path.clone(), line, file_gen));
+        }
+        self.file_generations.insert(abs_path.clone(), file_gen);
+        spawn_file_load(abs_path, file_gen)
+    }
+
+    /// Open `rel_path` (workspace-relative, `/`-separated) in a tab, or switch to it when already
+    /// open. `goto_line` (1-based) moves the cursor once the file is ready.
+    fn open_file_in_editor(
+        &mut self,
+        rel_path: &str,
+        goto_line: Option<usize>,
+    ) -> Task<EditorMessage> {
+        let Some(abs_path) = self.abs_path(rel_path) else {
             return Task::none();
         };
-        // `Path::is_absolute` is the platform's predicate, so `C:\p` is kept as-is rather than
-        // joined onto the workspace root; both branches yield the same string, but this avoids
-        // resting on `PathBuf::push` discarding the base.
-        let abs_path = if Path::new(path).is_absolute() {
-            path.to_string()
-        } else {
-            Path::new(&ws).join(path).to_string_lossy().to_string()
-        };
+        self.selected_file = Some(rel_path.to_string());
 
         if let Some(existing_idx) = self.tabs.iter().position(|t| t.path == abs_path) {
+            if let Some(line) = goto_line {
+                if let Some(tab_data) = self.tab_contents.get_mut(&abs_path) {
+                    tab_data.content.move_to(line.saturating_sub(1), 0);
+                }
+            }
             return self.scroll_to_tab(existing_idx);
         }
 
         self.file_tree.tree_focused = false;
         self.pending_enter_dir = None;
-
-        let file_path = abs_path;
-        let file_gen = self.bump_generation();
-        self.file_generations.insert(file_path.clone(), file_gen);
-        self.selected_file = Some(file_path.clone());
-
-        spawn_file_load(file_path, file_gen)
+        self.begin_file_load(abs_path, goto_line)
     }
 
     fn remove_tab_at(&mut self, idx: usize) {
@@ -2623,14 +2624,7 @@ impl EditorState {
             return self.switch_to_tab(pos);
         }
 
-        let file_gen = self
-            .file_generations
-            .get(&abs_path)
-            .copied()
-            .unwrap_or(0)
-            .wrapping_add(1);
-        self.file_generations.insert(abs_path.clone(), file_gen);
-        spawn_file_load(abs_path, file_gen)
+        self.begin_file_load(abs_path, None)
     }
 
     fn editor_action(&mut self, action: super::editor_widget::EditorAction) -> Task<EditorMessage> {
@@ -2849,27 +2843,13 @@ impl EditorState {
         let Some(match_result) = state.results.get(idx) else {
             return Task::none();
         };
-        let abs_path = match_result.abs_path.clone();
+        let rel_path = match_result.rel_path.clone();
         #[expect(clippy::cast_possible_truncation)]
         let line_number = match_result.line_number as usize;
 
         self.active_modal = None;
 
-        // Open the file and move to the matching line. Convert from 1-based (grep) to 0-based
-        // (editor).
-        let cursor_line = line_number.saturating_sub(1);
-
-        if let Some(existing_idx) = self.tabs.iter().position(|t| t.path == abs_path) {
-            self.active_tab_index = existing_idx;
-            if let Some(tab_data) = self.tab_contents.get_mut(&abs_path) {
-                tab_data.content.move_to(cursor_line, 0);
-            }
-            return self.scroll_to_active_tab();
-        }
-
-        let file_gen = self.generation.wrapping_add(1);
-        self.pending_goto = Some((abs_path.clone(), line_number, file_gen));
-        self.open_file_in_editor(&abs_path)
+        self.open_file_in_editor(&rel_path, Some(line_number))
     }
 
     fn delete_file_requested(&mut self, path: String) -> Task<EditorMessage> {
@@ -3270,7 +3250,7 @@ impl EditorState {
         };
         self.active_modal = None;
         if let Some(path) = result_path {
-            return self.open_file_in_editor(&path);
+            return self.open_file_in_editor(&path, None);
         }
         Task::none()
     }
