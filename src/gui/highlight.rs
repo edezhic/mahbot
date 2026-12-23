@@ -1,8 +1,8 @@
-//! Tree-sitter syntax highlighting for diff code lines and the code editor.
+//! Tree-sitter syntax highlighting for diff code lines and highlighted text fields.
 //!
-//! Files are parsed whole and captures distributed across lines, so multi-line context survives;
-//! the editor parses one in-memory buffer the same way. [`GRAMMARS`] is the extension table: a new
-//! language is one row there plus a [`HighlightLanguage`] variant and its `language_and_query` arm.
+//! Files are parsed whole and captures distributed across lines, so multi-line context survives.
+//! [`GRAMMARS`] is the extension table: a new language is one row there plus a
+//! [`HighlightLanguage`] variant and its `language_and_query` arm.
 
 use iced::Color;
 use std::collections::HashMap;

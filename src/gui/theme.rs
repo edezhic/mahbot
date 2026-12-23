@@ -31,14 +31,6 @@ pub const ACCENT_LIGHT: Color = Color::from_rgb(0.357, 0.749, 0.710); // #5bbfb5
 pub const ACCENT_PRESSED: Color = Color::from_rgb(0.18, 0.55, 0.52); // #2e8c85
 pub const ACCENT_DIM: Color = Color::from_rgba(0.227, 0.663, 0.624, 0.3);
 
-// Find match highlights (Flexoki amber #D0A215): the current match at higher alpha, the others as a
-// tint. Both are distinct from the ACCENT_DIM teal used for selection.
-pub const FIND_MATCH_DIM: Color = Color::from_rgba(0.816, 0.635, 0.082, 0.25);
-pub const FIND_MATCH_CURRENT: Color = Color::from_rgba(0.816, 0.635, 0.082, 0.45);
-
-/// Bracket matching highlight: subtle teal background (ACCENT_LIGHT at 35%).
-pub const BRACKET_MATCH: Color = Color::from_rgba(0.357, 0.749, 0.710, 0.35);
-
 pub const HOVER: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.05);
 pub const HOVER_STRONG: Color = Color::from_rgba(0.808, 0.804, 0.765, 0.08);
 
@@ -218,7 +210,6 @@ pub const fn composer_icon(size: f32) -> f32 {
     size * COMPOSER_ICON_SCALE
 }
 
-pub const SPACE_1: f32 = 1.0;
 pub const SPACE_2: f32 = 2.0;
 pub const SPACE_3: f32 = 3.0;
 pub const SPACE_4: f32 = 4.0;
@@ -481,11 +472,6 @@ pub fn vertical_scrollbar() -> scrollable::Direction {
     scrollable::Direction::Vertical(thin_scrollbar())
 }
 
-#[must_use]
-pub fn horizontal_scrollbar() -> scrollable::Direction {
-    scrollable::Direction::Horizontal(thin_scrollbar().spacing(0.0))
-}
-
 /// Standard scrollbar style for the dark Flexoki theme: [`TEXT_PRIMARY`] as the scroller base, at
 /// 0.4 active, 0.6 hovered and 0.8 dragged; the rail is transparent and both borders rounded at
 /// 2px.
@@ -512,17 +498,6 @@ pub fn scrollbar_style(theme: &iced::Theme, status: scrollable::Status) -> scrol
         vertical_rail: rail,
         horizontal_rail: rail,
         ..base
-    }
-}
-
-#[must_use]
-pub fn button_transparent(
-    _: &iced::Theme,
-    _status: iced::widget::button::Status,
-) -> iced::widget::button::Style {
-    iced::widget::button::Style {
-        background: None,
-        ..Default::default()
     }
 }
 
@@ -560,35 +535,6 @@ pub fn icon_button_style(
     disabled: bool,
 ) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
     transparent_button_style(HOVER_STRONG, ACCENT_DIM, 6.0, disabled)
-}
-
-#[must_use]
-pub fn tab_label_color(is_active: bool) -> Color {
-    if is_active { ACCENT } else { TEXT_SECONDARY }
-}
-
-/// Tab button: active tabs use [`BG_ELEVATED`], hovered [`HOVER`], otherwise [`BG_SURFACE`].
-pub fn tab_button_style(
-    is_active: bool,
-) -> impl Fn(&iced::Theme, iced::widget::button::Status) -> iced::widget::button::Style {
-    move |_: &iced::Theme, status| {
-        let bg = if is_active {
-            BG_ELEVATED
-        } else if status == iced::widget::button::Status::Hovered {
-            HOVER
-        } else {
-            BG_SURFACE
-        };
-        iced::widget::button::Style {
-            background: Some(Background::Color(bg)),
-            border: iced::Border {
-                radius: 0.0.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
-            ..Default::default()
-        }
-    }
 }
 
 #[must_use]
@@ -875,11 +821,6 @@ pub fn bubble_style(
         },
         ..container::Style::default()
     }
-}
-
-#[must_use]
-pub fn container_bar(_theme: &iced::Theme) -> container::Style {
-    container_style(BG_ELEVATED, 0.0, 0.0, Color::TRANSPARENT)
 }
 
 #[must_use]

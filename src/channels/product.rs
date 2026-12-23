@@ -317,7 +317,7 @@ impl Operations for ProductOperations {
     }
 
     async fn clear_session(&self, message: &ChannelMessage) {
-        let (role, workspace) = crate::users::resolve_session_target(&message.user_name).await;
+        let (role, workspace) = crate::users::resolve_session_target(&message.user_name);
         let reply = match crate::session::clear_session(
             &message.user_name,
             role.as_str(),
@@ -349,7 +349,7 @@ impl Operations for ProductOperations {
     }
 
     async fn note_unreadable(&self, user_name: &str, kind: &'static str) {
-        let (role, workspace) = crate::users::resolve_session_target(user_name).await;
+        let (role, workspace) = crate::users::resolve_session_target(user_name);
         let agent_id =
             crate::agent::message_router::user_message_agent_id(user_name, role, &workspace.name);
         crate::session::unreadable::record(&agent_id, user_name, kind);

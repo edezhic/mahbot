@@ -2,17 +2,11 @@
 //! parsing lives in [`crate::git::diff_parse`].
 
 use anyhow::Context;
-use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
-use tokio::io::AsyncReadExt;
 use tracing::warn;
 
-use crate::git::failure::{GitFailure, GitNetworkFailure, GitStep, report};
 use crate::tools::shell::{internal_env_pairs, program_command};
 use crate::util::unquote_c_style;
 
@@ -30,60 +24,13 @@ impl CommitInfo {
     }
 }
 
-/// Maximum size (1 MiB) for reading untracked files; larger ones are shown as a placeholder.
-pub(crate) const MAX_UNTRACKED_SIZE: u64 = 1024 * 1024;
+/// Maximum size (1 MiB) for reading an untracked file into line counts; larger ones are skipped.
+const MAX_UNTRACKED_SIZE: u64 = 1024 * 1024;
 
-/// Cap on untracked files classified per snapshot refresh; the rest land in
-/// [`DiffStats::omitted_file_count`].
+/// Cap on untracked files classified per snapshot refresh.
 const MAX_UNTRACKED_FILES_COUNTED: usize = 500;
 /// Cap on bytes read from untracked files per snapshot refresh.
 const MAX_UNTRACKED_BYTES_READ: u64 = 10 * 1024 * 1024;
-
-pub(crate) enum UntrackedFileRead {
-    Text(String),
-    TooLarge(u64),
-    Binary,
-    Skip,
-}
-
-/// Classify an in-memory buffer past the [`MAX_UNTRACKED_SIZE`] gate; `None` means binary. Shared
-/// so the snapshot and the diff window cannot disagree.
-fn classify_untracked_content(content: Vec<u8>) -> Option<String> {
-    if content.contains(&0) {
-        return None;
-    }
-    String::from_utf8(content).ok()
-}
-
-/// Read and classify an untracked file whose metadata the caller already holds.
-async fn read_untracked_file_with_meta(path: &Path, meta: &std::fs::Metadata) -> UntrackedFileRead {
-    if !meta.is_file() {
-        return UntrackedFileRead::Skip;
-    }
-    if meta.len() > MAX_UNTRACKED_SIZE {
-        return UntrackedFileRead::TooLarge(meta.len());
-    }
-    let Ok(content) = tokio::fs::read(path).await else {
-        return UntrackedFileRead::Skip;
-    };
-    // Invalid UTF-8 without a null byte is still binary — never Skip, or the GUI would silently
-    // drop the file instead of showing a placeholder.
-    classify_untracked_content(content).map_or(UntrackedFileRead::Binary, UntrackedFileRead::Text)
-}
-
-/// Read and classify one untracked file for the diff window.
-pub(crate) async fn read_untracked_file(path: &Path) -> UntrackedFileRead {
-    let Ok(meta) = tokio::fs::metadata(path).await else {
-        return UntrackedFileRead::Skip;
-    };
-    read_untracked_file_with_meta(path, &meta).await
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DiscardTarget {
-    File,
-    Directory,
-}
 
 /// Whether the directory holds a `.git` entry (a file for worktrees, a directory otherwise).
 #[must_use]
@@ -120,20 +67,6 @@ pub(crate) async fn run_git_show_diff(repo_path: &Path, hash: &str) -> anyhow::R
     .await
 }
 
-/// Run `git diff <base> --no-color --find-renames` against the working tree; `base` is `HEAD` or
-/// the empty tree.
-pub(crate) async fn run_git_worktree_diff(
-    repo_path: &Path,
-    unborn_head: bool,
-) -> anyhow::Result<String> {
-    let base = if unborn_head {
-        run_git_empty_tree(repo_path).await?
-    } else {
-        "HEAD".to_string()
-    };
-    run_git_command(repo_path, &["diff", &base, "--no-color", "--find-renames"]).await
-}
-
 /// Run `git status --porcelain --untracked-files=normal`.
 pub async fn run_git_status(repo_path: &Path) -> anyhow::Result<String> {
     run_git_command(
@@ -143,14 +76,10 @@ pub async fn run_git_status(repo_path: &Path) -> anyhow::Result<String> {
     .await
 }
 
-/// Run `git show HEAD:<path>` or `git show <ref>:<path>`; `None` when the file is absent there, or
-/// when git fails. Callers build the parent ref themselves (`{hash}~1`).
-pub async fn run_git_show(
-    repo_path: &Path,
-    file_path: &str,
-    commit_ref: Option<&str>,
-) -> Option<String> {
-    let show_arg = format!("{}:{file_path}", commit_ref.unwrap_or("HEAD"));
+/// Run `git show <ref>:<path>`; `None` when the file is absent there, or when git fails. Callers
+/// build the ref themselves (`{hash}` or `{hash}~1`).
+pub async fn run_git_show(repo_path: &Path, file_path: &str, commit_ref: &str) -> Option<String> {
+    let show_arg = format!("{commit_ref}:{file_path}");
     run_git_command(repo_path, &["show", &show_arg]).await.ok()
 }
 
@@ -373,23 +302,6 @@ pub async fn run_git_commit(repo_path: &Path, message: &str) -> anyhow::Result<C
     })
 }
 
-/// Broadcast for pipeline auto-commit notifications: a commit is a ref-only change the file watcher
-/// never reports.
-pub(crate) static GIT_COMMIT_TX: OnceLock<tokio::sync::broadcast::Sender<PathBuf>> =
-    OnceLock::new();
-
-/// Initialise the git-commit broadcast, called from `main`.
-pub(crate) fn init_git_commit_tx() {
-    let _ = GIT_COMMIT_TX.set(tokio::sync::broadcast::channel(64).0);
-}
-
-/// Notify the GUI that a pipeline auto-commit completed on `repo_path`.
-pub(crate) fn notify_git_commit(repo_path: &Path) {
-    if let Some(tx) = GIT_COMMIT_TX.get() {
-        let _ = tx.send(repo_path.to_path_buf());
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NumstatEntry {
     pub additions: Option<i64>,
@@ -446,593 +358,18 @@ async fn run_git_empty_tree(repo_path: &Path) -> anyhow::Result<String> {
     run_git_trimmed(repo_path, &["hash-object", "-t", "tree", "--stdin"]).await
 }
 
-pub async fn run_git_current_branch(repo_path: &Path) -> anyhow::Result<String> {
-    run_git_trimmed(repo_path, &["rev-parse", "--abbrev-ref", "HEAD"]).await
-}
-
-/// What the branch and its upstream each carry without the other.
-#[derive(Debug, Clone, Copy)]
-struct UpstreamCounts {
-    behind: usize,
-    ahead: usize,
-}
-
-/// Measure the branch against `upstream` (`--left-right` puts upstream first).
-async fn ahead_behind(repo_path: &Path, upstream: &str) -> anyhow::Result<UpstreamCounts> {
-    let counts = run_git_trimmed(
-        repo_path,
-        &[
-            "rev-list",
-            "--count",
-            "--left-right",
-            &format!("{upstream}...HEAD"),
-        ],
-    )
-    .await?;
-    let (behind, ahead) = counts
-        .split_once('\t')
-        .with_context(|| format!("git rev-list printed {counts:?}"))?;
-    Ok(UpstreamCounts {
-        behind: behind.trim().parse()?,
-        ahead: ahead.trim().parse()?,
-    })
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum DestinationProbe {
-    /// The destination carries the branch: nothing is published.
-    Carries,
-    /// The destination has no branch of this name: a press publishes it and the update step is
-    /// skipped.
-    Absent,
-    /// The destination's copy of the branch is unknown; `failure` is why the probe failed.
-    Unknown { failure: Option<GitFailure> },
-}
-
-/// Where the sync control pushes the checked-out branch, and what it carries.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitPushTarget {
-    pub remote: String,
-    /// Commits a press carries: what `remote` lacks of the branch.
-    pub commits: usize,
-    pub probe: DestinationProbe,
-}
-
-impl GitPushTarget {
-    /// Whether a press would publish the branch: `remote` has no branch of this name.
-    #[must_use]
-    pub fn publishes(&self) -> bool {
-        matches!(self.probe, DestinationProbe::Absent)
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GitPushDestination {
-    /// A remote accepts pushes.
-    Target(GitPushTarget),
-    /// No remote accepts pushes, or several do: nothing is guessed.
-    Nowhere { reason: String },
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GitRemoteState {
-    /// The branch this state describes; the footer caches it across refreshes.
-    pub branch: String,
-    /// Commits the branch would pull from its own update source.
-    pub behind: usize,
-    pub push: GitPushDestination,
-}
-
-impl GitRemoteState {
-    /// Whether the sync control has anything to offer.
-    #[must_use]
-    pub fn has_sync_work(&self) -> bool {
-        match &self.push {
-            GitPushDestination::Nowhere { .. } => true,
-            GitPushDestination::Target(target) => self.behind > 0 || target.commits > 0,
-        }
-    }
-}
-
-pub async fn run_git_remote_state(repo_path: &Path) -> anyhow::Result<Option<GitRemoteState>> {
-    let Some(lane) = resolve_push_lane(repo_path).await? else {
-        return Ok(None);
-    };
-    Ok(Some(GitRemoteState {
-        branch: lane.branch,
-        behind: lane.upstream_counts.map_or(0, |counts| counts.behind),
-        push: lane.destination,
-    }))
-}
-
-/// The remotes git resolves for a branch: its upstream and its push destination.
-struct BranchRemotes {
-    /// The tracked remote, even when its remote-tracking ref is gone; `None` if it tracks nothing.
-    upstream: Option<String>,
-    /// The remote-tracking ref the upstream names, when it exists.
-    upstream_ref: Option<String>,
-    /// The remote a plain `git push` sends to — honours `branch.<name>.pushRemote` and
-    /// `remote.pushDefault`.
-    push: Option<String>,
-}
-
-/// The checked-out branch's push lane.
-struct PushLane {
-    branch: String,
-    remotes: BranchRemotes,
-    /// Distance from the upstream ref, when the branch has one.
-    upstream_counts: Option<UpstreamCounts>,
-    destination: GitPushDestination,
-}
-
-/// Resolve where the checked-out branch can be pushed; `None` when `HEAD` names no branch. Which
-/// remote accepts pushes decides this, not what the branch tracks.
-async fn resolve_push_lane(repo_path: &Path) -> anyhow::Result<Option<PushLane>> {
-    let Some(branch) = checked_out_branch(repo_path).await else {
-        return Ok(None);
-    };
-    let pushable: Vec<String> = remotes(repo_path)
-        .await?
-        .into_iter()
-        .filter_map(|(name, accepts_pushes)| accepts_pushes.then_some(name))
-        .collect();
-    let own = branch_remotes(repo_path, &branch).await?;
-    let upstream_counts = match &own.upstream_ref {
-        Some(upstream) => Some(ahead_behind(repo_path, upstream).await?),
-        None => None,
-    };
-    // A press fast-forwards from its own update source first, so the count belongs to the tip it
-    // carries then.
-    let push_tip = match (&own.upstream_ref, upstream_counts) {
-        (Some(upstream), Some(counts)) if counts.behind > 0 && counts.ahead == 0 => {
-            upstream.as_str()
-        }
-        _ => "HEAD",
-    };
-    // Prefer the remote git itself would push to, then the tracked one, then the only push-capable
-    // remote; a fetch-only remote is never chosen.
-    let accepts = |name: Option<&str>| {
-        name.filter(|name| pushable.iter().any(|remote| remote == name))
-            .map(str::to_string)
-    };
-    let destination_remote = accepts(own.push.as_deref())
-        .or_else(|| accepts(own.upstream.as_deref()))
-        .or_else(|| match pushable.as_slice() {
-            [only] => Some(only.clone()),
-            _ => None,
-        });
-    let destination = match destination_remote.as_deref() {
-        Some(remote) => {
-            // The upstream ref the fetch keeps current is exact: a push to the branch's own
-            // upstream needs no network round trip.
-            let tracked_destination = own.upstream.as_deref() == Some(remote);
-            let position = match upstream_counts {
-                Some(counts) if tracked_destination => DestinationPosition {
-                    probe: DestinationProbe::Carries,
-                    commits: counts.ahead,
-                },
-                _ => destination_position(repo_path, remote, &branch, push_tip).await?,
-            };
-            GitPushDestination::Target(GitPushTarget {
-                remote: remote.to_string(),
-                commits: position.commits,
-                probe: position.probe,
-            })
-        }
-        None => GitPushDestination::Nowhere {
-            reason: match pushable.as_slice() {
-                [] => "no remote accepts pushes".to_string(),
-                several => format!("several remotes accept pushes ({})", several.join(", ")),
-            },
-        },
-    };
-    Ok(Some(PushLane {
-        branch,
-        remotes: own,
-        upstream_counts,
-        destination,
-    }))
-}
-
-/// The branch `HEAD` names, if any — a detached or unborn `HEAD` prints `HEAD` or fails.
-async fn checked_out_branch(repo_path: &Path) -> Option<String> {
-    run_git_current_branch(repo_path)
-        .await
-        .ok()
-        .filter(|branch| branch != "HEAD")
-}
-
-/// What the destination answered for a branch: what it would take, and whether it carries it at
-/// all.
-struct DestinationPosition {
-    /// What asking the destination established.
-    probe: DestinationProbe,
-    commits: usize,
-}
-
-/// The destination is asked directly (`ls-remote`) rather than trusting the local
-/// `refs/remotes/<remote>/<branch>`: a narrowed fetch refspec never creates that ref, so it is
-/// stale exactly where the control matters. A destination that cannot be reached claims no publish:
-/// the branch is reported with the commits it carries and the probe's failure rides along.
-async fn destination_position(
-    repo_path: &Path,
-    remote: &str,
-    branch: &str,
-    push_tip: &str,
-) -> anyhow::Result<DestinationPosition> {
-    // The full ref, not the short name: `ls-remote` matches a short name against the tail of other
-    // refs too (`main` finds `feature/main`).
-    let wanted = format!("refs/heads/{branch}");
-    let listing = match run_git_network(
-        repo_path,
-        &["ls-remote", "--branches", remote, &wanted],
-        FETCH_TIMEOUT,
-    )
-    .await
-    {
-        Ok(output) => output.stdout,
-        Err(e) => {
-            let failure = e.into_failure(GitStep::Probe, Some(remote));
-            tracing::debug!(error = %failure.message(), %remote, %branch, "git ls-remote failed");
-            return unreported_position(repo_path, Some(failure)).await;
-        }
-    };
-    let tip = listing.lines().find_map(|line| {
-        let (tip, refname) = line.split_once('\t')?;
-        (refname.trim() == wanted).then(|| tip.trim().to_string())
-    });
-    let Some(tip) = tip else {
-        // The destination has no such branch: the push publishes it, so the count is everything the
-        // branch carries (nothing is pulled first).
-        return Ok(DestinationPosition {
-            probe: DestinationProbe::Absent,
-            commits: count_commits(repo_path, "HEAD").await?,
-        });
-    };
-    if !rev_exists(repo_path, &tip).await? {
-        match fetch_destination(repo_path, remote, branch).await {
-            FetchOutcome::Fetched => {}
-            // Another fetch held the ref locks: nothing failed, so nothing is claimed.
-            FetchOutcome::Skipped => return unreported_position(repo_path, None).await,
-            FetchOutcome::Failed(failure) => {
-                return unreported_position(repo_path, Some(failure)).await;
-            }
-        }
-    }
-    Ok(DestinationPosition {
-        probe: DestinationProbe::Carries,
-        commits: count_commits(repo_path, &format!("{tip}..{push_tip}")).await?,
-    })
-}
-
-/// The position to report when the destination's copy is unknown: every commit the branch carries.
-async fn unreported_position(
-    repo_path: &Path,
-    failure: Option<GitFailure>,
-) -> anyhow::Result<DestinationPosition> {
-    Ok(DestinationPosition {
-        probe: DestinationProbe::Unknown { failure },
-        commits: count_commits(repo_path, "HEAD").await?,
-    })
-}
-
-/// What became of the destination fetch the probe needs.
-enum FetchOutcome {
-    Fetched,
-    /// Another fetch held the ref locks, so this one never ran.
-    Skipped,
-    Failed(GitFailure),
-}
-
-/// Fetch `remote`'s copy of `branch` into its remote-tracking ref.
-async fn fetch_destination(repo_path: &Path, remote: &str, branch: &str) -> FetchOutcome {
-    if FETCH_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        tracing::debug!(%remote, %branch, "skipping the destination fetch: another fetch is running");
-        return FetchOutcome::Skipped;
-    }
-    let _guard = FetchInFlightGuard;
-    let refspec = format!("+refs/heads/{branch}:refs/remotes/{remote}/{branch}");
-    match run_git_network(
-        // `--no-write-fetch-head` keeps this probe from clobbering a concurrent pull's merge
-        // source; `--no-tags` keeps it from following tags.
-        repo_path,
-        &[
-            "fetch",
-            "--quiet",
-            "--no-write-fetch-head",
-            "--no-tags",
-            remote,
-            &refspec,
-        ],
-        FETCH_TIMEOUT,
-    )
-    .await
-    {
-        Ok(_) => FetchOutcome::Fetched,
-        Err(e) => {
-            let failure = e.into_failure(GitStep::Probe, Some(remote));
-            tracing::debug!(error = %failure.message(), %remote, %branch, "git fetch of the push destination failed");
-            FetchOutcome::Failed(failure)
-        }
-    }
-}
-
-/// Remotes configured in `repo_path` and whether a push can reach each, in `git remote -v` order.
-async fn remotes(repo_path: &Path) -> anyhow::Result<Vec<(String, bool)>> {
-    let output = run_git_command(repo_path, &["remote", "-v"]).await?;
-    let mut remotes: Vec<(String, bool)> = Vec::new();
-    for line in output.lines() {
-        let Some((name, target)) = line.split_once('\t') else {
-            continue;
-        };
-        let Some(url) = target.strip_suffix(" (push)") else {
-            continue;
-        };
-        let usable = push_destination_accepts_pushes(repo_path, url);
-        match remotes.iter_mut().find(|(remote, _)| remote == name) {
-            Some((_, all_usable)) => *all_usable &= usable,
-            None => remotes.push((name.to_string(), usable)),
-        }
-    }
-    Ok(remotes)
-}
-
-fn push_destination_accepts_pushes(repo_path: &Path, url: &str) -> bool {
-    let url = url.trim();
-    if url.is_empty() {
-        return false;
-    }
-    if url.contains([':', '/', '\\']) || url.starts_with(['.', '~']) {
-        return true;
-    }
-    repo_path.join(url).exists()
-}
-
-/// The remotes git resolves for `branch`: its upstream, its tracking ref and its push destination.
-async fn branch_remotes(repo_path: &Path, branch: &str) -> anyhow::Result<BranchRemotes> {
-    let listing = run_git_command(
-        repo_path,
-        &[
-            "for-each-ref",
-            "--format=%(upstream)%09%(upstream:remotename)%09%(push:remotename)",
-            &format!("refs/heads/{branch}"),
-        ],
-    )
-    .await?;
-    let mut fields = listing.trim_end().split('\t');
-    let upstream_ref = fields.next().unwrap_or_default();
-    let upstream = fields.next().unwrap_or_default();
-    let push = fields.next().unwrap_or_default();
-    // `%(upstream)` names what the config points at, not proof the ref exists: a pruned or
-    // never-fetched tracking ref leaves the name behind while `@{upstream}` stays unresolvable.
-    let upstream_ref = if !upstream_ref.is_empty() && rev_exists(repo_path, upstream_ref).await? {
-        Some(upstream_ref.to_string())
-    } else {
-        None
-    };
-    Ok(BranchRemotes {
-        upstream: Some(upstream)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string),
-        upstream_ref,
-        push: Some(push)
-            .filter(|name| !name.is_empty())
-            .map(str::to_string),
-    })
-}
-
-async fn count_commits(repo_path: &Path, rev: &str) -> anyhow::Result<usize> {
-    let count = run_git_trimmed(repo_path, &["rev-list", "--count", rev]).await?;
-    count
-        .parse()
-        .with_context(|| format!("git rev-list --count {rev} printed {count:?}"))
-}
-
-async fn rev_exists(repo_path: &Path, rev: &str) -> anyhow::Result<bool> {
-    Ok(run_git_output(
-        repo_path,
-        &[
-            "rev-parse",
-            "--verify",
-            "--quiet",
-            &format!("{rev}^{{commit}}"),
-        ],
-    )
-    .await?
-    .status
-    .success())
-}
-
-/// Hard timeout for one network round trip; an unreachable remote must not hang the sync.
-const FETCH_TIMEOUT: Duration = Duration::from_secs(15);
-
-/// Single-flight guard for network fetches: concurrent ones would contend on the same ref locks.
-static FETCH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
-
-/// RAII guard that clears [`FETCH_IN_FLIGHT`] however the fetch task ends.
-struct FetchInFlightGuard;
-impl Drop for FetchInFlightGuard {
-    fn drop(&mut self) {
-        FETCH_IN_FLIGHT.store(false, Ordering::Release);
-    }
-}
-
-/// Run `git fetch` so remote refs are current before the branch's state is computed.
-pub async fn run_git_fetch(repo_path: &Path) -> anyhow::Result<String> {
-    // Single-flight: skip rather than queue, since a queued fetch would only contend on the same
-    // ref locks.
-    if FETCH_IN_FLIGHT.swap(true, Ordering::AcqRel) {
-        return Ok(String::new());
-    }
-    let _guard = FetchInFlightGuard;
-    Ok(
-        run_git_network(repo_path, &["fetch", "--quiet"], FETCH_TIMEOUT)
-            .await?
-            .report(),
-    )
-}
-
-/// What a [`run_git_network`] step printed, both streams trimmed.
-struct GitNetworkOutput {
-    /// git's progress and report lines — a push reports its ref updates and "Everything up-to-date"
-    /// here.
-    stderr: String,
-    /// The command's own answer, e.g. `ls-remote`'s ref list.
-    stdout: String,
-}
-
-impl GitNetworkOutput {
-    /// The human report, stderr first: a push prints its ref report before its trailing upstream
-    /// notice on stdout, so reading stdout alone would show a real push as nothing to do.
-    fn report(self) -> String {
-        report(&self.stderr, &self.stdout)
-    }
-}
-
-/// Run a network git command (fetch/pull/push/ls-remote) with a hard timeout.
-///
-/// The environment adds `GIT_TERMINAL_PROMPT=0`, so git never pops an interactive credential
-/// prompt, and restores `SSH_AUTH_SOCK` for SSH-agent remotes. On timeout the child is killed and
-/// reaped; a non-zero exit reports git's own stderr, and the failure says which of the three it
-/// was.
-async fn run_git_network(
-    repo_path: &Path,
-    args: &[&str],
-    timeout: Duration,
-) -> Result<GitNetworkOutput, GitNetworkFailure> {
-    let command = args.join(" ");
-    let mut cmd = git_command(Some(repo_path));
-    cmd.args(args).current_dir(repo_path);
-    cmd.env("GIT_TERMINAL_PROMPT", "0");
-    // Restore the SSH agent socket for SSH remotes (dropped by the internal environment).
-    if let Some(sock) = std::env::var_os("SSH_AUTH_SOCK") {
-        cmd.env("SSH_AUTH_SOCK", sock);
-    }
-    cmd.stdin(Stdio::null());
-    cmd.stdout(Stdio::piped());
-    cmd.stderr(Stdio::piped());
-    // Kill the child if this task is cancelled (e.g. on shutdown) so a running network operation
-    // cannot outlive the runtime and orphan.
-    cmd.kill_on_drop(true);
-
-    let mut child = cmd.spawn().map_err(|error| GitNetworkFailure::Spawn {
-        command: command.clone(),
-        error: error.to_string(),
-    })?;
-    let mut stdout = child.stdout.take();
-    let mut stderr = child.stderr.take();
-    let mut stdout_buf = Vec::new();
-    let mut stderr_buf = Vec::new();
-
-    // Drain the pipes while waiting, all inside the timeout: a slow remote cannot hang the caller,
-    // and on timeout the child is killed and reaped.
-    let wait = child.wait();
-    let read_stdout = async {
-        if let Some(out) = &mut stdout {
-            let _ = out.read_to_end(&mut stdout_buf).await;
-        }
-    };
-    let read_stderr = async {
-        if let Some(err) = &mut stderr {
-            let _ = err.read_to_end(&mut stderr_buf).await;
-        }
-    };
-
-    let status = if let Ok(res) = tokio::time::timeout(timeout, async {
-        tokio::join!(wait, read_stdout, read_stderr).0
-    })
-    .await
-    {
-        // A wait that failed leaves the child's state unknown: nothing was heard from the remote,
-        // so this is a local failure rather than git's own report.
-        res.map_err(|error| GitNetworkFailure::WaitFailed {
-            command: command.clone(),
-            error: error.to_string(),
-        })?
-    } else {
-        let _ = child.kill().await;
-        let _ = child.wait().await;
-        return Err(GitNetworkFailure::TimedOut {
-            command,
-            secs: timeout.as_secs(),
-        });
-    };
-
-    let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
-    let stdout = String::from_utf8_lossy(&stdout_buf).trim().to_string();
-    if !status.success() {
-        return Err(GitNetworkFailure::Exited {
-            command,
-            status: status.code(),
-            stderr,
-            stdout,
-        });
-    }
-
-    Ok(GitNetworkOutput { stderr, stdout })
-}
-
-/// Aggregate working-tree diff statistics for the GUI footer.
+/// Aggregate working-tree diff statistics for the board and pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DiffStats {
     /// Total lines added (tracked diff + line-counted untracked text files).
     pub added: i64,
     /// Total lines removed (tracked diff only).
     pub removed: i64,
-    /// Oversized/binary untracked files, surfaced as an "N files" indicator.
-    pub huge_binary_file_count: usize,
-    /// Untracked files the bounded worktree read left out.
-    pub omitted_file_count: usize,
 }
 
-impl DiffStats {
-    /// The one description of what the bounded read left out, rendered by both surfaces.
-    pub(crate) fn omitted_note(&self) -> Option<String> {
-        (self.omitted_file_count > 0).then(|| {
-            format!(
-                "{} uncommitted file{} left out (worktree read cap)",
-                self.omitted_file_count,
-                if self.omitted_file_count == 1 {
-                    ""
-                } else {
-                    "s"
-                }
-            )
-        })
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum UntrackedKind {
-    Text,
-    Binary,
-    TooLarge(u64),
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeChange {
-    /// Path relative to the repository root.
-    pub path: String,
-    /// Rename/copy source, when git detected one.
-    pub old_path: Option<String>,
-    /// Lines added; 0 when the content has no lines (binary, oversized).
-    pub added: i64,
-    pub removed: i64,
-    pub untracked: Option<UntrackedKind>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum GitFileStatus {
-    Modified,
-    Added,
-}
-
-/// Run `git diff --numstat -z --find-renames <base>` and parse it into the tracked manifest; `-z`
-/// keeps paths NUL-delimited and unquoted.
-async fn run_git_worktree_numstat(
-    repo_path: &Path,
-    base: &str,
-) -> anyhow::Result<Vec<WorktreeChange>> {
+/// Run `git diff --numstat -z --find-renames <base>` and sum its line totals; `-z` keeps paths
+/// NUL-delimited and unquoted.
+async fn run_git_worktree_numstat(repo_path: &Path, base: &str) -> anyhow::Result<(i64, i64)> {
     let stdout = run_git_command(
         repo_path,
         &["diff", "--numstat", "-z", "--find-renames", base],
@@ -1041,81 +378,57 @@ async fn run_git_worktree_numstat(
     Ok(parse_numstat_z(&stdout))
 }
 
-/// Parse `git diff --numstat -z` output.
-fn parse_numstat_z(stdout: &str) -> Vec<WorktreeChange> {
+/// Parse `git diff --numstat -z` output into `(added, removed)` line totals. A rename or copy
+/// prints an empty path field followed by the old and new paths as two extra NUL fields.
+fn parse_numstat_z(stdout: &str) -> (i64, i64) {
     let mut fields = stdout.split('\0');
-    let mut result = Vec::new();
+    let mut added = 0i64;
+    let mut removed = 0i64;
     while let Some(field) = fields.next() {
         if field.is_empty() {
             continue;
         }
         let mut parts = field.splitn(3, '\t');
-        let added = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
-        let removed = parts.next().and_then(|v| v.parse().ok()).unwrap_or(0);
+        let field_added = parts
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
+        let field_removed = parts
+            .next()
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0);
         let Some(path) = parts.next() else {
             continue;
         };
-        let (path, old_path) = if path.is_empty() {
-            let (Some(old), Some(new)) = (fields.next(), fields.next()) else {
+        if path.is_empty() {
+            let (Some(_old), Some(_new)) = (fields.next(), fields.next()) else {
                 break;
             };
-            (new.to_string(), Some(old.to_string()))
-        } else {
-            (path.to_string(), None)
-        };
-        result.push(WorktreeChange {
-            path,
-            old_path,
-            added,
-            removed,
-            untracked: None,
-        });
+        }
+        added += field_added;
+        removed += field_removed;
     }
-    result
+    (added, removed)
 }
 
-/// Working-tree snapshot: aggregate diff stats, per-file statuses and the settled change set.
+/// Working-tree snapshot for the board and pipeline: aggregate diff stats and whether HEAD is
+/// unborn.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GitWorktreeSnapshot {
-    /// Aggregate line stats, summed from [`Self::changes`].
+    /// Aggregate line stats: tracked numstat plus line-counted untracked text files.
     pub stats: DiffStats,
-    /// Per-file porcelain status, keyed by the repo-root-relative path as git reports it.
-    pub file_statuses: HashMap<String, GitFileStatus>,
     /// The repo has no commits (unborn HEAD): changes are measured against the empty tree.
     pub unborn_head: bool,
-    /// Every uncommitted file: tracked entries in numstat order, then untracked files in status
-    /// order.
-    pub changes: Vec<WorktreeChange>,
-    /// Repository top level; untracked status paths resolve against this.
-    pub repo_root: PathBuf,
 }
 
-/// A manifest entry for an untracked file: it never removes lines.
-fn untracked_change(path: &str, kind: UntrackedKind, added: i64) -> WorktreeChange {
-    WorktreeChange {
-        path: path.to_owned(),
-        old_path: None,
-        added,
-        removed: 0,
-        untracked: Some(kind),
-    }
-}
-
-/// Classify each `??` status path into a [`WorktreeChange`], returning the changes and how many the
-/// caps left out. The metadata read gates the byte budget, and the binary/text verdict is shared
-/// with the diff window.
-async fn classify_untracked_changes(
-    repo_root: &Path,
-    untracked: &[String],
-) -> (Vec<WorktreeChange>, usize) {
-    let mut changes = Vec::new();
+/// Sum the line counts of untracked `??` paths, bounded by the file and byte caps.
+async fn classify_untracked_changes(repo_root: &Path, untracked: &[String]) -> i64 {
+    let mut added = 0i64;
     let mut files_processed = 0usize;
     let mut bytes_read = 0u64;
-    let mut omitted = 0usize;
     for path in untracked {
         if files_processed >= MAX_UNTRACKED_FILES_COUNTED || bytes_read >= MAX_UNTRACKED_BYTES_READ
         {
-            omitted += 1;
             continue;
         }
         let full_path = repo_root.join(path);
@@ -1127,211 +440,71 @@ async fn classify_untracked_changes(
         }
         files_processed += 1;
         if meta.len() > MAX_UNTRACKED_SIZE {
-            changes.push(untracked_change(
-                path,
-                UntrackedKind::TooLarge(meta.len()),
-                0,
-            ));
             continue;
         }
         if bytes_read + meta.len() > MAX_UNTRACKED_BYTES_READ {
-            omitted += 1;
             continue;
         }
-        let (kind, added) = match read_untracked_file_with_meta(&full_path, &meta).await {
-            UntrackedFileRead::Text(text) => {
-                bytes_read += meta.len();
-                #[expect(clippy::cast_possible_wrap)] // line count fits i64
-                let added = text.lines().count() as i64;
-                (UntrackedKind::Text, added)
-            }
-            UntrackedFileRead::Binary => {
-                bytes_read += meta.len();
-                (UntrackedKind::Binary, 0)
-            }
-            // A file that grew between the metadata read and the content read.
-            UntrackedFileRead::TooLarge(size) => (UntrackedKind::TooLarge(size), 0),
-            UntrackedFileRead::Skip => continue,
+        let Ok(content) = tokio::fs::read(&full_path).await else {
+            continue;
         };
-        changes.push(untracked_change(path, kind, added));
+        bytes_read += meta.len();
+        // Invalid UTF-8 without a null byte is still binary, never text.
+        if content.contains(&0) {
+            continue;
+        }
+        let Ok(text) = String::from_utf8(content) else {
+            continue;
+        };
+        #[expect(clippy::cast_possible_wrap)] // line count fits i64
+        let lines = text.lines().count() as i64;
+        added += lines;
     }
-    (changes, omitted)
+    added
 }
 
-/// Capture the working-tree snapshot for a repository path. A `git status` failure is fatal: broken
-/// or missing git never yields a snapshot.
+/// Capture working-tree stats for a repository path. A `git status` failure is fatal: broken or
+/// missing git never yields a snapshot.
 pub async fn run_git_worktree_snapshot(repo_path: &Path) -> anyhow::Result<GitWorktreeSnapshot> {
     let repo_root =
         resolve_git_top_level(repo_path).context("Failed to resolve the repository top-level")?;
     // `-uall` names individual files inside untracked directories rather than collapsing them to
-    // `dir/`. This is the snapshot's one unbounded read, while content reads stay capped.
+    // `dir/`.
     let porcelain = run_git_command(
         &repo_root,
         &["status", "--porcelain", "--untracked-files=all"],
     )
     .await?;
-    let file_statuses = parse_git_status_porcelain(&porcelain);
     let untracked = parse_untracked_from_porcelain(&porcelain);
 
-    let (tracked, unborn_head) = match run_git_worktree_numstat(&repo_root, "HEAD").await {
-        Ok(entries) => (entries, false),
-        // `run_git_head` separates an unborn HEAD from other numstat failures — an unborn repo
-        // still yields the full change set.
-        Err(_) if run_git_head(&repo_root).await.is_err() => {
-            let base = run_git_empty_tree(&repo_root).await?;
-            (
-                run_git_worktree_numstat(&repo_root, &base)
+    let (tracked_added, tracked_removed, unborn_head) =
+        match run_git_worktree_numstat(&repo_root, "HEAD").await {
+            Ok((added, removed)) => (added, removed, false),
+            // `run_git_head` separates an unborn HEAD from other numstat failures — an unborn repo
+            // still yields the full change set.
+            Err(_) if run_git_head(&repo_root).await.is_err() => {
+                let base = run_git_empty_tree(&repo_root).await?;
+                let (added, removed) = run_git_worktree_numstat(&repo_root, &base)
                     .await
-                    .context("Failed to compute working-tree diff stats")?,
-                true,
-            )
-        }
-        Err(e) => return Err(e.context("Failed to compute working-tree diff stats")),
-    };
-
-    let mut changes = tracked;
-    let (untracked_changes, omitted) = classify_untracked_changes(&repo_root, &untracked).await;
-    changes.extend(untracked_changes);
-
-    let stats = DiffStats {
-        added: changes.iter().map(|change| change.added).sum(),
-        removed: changes.iter().map(|change| change.removed).sum(),
-        huge_binary_file_count: changes
-            .iter()
-            .filter(|change| {
-                matches!(
-                    change.untracked,
-                    Some(UntrackedKind::Binary | UntrackedKind::TooLarge(_))
-                )
-            })
-            .count(),
-        omitted_file_count: omitted,
-    };
-
-    Ok(GitWorktreeSnapshot {
-        stats,
-        file_statuses,
-        unborn_head,
-        changes,
-        repo_root,
-    })
-}
-
-/// Hard timeout for a `git pull`/`git push` from the sync control.
-const SYNC_TIMEOUT: Duration = Duration::from_secs(300);
-
-/// What a sync did, and — when nothing could take a push — why not.
-#[derive(Debug, Clone)]
-pub struct GitSyncReport {
-    /// git's own report from the steps that ran (empty when none did).
-    pub output: String,
-    /// Why nothing was pushed, when no remote could take the branch.
-    pub not_pushed: Option<String>,
-}
-
-/// Sync the checked-out branch: update it from its own update source, then push it. A failed step
-/// stops the sync and is returned as the classified [`GitFailure`].
-pub async fn run_git_sync(repo_path: &Path) -> Result<GitSyncReport, GitFailure> {
-    // Resolving the lane runs only local commands; a probe failure rides in
-    // `DestinationProbe::Unknown`, so whatever git said here decides what it proves.
-    let lane = resolve_push_lane(repo_path)
-        .await
-        .map_err(|e| {
-            let report = e.to_string();
-            GitFailure::classified(GitStep::Sync, None, &report)
-        })?
-        .ok_or_else(|| GitFailure::local(GitStep::Sync, None, "no branch is checked out"))?;
-    let publish =
-        matches!(&lane.destination, GitPushDestination::Target(target) if target.publishes());
-    let update = if lane.remotes.upstream_ref.is_some() && !publish {
-        Some(
-            run_git_network(repo_path, &["pull", "--ff-only"], SYNC_TIMEOUT)
-                .await
-                .map_err(|e| e.into_failure(GitStep::Pull, lane.remotes.upstream.as_deref()))?
-                .report(),
-        )
-    } else {
-        None
-    };
-    let (not_pushed, push) = match &lane.destination {
-        GitPushDestination::Nowhere { reason } => (Some(reason.clone()), None),
-        GitPushDestination::Target(target) => {
-            // A plain `git push` reaches the branch's own push destination, so it keeps honouring
-            // the configured push remote, refspecs and `push.default`.
-            let record_upstream = lane.remotes.upstream.is_none();
-            let plain =
-                !record_upstream && lane.remotes.push.as_deref() == Some(target.remote.as_str());
-            let mut args = vec!["push"];
-            if !plain {
-                if record_upstream {
-                    args.push("--set-upstream");
-                }
-                args.push(target.remote.as_str());
-                args.push(lane.branch.as_str());
+                    .context("Failed to compute working-tree diff stats")?;
+                (added, removed, true)
             }
-            let report = run_git_network(repo_path, &args, SYNC_TIMEOUT)
-                .await
-                .map_err(|e| e.into_failure(GitStep::Push, Some(&target.remote)))?
-                .report();
-            (None, Some(report))
-        }
-    };
-    Ok(GitSyncReport {
-        output: report(
-            update.as_deref().unwrap_or_default(),
-            push.as_deref().unwrap_or_default(),
-        ),
-        not_pushed,
+            Err(e) => return Err(e.context("Failed to compute working-tree diff stats")),
+        };
+
+    let untracked_added = classify_untracked_changes(&repo_root, &untracked).await;
+    Ok(GitWorktreeSnapshot {
+        stats: DiffStats {
+            added: tracked_added + untracked_added,
+            removed: tracked_removed,
+        },
+        unborn_head,
     })
 }
 
-/// Discard all changes to a path — `checkout HEAD --`, `reset HEAD --`, then `clean -f[d] --` —
-/// covering Modified, Deleted, Renamed, Added and untracked files in one sequence. Errors from all
-/// three steps are absorbed; success is judged afterwards by an empty `git status --porcelain
-/// --untracked-files=normal -- <path>`. `path` is repo-root-relative. Every pathspec uses
-/// `:(top,literal)`, so it resolves against the repository root and glob characters in file names
-/// match nothing else. The verification's `--untracked-files=normal` is pinned so the owner's
-/// `status.showUntrackedFiles` cannot decide it.
-pub async fn run_git_discard(
-    repo_path: &Path,
-    path: &str,
-    target: DiscardTarget,
-) -> anyhow::Result<()> {
-    let path = format!(":(top,literal){path}");
-    let _ = run_git_command(repo_path, &["checkout", "HEAD", "--", &path]).await;
-
-    let _ = run_git_command(repo_path, &["reset", "HEAD", "--", &path]).await;
-
-    let clean_args: &[&str] = match target {
-        DiscardTarget::Directory => &["clean", "-fd", "--", &path],
-        DiscardTarget::File => &["clean", "-f", "--", &path],
-    };
-    let _ = run_git_command(repo_path, clean_args).await;
-
-    let status_args = [
-        "status",
-        "--porcelain",
-        "--untracked-files=normal",
-        "--",
-        &path,
-    ];
-    match run_git_command(repo_path, &status_args).await {
-        Ok(status) if status.trim().is_empty() => Ok(()),
-        Ok(status) => anyhow::bail!("Changes remain after discard:\n{}", status.trim()),
-        Err(e) => anyhow::bail!("Discard ran but verification failed: {e}"),
-    }
-}
-
-/// Get the last commit's subject via `git log -1 --format=%s`, for `commit_hash` if given.
-pub async fn run_git_commit_message(
-    repo_path: &Path,
-    commit_hash: Option<&str>,
-) -> anyhow::Result<String> {
-    let mut args = vec!["log", "-1", "--format=%s"];
-    if let Some(hash) = commit_hash {
-        args.push(hash);
-    }
-    run_git_trimmed(repo_path, &args).await
+/// Get `commit_hash`'s subject via `git log -1 --format=%s <hash>`.
+pub async fn run_git_commit_message(repo_path: &Path, commit_hash: &str) -> anyhow::Result<String> {
+    run_git_trimmed(repo_path, &["log", "-1", "--format=%s", commit_hash]).await
 }
 
 /// List new or untracked files: untracked (`??`) and staged-as-new (`A`) entries.
@@ -1426,70 +599,9 @@ fn parse_untracked_from_porcelain(porcelain: &str) -> Vec<String> {
     })
 }
 
-/// Parse `git status --porcelain` output into a map of file path → `GitFileStatus`.
-///
-/// Either column `M` means Modified; staged-new (`A`) and untracked (`??`) map to Added. A rename
-/// keys its destination as Modified; a copy, an unsplittable rename and a deleted entry are
-/// skipped. Keys are repo-root-relative, with a trailing slash stripped from non-rename paths to
-/// match a tree row.
-#[must_use]
-pub(crate) fn parse_git_status_porcelain(output: &str) -> HashMap<String, GitFileStatus> {
-    let mut map: HashMap<String, GitFileStatus> = HashMap::new();
-
-    for line in output.lines() {
-        let Some(record) = parse_porcelain_record(line.trim_end()) else {
-            continue;
-        };
-
-        // Skip deleted files — they don't appear in the working tree.
-        if record.index == 'D' || record.worktree == 'D' {
-            continue;
-        }
-
-        // "R old_path -> new_path": git quotes each side separately, so the split cannot assume a
-        // shared style.
-        if record.index == 'R' || record.worktree == 'R' {
-            map.insert(record.path, GitFileStatus::Modified);
-            continue;
-        }
-
-        // Copies are skipped: the classification below knows only M and A.
-        if record.index == 'C' || record.worktree == 'C' {
-            continue;
-        }
-
-        let status = if record.index == 'M' || record.worktree == 'M' {
-            GitFileStatus::Modified
-        } else if record.index == 'A'
-            || record.worktree == 'A'
-            || (record.index == '?' && record.worktree == '?')
-        {
-            GitFileStatus::Added
-        } else {
-            continue;
-        };
-
-        // Git appends '/' for untracked directories (`?? new_dir/`); a tree full_path has none.
-        let path = record
-            .path
-            .strip_suffix('/')
-            .unwrap_or(&record.path)
-            .to_string();
-
-        // Staged + unstaged lines for one file keep the most interesting status: Modified > Added.
-        let entry = map.entry(path).or_insert(status);
-        if status == GitFileStatus::Modified && *entry == GitFileStatus::Added {
-            *entry = GitFileStatus::Modified;
-        }
-    }
-
-    map
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::git::failure::GitFailureKind;
     use crate::util::test::{GIT_IDENTITY, init_temp_repo_unstored};
 
     #[tokio::test]
@@ -1598,7 +710,6 @@ mod tests {
             String::from_utf8_lossy(&out.stderr)
         );
     }
-
     #[tokio::test]
     async fn test_run_git_worktree_snapshot_with_changes() {
         let (_dir, repo_path) = init_temp_repo_unstored();
@@ -1612,25 +723,11 @@ mod tests {
             .expect("worktree snapshot");
         assert_eq!(snap.stats.added, 2, "two lines added (modified + new line)");
         assert_eq!(snap.stats.removed, 1, "one line removed (line2)");
-        assert_eq!(snap.stats.huge_binary_file_count, 0);
-        assert_eq!(
-            snap.changes,
-            vec![WorktreeChange {
-                path: "test.txt".into(),
-                old_path: None,
-                added: 2,
-                removed: 1,
-                untracked: None,
-            }]
-        );
-        assert_eq!(
-            snap.file_statuses.get("test.txt"),
-            Some(&GitFileStatus::Modified)
-        );
+        assert!(!snap.unborn_head);
     }
 
     #[tokio::test]
-    async fn test_run_git_worktree_snapshot_marks_binary_and_oversized_untracked_files_huge() {
+    async fn test_run_git_worktree_snapshot_skips_binary_and_oversized_untracked_files() {
         let (_dir, repo_path) = init_temp_repo_unstored();
         std::fs::write(repo_path.join("binary.bin"), b"line1\nline2\x00\n")
             .expect("write binary file");
@@ -1642,31 +739,6 @@ mod tests {
             .expect("worktree snapshot");
         assert_eq!(snap.stats.added, 0, "neither file is line-counted");
         assert_eq!(snap.stats.removed, 0, "no removed lines");
-        assert_eq!(
-            snap.stats.huge_binary_file_count, 2,
-            "both are surfaced as huge/binary"
-        );
-        assert_eq!(
-            snap.changes,
-            vec![
-                WorktreeChange {
-                    path: "binary.bin".into(),
-                    old_path: None,
-                    added: 0,
-                    removed: 0,
-                    untracked: Some(UntrackedKind::Binary),
-                },
-                WorktreeChange {
-                    path: "large.bin".into(),
-                    old_path: None,
-                    added: 0,
-                    removed: 0,
-                    untracked: Some(UntrackedKind::TooLarge(
-                        u64::try_from(size).expect("size fits u64")
-                    )),
-                },
-            ]
-        );
     }
 
     #[expect(clippy::cast_possible_wrap)] // MAX_UNTRACKED_FILES_COUNTED is a small compile-time cap
@@ -1691,17 +763,6 @@ mod tests {
             "only the first cap files are line-counted"
         );
         assert_eq!(snap.stats.removed, 0);
-        assert_eq!(snap.stats.huge_binary_file_count, 0);
-        assert_eq!(
-            snap.changes.len(),
-            MAX_UNTRACKED_FILES_COUNTED,
-            "the manifest only carries files inside the cap"
-        );
-        assert_eq!(
-            snap.stats.omitted_file_count,
-            MAX_UNTRACKED_FILES_COUNTED + 50 - MAX_UNTRACKED_FILES_COUNTED,
-            "files beyond the cap are reported as omitted"
-        );
     }
 
     #[tokio::test]
@@ -1730,9 +791,6 @@ mod tests {
             "gitignored file inside a directory is not counted"
         );
         assert_eq!(snap.stats.removed, 0);
-        assert_eq!(snap.stats.huge_binary_file_count, 0);
-        assert_eq!(snap.changes.len(), 1, "only the kept file is a change");
-        assert_eq!(snap.changes[0].path, "new_dir/keep.rs");
     }
 
     #[tokio::test]
@@ -1761,45 +819,7 @@ mod tests {
             "staged and untracked lines both counted despite unborn HEAD"
         );
         assert_eq!(snap.stats.removed, 0);
-        assert_eq!(snap.stats.huge_binary_file_count, 0);
         assert!(snap.unborn_head, "unborn HEAD must be flagged");
-        assert_eq!(
-            snap.file_statuses.get("first.rs"),
-            Some(&GitFileStatus::Added),
-            "untracked file status flows on an unborn repo"
-        );
-        let staged = snap
-            .changes
-            .iter()
-            .find(|c| c.path == "staged.rs")
-            .expect("staged file is in the change set");
-        assert_eq!((staged.added, staged.removed), (2, 0));
-        assert!(staged.untracked.is_none(), "a staged file is tracked");
-        assert_eq!(
-            snap.changes
-                .iter()
-                .find(|c| c.path == "first.rs")
-                .and_then(|c| c.untracked),
-            Some(UntrackedKind::Text)
-        );
-    }
-
-    fn add_bare_remote(root: &Path, repo_path: &Path, name: &str) -> std::path::PathBuf {
-        let bare = root.join(format!("{name}.git"));
-        let status = std::process::Command::new("git")
-            .args(["init", "--bare", "-q", "--template="])
-            .arg(&bare)
-            .status()
-            .expect("git init --bare");
-        assert!(status.success());
-        let status = std::process::Command::new("git")
-            .args(["remote", "add", name])
-            .arg(&bare)
-            .current_dir(repo_path)
-            .status()
-            .expect("git remote add");
-        assert!(status.success());
-        bare
     }
 
     fn git_ok(repo_path: &Path, args: &[&str]) -> std::process::Output {
@@ -1815,368 +835,6 @@ mod tests {
             String::from_utf8_lossy(&output.stderr)
         );
         output
-    }
-
-    fn rev_parse(repo_path: &Path, rev: &str) -> String {
-        String::from_utf8_lossy(&git_ok(repo_path, &["rev-parse", rev]).stdout)
-            .trim()
-            .to_string()
-    }
-
-    fn commit_file(repo_path: &Path, name: &str, message: &str) {
-        std::fs::write(repo_path.join(name), b"new\n").expect("write");
-        git_ok(repo_path, &["add", "-A"]);
-        let mut commit = GIT_IDENTITY.to_vec();
-        commit.extend(["commit", "-q", "-m", message]);
-        git_ok(repo_path, &commit);
-    }
-
-    async fn tracked(repo_path: &Path, branch: &str) -> Option<String> {
-        branch_remotes(repo_path, branch)
-            .await
-            .expect("branch remotes")
-            .upstream
-    }
-
-    async fn remote_state(repo_path: &Path) -> GitRemoteState {
-        run_git_remote_state(repo_path)
-            .await
-            .expect("remote state")
-            .expect("a branch is checked out")
-    }
-
-    #[tokio::test]
-    async fn publish_untracked_branch_to_single_pushable_remote() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let remotes = tempfile::tempdir().expect("remote dir");
-        let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
-        let branch = run_git_current_branch(&repo_path).await.expect("branch");
-        let carried = count_commits(&repo_path, "HEAD").await.expect("count");
-
-        let state = remote_state(&repo_path).await;
-        assert_eq!(state.behind, 0);
-        let GitPushDestination::Target(target) = &state.push else {
-            panic!("expected a push target, got {:?}", state.push);
-        };
-        assert_eq!(target.remote, "origin");
-        assert_eq!(target.commits, carried, "publish carries every commit");
-        assert_eq!(
-            target.probe,
-            DestinationProbe::Absent,
-            "origin has no such branch yet"
-        );
-        assert!(state.has_sync_work());
-
-        let report = run_git_sync(&repo_path).await.expect("sync");
-        assert!(report.not_pushed.is_none());
-        assert!(
-            !report.output.trim().is_empty(),
-            "a real push must report something"
-        );
-        assert!(
-            report.output.contains(&branch),
-            "the report names the branch: {}",
-            report.output
-        );
-        git_ok(
-            &origin,
-            &["rev-parse", "--verify", &format!("refs/heads/{branch}")],
-        );
-        assert_eq!(
-            tracked(&repo_path, &branch).await.as_deref(),
-            Some("origin"),
-            "the publish records the upstream"
-        );
-        assert!(
-            !remote_state(&repo_path).await.has_sync_work(),
-            "in sync again: nothing left to offer"
-        );
-
-        commit_file(&repo_path, "after.txt", "after the publish");
-        let state = remote_state(&repo_path).await;
-        let GitPushDestination::Target(target) = &state.push else {
-            panic!("expected a push target, got {:?}", state.push);
-        };
-        assert_eq!(target.remote, "origin");
-        assert_eq!(target.probe, DestinationProbe::Carries);
-        assert_eq!(target.commits, 1);
-        let report = run_git_sync(&repo_path).await.expect("sync");
-        assert!(report.not_pushed.is_none());
-        assert_eq!(
-            rev_parse(&origin, &format!("refs/heads/{branch}")),
-            rev_parse(&repo_path, "HEAD")
-        );
-    }
-
-    #[tokio::test]
-    async fn update_and_push_counts_the_commits_a_press_pushes() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let remotes = tempfile::tempdir().expect("remote dir");
-        add_bare_remote(remotes.path(), &repo_path, "upstream");
-        let branch = run_git_current_branch(&repo_path).await.expect("branch");
-        git_ok(&repo_path, &["push", "-u", "upstream", &branch]);
-        let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
-        git_ok(&repo_path, &["push", "origin", &branch]);
-        git_ok(&repo_path, &["switch", "-c", "upstream-side"]);
-        commit_file(&repo_path, "moved.txt", "upstream moved on");
-        commit_file(&repo_path, "moved-again.txt", "upstream moved on again");
-        git_ok(&repo_path, &["push", "upstream", &format!("HEAD:{branch}")]);
-        git_ok(&repo_path, &["switch", &branch]);
-        git_ok(
-            &repo_path,
-            &["remote", "set-url", "--push", "upstream", "no-push"],
-        );
-        git_ok(&repo_path, &["fetch", "upstream"]);
-
-        let state = remote_state(&repo_path).await;
-        assert_eq!(state.behind, 2);
-        let GitPushDestination::Target(target) = &state.push else {
-            panic!("expected a push target, got {:?}", state.push);
-        };
-        assert_eq!(target.remote, "origin");
-        assert_eq!(target.probe, DestinationProbe::Carries);
-        assert_eq!(
-            target.commits, 2,
-            "the commits the fast-forward brings are pushed too"
-        );
-
-        let report = run_git_sync(&repo_path).await.expect("sync");
-        assert!(report.not_pushed.is_none());
-        assert_eq!(
-            rev_parse(&origin, &format!("refs/heads/{branch}")),
-            rev_parse(&repo_path, "HEAD"),
-            "origin received the fast-forwarded branch"
-        );
-    }
-
-    #[tokio::test]
-    async fn destination_advanced_elsewhere_is_fetched_before_counting() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let remotes = tempfile::tempdir().expect("remote dir");
-        let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
-        let branch = run_git_current_branch(&repo_path).await.expect("branch");
-        git_ok(&repo_path, &["push", "origin", &branch]);
-        let elsewhere = remotes.path().join("elsewhere");
-        git_ok(
-            remotes.path(),
-            &[
-                "clone",
-                "--quiet",
-                origin.to_str().expect("origin path"),
-                elsewhere.to_str().expect("elsewhere path"),
-            ],
-        );
-        git_ok(
-            &elsewhere,
-            &["checkout", "-B", &branch, &format!("origin/{branch}")],
-        );
-        commit_file(&elsewhere, "elsewhere.txt", "origin moved on");
-        git_ok(&elsewhere, &["push", "origin", &format!("HEAD:{branch}")]);
-        let elsewhere_head = rev_parse(&elsewhere, "HEAD");
-        commit_file(&repo_path, "local.txt", "only the local branch has this");
-        assert!(
-            !rev_exists(&repo_path, &elsewhere_head)
-                .await
-                .expect("rev exists"),
-            "the destination's new tip starts out unknown here"
-        );
-
-        let state = remote_state(&repo_path).await;
-        let GitPushDestination::Target(target) = &state.push else {
-            panic!("expected a push target, got {:?}", state.push);
-        };
-        assert_eq!(target.remote, "origin");
-        assert_eq!(target.probe, DestinationProbe::Carries);
-        assert_eq!(target.commits, 1, "only the local commit is not on origin");
-        assert_eq!(
-            rev_parse(&repo_path, &format!("refs/remotes/origin/{branch}")),
-            elsewhere_head,
-            "the probe fetched the destination's copy"
-        );
-    }
-
-    #[tokio::test]
-    async fn configured_push_remote_is_the_named_destination() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let remotes = tempfile::tempdir().expect("remote dir");
-        add_bare_remote(remotes.path(), &repo_path, "origin");
-        let backup = add_bare_remote(remotes.path(), &repo_path, "backup");
-        let branch = run_git_current_branch(&repo_path).await.expect("branch");
-        git_ok(&repo_path, &["push", "-u", "origin", &branch]);
-        git_ok(&repo_path, &["push", "backup", &branch]);
-        git_ok(
-            &repo_path,
-            &["config", &format!("branch.{branch}.pushRemote"), "backup"],
-        );
-        commit_file(&repo_path, "pushed.txt", "only the push remote lacks this");
-
-        let state = remote_state(&repo_path).await;
-        let GitPushDestination::Target(target) = &state.push else {
-            panic!("expected a push target, got {:?}", state.push);
-        };
-        assert_eq!(target.remote, "backup", "the control names the push remote");
-        assert_eq!(target.probe, DestinationProbe::Carries);
-        assert_eq!(target.commits, 1);
-
-        let report = run_git_sync(&repo_path).await.expect("sync");
-        assert!(report.not_pushed.is_none());
-        assert_eq!(
-            rev_parse(&backup, &format!("refs/heads/{branch}")),
-            rev_parse(&repo_path, "HEAD"),
-            "the named destination received the commit"
-        );
-        assert_eq!(
-            tracked(&repo_path, &branch).await.as_deref(),
-            Some("origin"),
-            "the tracking is left alone"
-        );
-    }
-
-    #[tokio::test]
-    async fn missing_tracking_ref_still_resolves_and_publishes() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let remotes = tempfile::tempdir().expect("remote dir");
-        let origin = add_bare_remote(remotes.path(), &repo_path, "origin");
-        let branch = run_git_current_branch(&repo_path).await.expect("branch");
-        git_ok(&repo_path, &["push", "-u", "origin", &branch]);
-        git_ok(&origin, &["config", "receive.denyDeleteCurrent", "ignore"]);
-        git_ok(&repo_path, &["push", "origin", "--delete", &branch]);
-
-        let state = remote_state(&repo_path).await;
-        let GitPushDestination::Target(target) = &state.push else {
-            panic!("expected a push target, got {:?}", state.push);
-        };
-        assert_eq!(target.remote, "origin");
-        assert_eq!(
-            target.probe,
-            DestinationProbe::Absent,
-            "origin no longer carries the branch"
-        );
-
-        let report = run_git_sync(&repo_path).await.expect("sync");
-        assert!(report.not_pushed.is_none());
-        assert_eq!(
-            rev_parse(&origin, &format!("refs/heads/{branch}")),
-            rev_parse(&repo_path, "HEAD")
-        );
-        assert_eq!(
-            tracked(&repo_path, &branch).await.as_deref(),
-            Some("origin"),
-            "the existing tracking config is left alone"
-        );
-    }
-
-    #[tokio::test]
-    async fn refused_push_reports_git_reason() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let remotes = tempfile::tempdir().expect("remote dir");
-        add_bare_remote(remotes.path(), &repo_path, "origin");
-        let branch = run_git_current_branch(&repo_path).await.expect("branch");
-        git_ok(&repo_path, &["push", "origin", &branch]);
-
-        git_ok(&repo_path, &["switch", "-c", "remote-only"]);
-        commit_file(&repo_path, "remote.txt", "remote only");
-        git_ok(&repo_path, &["push", "origin", &format!("HEAD:{branch}")]);
-        git_ok(&repo_path, &["switch", &branch]);
-        commit_file(&repo_path, "local.txt", "local only");
-
-        let failure = run_git_sync(&repo_path)
-            .await
-            .expect_err("a diverged push must be refused");
-        assert_eq!(failure.step(), GitStep::Push);
-        assert_eq!(
-            failure.kind(),
-            GitFailureKind::UpdateRejected,
-            "a refused update is not an access denial: {}",
-            failure.message()
-        );
-        let message = failure.message();
-        assert!(
-            message.contains("non-fast-forward") || message.contains("failed to push some refs"),
-            "git's own refusal reason must survive, not just the classification: {message}"
-        );
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn git_status_rename_into_a_name_with_the_delimiter_keys_its_destination() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        run_git_command(&repo_path, &["config", "status.renames", "true"])
-            .await
-            .unwrap();
-        run_git_command(&repo_path, &["mv", "test.txt", "new -> name.txt"])
-            .await
-            .unwrap();
-
-        let porcelain = run_git_status(&repo_path).await.unwrap();
-        assert!(
-            porcelain.starts_with("R  test.txt -> \"new -> name.txt\""),
-            "git's quoting is what this pins, got {porcelain:?}"
-        );
-
-        let map = parse_git_status_porcelain(&porcelain);
-        assert_eq!(
-            map.get("new -> name.txt"),
-            Some(&GitFileStatus::Modified),
-            "got {map:?}"
-        );
-    }
-
-    #[test]
-    fn parse_git_status_porcelain_pins_columns_renames_and_merge() {
-        let cases: &[(&str, &[(&str, GitFileStatus)])] = &[
-            (
-                " M worktree.rs\nM  index.rs\nA  staged.rs\n?? untracked.rs\n",
-                &[
-                    ("worktree.rs", GitFileStatus::Modified),
-                    ("index.rs", GitFileStatus::Modified),
-                    ("staged.rs", GitFileStatus::Added),
-                    ("untracked.rs", GitFileStatus::Added),
-                ],
-            ),
-            // Deleted and copied entries are skipped, as is an unsplittable rename.
-            (
-                " D gone.rs\nD  gone2.rs\nC  old.rs -> copy.rs\nR  broken.rs\n",
-                &[],
-            ),
-            (
-                "R  old.rs -> \"new -> name.rs\"\n",
-                &[("new -> name.rs", GitFileStatus::Modified)],
-            ),
-            // Untracked directories lose the trailing slash; rename destinations keep their path.
-            (
-                "?? new_dir/\nR  a -> dir/\n",
-                &[
-                    ("new_dir", GitFileStatus::Added),
-                    ("dir/", GitFileStatus::Modified),
-                ],
-            ),
-            // Modified wins over Added regardless of line order.
-            (
-                "A  file.rs\n M file.rs\n",
-                &[("file.rs", GitFileStatus::Modified)],
-            ),
-            (
-                " M file.rs\nA  file.rs\n",
-                &[("file.rs", GitFileStatus::Modified)],
-            ),
-            // A leading space after the separator belongs to the path; malformed lines skip.
-            (
-                "??  leading.rs\nMbroken.rs\n",
-                &[(" leading.rs", GitFileStatus::Added)],
-            ),
-        ];
-        for (i, (input, expected)) in cases.iter().enumerate() {
-            let expected: HashMap<String, GitFileStatus> = expected
-                .iter()
-                .map(|(path, status)| ((*path).to_string(), *status))
-                .collect();
-            assert_eq!(
-                parse_git_status_porcelain(input),
-                expected,
-                "case {i}: {input:?}"
-            );
-        }
     }
 
     #[test]
@@ -2206,33 +864,6 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn test_run_git_discard_untracked_file_and_directory() {
-        let (_dir, repo_path) = init_temp_repo_unstored();
-        let new_path = repo_path.join("new_file.rs");
-        std::fs::write(&new_path, b"fn new() {}").expect("write new file");
-        let sub_dir = repo_path.join("subdir");
-        std::fs::create_dir(&sub_dir).expect("create subdir");
-        let sub_file = sub_dir.join("nested.rs");
-        std::fs::write(&sub_file, b"fn nested() {}").expect("write nested file");
-
-        run_git_discard(&repo_path, "new_file.rs", DiscardTarget::File)
-            .await
-            .expect("run_git_discard should succeed");
-        run_git_discard(&repo_path, "subdir", DiscardTarget::Directory)
-            .await
-            .expect("run_git_discard should succeed");
-
-        assert!(
-            !new_path.exists(),
-            "new file should be removed after discard"
-        );
-        assert!(
-            !sub_dir.exists(),
-            "directory and its contents should be removed after discard"
-        );
-    }
-
     /// The untracked mode is pinned so the owner's `status.showUntrackedFiles` cannot decide what
     /// the pipeline sees.
     #[tokio::test]
@@ -2240,8 +871,7 @@ mod tests {
         let (_dir, repo_path) = init_temp_repo_unstored();
         std::fs::create_dir(repo_path.join("sub")).unwrap();
         std::fs::write(repo_path.join("sub/file.txt"), b"new\n").unwrap();
-        // A nested repository, which `git clean -fd` deliberately keeps (it needs `-ff`), so the
-        // discard below leaves an untracked entry behind.
+        // A nested repository is listed as its collapsed directory entry.
         let nested = repo_path.join("nested");
         std::fs::create_dir(&nested).unwrap();
         run_git_command(&nested, &["init", "-q"]).await.unwrap();
@@ -2259,14 +889,6 @@ mod tests {
             list_new_or_untracked_files(&repo_path).await.unwrap(),
             ["nested/", "sub/"],
             "the listing must keep the collapsed directory entry, not read as empty"
-        );
-
-        let err = run_git_discard(&repo_path, "nested", DiscardTarget::Directory)
-            .await
-            .expect_err("a leftover must be reported, not passed off as a success");
-        assert!(
-            err.to_string().contains("Changes remain after discard"),
-            "unexpected error: {err}"
         );
     }
 }

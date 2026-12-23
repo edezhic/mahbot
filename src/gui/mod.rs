@@ -18,9 +18,7 @@ pub(crate) mod custom_tools;
 pub(crate) mod dialog;
 pub(crate) mod diff;
 pub(crate) mod diff_widget;
-pub(crate) mod editor;
 pub(crate) mod editor_widget;
-pub(crate) mod git;
 pub(crate) mod highlight;
 pub(crate) mod home;
 pub(crate) mod logs;
@@ -45,13 +43,11 @@ pub(crate) mod workspaces;
 
 pub(crate) use self::pulse::activity_dot;
 
-use crate::git::commands::{DestinationProbe, GitPushDestination, GitRemoteState};
-use crate::git::failure::GitFailure;
 use crate::logs::LogStore;
 use crate::pipeline::board::Ticket;
 
 use iced::keyboard;
-use iced::widget::{Column, Row, Space, column, container, image, pick_list, row, text, tooltip};
+use iced::widget::{Column, Row, Space, column, container, image, row, text, tooltip};
 // The window-dragging area, where the title bar is hidden.
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 use iced::widget::mouse_area;
@@ -91,9 +87,6 @@ const WINDOW_CONTROL_WIDTH: f32 = WINDOW_CONTROL_HEIGHT * 4.0 / 3.0;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 const WINDOW_CONTROL_PADDING: f32 = theme::WINDOW_CORNER_RADIUS + theme::PAD_2;
 
-/// The git diff-stats text size.
-const GIT_STATS_TEXT_SIZE: f32 = 15.0;
-
 /// How Home's chat and ticket column split the content area.
 const CHAT_COLUMN_PORTION: u16 = 7;
 const TICKET_COLUMN_PORTION: u16 = 3;
@@ -104,16 +97,6 @@ const BOOT_EXIT_WAIT: Duration = Duration::from_secs(15);
 
 /// Live log streaming sender, set during `startup()`.
 pub static LOG_BROADCAST: OnceLock<broadcast::Sender<String>> = OnceLock::new();
-
-/// Warm the git file-change broadcast; called from `main`.
-pub fn init_git_file_change_tx() {
-    git::init_file_change_tx();
-}
-
-/// Warm the git-commit broadcast; called from `main`.
-pub fn init_git_commit_tx() {
-    crate::git::commands::init_git_commit_tx();
-}
 
 /// Warm the CDC ticket-change broadcast. Every `init_*_tx` must be warmed from `main`: an
 /// uninitialised `OnceLock` ends its subscription, so the board freezes at the initial snapshot.
@@ -152,7 +135,6 @@ pub enum Page {
     Home,
     Sessions,
     Logs,
-    Editor,
     /// Reached from the floating corner group's Settings entry.
     Settings,
     /// Live view of running agents and in-flight non-agent LLM work.
@@ -165,7 +147,6 @@ impl Page {
             Page::Home => "Home",
             Page::Sessions => "Sessions",
             Page::Logs => "Logs",
-            Page::Editor => "Editor",
             Page::Settings => "Settings",
             Page::RunningAgents => "Running Agents",
         }
@@ -195,8 +176,6 @@ pub enum ToastMessage {
     Deleted,
     /// A raw cause, shown behind the generic `Failed: ` frame.
     Error(String),
-    /// A failure whose message is already a full sentence, shown as-is.
-    SyncFailure(String),
     Warning(String),
     SuccessMsg(String),
 }
@@ -215,7 +194,6 @@ impl Toast {
             ToastMessage::Saved => Toast::new("Saved".to_string(), ToastKind::Success),
             ToastMessage::Deleted => Toast::new("Deleted".to_string(), ToastKind::Success),
             ToastMessage::Error(s) => Toast::new(format!("Failed: {s}"), ToastKind::Error),
-            ToastMessage::SyncFailure(s) => Toast::new(s.clone(), ToastKind::Error),
             ToastMessage::Warning(s) => Toast::new(s.clone(), ToastKind::Warning),
             ToastMessage::SuccessMsg(s) => Toast::new(s.clone(), ToastKind::Success),
         }
@@ -285,11 +263,6 @@ pub enum Message {
     /// A workspaces row changed (or the CDC stream lagged): one full map reload.
     WorkspacesCdcChanged,
     UsersCdcChanged,
-    /// The admin's active workspace read back after a users change; a superseded read cannot apply.
-    ActiveWorkspaceSynced {
-        generation: u64,
-        name: Option<String>,
-    },
     /// Leave the iced runtime for `save_and_exit`, which `main` continues after `run()`.
     Shutdown,
     /// Input is disabled and `iced::exit` waits for the token.
@@ -316,28 +289,15 @@ pub enum Message {
     OpenLogs,
     /// Cmd+K — open the Sessions page.
     OpenSessions,
-    /// Cmd+O — open the Editor, when a managed workspace resolves.
-    OpenEditor,
     /// Escape — close what the page has open, then lead back to the chat.
     EscapePressed,
     UpdateBot,
     ConfirmUpdate,
     CancelUpdate,
     UpdateResult(Result<String, String>),
-    /// Workspace picker: switch the admin's workspace (managed workspaces only).
-    WorkspacePick(String),
     /// A per-workspace toggle write's result: (kind, result, name, intended state).
     ToggleResult(ToggleKind, Result<(), String>, String, bool),
     Nop,
-    /// Workspace info and restored selection loaded during boot; a failed read is carried as-is.
-    /// `remember` says whether the name is written back as the admin's selection, and `generation`
-    /// is the read's, so a reload that answered meanwhile wins.
-    BootWorkspaces {
-        workspaces: Result<HashMap<String, Workspace>, String>,
-        restored_name: String,
-        remember: bool,
-        generation: u64,
-    },
     /// The wait for a hanging boot expired ([`BOOT_EXIT_WAIT`]): run the waiting exit.
     BootExitWaitExpired,
     WorkspacesReloaded {
@@ -355,21 +315,16 @@ pub enum Message {
     RunningAgents(running::RunningMessage),
     ProviderPicker(provider_picker::Message),
     ProviderCheck,
-    /// Diff modal overlay, not a page.
+    /// Commit-diff modal overlay, not a page.
     DiffModal(diff::DiffMessage),
-    /// The foreign commit view's messages; routing is by origin, never by what is on screen.
-    ForeignDiff(diff::DiffMessage),
-    Git(git::GitMessage),
-    Editor(editor::EditorMessage),
     Settings(settings::SettingsMessage),
 
-    /// Open the diff modal. Optional commit hash — `None` = working tree diff.
-    OpenDiffModal(Option<String>),
     /// A sidebar ticket's project, looked up in the store; `path` is `None` when it is gone.
     TicketCommitProjectResolved {
         workspace: String,
         commit_hash: String,
         path: Option<String>,
+        generation: u64,
     },
     CloseDiffModal,
 }
@@ -380,10 +335,6 @@ impl Message {
         match self {
             Message::Home(home::HomeMessage::Toast(tm))
             | Message::Board(board::BoardMessage::Toast(tm))
-            | Message::DiffModal(diff::DiffMessage::Toast(tm))
-            | Message::ForeignDiff(diff::DiffMessage::Toast(tm))
-            | Message::Git(git::GitMessage::Toast(tm))
-            | Message::Editor(editor::EditorMessage::Toast(tm))
             | Message::Sessions(sessions::SessionsMessage::Toast(tm))
             | Message::Settings(
                 settings::SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::Toast(tm))
@@ -418,16 +369,12 @@ impl Message {
                 | Message::FocusSearch
                 | Message::OpenLogs
                 | Message::OpenSessions
-                | Message::OpenEditor
                 | Message::EscapePressed
                 | Message::Settings(settings::SettingsMessage::ToggleWorkspaceState(..))
-                | Message::WorkspacePick(_)
                 | Message::UpdateBot
                 | Message::ConfirmUpdate
                 | Message::CancelUpdate
-                | Message::OpenDiffModal(_)
                 | Message::CloseDiffModal
-                | Message::Git(git::GitMessage::OpenModal | git::GitMessage::Sync)
         )
     }
 }
@@ -513,8 +460,6 @@ pub(crate) enum DashboardShortcut {
     Search,
     Logs,
     Sessions,
-    /// Open the Editor — Cmd/Ctrl+O, its only way in.
-    Editor,
 }
 
 /// The dashboard shortcut a key press stands for, resolved through the physical key so a non-Latin
@@ -535,7 +480,6 @@ pub(crate) fn dashboard_shortcut(
         'f' if !modifiers.shift() => Some(DashboardShortcut::Search),
         'k' if !modifiers.shift() => Some(DashboardShortcut::Sessions),
         'l' if !modifiers.shift() => Some(DashboardShortcut::Logs),
-        'o' if !modifiers.shift() => Some(DashboardShortcut::Editor),
         _ => None,
     }
 }
@@ -703,17 +647,10 @@ pub struct Dashboard {
 
     /// Per-workspace records keyed by name, rebuilt whole from the store.
     workspaces: HashMap<String, Workspace>,
-    /// Last workspace-map read failure, rendered where the picker would be.
+    /// Last workspace-map read failure, rendered on the Settings page.
     workspaces_error: Option<String>,
     /// Generation of the latest map reload, so a slow read cannot apply a stale outcome.
     workspaces_reload_gen: u64,
-    /// The read-back guard: bumped wherever the app makes the selection newer than any read in
-    /// flight.
-    active_workspace_gen: u64,
-    /// The `(name, path)` last pushed to the workspace-scoped surfaces.
-    pushed_workspace: Option<(String, String)>,
-    /// Selected workspace name: `personal:{user}`, a managed workspace, or nothing.
-    selected_workspace_name: Option<String>,
     /// A genuine exit request arrived while the update was finalizing; only a real request sets it.
     exit_requested_during_update: bool,
     /// Graceful-drain window active: the window stays open, input disabled.
@@ -732,16 +669,13 @@ pub struct Dashboard {
     sessions_state: sessions::SessionsState,
     diff_state: diff::DiffState,
     home_state: home::HomeState,
-    editor_state: editor::EditorState,
     settings_state: settings::SettingsState,
 
     show_diff_modal: bool,
-    /// The read-only view of another project's commit: the project named in its header while open.
-    foreign_workspace: Option<String>,
-    /// That view's state, held so its load generation keeps increasing across opens.
-    foreign_diff_state: diff::DiffState,
-
-    git_state: git::GitState,
+    /// The workspace whose commit the diff modal shows.
+    diff_workspace: String,
+    /// Drops a store lookup for a ticket's project that a newer open or a close superseded.
+    commit_diff_request_gen: u64,
 }
 
 impl Dashboard {
@@ -759,9 +693,6 @@ impl Dashboard {
             workspaces: HashMap::new(),
             workspaces_error: None,
             workspaces_reload_gen: 0,
-            active_workspace_gen: 0,
-            pushed_workspace: None,
-            selected_workspace_name: None,
             exit_requested_during_update: false,
             draining: false,
             show_update_confirm: false,
@@ -774,12 +705,10 @@ impl Dashboard {
             sessions_state: sessions::SessionsState::new(),
             diff_state: diff::DiffState::new(),
             home_state: home::HomeState::new(),
-            editor_state: editor::EditorState::new(),
             settings_state: settings::SettingsState::new(),
             show_diff_modal: false,
-            foreign_workspace: None,
-            foreign_diff_state: diff::DiffState::new(),
-            git_state: git::GitState::new(),
+            diff_workspace: String::new(),
+            commit_diff_request_gen: 0,
         }
     }
 
@@ -791,10 +720,7 @@ impl Dashboard {
                 let refresh_logs = self.logs_state.refresh(&log_store);
                 let refresh_board = self.board_state.refresh();
                 self.log_store = Some(log_store);
-                let boot_workspaces = Task::perform(
-                    load_workspace_options(self.workspaces_reload_gen),
-                    std::convert::identity,
-                );
+                let load_workspaces = self.reload_workspace_map();
 
                 // The app's conversation opens with the screen, once, with the persisted draft.
                 let open_chat = self.home_state.open().map(Message::Home);
@@ -805,7 +731,7 @@ impl Dashboard {
                 Task::batch([
                     refresh_logs.map(Message::Logs),
                     refresh_board.map(Message::Board),
-                    boot_workspaces,
+                    load_workspaces,
                     open_chat,
                     provider_gate,
                 ])
@@ -822,21 +748,6 @@ impl Dashboard {
             return tasks.chain(self::app_window::raise().map(|_| Message::Nop));
         }
         tasks
-    }
-
-    /// The resolved selection: a managed workspace in the map with a non-empty path.
-    fn resolved_workspace(&self) -> Option<(&str, &str)> {
-        let name = self.selected_workspace_name.as_deref()?;
-        if crate::users::is_personal_workspace(name) {
-            return None;
-        }
-        let path = self.workspaces.get(name)?.path.as_str();
-        (!path.is_empty()).then_some((name, path))
-    }
-
-    /// Whether `page` is offered: the editor needs a resolved workspace.
-    fn page_available(&self, page: Page) -> bool {
-        !matches!(page, Page::Editor) || self.resolved_workspace().is_some()
     }
 
     pub const fn theme(&self) -> iced::Theme {
@@ -949,47 +860,13 @@ impl Dashboard {
         format!("MahBot — {page_name}")
     }
 
-    /// Apply the boot's workspace configuration; a failed read leaves an empty map beside the
-    /// failure. A reload that landed meanwhile read the table later, so it wins.
-    fn apply_boot_workspaces(
-        &mut self,
-        workspaces: Result<HashMap<String, Workspace>, String>,
-        restored_name: &str,
-        remember: bool,
-        read_generation: u64,
-    ) -> Task<Message> {
-        if read_generation == self.workspaces_reload_gen {
-            self.apply_boot_workspace_map(workspaces);
-        }
-
-        // The boot read always yields a name. A pick from a failed read is written by nobody, so a
-        // read-back may still correct it.
-        if !remember {
-            return self.apply_workspace_selection(restored_name);
-        }
-        // Written back unconditionally, unlike a pick: the name came from the same DB read as the
-        // stored selection, and a stale map would skip the write.
-        Task::batch([
-            self.apply_workspace_selection_superseding_read_back(restored_name),
-            Self::persist_active_workspace(restored_name.to_owned(), |_| Message::Nop),
-        ])
-    }
-
-    /// Navigate to a page, refreshing page state; a page that does not resolve is refused.
+    /// Navigate to a page, refreshing page state.
     fn navigate_to(&mut self, page: Page) -> Task<Message> {
-        if !self.page_available(page) {
-            return Task::none();
-        }
         self.page = page;
-        // Sent AFTER `self.page` is set, so the handler sees the new state.
-        let visibility = Task::done(Message::Editor(
-            editor::EditorMessage::PageVisibilityChanged(self.page == Page::Editor),
-        ));
-        let refresh = match page {
-            // These three need no refresh on entry: Logs keeps its own state, Editor receives
-            // WorkspaceSelected, and Running Agents reads the registries live and re-reads its
-            // chain records on its own clock.
-            Page::Logs | Page::Editor | Page::RunningAgents => Task::none(),
+        match page {
+            // These two need no refresh on entry: Logs keeps its own state, and Running Agents
+            // reads the registries live and re-reads its chain records on its own clock.
+            Page::Logs | Page::RunningAgents => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
                 // The composer takes the keyboard once this page is on screen.
@@ -1008,8 +885,7 @@ impl Dashboard {
                     self.refresh_settings_custom_roles(),
                 ])
             }
-        };
-        Task::batch([visibility, refresh])
+        }
     }
 
     /// Enter `page` from a shortcut, unless `blocked` or the page is already current.
@@ -1018,28 +894,6 @@ impl Dashboard {
             return Task::none();
         }
         self.navigate_to(page)
-    }
-
-    /// Whether a dialog of the window is open: the dashboard's overlays or the page's own.
-    fn dialog_open(&self) -> bool {
-        self.overlay_modal_open() || self.page_dialog_open()
-    }
-
-    fn page_dialog_open(&self) -> bool {
-        match self.page {
-            // The cancel confirmation can be raised from a board card, with no ticket modal behind
-            // it.
-            Page::Home => {
-                self.board_state.is_modal_open() || self.board_state.cancel_confirm_open()
-            }
-            Page::Logs => self.logs_state.dialog_open(),
-            Page::Editor => self.editor_state.dialog_open(),
-            Page::Settings => self.settings_state.dialog_open(),
-            // The stop confirmation lives in the Running Agents body, so it holds the window only
-            // while that page is drawn.
-            Page::RunningAgents => self.pending_stop.is_some(),
-            Page::Sessions => false,
-        }
     }
 
     fn refresh_settings_users(&self) -> Task<Message> {
@@ -1125,26 +979,16 @@ impl Dashboard {
         )
     }
 
-    /// Escape: dismiss the window's dialogs in priority order (update → foreign commit → diff →
-    /// branch), then the page's own, then lead back to the chat.
+    /// Escape: dismiss the window's dialogs in priority order (update → diff), then the page's own,
+    /// then lead back to the chat.
     fn process_escape(&mut self) -> Task<Message> {
         if self.show_update_confirm {
             self.show_update_confirm = false;
             return Task::none();
         }
-        if self.foreign_workspace.is_some() {
-            self.foreign_workspace = None;
-            return Task::none();
-        }
         if self.show_diff_modal {
-            self.show_diff_modal = false;
+            self.close_diff_modal();
             return Task::done(Message::DiffModal(diff::DiffMessage::ClearCommitState));
-        }
-        if self.git_state.is_modal_open() {
-            return self
-                .git_state
-                .update(git::GitMessage::CloseModal)
-                .map(Message::Git);
         }
         // Only a press that closed nothing leaves for the chat.
         let (closed, task) = match self.page {
@@ -1162,10 +1006,6 @@ impl Dashboard {
                 let (closed, task) = self.sessions_state.escape();
                 (closed, task.map(Message::Sessions))
             }
-            Page::Editor => {
-                let (closed, task) = self.editor_state.escape();
-                (closed, task.map(Message::Editor))
-            }
             Page::Settings => {
                 let (closed, task) = self.settings_state.escape();
                 (closed, task.map(Message::Settings))
@@ -1181,42 +1021,11 @@ impl Dashboard {
         if let settings::SettingsMessage::ToggleWorkspaceState(kind, workspace, state) = &msg {
             return Self::set_workspace_state(*kind, workspace, *state);
         }
-        // A Settings-side mutation activates at most one project: an add the new workspace, a
-        // delete the admin's relocated selection.
-        let mut activation = None;
-        match &msg {
-            settings::SettingsMessage::AddWorkspaceResult(Ok(ws)) => {
-                // Seeded so the picker renders it at once and the activation's map guard sees it.
-                self.workspaces.insert(ws.name.clone(), ws.clone());
-                activation = Some(self.activate_workspace(&ws.name));
-            }
-            settings::SettingsMessage::WorkspaceMsg(
-                workspaces::WorkspacesMessage::DeleteResult(Ok((removed, active_now))),
-            ) => {
-                // The store already resolved the selection; aligning the desktop at once keeps it
-                // out of the no-project state while the reload races the read-back.
-                let active_now = active_now.clone().unwrap_or_else(|| {
-                    crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME)
-                });
-                if self.selected_workspace_name.as_deref() != Some(active_now.as_str()) {
-                    let notice = if crate::users::is_personal_workspace(&active_now) {
-                        format!("Project {removed} removed — the personal folder is active")
-                    } else {
-                        format!("Project {removed} removed — {active_now} is active")
-                    };
-                    activation = Some(Task::batch([
-                        self.apply_workspace_selection_superseding_read_back(&active_now),
-                        self.push_toast(notice, ToastKind::Success),
-                    ]));
-                }
-            }
-            _ => {}
-        }
         // Any successful Settings-side workspace mutation refreshes the map from one full DB read.
         let needs_global_reload = matches!(
             msg,
             settings::SettingsMessage::WorkspaceMsg(
-                workspaces::WorkspacesMessage::DeleteResult(Ok(_))
+                workspaces::WorkspacesMessage::DeleteResult(_, Ok(()))
                     | workspaces::WorkspacesMessage::ReanalyzeResult(Ok(()))
                     | workspaces::WorkspacesMessage::DiagnosticsSaved(_, Ok(()))
                     | workspaces::WorkspacesMessage::RediscoverDiagnosticsResult(_, Ok(()))
@@ -1225,12 +1034,11 @@ impl Dashboard {
         );
 
         let settings_task = self.settings_state.update(msg).map(Message::Settings);
-        let tail = if needs_global_reload {
+        if needs_global_reload {
             Task::batch([settings_task, self.reload_workspace_map()])
         } else {
             settings_task
-        };
-        Task::batch(std::iter::once(tail).chain(activation))
+        }
     }
 
     /// The Running Agents manual-stop flow: button → confirmation → async stop → toast.
@@ -1419,12 +1227,6 @@ impl Dashboard {
                 }
                 task
             }
-            Message::BootWorkspaces {
-                workspaces,
-                restored_name,
-                remember,
-                generation,
-            } => self.apply_boot_workspaces(workspaces, &restored_name, remember, generation),
             Message::CloseRequested(_) => self.close_window(),
             // A quit from outside the window — the tray menu's item — ends the process in every
             // state.
@@ -1517,15 +1319,9 @@ impl Dashboard {
                 Task::none()
             }
             Message::CloseDiffModal => {
-                // Drops whichever view's commit ref, so a later open cannot inherit a stale one.
-                let was_foreign = self.foreign_workspace.take().is_some();
-                self.show_diff_modal = false;
-                let state = if was_foreign {
-                    &mut self.foreign_diff_state
-                } else {
-                    &mut self.diff_state
-                };
-                let _ = state.update(diff::DiffMessage::ClearCommitState);
+                // Drop the commit ref so a later open cannot inherit a stale one.
+                self.close_diff_modal();
+                let _ = self.diff_state.update(diff::DiffMessage::ClearCommitState);
                 Task::none()
             }
             // Navigation has explicit before/after-ready handling
@@ -1535,7 +1331,6 @@ impl Dashboard {
             // Everything else before boot → silent no-op
             _ if !self.ready => Task::none(),
 
-            Message::WorkspacePick(name) => self.select_workspace(&name),
             Message::ToastExpired(id) => {
                 // An already-expired or unknown id is a safe no-op.
                 self.toasts.retain(|t| t.id != id);
@@ -1589,87 +1384,24 @@ impl Dashboard {
                 .update(msg, &self.workspaces)
                 .map(Message::Sessions),
             Message::RunningAgents(msg) => self.process_running_message(msg),
-            // Auto-close the diff modal on a successful manual commit, keeping working-tree view.
-            Message::DiffModal(diff::DiffMessage::CloseModal) => {
-                self.show_diff_modal = false;
-                Task::none()
-            }
-            // "Back to working tree" from the foreign view lands on the picked workspace's tree.
-            Message::ForeignDiff(diff::DiffMessage::BackToWorkingTree) => {
-                self.open_diff_modal(None)
-            }
-            Message::ForeignDiff(msg) => {
-                if self.foreign_workspace.is_none() {
-                    return Task::none();
-                }
-                self.foreign_diff_state
-                    .update(msg)
-                    .map(Message::ForeignDiff)
-            }
-            Message::DiffModal(msg) => {
-                // A manual commit is a ref-only change the watcher never reports, so refresh the
-                // git toolbar.
-                let commit_succeeded = matches!(&msg, diff::DiffMessage::CommitResult(Ok(_)));
-                // `Message::DiffModal` belongs to the picked view, `Message::ForeignDiff` to the
-                // other, so neither receives the other's messages.
-                let diff_task = self.diff_state.update(msg).map(Message::DiffModal);
-                if commit_succeeded {
-                    Task::batch([
-                        diff_task,
-                        self.git_state
-                            .update(git::GitMessage::RefreshAfterCommit)
-                            .map(Message::Git),
-                    ])
-                } else {
-                    diff_task
-                }
-            }
-            Message::Editor(msg) => {
-                // The editor's mtime detector routes through GitState's throttled path, so its
-                // snapshot arrives as a GitStatusUpdated.
-                if matches!(msg, editor::EditorMessage::RequestGitStatusRefresh) {
-                    self.git_state
-                        .update(git::GitMessage::FileChanged)
-                        .map(Message::Git)
-                } else {
-                    self.editor_state.update(msg).map(Message::Editor)
-                }
-            }
+            Message::DiffModal(msg) => self.diff_state.update(msg).map(Message::DiffModal),
             Message::Settings(msg) => self.process_settings_message(msg),
-            Message::OpenDiffModal(commit_hash) => self.open_diff_modal(commit_hash),
             Message::TicketCommitProjectResolved {
                 workspace,
                 commit_hash,
                 path,
-            } => match path {
-                Some(path) => self.show_foreign_commit(&workspace, path, commit_hash),
-                None => self.push_toast(
-                    format!("Project '{workspace}' is unavailable."),
-                    ToastKind::Error,
-                ),
-            },
-            Message::Git(msg) => {
-                // One overlay at a time: opening the branch modal closes both diff views.
-                if matches!(msg, git::GitMessage::OpenModal) {
-                    self.show_diff_modal = false;
-                    self.foreign_workspace = None;
+                generation,
+            } => {
+                if generation != self.commit_diff_request_gen {
+                    return Task::none();
                 }
-                let snapshot = matches!(msg, git::GitMessage::WorktreeSnapshot(..));
-                let task = self.git_state.update(msg).map(Message::Git);
-                // A current-generation worktree snapshot forwards the per-file statuses to the
-                // editor, so it runs no `git status` itself.
-                if snapshot {
-                    if let Some((workspace, statuses)) = self.git_state.take_status_forward() {
-                        return Task::batch([
-                            task,
-                            Task::done(Message::Editor(editor::EditorMessage::GitStatusUpdated {
-                                workspace,
-                                statuses,
-                            })),
-                        ]);
-                    }
+                match path {
+                    Some(path) => self.show_commit_diff(&workspace, path, commit_hash),
+                    None => self.push_toast(
+                        format!("Project '{workspace}' is unavailable."),
+                        ToastKind::Error,
+                    ),
                 }
-                task
             }
             Message::FocusSearch => match self.page {
                 Page::Logs => self
@@ -1681,13 +1413,11 @@ impl Dashboard {
                     .map(Message::Logs),
                 _ => Task::none(),
             },
-            // K and L are blocked by a dashboard overlay only; O, the Editor's only way in, by
-            // any dialog.
+            // K and L are blocked by a dashboard overlay only.
             Message::OpenLogs => self.open_from_shortcut(Page::Logs, self.overlay_modal_open()),
             Message::OpenSessions => {
                 self.open_from_shortcut(Page::Sessions, self.overlay_modal_open())
             }
-            Message::OpenEditor => self.open_from_shortcut(Page::Editor, self.dialog_open()),
             Message::EscapePressed => self.process_escape(),
             Message::UpdateBot => {
                 // Opens the confirmation modal only; availability comes from the shared cache.
@@ -1749,7 +1479,7 @@ impl Dashboard {
             Message::ToggleResult(kind, result, ws_name, intended_state) => {
                 self.finish_toggle(kind, result, &ws_name, intended_state)
             }
-            // One full map reload; the handler re-pushes the workspace-scoped surfaces.
+            // One full map reload.
             Message::WorkspacesCdcChanged => self.reload_workspace_map(),
             Message::WorkspacesReloaded {
                 workspaces,
@@ -1760,60 +1490,14 @@ impl Dashboard {
                     return Task::none();
                 }
                 self.apply_workspace_reload(Ok(workspaces));
-
-                // Nothing is picked from this map: it can lag the stored choice, which the DB
-                // read-back owns.
-                if self.selected_workspace_name.is_some() {
-                    return self.sync_workspace_surfaces();
-                }
-                let personal_name =
-                    crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME);
-                self.apply_workspace_selection(&personal_name)
+                Task::none()
             }
-            // The event does not say which column changed, so the read-back is the authority.
-            Message::UsersCdcChanged => {
-                self.active_workspace_gen += 1;
-                let generation = self.active_workspace_gen;
-                Task::batch([
-                    self.refresh_settings_users(),
-                    Task::perform(read_active_workspace(), move |name| {
-                        Message::ActiveWorkspaceSynced { generation, name }
-                    }),
-                ])
-            }
-            Message::ActiveWorkspaceSynced {
-                generation,
-                name: Some(name),
-            } => {
-                // Stale reads are dropped; an unchanged value is a no-op.
-                if generation != self.active_workspace_gen
-                    || self.selected_workspace_name.as_deref() == Some(name.as_str())
-                {
-                    return Task::none();
-                }
-                // "No project selected" is not a steady state: a personal answer while the map
-                // carries a project is the residue of a failed start-up read.
-                if crate::users::is_personal_workspace(&name)
-                    && self
-                        .workspaces
-                        .keys()
-                        .any(|ws_name| !crate::users::is_personal_workspace(ws_name))
-                {
-                    return Task::none();
-                }
-                // Applied as stored, not resolved against the map: the DB is authoritative. In
-                // memory only — writing it back would answer our own CDC event.
-                self.apply_workspace_selection(&name)
-            }
-            // A failed read-back changes nothing: the live selection stands.
-            Message::ActiveWorkspaceSynced { name: None, .. } => Task::none(),
+            Message::UsersCdcChanged => self.refresh_settings_users(),
             Message::WorkspacesReloadFailed { error, generation } => {
                 // Stale-result guard, mirroring the success arm.
                 if generation != self.workspaces_reload_gen {
                     return Task::none();
                 }
-                // Keep the current map (the selection may still resolve) and render the failure
-                // where the picker would be.
                 self.apply_workspace_reload(Err(error));
                 Task::none()
             }
@@ -1821,39 +1505,11 @@ impl Dashboard {
         }
     }
 
-    /// Open the picked workspace's diff modal, closing any board or branch modal first.
-    /// `Some(hash)` navigates to that commit, `None` to the working tree.
-    fn open_diff_modal(&mut self, commit_hash: Option<String>) -> Task<Message> {
-        self.foreign_workspace = None;
-        if self.resolved_workspace().is_none() {
-            return Task::none();
-        }
-        let close_board = self
-            .board_state
-            .update(board::BoardMessage::CloseModal)
-            .map(Message::Board);
-        self.show_diff_modal = true;
-        // CloseModal always returns Task::none(), so discarding the branch modal's is safe.
-        let _ = self.git_state.update(git::GitMessage::CloseModal);
-        let diff_task = match commit_hash {
-            Some(hash) => Task::done(Message::DiffModal(diff::DiffMessage::NavigateToCommit(
-                hash,
-            ))),
-            None => Task::done(Message::DiffModal(diff::DiffMessage::BackToWorkingTree)),
-        };
-        Task::batch([close_board, diff_task])
-    }
-
-    /// Open a sidebar ticket's commit diff against its own project: the picked view, or a read-only
-    /// view of another project's commit.
+    /// Open a sidebar ticket's commit diff against its own project, resolving the workspace path by
+    /// name at open time (the map first, then the store).
     fn open_ticket_commit_diff(&mut self, workspace: &str, commit_hash: String) -> Task<Message> {
-        if self
-            .resolved_workspace()
-            .is_some_and(|(name, _)| name == workspace)
-        {
-            return self.open_diff_modal(Some(commit_hash));
-        }
-        // A click can beat the boot read of the map, so a miss falls back to the store.
+        self.commit_diff_request_gen = self.commit_diff_request_gen.wrapping_add(1);
+        let generation = self.commit_diff_request_gen;
         let Some(path) = self
             .workspaces
             .get(workspace)
@@ -1875,200 +1531,50 @@ impl Dashboard {
                     workspace,
                     commit_hash,
                     path,
+                    generation,
                 },
             );
         };
-        self.show_foreign_commit(workspace, path, commit_hash)
+        self.show_commit_diff(workspace, path, commit_hash)
     }
 
-    /// Show `commit_hash` of `workspace` (at `path`) as the read-only foreign commit view.
-    fn show_foreign_commit(
+    /// Show `commit_hash` of `workspace` (at `path`) in the diff modal, closing any board modal.
+    fn show_commit_diff(
         &mut self,
         workspace: &str,
         path: String,
         commit_hash: String,
     ) -> Task<Message> {
-        self.foreign_workspace = Some(workspace.to_string());
-        self.show_diff_modal = false;
+        self.diff_workspace = workspace.to_string();
+        self.show_diff_modal = true;
         let view = self
-            .foreign_diff_state
+            .diff_state
             .update(diff::DiffMessage::CommitInWorkspace {
                 path,
                 hash: commit_hash,
             });
-        // Close any board modal, as `open_diff_modal` does: one overlay at a time.
         let close_board = self
             .board_state
             .update(board::BoardMessage::CloseModal)
             .map(Message::Board);
-        Task::batch([close_board, view.map(Message::ForeignDiff)])
+        Task::batch([close_board, view.map(Message::DiffModal)])
     }
 
-    /// Apply a workspace selection in memory and broadcast it, without writing the DB. Only where
-    /// nothing supersedes it: the read-back itself, the pre-boot default, a boot pick.
-    fn apply_workspace_selection(&mut self, name: &str) -> Task<Message> {
-        // Git state is cleared and eagerly refreshed by propagate → set_workspace_path.
-        self.selected_workspace_name = Some(name.to_string());
-        self.propagate_workspace_selection(name)
+    /// Close the commit-diff modal and drop any project lookup still in flight for it.
+    fn close_diff_modal(&mut self) {
+        self.show_diff_modal = false;
+        self.diff_workspace.clear();
+        self.commit_diff_request_gen = self.commit_diff_request_gen.wrapping_add(1);
     }
 
-    /// Make `name` active, superseding any read-back in flight: a pick, a committed deletion and a
-    /// boot pick are newer than any earlier read.
-    fn apply_workspace_selection_superseding_read_back(&mut self, name: &str) -> Task<Message> {
-        let propagate = self.apply_workspace_selection(name);
-        self.active_workspace_gen += 1;
-        propagate
-    }
-
-    /// The one workspace-switch path, shared by the editor toolbar's workspace picker and the
-    /// Settings add form: the in-memory selection plus the write.
-    fn switch_workspace(
-        &mut self,
-        name: &str,
-        feedback: fn(Result<String, String>) -> Message,
-    ) -> Task<Message> {
-        let activate = self.apply_workspace_selection_superseding_read_back(name);
-        let write = self
-            .selection_persistable(name)
-            .then(|| Self::persist_active_workspace(name.to_string(), feedback));
-        Task::batch(std::iter::once(activate).chain(write))
-    }
-
-    /// Whether a pick may be written: a managed name only while the map carries it, so the DB gains
-    /// no dangling value. A personal space always writes NULL.
-    fn selection_persistable(&self, name: &str) -> bool {
-        crate::users::is_personal_workspace(name) || self.workspaces.contains_key(name)
-    }
-
-    /// Persist `name` as the admin's active workspace. A failure is always logged; `feedback`
-    /// decides what the caller hears.
-    fn persist_active_workspace(
-        name: String,
-        feedback: fn(Result<String, String>) -> Message,
-    ) -> Task<Message> {
-        Task::perform(
-            async move {
-                users::set_selected_workspace_field(
-                    crate::users::ADMIN_USER_NAME.to_string(),
-                    name.clone(),
-                )
-                .await
-                .inspect_err(|e| {
-                    tracing::warn!(error = %e, "Failed to persist workspace selection");
-                })
-                .map(|()| name)
-            },
-            feedback,
-        )
-    }
-
-    fn select_workspace(&mut self, name: &str) -> Task<Message> {
-        self.switch_workspace(name, |_| Message::Nop)
-    }
-
-    fn activate_workspace(&mut self, name: &str) -> Task<Message> {
-        self.switch_workspace(name, Self::activation_feedback)
-    }
-
-    fn activation_feedback(outcome: Result<String, String>) -> Message {
-        Message::Settings(settings::SettingsMessage::WorkspaceMsg(
-            workspaces::WorkspacesMessage::Toast(Self::activation_toast(outcome)),
-        ))
-    }
-
-    fn activation_toast(outcome: Result<String, String>) -> ToastMessage {
-        match outcome {
-            Ok(name) => ToastMessage::SuccessMsg(format!("Active workspace: {name}")),
-            Err(e) => ToastMessage::Error(e),
-        }
-    }
-
-    /// Propagate the selection to Home, then push it to the workspace-scoped surfaces. The ticket
-    /// sidebar is deliberately untouched.
-    fn propagate_workspace_selection(&mut self, name: &str) -> Task<Message> {
-        // Home hears the selection as stored, so the composer's send carries the same choice as the
-        // DB.
-        let home_task: Task<Message> =
-            Task::done(home::HomeMessage::WorkspaceChanged(name.to_string())).map(Message::Home);
-
-        let surfaces = self.sync_workspace_surfaces();
-        Task::batch([home_task, surfaces])
-    }
-
-    /// Push the resolved workspace to the editor, its toolbar's git status and change/diff view,
-    /// leaving a page that stops resolving. The editor keeps its tabs and is only pushed a real resolution;
-    /// the other two hold derived state and are cleared.
-    fn sync_workspace_surfaces(&mut self) -> Task<Message> {
-        let resolved = self
-            .resolved_workspace()
-            .map(|(name, path)| (name.to_string(), path.to_string()));
-        // The diff view is an overlay: unresolved, it is closed rather than left open and empty.
-        if resolved.is_none() {
-            self.show_diff_modal = false;
-        }
-        let leave = self.leave_unavailable_page();
-        if resolved == self.pushed_workspace {
-            return leave;
-        }
-        self.pushed_workspace.clone_from(&resolved);
-        let surfaces = if let Some((name, path)) = resolved {
-            Task::batch([
-                Task::done(editor::EditorMessage::WorkspaceSelected(
-                    name.clone(),
-                    path.clone(),
-                ))
-                .map(Message::Editor),
-                self.git_state
-                    .set_workspace_path(Some(name.clone()), Some(path.clone()))
-                    .map(Message::Git),
-                Task::done(diff::DiffMessage::WorkspaceSelected(path)).map(Message::DiffModal),
-            ])
-        } else {
-            Task::batch([
-                self.git_state
-                    .set_workspace_path(None, None)
-                    .map(Message::Git),
-                Task::done(diff::DiffMessage::WorkspaceUnresolved).map(Message::DiffModal),
-            ])
-        };
-        Task::batch([leave, surfaces])
-    }
-
-    /// Return to Home when the current page is one the dashboard no longer offers.
-    fn leave_unavailable_page(&mut self) -> Task<Message> {
-        if self.page_available(self.page) {
-            return Task::none();
-        }
-        self.navigate_to(Page::Home)
-    }
-
-    /// Reload the full workspace map: the applied map re-pushes the workspace-scoped surfaces and
-    /// fills in the pre-boot personal default, but never picks the active project itself.
-    ///
-    /// The read carries its generation because it retries.
+    /// Reload the full workspace map. The read carries its generation because it retries.
     fn reload_workspace_map(&mut self) -> Task<Message> {
         self.workspaces_reload_gen = self.workspaces_reload_gen.wrapping_add(1);
         let generation = self.workspaces_reload_gen;
         Task::perform(load_workspace_map(generation), std::convert::identity)
     }
 
-    /// Apply the boot map read: a failure leaves an empty map beside it and the boot completes.
-    fn apply_boot_workspace_map(&mut self, result: Result<HashMap<String, Workspace>, String>) {
-        match result {
-            Ok(map) => {
-                self.workspaces = map;
-                self.workspaces_error = None;
-            }
-            Err(e) => {
-                self.workspaces = HashMap::new();
-                self.workspaces_error = Some(e);
-            }
-        }
-        self.sync_settings_workspaces_from_map();
-    }
-
-    /// Apply a post-ready reload: a failed read keeps the map the selection may still resolve
-    /// against.
+    /// Apply a map reload: a failed read keeps the current map and records the error.
     fn apply_workspace_reload(&mut self, result: Result<HashMap<String, Workspace>, String>) {
         match result {
             Ok(map) => {
@@ -2080,14 +1586,10 @@ impl Dashboard {
         self.sync_settings_workspaces_from_map();
     }
 
-    /// Whether a dashboard-level overlay modal is open. Gates the editor's keyboard ownership and
-    /// the dashboard's shortcuts; the board ticket modal and `pending_stop` are not overlays here.
+    /// Whether a dashboard-level overlay modal is open; gates the dashboard's shortcuts. The board
+    /// ticket modal and `pending_stop` are not overlays here.
     fn overlay_modal_open(&self) -> bool {
-        self.provider_picker_open()
-            || self.foreign_workspace.is_some()
-            || self.show_diff_modal
-            || self.show_update_confirm
-            || self.git_state.is_modal_open()
+        self.provider_picker_open() || self.show_diff_modal || self.show_update_confirm
     }
 
     /// Whether the provider picker covers the window.
@@ -2216,9 +1718,6 @@ impl Dashboard {
                 .sessions_state
                 .view(&self.workspaces)
                 .map(Message::Sessions),
-            Page::Editor => self
-                .editor_state
-                .view(self.overlay_modal_open(), self.editor_toolbar()),
             Page::Settings => self
                 .settings_state
                 .view(self.workspaces_error.as_deref())
@@ -2269,36 +1768,15 @@ impl Dashboard {
                 .into()
         };
 
-        // The picked workspace's view is the default; a sidebar ticket from another project opens
-        // the read-only foreign view.
-        let diff_overlay: Element<'_, Message> = if let Some(foreign) = &self.foreign_workspace {
-            render_diff_modal(
-                &self.foreign_diff_state,
-                Some(foreign),
-                Message::ForeignDiff,
-            )
-        } else if self.show_diff_modal {
-            render_diff_modal(&self.diff_state, None, Message::DiffModal)
-        } else {
-            widgets::empty_stack_placeholder()
-        };
-
-        let branch_overlay: Element<'_, Message> = if self.git_state.is_modal_open() {
-            let dialog = dialog::dialog_shell(self.git_state.view().map(Message::Git), 400.0, 24.0);
-            widgets::modal_backdrop(dialog, Message::Git(git::GitMessage::CloseModal), 0.5)
+        let diff_overlay: Element<'_, Message> = if self.show_diff_modal {
+            render_diff_modal(&self.diff_state, &self.diff_workspace)
         } else {
             widgets::empty_stack_placeholder()
         };
 
         let update_overlay: Element<'_, Message> = self.render_update_confirm();
 
-        let mut window = iced::widget::stack![
-            content,
-            diff_overlay,
-            branch_overlay,
-            update_overlay,
-            overlay
-        ];
+        let mut window = iced::widget::stack![content, diff_overlay, update_overlay, overlay];
         // The corner group is the window's last layer, floating over the page.
         window = window.push(self.floating_corner_group());
         window.into()
@@ -2331,58 +1809,30 @@ fn modal_overlay<'a>(
     .into()
 }
 
-/// The diff modal (80% width, full height, centered).
-///
-/// `foreign_workspace` is `Some(name)` while it shows another project's commit: that view is
-/// read-only, so the header names the project.
-fn render_diff_modal<'a>(
-    diff_state: &'a diff::DiffState,
-    foreign_workspace: Option<&'a str>,
-    wrap: fn(diff::DiffMessage) -> Message,
-) -> Element<'a, Message> {
-    let viewing_commit = diff_state.is_viewing_commit();
-
-    // Header: the commit message with its short hash, or "Uncommitted changes" for the working
-    // tree.
-    let header: Element<'_, Message> = if viewing_commit {
-        let msg = diff_state
-            .commit_message()
-            .unwrap_or("(no commit message)")
-            .to_string();
-        let hash = diff_state.commit_short_hash().unwrap_or("???????");
-        let subject = match foreign_workspace {
-            Some(workspace) => format!("{hash} in workspace {workspace}"),
-            None => hash.to_string(),
-        };
-        column![
-            widgets::section_heading(msg),
-            text(subject)
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(theme::SPACE_2)
-        .padding(iced::Padding {
-            bottom: theme::PAD_12,
-            ..iced::Padding::ZERO
-        })
-        .into()
-    } else {
-        column![
-            widgets::section_heading("Uncommitted changes"),
-            text("Working tree diff \u{2014} press Escape to close")
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_SECONDARY),
-        ]
-        .spacing(theme::SPACE_4)
-        .padding(iced::Padding {
-            bottom: theme::PAD_12,
-            ..iced::Padding::ZERO
-        })
-        .into()
-    };
+/// The commit-diff modal (80% width, full height, centered): the commit subject with its short hash
+/// and the workspace it belongs to.
+fn render_diff_modal<'a>(diff_state: &'a diff::DiffState, workspace: &str) -> Element<'a, Message> {
+    let msg = diff_state
+        .commit_message()
+        .unwrap_or("(no commit message)")
+        .to_string();
+    let hash = diff_state.commit_short_hash().unwrap_or("???????");
+    let subject = format!("{hash} in workspace {workspace}");
+    let header: Element<'_, Message> = column![
+        widgets::section_heading(msg),
+        text(subject)
+            .size(theme::TEXT_12)
+            .color(theme::TEXT_SECONDARY),
+    ]
+    .spacing(theme::SPACE_2)
+    .padding(iced::Padding {
+        bottom: theme::PAD_12,
+        ..iced::Padding::ZERO
+    })
+    .into();
 
     let diff_content: Element<'_, diff::DiffMessage> = diff_state.view();
-    let inner = column![header, diff_content.map(wrap)].spacing(0);
+    let inner = column![header, diff_content.map(Message::DiffModal)].spacing(0);
 
     modal_overlay(inner, Message::CloseDiffModal)
 }
@@ -2397,7 +1847,7 @@ fn ticket_sidebar(board_state: &board::BoardState) -> Element<'_, Message> {
         "Search tickets…",
         false,
         Length::Fill,
-        Some(iced::widget::Id::new("board_ticket_search")),
+        iced::widget::Id::new("board_ticket_search"),
         |action| Message::Board(board::BoardMessage::SearchInputChanged(action)),
     );
     let clear_btn = widgets::icon_tooltip_button(
@@ -2567,19 +2017,9 @@ impl Dashboard {
                     DashboardShortcut::Search => Some(Message::FocusSearch),
                     DashboardShortcut::Logs => Some(Message::OpenLogs),
                     DashboardShortcut::Sessions => Some(Message::OpenSessions),
-                    DashboardShortcut::Editor => Some(Message::OpenEditor),
                 }
             }),
             self.logs_state.subscription().map(Message::Logs),
-            // The editor's page is workspace-scoped: while nothing is resolved it gets no
-            // subscription.
-            if self.page_available(Page::Editor) {
-                self.editor_state
-                    .subscription(self.overlay_modal_open())
-                    .map(Message::Editor)
-            } else {
-                iced::Subscription::none()
-            },
             self.home_state.subscription().map(Message::Home),
             // The Settings custom-tools area re-reads while shown.
             match self.page {
@@ -2596,13 +2036,6 @@ impl Dashboard {
                 }
                 _ => iced::Subscription::none(),
             },
-            // Local git toolbar refresh, event-driven, when workspace files change.
-            iced::Subscription::run(git_file_changes_subscription),
-            // Pipeline auto-commits are ref-only changes the watcher misses.
-            iced::Subscription::run(git_commit_subscription),
-            // The standalone 60s remote-sync tick, which also recovers ref-only changes.
-            iced::time::every(git::REMOTE_REFRESH_INTERVAL)
-                .map(|_| Message::Git(git::GitMessage::PeriodicSyncTick)),
             // The provider gate: the picker opens while nothing is configured, closes once
             // something is.
             provider_gate_tick(),
@@ -2616,13 +2049,9 @@ impl Dashboard {
             iced::Subscription::run(user_channels_cdc_subscription),
             // Coalesces registry, transcript and voice-status broadcasts into one re-render.
             iced::Subscription::run(runtime_change_subscription),
-            // The diff state's own shortcuts and auto-refresh, only while its view is open.
-            if self.foreign_workspace.is_some() {
-                self.foreign_diff_state
-                    .subscription()
-                    .map(Message::ForeignDiff)
-            } else if self.show_diff_modal {
-                self.diff_state.subscription().map(Message::DiffModal)
+            // The diff state's own shortcuts, only while its view is open.
+            if self.show_diff_modal {
+                diff::DiffState::subscription().map(Message::DiffModal)
             } else {
                 iced::Subscription::none()
             },
@@ -2735,38 +2164,6 @@ fn runtime_change_subscription() -> impl futures_util::Stream<Item = Message> {
     )
 }
 
-/// Emits [`Message::Git`] with [`GitMessage::FileChanged`] when workspace files change.
-fn git_file_changes_subscription() -> impl futures_util::Stream<Item = Message> {
-    use iced::futures::channel::mpsc;
-    common::broadcast_stream_producer(
-        1,
-        &git::FILE_CHANGE_TX,
-        |output: &mut mpsc::Sender<Message>, _event: Option<()>| {
-            Box::pin(async move {
-                // A lagged slot (`None`) is still a change: refresh rather than drop it.
-                let _ = output.try_send(Message::Git(git::GitMessage::FileChanged));
-            })
-        },
-    )
-}
-
-/// Emits [`Message::Git`] with [`GitMessage::PipelineCommit`]: a ref-only change the watcher never
-/// reports.
-fn git_commit_subscription() -> impl futures_util::Stream<Item = Message> {
-    use iced::futures::channel::mpsc;
-    common::broadcast_stream_producer(
-        1,
-        &crate::git::commands::GIT_COMMIT_TX,
-        |output: &mut mpsc::Sender<Message>, event: Option<std::path::PathBuf>| {
-            Box::pin(async move {
-                if let Some(path) = event {
-                    let _ = output.try_send(Message::Git(git::GitMessage::PipelineCommit(path)));
-                }
-            })
-        },
-    )
-}
-
 /// Emits [`BoardMessage::TicketChanged`] CDC deltas, or [`BoardMessage::BoardRefreshNeeded`] after
 /// a lag.
 fn board_change_subscription() -> impl futures_util::Stream<Item = Message> {
@@ -2825,7 +2222,7 @@ fn workspaces_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
 
 /// Emits [`Message::UsersCdcChanged`] when a users row changes or the stream lags.
 ///
-/// It opens with one synthetic BASELINE event, like [`workspaces_cdc_subscription`]: a switch
+/// It opens with one synthetic BASELINE event, like [`workspaces_cdc_subscription`]: a change
 /// written before the first poll would otherwise be missed.
 fn users_cdc_subscription() -> impl futures_util::Stream<Item = Message> {
     cdc_refresh_subscription(
@@ -2981,54 +2378,6 @@ impl Dashboard {
         .into()
     }
 
-    /// The editor's toolbar, above the file tree: the workspace picker and, when a workspace path
-    /// resolves, the git branch, sync and diff-stats controls. The picker is always drawn, even
-    /// with no options, and capped to the tree panel's minimum width so a long name cannot widen
-    /// the left column.
-    fn editor_toolbar(&self) -> Element<'_, Message> {
-        let options = managed_workspace_options(&self.workspaces);
-        let max_width = widgets::TREE_MIN_WIDTH - 2.0 * theme::PAD_6;
-        let width = workspace_picker_width(&options).min(max_width);
-        let mut entries: Vec<Element<'_, Message>> =
-            vec![self.render_workspace_picker(&options, width)];
-        if self.git_state.has_filesystem_path() {
-            entries.extend(self.git_branch_entry());
-            entries.extend(self.git_sync_entry());
-            entries.extend(self.git_diff_stats_entry());
-        }
-        Row::with_children(entries)
-            .spacing(theme::SPACE_6)
-            .align_y(Alignment::Center)
-            .wrap()
-            .into()
-    }
-
-    /// Workspace picker: managed workspaces only, persisted by [`Self::select_workspace`]. Offered
-    /// even for a single workspace, since this is the only place one is chosen.
-    fn render_workspace_picker(
-        &self,
-        options: &[widgets::PickOption],
-        width: f32,
-    ) -> Element<'_, Message> {
-        // A dangling persisted value renders no highlight; a personal selection the placeholder.
-        let selected = self
-            .selected_workspace_name
-            .as_deref()
-            .and_then(|name| options.iter().find(|o| o.value == name).cloned());
-        widgets::tooltip_hint(
-            pick_list(options.to_vec(), selected, |opt| {
-                Message::WorkspacePick(opt.value)
-            })
-            .placeholder("Select workspace")
-            .style(theme::pick_list_style)
-            .menu_style(theme::pick_list_menu_style)
-            .padding(WORKSPACE_PICKER_PADDING)
-            .text_size(WORKSPACE_PICKER_TEXT_SIZE)
-            .width(Length::Fixed(width)),
-            "Active workspace",
-        )
-    }
-
     /// The self-update confirmation modal, or a type-stable placeholder when closed. Its text is
     /// the real sequence: the update runs in the background, work drains, databases are
     /// checkpointed.
@@ -3128,186 +2477,6 @@ impl Dashboard {
             color,
             tooltip,
             on_press,
-        ))
-    }
-
-    fn git_branch_entry(&self) -> Option<Element<'_, Message>> {
-        let b = self.git_state.current_branch()?;
-        let truncated = crate::util::truncate(b, 20);
-        let branch_content = row![
-            lucide::git_branch::<iced::Theme, iced::Renderer>()
-                .size(theme::TEXT_24)
-                .color(theme::ACCENT),
-            text(truncated).size(theme::TEXT_16).color(theme::ACCENT),
-        ]
-        .spacing(theme::SPACE_6)
-        .align_y(Alignment::Center);
-        Some(widgets::icon_tooltip_button(
-            branch_content,
-            "active branch",
-            Some(Message::Git(git::GitMessage::OpenModal)),
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        ))
-    }
-
-    fn sync_metric_entry(
-        icon: iced::widget::text::Text<'_, iced::Theme, iced::Renderer>,
-        count: usize,
-    ) -> Element<'_, Message> {
-        let digits = count.to_string();
-        Row::with_children(vec![
-            icon.size(theme::TEXT_16)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-            text(digits)
-                .size(theme::TEXT_16)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-        ])
-        .spacing(theme::SPACE_2)
-        .align_y(Alignment::Center)
-        .into()
-    }
-
-    /// The git sync control: the commits a push would carry (destination in the tooltip) and the
-    /// commits a pull would take.
-    ///
-    /// Shown whenever there is anything to push or pull, and whenever no remote can take the
-    /// branch.
-    fn git_sync_entry(&self) -> Option<Element<'_, Message>> {
-        let state = self.git_state.remote_state()?;
-        if !state.has_sync_work() {
-            return None;
-        }
-        let publish = matches!(
-            &state.push,
-            GitPushDestination::Target(target) if target.publishes()
-        );
-        let parts = Self::git_sync_parts(state, publish);
-        Some(widgets::icon_tooltip_button(
-            Row::with_children(parts)
-                .spacing(theme::SPACE_2)
-                .align_y(Alignment::Center),
-            Self::git_sync_tooltip(state, publish),
-            if self.git_state.is_syncing() {
-                None
-            } else {
-                Some(Message::Git(git::GitMessage::Sync))
-            },
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
-        ))
-    }
-
-    fn git_sync_parts(state: &GitRemoteState, publish: bool) -> Vec<Element<'static, Message>> {
-        let mut parts: Vec<Element<'static, Message>> = Vec::new();
-        match &state.push {
-            GitPushDestination::Target(target) if target.commits > 0 => {
-                let icon = if publish {
-                    lucide::git_branch_plus::<iced::Theme, iced::Renderer>()
-                } else {
-                    lucide::arrow_up::<iced::Theme, iced::Renderer>()
-                };
-                parts.push(Self::sync_metric_entry(icon, target.commits));
-            }
-            GitPushDestination::Nowhere { .. } => {
-                parts.push(
-                    lucide::triangle_alert::<iced::Theme, iced::Renderer>()
-                        .size(theme::TEXT_16)
-                        .color(theme::STATUS_WARNING)
-                        .into(),
-                );
-                parts.push(
-                    text("nowhere to push")
-                        .size(theme::TEXT_16)
-                        .color(theme::TEXT_SECONDARY)
-                        .into(),
-                );
-            }
-            GitPushDestination::Target(_) => {}
-        }
-        // The spacer separates the push count from the pull count; with nothing to push it must not
-        // lead.
-        if state.behind > 0 && !publish {
-            if !parts.is_empty() {
-                parts.push(Space::new().width(theme::SPACE_8).into());
-            }
-            parts.push(Self::sync_metric_entry(
-                lucide::arrow_down::<iced::Theme, iced::Renderer>(),
-                state.behind,
-            ));
-        }
-        parts
-    }
-
-    fn git_sync_tooltip(state: &GitRemoteState, publish: bool) -> String {
-        match &state.push {
-            GitPushDestination::Target(target) => {
-                if publish {
-                    format!(
-                        "Publish a new branch to {} ({} commits): it has no such branch yet, \
-                         so nothing is pulled",
-                        target.remote, target.commits
-                    )
-                } else if let DestinationProbe::Unknown { failure } = &target.probe {
-                    // Reaching the remote and being told no is not the same as not reaching it.
-                    let why = failure.as_ref().map_or_else(
-                        || "it was not asked just now".to_string(),
-                        GitFailure::short,
-                    );
-                    format!(
-                        "Push {} commits to {} \u{2014} whether it already carries this branch \
-                         is unknown: {why}",
-                        target.commits, target.remote
-                    )
-                } else if target.commits == 0 {
-                    format!(
-                        "Pull {} from its upstream; nothing to push to {}",
-                        state.behind, target.remote
-                    )
-                } else if state.behind == 0 {
-                    format!("Push {} to {}", target.commits, target.remote)
-                } else {
-                    format!(
-                        "Push {} to {} and pull {} from its upstream",
-                        target.commits, target.remote, state.behind
-                    )
-                }
-            }
-            GitPushDestination::Nowhere { reason } => {
-                let why = git::nowhere_message(reason);
-                if state.behind > 0 {
-                    format!("{why}. Pull {} from its upstream", state.behind)
-                } else {
-                    why
-                }
-            }
-        }
-    }
-
-    fn git_diff_stats_entry(&self) -> Option<Element<'_, Message>> {
-        let stats = self.git_state.diff_stats()?;
-        let tooltip_text: Cow<'static, str> = stats.omitted_note().map_or_else(
-            || Cow::Borrowed("uncommitted changes"),
-            |note| Cow::Owned(format!("uncommitted changes \u{2014} {note}")),
-        );
-        let content = widgets::git_diff_stats::<Message>(
-            stats.added,
-            stats.removed,
-            stats.huge_binary_file_count,
-            stats.omitted_file_count,
-            GIT_STATS_TEXT_SIZE,
-        )?;
-        Some(widgets::icon_tooltip_button(
-            content,
-            tooltip_text,
-            Some(Message::OpenDiffModal(None)),
-            theme::PAD_3,
-            theme::button_text,
-            tooltip::Position::Top,
         ))
     }
 
@@ -3600,101 +2769,6 @@ async fn read_workspace_map() -> anyhow::Result<HashMap<String, Workspace>> {
     Ok(list.into_iter().map(|ws| (ws.name.clone(), ws)).collect())
 }
 
-/// Resolve the boot selection against a freshly loaded map: the stored name when it is an existing
-/// project, otherwise [`crate::users::fallback_workspace_name`]'s pick, otherwise the personal
-/// name. A `None` `prev_selection` is a failed read: it resolves like any unusable value, since
-/// the boot must complete.
-#[must_use]
-fn resolve_workspace_selection(
-    map: &HashMap<String, Workspace>,
-    prev_selection: Option<&str>,
-    personal_name: &str,
-) -> String {
-    prev_selection
-        .filter(|name| map.contains_key(*name) && !crate::users::is_personal_workspace(name))
-        .map(str::to_string)
-        .or_else(|| {
-            crate::users::fallback_workspace_name(map.keys().map(String::as_str))
-                .map(str::to_string)
-        })
-        .unwrap_or_else(|| personal_name.to_string())
-}
-
-/// Load the full map during boot and resolve the active project from the DB
-/// (`users.selected_workspace`): an empty or dangling selection lands on a project when one
-/// exists, the personal name only when none does. `remember` says whether the pick is written
-/// back.
-async fn load_workspace_options(generation: u64) -> Message {
-    let user = crate::users::ADMIN_USER_NAME;
-    // `None` — the read failed.
-    let stored = crate::users::resolve_selected_workspace_name(user).await;
-    let personal_name = crate::users::personal_workspace_name(user);
-    let (workspaces, restored, remember) = match read_workspace_map().await {
-        Ok(map) => {
-            let restored = resolve_workspace_selection(&map, stored.as_deref(), &personal_name);
-            let remember = stored.as_deref().is_some_and(|stored| stored != restored);
-            (Ok(map), restored, remember)
-        }
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to load workspaces during boot");
-            // A failed read leaves no project to land on.
-            (Err(e.to_string()), personal_name, false)
-        }
-    };
-    Message::BootWorkspaces {
-        workspaces,
-        restored_name: restored,
-        remember,
-        generation,
-    }
-}
-
-/// Read the admin's stored active workspace back from the DB (NULL/personal yields the canonical
-/// `personal:{user}`). `None` — the read failed.
-async fn read_active_workspace() -> Option<String> {
-    crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await
-}
-
-/// The workspace picker's floor width.
-const WORKSPACE_PICKER_WIDTH: f32 = 140.0;
-
-/// The workspace picker's text size, pinned because the width is measured at it.
-const WORKSPACE_PICKER_TEXT_SIZE: f32 = theme::TEXT_16;
-
-/// The workspace picker's padding; the width is measured against the horizontal rung.
-const WORKSPACE_PICKER_PADDING: [f32; 2] = [theme::PAD_4, theme::PAD_8];
-
-/// The width the workspace picker takes for `options`: the widest name decides it, so the selected
-/// name neither wraps nor spills.
-#[must_use]
-fn workspace_picker_width(options: &[widgets::PickOption]) -> f32 {
-    let widest = options
-        .iter()
-        .map(|option| option.label.chars().count())
-        .max()
-        .unwrap_or(0);
-    let label = widgets::mono_text_width(widest, WORKSPACE_PICKER_TEXT_SIZE);
-    let handle_and_padding = WORKSPACE_PICKER_TEXT_SIZE + WORKSPACE_PICKER_PADDING[1] * 2.0;
-    (label + handle_and_padding).max(WORKSPACE_PICKER_WIDTH)
-}
-
-/// The workspace picker's options from the managed-workspace map, sorted by name.
-#[must_use]
-fn managed_workspace_options(map: &HashMap<String, Workspace>) -> Vec<widgets::PickOption> {
-    let mut values: Vec<&Workspace> = map
-        .values()
-        .filter(|ws| !crate::users::is_personal_workspace(&ws.name))
-        .collect();
-    values.sort_by(|a, b| a.name.cmp(&b.name));
-    values
-        .into_iter()
-        .map(|ws| widgets::PickOption {
-            value: ws.name.clone(),
-            label: ws.display_name(),
-        })
-        .collect()
-}
-
 /// Reveal a path in the platform's file manager: Finder, Explorer, or the containing folder on
 /// Linux. The launchers' outcome is never trusted.
 fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
@@ -3837,8 +2911,6 @@ fn shell_execute_address(address: &[u16]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::pipeline::board::TicketPhase;
-    use crate::util::test::TicketFixture;
 
     fn ws_at(name: &str, path: &str) -> Workspace {
         Workspace {
@@ -4066,7 +3138,6 @@ mod tests {
             Message::Navigation(Page::Logs),
             Message::OpenLogs,
             Message::OpenSessions,
-            Message::OpenEditor,
             Message::FocusSearch,
             Message::EscapePressed,
         ] {
@@ -4089,11 +3160,8 @@ mod tests {
     #[test]
     fn escape_leads_back_to_the_chat() {
         let mut dash = ready_dashboard();
-        dash.workspaces = ws_map("ws1");
-        drop(dash.apply_workspace_selection("ws1"));
 
         for page in [
-            Page::Editor,
             Page::Settings,
             Page::Sessions,
             Page::Logs,
@@ -4165,49 +3233,34 @@ mod tests {
     }
 
     #[test]
-    fn foreign_ticket_commit_diff_keeps_the_picked_view() {
+    fn ticket_commit_diff_opens_for_the_tickets_workspace() {
         let mut dash = ready_dashboard();
         dash.workspaces = ws_map("ws1,ws2");
-        let _ = dash.apply_workspace_selection("ws1");
 
         let _ = dash.open_ticket_commit_diff("ws2", "abc1234".to_string());
-        assert_eq!(dash.foreign_workspace.as_deref(), Some("ws2"));
-        assert!(
-            dash.foreign_diff_state.is_viewing_commit(),
-            "the foreign view shows ws2's commit"
-        );
-        assert!(
-            !dash.show_diff_modal,
-            "the picked workspace's view must not be the one showing"
-        );
-
-        let _ = dash.update(Message::DiffModal(diff::DiffMessage::WorkspaceSelected(
-            "/p/ws3".to_string(),
-        )));
-        assert_eq!(dash.foreign_workspace.as_deref(), Some("ws2"));
-        assert!(
-            dash.foreign_diff_state.is_viewing_commit(),
-            "the foreign view must not be re-pointed at the picked workspace"
-        );
-
-        let _ = dash.update(Message::ForeignDiff(diff::DiffMessage::BackToWorkingTree));
-        assert!(dash.foreign_workspace.is_none());
+        assert_eq!(dash.diff_workspace, "ws2");
         assert!(dash.show_diff_modal);
+        assert_eq!(
+            dash.diff_state.commit_short_hash(),
+            Some("abc1234"),
+            "the commit view shows ws2's commit"
+        );
 
+        // Opening another workspace's commit replaces the view in place.
         let _ = dash.open_ticket_commit_diff("ws1", "abc1234".to_string());
-        assert!(dash.foreign_workspace.is_none());
+        assert_eq!(dash.diff_workspace, "ws1");
         assert!(dash.show_diff_modal);
 
+        // A workspace the map does not know is looked up in the store; a miss reports the toast
+        // and leaves the open view untouched.
         let _ = dash.open_ticket_commit_diff("gone", "abc1234".to_string());
-        assert!(dash.foreign_workspace.is_none());
-        assert!(
-            dash.show_diff_modal,
-            "the view that was open stands untouched"
-        );
+        assert_eq!(dash.diff_workspace, "ws1");
+        assert!(dash.show_diff_modal);
         let _ = dash.update(Message::TicketCommitProjectResolved {
             workspace: "gone".to_string(),
             commit_hash: "abc1234".to_string(),
             path: None,
+            generation: dash.commit_diff_request_gen,
         });
         assert!(matches!(
             dash.toasts.as_slice(),
@@ -4217,88 +3270,5 @@ mod tests {
                 ..
             }] if message == "Project 'gone' is unavailable."
         ));
-    }
-
-    #[test]
-    fn workspace_switch_leaves_the_ticket_sidebar_untouched() {
-        let mut dash = ready_dashboard();
-        dash.workspaces = ws_map("ws1");
-        dash.board_state.load_state.fail("db down".to_string());
-        let _ = dash.update(Message::Board(board::BoardMessage::SearchInputChanged(
-            editor_widget::EditorAction::Paste("foo".into()),
-        )));
-        dash.board_state.search_results =
-            vec![TicketFixture::new("T-1", TicketPhase::Backlog).build()];
-
-        let _ = dash.propagate_workspace_selection("ws1");
-
-        assert_eq!(dash.board_state.load_state.error(), Some("db down"));
-        assert_eq!(dash.board_state.search_query.text(), "foo");
-        assert_eq!(dash.board_state.search_results.len(), 1);
-    }
-
-    /// The DB-sourced boot resolution: a stored project present in the map is restored and nothing
-    /// is written; a stored value naming no project lands on the fallback, and that pick is
-    /// remembered.
-    #[tokio::test]
-    #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
-    async fn boot_workspace_options_resolve_from_db() {
-        crate::util::test::init_test_stores().await;
-        crate::workspace::store()
-            .conn
-            .execute(
-                "INSERT OR IGNORE INTO workspaces (name, path, created_at, updated_at) \
-                 VALUES ('boot_ws_gui', '/p/boot_ws_gui', '2026-01-01T00:00:00+00:00', \
-                         '2026-01-01T00:00:00+00:00')",
-                crate::db::params![],
-            )
-            .await
-            .expect("seed workspace");
-
-        let store = crate::users::store();
-        // The guard restores the shared seeded admin row even when an assertion below panics.
-        crate::users::test_util::with_admin_workspace_restored(async {
-            // A managed stored workspace present in the map → restored as it is.
-            store
-                .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some("boot_ws_gui"))
-                .await
-                .expect("update admin selected_workspace");
-            let Message::BootWorkspaces {
-                workspaces: Ok(map),
-                restored_name,
-                remember,
-                ..
-            } = load_workspace_options(0).await
-            else {
-                panic!("expected BootWorkspaces with a loaded map");
-            };
-            assert!(map.contains_key("boot_ws_gui"));
-            assert_eq!(restored_name, "boot_ws_gui");
-            assert!(!remember, "a stored project is restored, not picked");
-
-            // A stored value no project carries → the fallback project, and the pick is remembered.
-            store
-                .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some("gone_ws_gui"))
-                .await
-                .expect("update admin selected_workspace");
-            let Message::BootWorkspaces {
-                workspaces: Ok(map),
-                restored_name,
-                remember,
-                ..
-            } = load_workspace_options(0).await
-            else {
-                panic!("expected BootWorkspaces");
-            };
-            assert_ne!(restored_name, "personal:admin");
-            assert!(map.contains_key(&restored_name));
-            assert_eq!(
-                Some(restored_name.as_str()),
-                crate::users::fallback_workspace_name(map.keys().map(String::as_str)),
-                "the pick is the first project in the workspace picker's order"
-            );
-            assert!(remember);
-        })
-        .await;
     }
 }

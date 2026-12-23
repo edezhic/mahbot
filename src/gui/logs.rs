@@ -195,10 +195,6 @@ impl LogsState {
         (focused, Task::none())
     }
 
-    pub(crate) fn dialog_open(&self) -> bool {
-        self.pending_clear.is_some()
-    }
-
     fn refresh_view(&mut self, log_store: &LogStore, view: LogsView) -> Task<LogMessage> {
         let data = self.view_data_mut(view);
         let generation = data.begin_refresh();
@@ -551,7 +547,7 @@ impl LogsState {
                 "search",
                 false,
                 Length::Fill,
-                Some(iced::widget::Id::new("logs_search")),
+                iced::widget::Id::new("logs_search"),
                 LogMessage::SearchInput,
             ))
             .padding(theme::PAD_2)
@@ -563,7 +559,7 @@ impl LogsState {
                 "search",
                 false,
                 Length::Fill,
-                Some(iced::widget::Id::new("logs_search")),
+                iced::widget::Id::new("logs_search"),
                 LogMessage::SearchInput,
             )
         };

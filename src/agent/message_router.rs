@@ -4768,7 +4768,6 @@ mod tests {
             let job = make_job(Role::Assistant, &workspace, &user_name, "gui");
             let user = crate::users::UserRecord {
                 name: user_name.clone(),
-                selected_workspace: None,
                 granted_tools: Vec::new(),
                 channels: vec![crate::users::ChannelBinding {
                     channel: spy_name.to_string(),

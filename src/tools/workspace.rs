@@ -1,6 +1,5 @@
-//! The admin's view of the managed workspaces: list, add (which activates), show, delete,
-//! pause/resume, maintenance, rediscovery, diagnostics commands, profile, `use`, board, ticket and
-//! comment.
+//! The admin's view of the managed workspaces: list, add, show, delete, pause/resume, maintenance,
+//! rediscovery, diagnostics commands, profile, board, ticket and comment.
 //!
 //! Action and field detail lives in the `reference` action
 //! ([`crate::settings::workspace_reference`], the text `mahbot workspace reference` prints).
@@ -39,7 +38,7 @@ fn schema() -> &'static serde_json::Value {
     &SCHEMA
 }
 
-const ACTIONS: [&str; 19] = [
+const ACTIONS: [&str; 18] = [
     "reference",
     "list",
     "show",
@@ -51,7 +50,6 @@ const ACTIONS: [&str; 19] = [
     "rediscover",
     "rediscover_diagnostics",
     "set_diagnostics",
-    "use",
     "profile",
     "confirm_profile",
     "set_profile",
@@ -175,9 +173,6 @@ impl WorkspaceTool {
             "reset_profile" => Ok(ToolAnswer::done(
                 reset_profile(super::get_str(&args, "workspace")?).await?,
             )),
-            "use" => Ok(ToolAnswer::done(
-                use_workspace(super::get_str(&args, "workspace")?).await?,
-            )),
             "board" => Ok(ToolAnswer::done(
                 list_board(
                     super::get_opt_str_strict(&args, "workspace")?,
@@ -274,9 +269,7 @@ async fn managed_ticket_id(raw: &str) -> anyhow::Result<String> {
     Ok(full.to_string())
 }
 
-/// The managed workspaces, one line each, with the admin's active one marked.
-///
-/// The active one counts only when it is managed; the resolver's `None` is a failed read.
+/// The managed workspaces, one line each.
 async fn list_workspaces(only: Option<&str>) -> anyhow::Result<String> {
     let workspaces = crate::users::managed_workspaces().await?;
     // With nothing managed, a named workspace is the not-found refusal, not a report on the empty
@@ -284,11 +277,6 @@ async fn list_workspaces(only: Option<&str>) -> anyhow::Result<String> {
     if workspaces.is_empty() && only.is_none() {
         return Ok(NO_WORKSPACE.to_string());
     }
-    let resolved =
-        crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await;
-    let active = resolved
-        .as_deref()
-        .filter(|name| workspaces.iter().any(|ws| &ws.name == name));
     let listed = match only {
         Some(name) => vec![managed_workspace(name).await?],
         None => workspaces,
@@ -301,53 +289,31 @@ async fn list_workspaces(only: Option<&str>) -> anyhow::Result<String> {
         } else {
             ""
         };
-        let active_marker = if active == Some(ws.name.as_str()) {
-            " [active]"
-        } else {
-            ""
-        };
         let waiting = crate::workspace::status_reason(&workspace_profile::read(ws))
             .map(|reason| format!(", {reason}"))
             .unwrap_or_default();
         let _ = writeln!(
             listing,
-            "- {} ({}{paused}{maintenance}{waiting}): {}{active_marker}",
+            "- {} ({}{paused}{maintenance}{waiting}): {}",
             ws.name, ws.status, ws.path
         );
-    }
-    if resolved.is_none() {
-        let _ = writeln!(listing, "The active workspace could not be read.");
-    } else if active.is_none() {
-        let _ = writeln!(listing, "No workspace is active.");
     }
     Ok(listing.trim_end().to_string())
 }
 
-/// Add a managed workspace and activate it. PARTIAL exactly when the add succeeded but the
-/// activation write did not.
+/// Add a managed workspace.
 async fn add_workspace(args: &serde_json::Value) -> anyhow::Result<ToolAnswer> {
     let name = super::get_str(args, "name")?;
     let path = super::get_str(args, "path")?;
     // The stored path, not the caller's spelling, which would read as a different folder.
     let added = crate::workspace::store().add(name, path).await?;
     let path = added.path;
-    // Adding activates: the row exists, so a failed selection write is the partial outcome.
-    match crate::users::store()
-        .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some(name))
-        .await
-    {
-        Ok(()) => Ok(ToolAnswer::done(format!(
-            "Added managed workspace '{name}' at {path} and made it your active workspace. \
-             The workspace is being picked up — if the model provider is configured its first \
-             discovery pass will start shortly. Its pipeline does not run until you confirm its \
-             profile, which is the profile as shipped unless you edit it first: confirm it with \
-             the `workspace` tool's `confirm_profile` action."
-        ))),
-        Err(e) => Ok(ToolAnswer::partial(format!(
-            "Added managed workspace '{name}' at {path}, but making it your active workspace \
-             failed: {e} — make it active again with the `use` action."
-        ))),
-    }
+    Ok(ToolAnswer::done(format!(
+        "Added managed workspace '{name}' at {path}. The workspace is being picked up — if the \
+         model provider is configured its first discovery pass will start shortly. Its pipeline \
+         does not run until you confirm its profile, which is the profile as shipped unless you \
+         edit it first: confirm it with the `workspace` tool's `confirm_profile` action."
+    )))
 }
 
 /// The `- pipeline:` line of [`show_workspace`]: paused, then the one reason nothing advances
@@ -374,9 +340,6 @@ fn pipeline_line(ws: &crate::Workspace, read: &workspace_profile::ProfileRead) -
 /// verification will run.
 async fn show_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
-    // The two negatives differ: `None` is a failed read, reported as unknown, never as "not
-    // active".
-    let active = crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME).await;
     let commands = crate::workspace::store().get_diagnostics(&ws.name).await?;
     let read = workspace_profile::read(&ws);
     let mut out = format!("Workspace '{}':\n", ws.name);
@@ -391,15 +354,6 @@ async fn show_workspace(name: &str) -> anyhow::Result<String> {
         out,
         "- maintenance: {}",
         if ws.maintenance_enabled { "on" } else { "off" }
-    );
-    let _ = writeln!(
-        out,
-        "- active project: {}",
-        match active.as_deref() {
-            Some(active) if active == ws.name => "yes",
-            Some(_) => "no",
-            None => "unknown (the selection could not be read)",
-        }
     );
     write_diagnostics(&mut out, commands.as_ref(), "- diagnostics");
     Ok(out.trim_end().to_string())
@@ -648,18 +602,14 @@ pub(crate) async fn reset_profile(name: &str) -> anyhow::Result<String> {
 }
 
 /// Delete a managed workspace: its row, jobs and research runs go; the folder on disk is untouched,
-/// which the answer names. The active project afterwards is the store's own answer, which the
-/// deletion resolves inside its transaction.
+/// which the answer names.
 async fn delete_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
-    let active = match crate::workspace::store().delete(&ws.name).await? {
-        Some(next) => format!("Your active project is now '{next}'."),
-        None => "You are back on your personal workspace.".to_string(),
-    };
+    crate::workspace::store().delete(&ws.name).await?;
     Ok(format!(
         "Deleted managed workspace '{name}'. Its jobs and its research runs are gone with it, \
          and its plans folder was removed with it. {folder_note} The tickets filed against it \
-         stay in the board but are no longer listed. {active}",
+         stay in the board but are no longer listed.",
         name = ws.name,
         folder_note = folder_note(&ws.path)
     ))
@@ -820,20 +770,6 @@ async fn set_diagnostics(args: &serde_json::Value) -> anyhow::Result<String> {
          cannot overwrite these."
     );
     Ok(out)
-}
-
-/// Make one managed workspace the active project — the same stored selection the desktop's switcher
-/// writes, so it takes effect without a restart.
-async fn use_workspace(name: &str) -> anyhow::Result<String> {
-    let ws = managed_workspace(name).await?;
-    crate::users::store()
-        .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some(&ws.name))
-        .await?;
-    Ok(format!(
-        "'{}' is now your active project at {}. It takes effect without a restart — the \
-         dashboard reads the stored selection back on a users change.",
-        ws.name, ws.path
-    ))
 }
 
 /// Pause or resume the named workspace's pipeline, or every managed one when no name was given.
@@ -1298,7 +1234,6 @@ mod tests {
             "- status: pending",
             "- pipeline: nothing to claim while the workspace is pending",
             "- maintenance: on",
-            "- active project: no",
             "  - format: cargo fmt",
             "  - build: not discovered",
         ] {
@@ -1402,118 +1337,58 @@ mod tests {
     }
 
     #[tokio::test]
-    #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
     async fn delete_names_what_remains_on_disk() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        crate::users::test_util::with_admin_workspace_restored(async {
-            let tool = WorkspaceTool;
-            let ws = crate::workspace::test_ws("/tmp/ws_del_gone");
-            let gone =
-                crate::util::test::create_test_workspace("/tmp/ws_del_gone", "ws_del_gone").await;
-            crate::util::test::create_test_workspace("/tmp/ws_del_keep", "ws_del_keep").await;
-            let ticket = crate::util::test::make_ticket(
-                board_store(),
-                &gone,
-                "delete leaves me",
-                TicketPhase::Queued,
-            )
-            .await;
-            crate::users::store()
-                .set_selected_workspace(crate::users::ADMIN_USER_NAME, Some("ws_del_gone"))
-                .await
-                .expect("select");
-
-            let reply = tool
-                .execute(&ws, tool_args("delete", Some("ws_del_gone")))
-                .await
-                .expect("delete");
-            assert!(
-                reply.contains("Deleted managed workspace 'ws_del_gone'"),
-                "got: {reply}"
-            );
-            assert!(reply.contains("/tmp/ws_del_gone"), "got: {reply}");
-            assert_eq!(
-                reply.contains("git repository"),
-                crate::git::commands::is_git_repo(std::path::Path::new("/tmp/ws_del_gone")),
-                "the repository half must match what is on disk: {reply}"
-            );
-            assert!(reply.contains("tickets"), "got: {reply}");
-            assert!(
-                reply.contains("Your active project is now '"),
-                "another managed workspace survives, so the selection must move to it: {reply}"
-            );
-            assert!(
-                crate::workspace::get_by_name("ws_del_gone")
-                    .await
-                    .expect("read")
-                    .is_none(),
-                "the row is gone"
-            );
-            assert!(
-                board_store()
-                    .get_ticket(&ticket)
-                    .await
-                    .expect("read")
-                    .is_some(),
-                "deleting a workspace must not delete its tickets"
-            );
-            assert_ne!(
-                crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME)
-                    .await
-                    .as_deref(),
-                Some("ws_del_gone"),
-                "the active project must not stay on the deleted workspace"
-            );
-
-            let err = tool
-                .execute(&ws, tool_args("delete", Some("ws_del_gone")))
-                .await
-                .unwrap_err()
-                .to_string();
-            assert!(err.contains("No managed workspace exists"), "got: {err}");
-        })
-        .await;
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
-    async fn use_makes_a_workspace_the_active_project() {
-        let _guard = crate::util::test::lock_and_init_test_stores().await;
-        crate::users::test_util::with_test_workspaces(
-            &[("/tmp/ws_use", "ws_use")],
-            crate::users::test_util::with_admin_workspace_restored(async {
-                let ws = crate::workspace::test_ws("/tmp/ws_use");
-                let reply = WorkspaceTool
-                    .execute(&ws, tool_args("use", Some("ws_use")))
-                    .await
-                    .expect("use");
-                assert!(
-                    reply.contains("'ws_use' is now your active project")
-                        && reply.contains("without a restart"),
-                    "got: {reply}"
-                );
-                assert_eq!(
-                    crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME)
-                        .await
-                        .as_deref(),
-                    Some("ws_use")
-                );
-
-                let err = WorkspaceTool
-                    .execute(&ws, tool_args("use", Some("ws_ghost")))
-                    .await
-                    .unwrap_err()
-                    .to_string();
-                assert!(err.contains("No managed workspace exists"), "got: {err}");
-                assert_eq!(
-                    crate::users::resolve_selected_workspace_name(crate::users::ADMIN_USER_NAME)
-                        .await
-                        .as_deref(),
-                    Some("ws_use")
-                );
-            }),
+        let tool = WorkspaceTool;
+        let ws = crate::workspace::test_ws("/tmp/ws_del_gone");
+        let gone =
+            crate::util::test::create_test_workspace("/tmp/ws_del_gone", "ws_del_gone").await;
+        crate::util::test::create_test_workspace("/tmp/ws_del_keep", "ws_del_keep").await;
+        let ticket = crate::util::test::make_ticket(
+            board_store(),
+            &gone,
+            "delete leaves me",
+            TicketPhase::Queued,
         )
         .await;
+
+        let reply = tool
+            .execute(&ws, tool_args("delete", Some("ws_del_gone")))
+            .await
+            .expect("delete");
+        assert!(
+            reply.contains("Deleted managed workspace 'ws_del_gone'"),
+            "got: {reply}"
+        );
+        assert!(reply.contains("/tmp/ws_del_gone"), "got: {reply}");
+        assert_eq!(
+            reply.contains("git repository"),
+            crate::git::commands::is_git_repo(std::path::Path::new("/tmp/ws_del_gone")),
+            "the repository half must match what is on disk: {reply}"
+        );
+        assert!(reply.contains("tickets"), "got: {reply}");
+        assert!(
+            crate::workspace::get_by_name("ws_del_gone")
+                .await
+                .expect("read")
+                .is_none(),
+            "the row is gone"
+        );
+        assert!(
+            board_store()
+                .get_ticket(&ticket)
+                .await
+                .expect("read")
+                .is_some(),
+            "deleting a workspace must not delete its tickets"
+        );
+
+        let err = tool
+            .execute(&ws, tool_args("delete", Some("ws_del_gone")))
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("No managed workspace exists"), "got: {err}");
     }
 
     #[tokio::test]

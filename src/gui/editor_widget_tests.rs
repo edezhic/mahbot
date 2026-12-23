@@ -17,55 +17,6 @@ fn test_enter_at_end_of_highlighted_file_no_trailing_newline() {
 }
 
 #[test]
-fn test_multiline_indent_preserves_selection() {
-    let buf = EditorBuffer::with_text("- item one\n- item two\n- item three", None);
-    buf.move_to(0, 0);
-    buf.perform_action(EditorAction::SelectTo { line: 1, col: 100 });
-    assert!(buf.cursor().selection.is_some());
-
-    buf.perform_action(EditorAction::Indent);
-    assert_eq!(buf.text(), "\t- item one\n\t- item two\n- item three");
-    assert!(
-        buf.cursor().selection.is_some(),
-        "selection should survive first indent"
-    );
-    assert_eq!(
-        buf.selection(),
-        Some("\t- item one\n\t- item two".to_string())
-    );
-
-    buf.perform_action(EditorAction::Indent);
-    assert_eq!(buf.text(), "\t\t- item one\n\t\t- item two\n- item three");
-    assert!(
-        buf.cursor().selection.is_some(),
-        "selection should survive second indent"
-    );
-
-    buf.perform_action(EditorAction::Unindent);
-    assert_eq!(buf.text(), "\t- item one\n\t- item two\n- item three");
-    assert!(
-        buf.cursor().selection.is_some(),
-        "selection should survive unindent"
-    );
-}
-
-#[test]
-fn test_multiline_unindent_mixed_whitespace() {
-    let buf = EditorBuffer::with_text(" a\nb\n\tc", None);
-    buf.move_to(0, 0);
-    buf.perform_action(EditorAction::SelectTo { line: 2, col: 100 });
-
-    buf.perform_action(EditorAction::Unindent);
-    assert_eq!(buf.text(), "a\nb\nc");
-    assert!(buf.cursor().selection.is_some());
-
-    // Lines with no leading whitespace are a no-op.
-    buf.perform_action(EditorAction::Unindent);
-    assert_eq!(buf.text(), "a\nb\nc");
-    assert!(buf.cursor().selection.is_some());
-}
-
-#[test]
 fn test_line_col_roundtrip() {
     let text = "hello\nworld\nfoo";
     for (line, line_text) in text.lines().enumerate() {
@@ -81,107 +32,6 @@ fn test_line_col_roundtrip() {
         assert_eq!(rl, line, "line mismatch at end of line {line}");
         assert_eq!(rc, col, "col mismatch at end of line {line}");
     }
-}
-
-#[test]
-fn test_line_helpers_preserve_crlf_on_move_down() {
-    let text = "a\r\nb\r\nc";
-    let mut lines = logical_lines(text);
-    swap_lines_with_endings(&mut lines, 1, 2);
-    fix_line_endings(
-        &mut lines,
-        has_trailing_newline(text),
-        detect_line_ending(text),
-    );
-    assert_eq!(reassemble_lines(&lines), "a\r\nc\r\nb");
-}
-
-#[test]
-fn test_line_ranges_matches_line_indexing() {
-    let cases: &[(&str, &[(usize, usize)])] = &[
-        ("", &[(0, 0)]),
-        ("a", &[(0, 1)]),
-        ("a\n", &[(0, 2), (2, 2)]),
-        ("a\nb", &[(0, 2), (2, 3)]),
-        ("a\r\nb\r\n", &[(0, 3), (3, 6), (6, 6)]),
-    ];
-    for &(text, expected) in cases {
-        assert_eq!(line_ranges(text), expected, "line_ranges({text:?})");
-    }
-}
-
-#[test]
-fn test_multiline_toggle_line_comment_roundtrip() {
-    let original = "fn a() {}\n    fn b() {}\n";
-    let buf = EditorBuffer::with_text(original, Some(HighlightLanguage::Rust));
-    buf.move_to(0, 0);
-    buf.perform_action(EditorAction::SelectTo { line: 1, col: 100 });
-
-    buf.perform_action(EditorAction::ToggleLineComment);
-    assert_eq!(buf.text(), "// fn a() {}\n    // fn b() {}\n");
-    assert_eq!(buf.cursor().line, 0);
-    assert_eq!(buf.cursor().column, 3);
-
-    buf.perform_action(EditorAction::SelectTo { line: 1, col: 100 });
-    buf.perform_action(EditorAction::ToggleLineComment);
-    assert_eq!(buf.text(), original);
-}
-
-#[test]
-fn test_move_lines_preserves_trailing_newline() {
-    let cases: &[(&str, usize, usize, bool, Option<(&str, usize)>)] = &[
-        ("a\nb\n", 0, 0, false, Some(("b\na\n", 1))),
-        ("a\nb\n", 1, 1, true, Some(("b\na\n", 0))),
-        ("a\nb\n", 0, 0, true, None),
-        ("a\nb\n", 1, 1, false, None),
-        ("a\nb\n", 2, 2, true, None),
-        ("a\nb\n", 2, 2, false, None),
-        ("a\n\n", 0, 0, false, Some(("\na\n", 1))),
-        ("a\nb", 0, 0, false, Some(("b\na", 1))),
-        ("a\nb\nc\n", 0, 1, false, Some(("c\na\nb\n", 1))),
-        ("a\nb\nc\n", 1, 2, true, Some(("b\nc\na\n", 0))),
-        ("a\nb\nc\n", 1, 2, false, None),
-    ];
-    for &(text, start, end, up, expected) in cases {
-        let got = move_lines(text, start, end, up);
-        assert_eq!(
-            got.as_ref().map(|(t, c)| (t.as_str(), *c)),
-            expected,
-            "move_lines({text:?}, {start}..={end}, up={up})"
-        );
-    }
-}
-
-#[test]
-fn test_move_lines_preserves_crlf_trailing_newline() {
-    let cases: &[(&str, usize, usize, bool, Option<&str>)] = &[
-        ("a\r\nb\r\n", 0, 0, false, Some("b\r\na\r\n")),
-        ("a\r\nb\r\n", 1, 1, true, Some("b\r\na\r\n")),
-        ("a\r\nb\r\n", 1, 1, false, None),
-        ("a\r\nb\r\n", 2, 2, true, None),
-        ("a\r\nb", 0, 0, false, Some("b\r\na")),
-    ];
-    for &(text, start, end, up, expected) in cases {
-        let got = move_lines(text, start, end, up);
-        assert_eq!(
-            got.as_ref().map(|(t, _)| t.as_str()),
-            expected,
-            "move_lines({text:?}, {start}..={end}, up={up})"
-        );
-    }
-}
-
-#[test]
-fn test_move_line_down_preserves_trailing_newline() {
-    let buf = EditorBuffer::with_text("a\nb\n", None);
-    buf.move_to(0, 0);
-    buf.perform_action(EditorAction::MoveLineDown);
-    assert_eq!(buf.text(), "b\na\n");
-    assert_eq!(buf.cursor().line, 1);
-
-    buf.perform_action(EditorAction::MoveLineUp);
-    assert_eq!(buf.text(), "a\nb\n");
-    assert_eq!(buf.cursor().line, 0);
 }
 
 #[test]
@@ -432,39 +282,19 @@ fn test_cursor_move_boundaries_and_selection() {
 
 #[test]
 fn test_cursor_follows_focus_state() {
-    let buf = EditorBuffer::with_text("", None);
-    let field = EditorWidget::new(&buf).single_line(true).id("field");
     let state = EditorWidgetState::default();
-    assert!(!field.owns_keyboard(&state));
+    assert!(!EditorWidget::owns_keyboard(&state));
     let focused = EditorWidgetState {
         is_focused: true,
         ..EditorWidgetState::default()
     };
-    assert!(field.owns_keyboard(&focused));
-    // Masked fields still show the caret when focused; the IME predicate would suppress it.
-    let masked = EditorWidget::new(&buf)
-        .single_line(true)
-        .masked(true)
-        .id("pw");
-    assert!(masked.owns_keyboard(&focused));
+    assert!(EditorWidget::owns_keyboard(&focused));
     let blurred = EditorWidgetState {
         is_focused: true,
         is_window_focused: false,
         ..EditorWidgetState::default()
     };
-    assert!(!field.owns_keyboard(&blurred));
-    let code = EditorWidget::new(&buf);
-    assert!(code.owns_keyboard(&EditorWidgetState::default()));
-    assert!(
-        !code
-            .ignore_keyboard(true)
-            .owns_keyboard(&EditorWidgetState::default())
-    );
-    assert!(
-        !EditorWidget::new(&buf)
-            .code_mode(false)
-            .owns_keyboard(&EditorWidgetState::default())
-    );
+    assert!(!EditorWidget::owns_keyboard(&blurred));
 }
 
 #[test]

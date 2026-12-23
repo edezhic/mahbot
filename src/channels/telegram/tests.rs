@@ -975,7 +975,7 @@ async fn an_unrecognised_content_kind_is_told_and_recorded_for_the_next_turn() {
         "the line goes to the chat the message came from"
     );
 
-    let (role, workspace) = crate::users::resolve_session_target("alice").await;
+    let (role, workspace) = crate::users::resolve_session_target("alice");
     let agent_id =
         crate::agent::message_router::user_message_agent_id("alice", role, &workspace.name);
     let noted = crate::session::unreadable::drain(&agent_id).note;

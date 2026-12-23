@@ -98,9 +98,6 @@ async fn finalize_sanitation_ticket(
 
     match crate::git::commands::run_git_commit(ws.as_path(), &commit_message(ticket)).await {
         Ok(commit_info) => {
-            // A pipeline auto-commit is a ref-only change the watcher never reports: tell the GUI
-            // footer.
-            crate::git::commands::notify_git_commit(ws.as_path());
             finalize_commit_and_transition(ticket, commit_info).await;
             Ok(())
         }

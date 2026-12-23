@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`117`.
+//! `102`–`118`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`117` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`118` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -56,8 +56,9 @@
 //!   `115` adds `automations.daily_time` and seeds the admin's three default daily reminders;
 //!   `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
 //!   into its empty slot columns and leaving media rows untouched; `117` adds
-//!   `session_metadata.context_version`, the version of the cached Manager context block. Next
-//!   id: `118`.
+//!   `session_metadata.context_version`, the version of the cached Manager context block;
+//!   `118` drops the `editor_tabs` table and the `users.selected_workspace` column, retiring
+//!   the active-workspace picker. Next id: `119`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -316,7 +317,7 @@ CREATE TABLE IF NOT EXISTS research_jobs (
     id    TEXT PRIMARY KEY REFERENCES jobs(id) ON DELETE CASCADE,
     state TEXT NOT NULL
 );
--- ── Workspaces / editor ───────────────────────────────────────────────
+-- ── Workspaces ─────────────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS workspaces (
     name       TEXT PRIMARY KEY,
     path       TEXT NOT NULL UNIQUE,
@@ -340,19 +341,9 @@ CREATE TABLE IF NOT EXISTS workspace_contexts (
     content        TEXT NOT NULL,
     UNIQUE(workspace_name, role)
 );
-CREATE TABLE IF NOT EXISTS editor_tabs (
-    workspace_name TEXT NOT NULL REFERENCES workspaces(name) ON DELETE CASCADE,
-    file_path      TEXT NOT NULL,
-    tab_order      INTEGER NOT NULL DEFAULT 0,
-    is_active      INTEGER NOT NULL DEFAULT 0,
-    is_dirty       INTEGER NOT NULL DEFAULT 0,
-    dirty_content  TEXT,
-    PRIMARY KEY (workspace_name, file_path)
-);
 -- ── Users / channels ───────────────────────────────────────────────────
 CREATE TABLE IF NOT EXISTS users (
     name                TEXT PRIMARY KEY,
-    selected_workspace  TEXT,
     granted_tools       TEXT,
     memory_inventory_day TEXT
 );
@@ -795,7 +786,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`117`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`118`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
 /// it does.
 ///
@@ -843,6 +834,8 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
 ///   into its empty slot columns and leaving media rows untouched.
 /// - `117` adds `session_metadata.context_version`, the version of the cached Manager context block.
+/// - `118` drops the retired editor-tab persistence (`editor_tabs`) and the active-workspace
+///   picker's per-user selection (`users.selected_workspace`).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1033,6 +1026,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "117",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_session_context_version),
+    },
+    Migration {
+        id: "118",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(drop_editor_tabs_and_workspace_selection),
     },
 ];
 
@@ -1483,6 +1481,22 @@ async fn media_model_setting(
 fn add_session_context_version(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(async move {
         add_column_if_missing(conn, "session_metadata", "context_version", "INTEGER").await
+    })
+}
+
+/// Entry `118`: drop the retired editor-tab persistence (`editor_tabs`) and the active-workspace
+/// picker's per-user selection (`users.selected_workspace`). Both are probed first, so a fresh
+/// store whose baseline no longer declares them is a no-op.
+fn drop_editor_tabs_and_workspace_selection(
+    conn: &Connection,
+) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(async move {
+        if table_exists(conn, "editor_tabs").await? {
+            conn.execute("DROP TABLE editor_tabs", ())
+                .await
+                .context("Failed to drop editor_tabs")?;
+        }
+        drop_column_if_exists(conn, "users", "selected_workspace").await
     })
 }
 
@@ -4052,17 +4066,6 @@ mod tests {
             ],
         ),
         ("custom_roles", &["name", "prompt", "tools", "behavior"]),
-        (
-            "editor_tabs",
-            &[
-                "workspace_name",
-                "file_path",
-                "tab_order",
-                "is_active",
-                "is_dirty",
-                "dirty_content",
-            ],
-        ),
         ("guest_reports", &["user_name", "day", "digest"]),
         (
             "inbound_messages",
@@ -4283,15 +4286,7 @@ mod tests {
             "user_channels",
             &["user_name", "channel", "identifier", "reply_target"],
         ),
-        (
-            "users",
-            &[
-                "name",
-                "selected_workspace",
-                "granted_tools",
-                "memory_inventory_day",
-            ],
-        ),
+        ("users", &["name", "granted_tools", "memory_inventory_day"]),
         ("workspace_contexts", &["workspace_name", "role", "content"]),
         (
             "workspaces",
@@ -4422,8 +4417,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113",
-                "115", "116", "117", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
-                "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "115", "116", "117", "118", "24", "79", "80", "81", "82", "83", "85", "87", "88",
+                "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -5529,6 +5524,76 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
                 "the upgraded {table} shape equals a fresh store's"
             );
         }
+    }
+
+    /// Entry `118`: an existing store loses the `editor_tabs` table and the
+    /// `users.selected_workspace` column, the user row survives, and a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_118_drops_editor_tabs_and_selected_workspace() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = v0_10_0_store(
+            &crate::db::store_db_path(&tmp.path().join("upgrade"), crate::db::CONSOLIDATED_DB_NAME),
+            V0_10_0_CORE_SCHEMA,
+            V0_10_0_CORE_IDS,
+        )
+        .await;
+        let now = crate::db::now();
+        conn.execute(
+            "INSERT INTO workspaces (name, path, created_at, updated_at) \
+             VALUES ('ws118', '/tmp/ws118', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed a workspace");
+        conn.execute(
+            "INSERT INTO users (name, selected_workspace) VALUES ('u118', 'ws118')",
+            (),
+        )
+        .await
+        .expect("seed a user carrying the selection");
+        conn.execute(
+            "INSERT INTO editor_tabs (workspace_name, file_path, tab_order, is_active, is_dirty) \
+             VALUES ('ws118', 'src/main.rs', 0, 1, 0)",
+            (),
+        )
+        .await
+        .expect("seed an editor tab");
+        assert!(table_exists(&conn, "editor_tabs").await.unwrap());
+        assert!(
+            column_exists(&conn, "users", "selected_workspace")
+                .await
+                .unwrap()
+        );
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("upgrade the store");
+
+        assert!(
+            !table_exists(&conn, "editor_tabs").await.unwrap(),
+            "the retired editor-tab table is gone"
+        );
+        assert!(
+            !column_exists(&conn, "users", "selected_workspace")
+                .await
+                .unwrap(),
+            "the retired selection column is gone"
+        );
+        let kept = conn
+            .query("SELECT name FROM users WHERE name = 'u118'", ())
+            .await
+            .expect("read the user row");
+        assert_eq!(kept.len(), 1, "the user row survives its column");
+
+        drop_editor_tabs_and_workspace_selection(&conn)
+            .await
+            .expect("a second run is a no-op");
+        assert!(!table_exists(&conn, "editor_tabs").await.unwrap());
+        assert!(
+            !column_exists(&conn, "users", "selected_workspace")
+                .await
+                .unwrap()
+        );
     }
 
     /// Entry `102`: a store carrying the durable duplicate picture count loses the column, its

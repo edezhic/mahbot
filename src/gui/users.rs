@@ -14,23 +14,6 @@ pub(crate) fn user_store() -> Result<&'static UserStore, String> {
         .ok_or_else(|| "User store not initialized".to_string())
 }
 
-/// An empty or personal workspace name maps to `None`: personal is stored as NULL.
-pub(crate) async fn set_selected_workspace_field(
-    sender: String,
-    workspace: String,
-) -> Result<(), String> {
-    let store = user_store()?;
-    let val = if workspace.is_empty() || crate::users::is_personal_workspace(&workspace) {
-        None
-    } else {
-        Some(workspace.as_str())
-    };
-    store
-        .set_selected_workspace(&sender, val)
-        .await
-        .map_err(|e| e.to_string())
-}
-
 #[derive(Debug, Clone)]
 pub enum UsersMessage {
     Refreshed(Vec<UserRecordEntry>),

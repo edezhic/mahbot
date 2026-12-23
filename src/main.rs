@@ -1051,13 +1051,9 @@ fn main() -> Result<()> {
     // on one.
     let desktop = mahbot::gui::screen::Desktop::read();
 
-    // Before the iced application runs (matching LOG_BROADCAST), so the file-change subscription
-    // always has a source.
-    mahbot::gui::init_git_file_change_tx();
-    // Same convention: the pipeline-commit subscription always has a source.
-    mahbot::gui::init_git_commit_tx();
-    // Same, for the board change subscription: otherwise it ends on the first frame and the board
-    // freezes at the initial snapshot (Iced never re-spawns it).
+    // Before the iced application runs (matching LOG_BROADCAST), so the board change subscription
+    // always has a source: otherwise it ends on the first frame and the board freezes at the
+    // initial snapshot (Iced never re-spawns it).
     mahbot::gui::init_board_change_tx();
     // Same immediately-ending-stream rationale, for workspaces/users/user_channels.
     mahbot::gui::init_workspace_tx();
@@ -1404,12 +1400,10 @@ async fn process_channel_message(msg: ChannelMessage) {
         msg.parts
     };
 
-    let ws = mahbot::users::resolve_workspace_for_user_name(&user_name).await;
-
     // Every account routes to the single Assistant role, which always works in the user's personal
     // workspace — resolved before enrichment, so uploads, broadcast, persist and chat_history
     // agree.
-    let ws = mahbot::users::effective_workspace_for_role(mahbot::Role::Assistant, ws, &user_name);
+    let ws = mahbot::users::resolve_workspace_for_user_name(&user_name);
 
     let pending_id = pending_envelope_id(
         &channel,

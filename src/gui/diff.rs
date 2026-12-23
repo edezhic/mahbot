@@ -1,34 +1,26 @@
-//! Diff dashboard page — view git diff against HEAD with syntax highlighting.
+//! Commit diff page — view a commit's changes with syntax highlighting.
 //!
-//! Shows staged, unstaged and untracked changes from the worktree snapshot, with per-file
-//! tree-sitter highlighting: files are parsed in their entirety for correct multi-line token
-//! coloring. Working-tree diffs read the old version from HEAD and the new one from disk; commit
-//! views read both sides via git (`run_git_show`).
+//! Both sides are read via git (`run_git_show`), and files are parsed in their entirety for
+//! correct multi-line tree-sitter token coloring.
 //!
-//! An auto-sizing tree on the left filters the scrollable diff panel on the right; it
-//! auto-refreshes every 5 seconds when a workspace is selected.
+//! An auto-sizing tree on the left filters the scrollable diff panel on the right.
 use super::diff_widget::{self, DiffBufferWidget, DiffFileBuffer};
 use super::highlight::{FileHighlights, HighlightLanguage, parse_highlights};
 
 use crate::git::commands::{
-    CommitInfo, DiscardTarget, UntrackedFileRead, UntrackedKind, git_is_installed,
-    read_untracked_file, resolve_git_top_level, run_git_commit, run_git_discard, run_git_show,
-    run_git_show_diff, run_git_worktree_diff, run_git_worktree_snapshot,
+    git_is_installed, resolve_git_top_level, run_git_commit_message, run_git_show,
+    run_git_show_diff,
 };
-use crate::git::diff_parse::{
-    DiffContent, DiffFileStatus, DiffLineKind, make_untracked_diff_file, parse_git_diff,
-};
+use crate::git::diff_parse::{DiffContent, DiffFileStatus, DiffLineKind, parse_git_diff};
 
 use iced::widget::Id;
-use iced::widget::{Space, button, column, container, row, text};
+use iced::widget::{Space, column, container, row, text};
 use iced::{Alignment, Color, Element, Length, Task, keyboard};
 
 use iced_fonts::lucide;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
-use super::menus::{ContextMenu, MenuItem};
 use super::theme;
 use super::widgets::{self, FileTree, TreeNavDirection};
 
@@ -46,9 +38,9 @@ pub(super) fn file_matches_selection(file: &DiffFile, selected_file: Option<&str
 /// The first [`DiffFile`] that would exceed either `max_hunks` or `max_lines`, or `None` when all
 /// files fit or `limits` is `None`.
 ///
-/// Truncation is **file-boundary only** — no mid-hunk or mid-file cut-off. Binary and too-large
-/// files consume no capacity but occupy array positions, which the index accounts for. The
-/// `selected_file` filter is the renderers' own, through [`file_matches_selection`].
+/// Truncation is **file-boundary only** — no mid-hunk or mid-file cut-off. Binary files consume
+/// no capacity but occupy array positions, which the index accounts for. The `selected_file` filter
+/// is the renderers' own, through [`file_matches_selection`].
 pub(super) fn compute_truncation_index(
     diff_files: &[DiffFile],
     selected_file: Option<&str>,
@@ -86,18 +78,9 @@ const RENAME_COLOR: Color = theme::ACCENT_LIGHT;
 
 #[derive(Debug, Clone)]
 pub enum DiffMessage {
-    /// The path every git operation runs against; the view never resolves a workspace by name.
-    WorkspaceSelected(String),
-    WorkspaceUnresolved,
-    DiffLoaded(u64, Result<LoadedDiff, String>),
-    Tick,
+    DiffLoaded(u64, Result<Vec<DiffFile>, String>),
     ToggleDir(String),
     SelectFile(String),
-    CommitMessageChanged(super::editor_widget::EditorAction),
-    CommitClicked,
-    CommitResult(Result<CommitInfo, String>),
-    CloseModal,
-    Toast(super::ToastMessage),
     TreeFocusToggled,
     TreeNavUp,
     TreeNavDown,
@@ -105,23 +88,9 @@ pub enum DiffMessage {
     TreeNavLeft,
     TreeNavRight,
     TreeScrolled(f32, f32),
-    NavigateToCommit(String),
-    CommitInWorkspace {
-        path: String,
-        hash: String,
-    },
-    BackToWorkingTree,
+    CommitInWorkspace { path: String, hash: String },
     CommitMessageFetched(String, Option<String>),
     ClearCommitState,
-    DiscardPath(String, DiscardTarget),
-    DiscardResult(Result<(), String>),
-}
-
-/// The files to display and, for the working tree, what the bounded read left out.
-#[derive(Debug, Clone)]
-pub struct LoadedDiff {
-    pub files: Vec<DiffFile>,
-    pub omitted_note: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +98,6 @@ pub struct DiffFile {
     dfile: crate::git::diff_parse::DiffFile,
     pub old_highlights: Option<FileHighlights>,
     pub new_highlights: Option<FileHighlights>,
-    /// Worktree entries carry the manifest's count; only commit views derive it from the hunks.
     pub add_count: usize,
     pub remove_count: usize,
 }
@@ -149,16 +117,7 @@ impl DiffFile {
         old_highlights: Option<FileHighlights>,
         new_highlights: Option<FileHighlights>,
     ) -> Self {
-        let counts = count_lines(&dfile);
-        Self::with_counts(dfile, old_highlights, new_highlights, counts)
-    }
-
-    fn with_counts(
-        dfile: crate::git::diff_parse::DiffFile,
-        old_highlights: Option<FileHighlights>,
-        new_highlights: Option<FileHighlights>,
-        (add_count, remove_count): (usize, usize),
-    ) -> Self {
+        let (add_count, remove_count) = count_lines(&dfile);
         Self {
             dfile,
             old_highlights,
@@ -200,18 +159,14 @@ fn diff_pane_container<'a>(
 
 pub struct DiffState {
     error: Option<String>,
-    resolved_workspace_path: Option<PathBuf>,
     generation: u64,
     diff_files: Vec<DiffFile>,
     diff_loading: bool,
     diff_has_loaded: bool,
     status_message: Option<String>,
-    omitted_note: Option<String>,
     file_tree: FileTree,
     selected_file: Option<String>,
     file_buffers: Vec<DiffFileBuffer>,
-    commit_message: super::common::SingleLineEditorState,
-    committing: bool,
     current_commit_ref: Option<String>,
     current_commit_message: Option<String>,
     /// The next successful [`DiffMessage::DiffLoaded`] expands every directory, then clears this.
@@ -223,35 +178,24 @@ impl DiffState {
     pub fn new() -> Self {
         Self {
             error: None,
-            resolved_workspace_path: None,
             generation: 0,
             diff_files: Vec::new(),
             diff_loading: false,
             diff_has_loaded: false,
             status_message: None,
-            omitted_note: None,
             file_tree: FileTree::new(Id::new("diff_tree_panel")),
             selected_file: None,
             file_buffers: Vec::new(),
-            commit_message: super::common::SingleLineEditorState::new(""),
-            committing: false,
             current_commit_ref: None,
             current_commit_message: None,
             tree_auto_expand_pending: false,
         }
     }
 
-    #[must_use]
-    pub fn is_viewing_commit(&self) -> bool {
-        self.current_commit_ref.is_some()
-    }
-
-    /// Callers that also set `resolved_workspace_path`, `diff_loading`, `diff_has_loaded` or
-    /// `generation` do so after this.
+    /// Callers that also set `diff_loading`, `diff_has_loaded` or `generation` do so after this.
     fn clear_diff_state(&mut self) {
         self.error = None;
         self.status_message = None;
-        self.omitted_note = None;
         self.file_tree.nodes.clear();
         self.file_tree.expanded_dirs.clear();
         self.selected_file = None;
@@ -259,8 +203,6 @@ impl DiffState {
         self.file_buffers.clear();
         self.current_commit_ref = None;
         self.current_commit_message = None;
-        self.commit_message.clear();
-        self.committing = false;
         self.tree_auto_expand_pending = true;
     }
 
@@ -276,15 +218,11 @@ impl DiffState {
             .map(|h| h.get(..7).unwrap_or(h))
     }
 
-    pub fn subscription(&self) -> iced::Subscription<DiffMessage> {
-        let mut subs: Vec<iced::Subscription<DiffMessage>> = Vec::new();
-        if self.resolved_workspace_path.is_some() {
-            subs.push(iced::time::every(Duration::from_secs(5)).map(|_| DiffMessage::Tick));
-        }
+    pub fn subscription() -> iced::Subscription<DiffMessage> {
         // Ctrl+B toggles tree focus; arrow/Enter are ignored unless it is focused. The closure must
         // stay non-capturing: iced validates that in release builds. Escape-dismiss is deliberately
         // NOT wired, so do not re-add the variant without mapping it here.
-        subs.push(keyboard::listen().filter_map(|event| {
+        keyboard::listen().filter_map(|event| {
             use keyboard::Key;
             let (key, modifiers, physical_key) = super::parse_key_press(event)?;
             let km = super::detect_keyboard_mods(modifiers);
@@ -302,67 +240,44 @@ impl DiffState {
                 },
                 _ => None,
             }
-        }));
-        iced::Subscription::batch(subs)
-    }
-
-    /// Sets `diff_loading` and increments the generation counter, which drops stale results. The
-    /// caller sets `diff_has_loaded` itself: `false` on a context switch, unchanged on a refresh.
-    fn spawn_diff_load(&mut self, commit_ref: Option<String>) -> Task<DiffMessage> {
-        self.diff_loading = true;
-        self.generation = self.generation.wrapping_add(1);
-        let generation_num = self.generation;
-        let ws_path = self.resolved_workspace_path.clone();
-        Task::perform(load_diff(ws_path, commit_ref), move |r| {
-            DiffMessage::DiffLoaded(generation_num, r)
         })
     }
 
-    /// Callers own the resolved path: [`DiffMessage::CommitInWorkspace`] points it at another
-    /// project first.
-    fn show_commit(&mut self, hash: String) -> Task<DiffMessage> {
+    /// Sets `diff_loading` and increments the generation counter, which drops stale results.
+    fn spawn_diff_load(&mut self, path: PathBuf, hash: String) -> Task<DiffMessage> {
+        self.diff_loading = true;
+        self.generation = self.generation.wrapping_add(1);
+        let generation_num = self.generation;
+        Task::perform(
+            async move { load_commit_diff(&path, &hash).await },
+            move |r| DiffMessage::DiffLoaded(generation_num, r),
+        )
+    }
+
+    /// Show `hash` of the repository at `path`.
+    fn show_commit(&mut self, path: PathBuf, hash: String) -> Task<DiffMessage> {
         self.clear_diff_state();
-        // `clear_diff_state()` resets `current_commit_ref` too. Setting it before the spawn
-        // prevents a Tick race: the subscription skips on `.is_some()`.
         self.current_commit_ref = Some(hash.clone());
         self.diff_has_loaded = false;
 
-        // Both against the workspace this view resolves, which it keeps across the navigation.
-        let msg_path = self.resolved_workspace_path.clone();
+        let msg_path = path.clone();
         let msg_hash = hash.clone();
         let msg_hash_for_git = hash.clone();
         let msg_task = Task::perform(
             async move {
-                let path = msg_path?;
-                crate::git::commands::run_git_commit_message(&path, Some(&msg_hash_for_git))
+                run_git_commit_message(&msg_path, &msg_hash_for_git)
                     .await
                     .ok()
             },
             move |msg| DiffMessage::CommitMessageFetched(msg_hash, msg),
         );
 
-        Task::batch([self.spawn_diff_load(Some(hash)), msg_task])
+        Task::batch([self.spawn_diff_load(path, hash), msg_task])
     }
 
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, msg: DiffMessage) -> Task<DiffMessage> {
         match msg {
-            DiffMessage::WorkspaceSelected(path) => {
-                self.clear_diff_state();
-                self.resolved_workspace_path = Some(PathBuf::from(path));
-                self.diff_has_loaded = false;
-                self.spawn_diff_load(None)
-            }
-            DiffMessage::WorkspaceUnresolved => {
-                self.clear_diff_state();
-                self.resolved_workspace_path = None;
-                self.diff_has_loaded = false;
-                self.diff_loading = false;
-                // Invalidate a load in flight, so its result cannot land over the cleared
-                // workspace.
-                self.generation = self.generation.wrapping_add(1);
-                Task::none()
-            }
             DiffMessage::DiffLoaded(generation_num, result) => {
                 if generation_num != self.generation {
                     return Task::none();
@@ -372,18 +287,13 @@ impl DiffState {
                 self.error = None;
                 self.status_message = None;
                 match result {
-                    Ok(loaded) => {
-                        self.omitted_note = loaded.omitted_note;
-                        let files = loaded.files;
-                        if files.is_empty() && self.omitted_note.is_none() {
-                            self.status_message = if self.current_commit_ref.is_some() {
-                                Some("No files changed in this commit.".to_string())
-                            } else {
-                                Some("Working tree clean.".to_string())
-                            };
+                    Ok(files) => {
+                        if files.is_empty() {
+                            self.status_message =
+                                Some("No files changed in this commit.".to_string());
                         }
                         self.file_tree.nodes = build_tree(&files);
-                        // First load for this workspace/commit context; refreshes do not reset it.
+                        // First load for this commit; a later load does not reset it.
                         if self.tree_auto_expand_pending {
                             collect_dir_paths(
                                 &self.file_tree.nodes,
@@ -401,7 +311,6 @@ impl DiffState {
                         self.file_tree.rebuild_visible();
                     }
                     Err(e) => {
-                        self.omitted_note = None;
                         self.error = Some(e);
                         self.diff_files = Vec::new();
                         self.file_tree.nodes = Vec::new();
@@ -411,30 +320,8 @@ impl DiffState {
                 }
                 Task::none()
             }
-            DiffMessage::Tick => {
-                if self.current_commit_ref.is_some() {
-                    return Task::none();
-                }
-                if self.resolved_workspace_path.is_some() && !self.diff_loading && !self.committing
-                {
-                    self.spawn_diff_load(None)
-                } else {
-                    Task::none()
-                }
-            }
-            DiffMessage::NavigateToCommit(hash) => self.show_commit(hash),
             DiffMessage::CommitInWorkspace { path, hash } => {
-                // `show_commit` clears the viewing state but not the resolved path.
-                self.resolved_workspace_path = Some(PathBuf::from(path));
-                self.show_commit(hash)
-            }
-            DiffMessage::BackToWorkingTree => {
-                if self.resolved_workspace_path.is_none() {
-                    return Task::none();
-                }
-                self.clear_diff_state();
-                self.diff_has_loaded = false;
-                self.spawn_diff_load(None)
+                self.show_commit(PathBuf::from(path), hash)
             }
             DiffMessage::CommitMessageFetched(hash, msg) => {
                 if self.current_commit_ref.as_deref() == Some(&hash) {
@@ -445,6 +332,9 @@ impl DiffState {
             DiffMessage::ClearCommitState => {
                 self.current_commit_ref = None;
                 self.current_commit_message = None;
+                // A load still in flight belongs to the closed view; its result is dropped.
+                self.generation = self.generation.wrapping_add(1);
+                self.diff_loading = false;
                 Task::none()
             }
             DiffMessage::ToggleDir(path) => {
@@ -461,7 +351,7 @@ impl DiffState {
                 Task::none()
             }
             DiffMessage::SelectFile(path) => {
-                // Focus the tree, so arrow keys navigate it instead of the editor.
+                // Focus the tree, so arrow keys navigate it instead of the diff pane.
                 self.file_tree.tree_focused = true;
                 self.file_tree.focus_path(&path);
                 if self.selected_file.as_deref() == Some(&path) {
@@ -472,110 +362,6 @@ impl DiffState {
                 self.rebuild_file_buffers();
                 Task::none()
             }
-            DiffMessage::CommitMessageChanged(action) => {
-                if let Some(task) = super::common::focus_navigation_task(&action) {
-                    return task;
-                }
-                self.commit_message.apply_action(action);
-                self.file_tree.tree_focused = false;
-                Task::none()
-            }
-            DiffMessage::CommitClicked => {
-                let trimmed = self.commit_message.text().trim().to_string();
-                if trimmed.is_empty() || self.committing {
-                    return Task::none();
-                }
-                let Some(ws_path) = self.resolved_workspace_path.clone() else {
-                    tracing::error!("CommitClicked with no workspace resolved");
-                    return Task::none();
-                };
-                self.committing = true;
-                Task::perform(
-                    async move {
-                        run_git_commit(&ws_path, &trimmed)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    DiffMessage::CommitResult,
-                )
-            }
-            DiffMessage::CommitResult(result) => {
-                self.committing = false;
-                match result {
-                    Ok(info) => {
-                        self.commit_message.clear();
-                        self.error = None;
-                        let toast_msg = match (info.lines_added, info.lines_removed) {
-                            (0, 0) => {
-                                format!("Committed {}", info.short_hash())
-                            }
-                            (a, 0) => format!("Committed {} (+{a})", info.short_hash()),
-                            (0, r) => format!("Committed {} (\u{2212}{r})", info.short_hash()),
-                            (a, r) => format!("Committed {} (+{a}/\u{2212}{r})", info.short_hash()),
-                        };
-                        if self.resolved_workspace_path.is_some() {
-                            return Task::batch([
-                                Task::done(DiffMessage::CloseModal),
-                                Task::done(DiffMessage::Toast(super::ToastMessage::SuccessMsg(
-                                    toast_msg,
-                                ))),
-                                self.spawn_diff_load(None),
-                            ]);
-                        }
-                        Task::batch([
-                            Task::done(DiffMessage::CloseModal),
-                            Task::done(DiffMessage::Toast(super::ToastMessage::SuccessMsg(
-                                toast_msg,
-                            ))),
-                        ])
-                    }
-                    Err(e) => {
-                        self.error = Some(e);
-                        Task::none()
-                    }
-                }
-            }
-            DiffMessage::CloseModal | DiffMessage::Toast(_) => Task::none(),
-
-            DiffMessage::DiscardPath(path, target) => {
-                if self.current_commit_ref.is_some() {
-                    return Task::none();
-                }
-                let Some(ws_path) = self.resolved_workspace_path.clone() else {
-                    return Task::none();
-                };
-                self.diff_loading = true;
-                Task::perform(
-                    async move {
-                        run_git_discard(&ws_path, &path, target)
-                            .await
-                            .map_err(|e| e.to_string())
-                    },
-                    DiffMessage::DiscardResult,
-                )
-            }
-
-            DiffMessage::DiscardResult(result) => match result {
-                Ok(()) => {
-                    if self.resolved_workspace_path.is_some() {
-                        return Task::batch([
-                            Task::done(DiffMessage::Toast(super::ToastMessage::SuccessMsg(
-                                "Changes discarded.".to_string(),
-                            ))),
-                            self.spawn_diff_load(None),
-                        ]);
-                    }
-                    self.diff_loading = false;
-                    Task::done(DiffMessage::Toast(super::ToastMessage::SuccessMsg(
-                        "Changes discarded.".to_string(),
-                    )))
-                }
-                Err(e) => {
-                    self.diff_loading = false;
-                    Task::done(DiffMessage::Toast(super::ToastMessage::Error(e)))
-                }
-            },
-
             DiffMessage::TreeFocusToggled => {
                 self.file_tree.tree_focused = !self.file_tree.tree_focused;
                 if self.file_tree.tree_focused && self.file_tree.visible_tree_nodes.is_empty() {
@@ -586,21 +372,17 @@ impl DiffState {
                 }
                 Task::none()
             }
-
             DiffMessage::TreeScrolled(scroll_y, viewport_h) => {
                 self.file_tree.scroll_y = scroll_y;
                 self.file_tree.viewport_h = Some(viewport_h);
                 Task::none()
             }
-
             DiffMessage::TreeNavUp => self
                 .file_tree
                 .nav_and_scroll::<DiffMessage>(TreeNavDirection::Up),
-
             DiffMessage::TreeNavDown => self
                 .file_tree
                 .nav_and_scroll::<DiffMessage>(TreeNavDirection::Down),
-
             DiffMessage::TreeNavEnter => {
                 let Some((_idx, path, is_dir)) = self.file_tree.focused_tree_node() else {
                     return Task::none();
@@ -619,7 +401,6 @@ impl DiffState {
                 }
                 Task::done(DiffMessage::SelectFile(path))
             }
-
             DiffMessage::TreeNavLeft => {
                 let Some((_idx, path, _)) = self.file_tree.focused_tree_node() else {
                     return Task::none();
@@ -634,7 +415,6 @@ impl DiffState {
 
                 self.file_tree.focus_parent::<DiffMessage>()
             }
-
             DiffMessage::TreeNavRight => {
                 let Some((idx, path, is_dir)) = self.file_tree.focused_tree_node() else {
                     return Task::none();
@@ -657,125 +437,12 @@ impl DiffState {
     }
 
     pub fn view(&self) -> Element<'_, DiffMessage> {
-        let has_changes = !self.diff_files.is_empty();
-        let show_commit_bar =
-            self.current_commit_ref.is_none() && has_changes && self.error.is_none();
-
-        let header = if let Some(short_hash) = self.commit_short_hash() {
-            let back_btn = button("Back to working tree")
-                .on_press(DiffMessage::BackToWorkingTree)
-                .style(theme::button_secondary);
-            container(
-                row![
-                    text(format!("Viewing commit {short_hash}"))
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_SECONDARY),
-                    Space::new().width(Length::Fill),
-                    back_btn,
-                ]
-                .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([theme::PAD_8, theme::PAD_12])
-        } else if show_commit_bar {
-            let commit_input = super::widgets::single_line_editor(
-                &self.commit_message.buffer,
-                "Commit message…",
-                true,
-                Length::Fill,
-                Some(Id::new("diff_commit_message")),
-                |action| match action {
-                    super::editor_widget::EditorAction::Submit => DiffMessage::CommitClicked,
-                    other => DiffMessage::CommitMessageChanged(other),
-                },
-            );
-
-            let msg_empty = self.commit_message.text().trim().is_empty();
-            let commit_disabled = msg_empty || self.committing;
-
-            let commit_btn = button(if self.committing {
-                text("Committing…").size(theme::TEXT_12)
-            } else {
-                text("Commit").size(theme::TEXT_12)
-            })
-            .on_press_maybe(if commit_disabled {
-                None
-            } else {
-                Some(DiffMessage::CommitClicked)
-            })
-            .style(theme::button_secondary);
-
-            container(
-                row![commit_input, Space::new().width(theme::SPACE_8), commit_btn]
-                    .align_y(Alignment::Center),
-            )
-            .width(Length::Fill)
-            .padding([theme::PAD_8, theme::PAD_12])
-        } else {
-            container(Space::new().width(Length::Fill).height(0))
-        };
-
-        let status = self.status_pane();
-
-        let omitted_note: Option<Element<'_, DiffMessage>> =
-            self.omitted_note.as_ref().map(|note| {
-                container(text(note).size(theme::TEXT_12).color(theme::STATUS_WARNING))
-                    .width(Length::Fill)
-                    .padding([theme::PAD_8, theme::PAD_12])
-                    .into()
-            });
-
-        let mut content = column![header]
-            .spacing(0)
-            .width(Length::Fill)
-            .height(Length::Fill);
-        if let Some(note) = omitted_note {
-            content = content.push(note);
-        }
-        content.push(status).into()
-    }
-
-    fn status_pane(&self) -> Element<'_, DiffMessage> {
         if let Some(ref err) = self.error {
             widgets::error_banner(err)
         } else if let Some(ref s) = self.status_message {
             diff_pane_container(text(s).size(theme::TEXT_13).color(theme::TEXT_SECONDARY))
         } else if self.diff_loading && !self.diff_has_loaded {
             diff_pane_container(widgets::loading_text())
-        } else if self.resolved_workspace_path.is_none() {
-            // Defensive: an unresolved view must not claim a clean working tree.
-            diff_pane_container(
-                text("Select a workspace to view its diff.")
-                    .size(theme::TEXT_13)
-                    .color(theme::TEXT_MUTED),
-            )
-        } else if self.diff_files.is_empty() && self.omitted_note.is_none() {
-            container(
-                column![
-                    lucide::check::<iced::Theme, iced::Renderer>()
-                        .size(32)
-                        .color(theme::STATUS_SUCCESS),
-                    Space::new().height(8),
-                    text("Working tree clean.")
-                        .size(theme::TEXT_14)
-                        .color(theme::TEXT_SECONDARY),
-                ]
-                .align_x(Alignment::Center)
-                .spacing(theme::SPACE_4),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .style(theme::base_container_style)
-            .into()
-        } else if self.diff_files.is_empty() {
-            // Every file was left out by the read cap; the note strip above says so.
-            diff_pane_container(
-                text("Nothing to display.")
-                    .size(theme::TEXT_13)
-                    .color(theme::TEXT_MUTED),
-            )
         } else {
             self.build_split_view()
         }
@@ -901,17 +568,10 @@ impl DiffState {
         let header_btn = widgets::tree_node_button(
             header_row,
             is_focused,
-            Some(DiffMessage::ToggleDir(full_path.clone())),
+            Some(DiffMessage::ToggleDir(full_path)),
         );
 
-        let header_element: Element<'_, DiffMessage> = discard_menu_button(
-            header_btn,
-            full_path,
-            DiscardTarget::Directory,
-            self.current_commit_ref.is_some(),
-        );
-
-        let mut col = column![header_element].spacing(0);
+        let mut col = column![header_btn].spacing(0);
         if is_expanded {
             for elem in widgets::render_tree_children(
                 &node.children,
@@ -941,7 +601,7 @@ impl DiffState {
         let (icon, icon_color) = if let Some(f) = file {
             if f.status == DiffFileStatus::Renamed {
                 (lucide::arrow_right(), RENAME_COLOR)
-            } else if matches!(f.status, DiffFileStatus::Added | DiffFileStatus::Untracked) {
+            } else if f.status == DiffFileStatus::Added {
                 (lucide::file_plus(), FILE_HEADER_COLOR)
             } else if f.status == DiffFileStatus::Deleted {
                 (lucide::file_minus(), FILE_HEADER_COLOR)
@@ -992,17 +652,10 @@ impl DiffState {
         let full_path = node.full_path.clone();
         let is_focused = widgets::tree_node_focused(&self.file_tree, &node.full_path);
 
-        let file_btn = widgets::tree_node_button(
+        widgets::tree_node_button(
             btn_row,
             is_selected || is_focused,
-            Some(DiffMessage::SelectFile(full_path.clone())),
-        );
-
-        discard_menu_button(
-            file_btn,
-            full_path,
-            DiscardTarget::File,
-            self.current_commit_ref.is_some(),
+            Some(DiffMessage::SelectFile(full_path)),
         )
     }
 
@@ -1052,11 +705,6 @@ impl DiffState {
                     format!("Deleted: {}", file.path),
                     lucide::file_minus::<iced::Theme, iced::Renderer>(),
                 )
-            } else if file.status == DiffFileStatus::Untracked {
-                (
-                    format!("Untracked: {}", file.path),
-                    lucide::file_plus::<iced::Theme, iced::Renderer>(),
-                )
             } else {
                 (
                     file.path.clone(),
@@ -1090,18 +738,6 @@ impl DiffState {
                     rows.push(
                         container(
                             text(format!("Binary file: {}", file.path))
-                                .size(theme::TEXT_13)
-                                .color(theme::TEXT_MUTED),
-                        )
-                        .padding([theme::PAD_2, theme::PAD_4])
-                        .into(),
-                    );
-                    continue;
-                }
-                DiffContent::TooLarge(sz) => {
-                    rows.push(
-                        container(
-                            text(format!("File too large: {}, {sz} bytes", file.path))
                                 .size(theme::TEXT_13)
                                 .color(theme::TEXT_MUTED),
                         )
@@ -1152,148 +788,28 @@ impl DiffState {
     }
 }
 
-async fn load_diff(
-    ws_path: Option<PathBuf>,
-    commit_ref: Option<String>,
-) -> Result<LoadedDiff, String> {
-    let Some(ws_path) = ws_path else {
-        return Err("No workspace resolved.".to_string());
-    };
-
+async fn load_commit_diff(root: &Path, hash: &str) -> Result<Vec<DiffFile>, String> {
     if !git_is_installed().await {
         return Err("Git is not installed.".to_string());
     }
-    let Some(root) = resolve_git_top_level(&ws_path) else {
+    let Some(root) = resolve_git_top_level(root) else {
         return Err("This workspace is not a git repository.".to_string());
     };
 
-    if let Some(hash) = commit_ref.as_deref() {
-        let files = load_commit_diff(&root, hash).await?;
-        return Ok(LoadedDiff {
-            files,
-            omitted_note: None,
-        });
-    }
-    load_worktree_diff(&root).await
-}
-
-async fn load_commit_diff(root: &Path, hash: &str) -> Result<Vec<DiffFile>, String> {
-    let diff_output = run_git_show_diff(root, hash)
+    let diff_output = run_git_show_diff(&root, hash)
         .await
         .map_err(|e| format!("Failed to run git diff: {e}"))?;
     let parsed = parse_git_diff(&diff_output);
     let mut files: Vec<DiffFile> = Vec::with_capacity(parsed.len());
     for dfile in parsed {
         let (old_hl, new_hl) = if dfile.has_parseable_content() {
-            compute_highlights(&dfile, root, Some(hash)).await
+            compute_highlights(&dfile, &root, hash).await
         } else {
             (None, None)
         };
         files.push(DiffFile::from_parsed(dfile, old_hl, new_hl));
     }
     Ok(files)
-}
-
-async fn load_worktree_diff(repo_path: &Path) -> Result<LoadedDiff, String> {
-    let snapshot = run_git_worktree_snapshot(repo_path)
-        .await
-        .map_err(|e| format!("Failed to read the working tree: {e}"))?;
-    let root = snapshot.repo_root.as_path();
-    let omitted_note = snapshot.stats.omitted_note();
-    if snapshot.changes.is_empty() {
-        return Ok(LoadedDiff {
-            files: Vec::new(),
-            omitted_note,
-        });
-    }
-
-    let mut parsed = if snapshot.changes.iter().any(|c| c.untracked.is_none()) {
-        let diff_output = run_git_worktree_diff(root, snapshot.unborn_head)
-            .await
-            .map_err(|e| format!("Failed to run git diff: {e}"))?;
-        parse_git_diff(&diff_output)
-            .into_iter()
-            .map(|file| (file.path.clone(), file))
-            .collect::<HashMap<_, _>>()
-    } else {
-        HashMap::new()
-    };
-
-    let mut files: Vec<DiffFile> = Vec::with_capacity(snapshot.changes.len());
-    for change in &snapshot.changes {
-        let mut dfile = if let Some(kind) = change.untracked {
-            untracked_diff_file(root, &change.path, kind).await
-        } else {
-            parsed.remove(&change.path).unwrap_or_else(|| {
-                crate::git::diff_parse::DiffFile::new(
-                    change.path.clone(),
-                    Vec::new(),
-                    DiffFileStatus::Modified,
-                )
-            })
-        };
-        // The manifest is the rename authority, so the entry keeps the old path the patch carried.
-        if let Some(old_path) = &change.old_path {
-            dfile.old_path = Some(old_path.clone());
-            dfile.status = DiffFileStatus::Renamed;
-        }
-        let (old_hl, new_hl) = if dfile.has_parseable_content() {
-            compute_highlights(&dfile, root, None).await
-        } else {
-            (None, None)
-        };
-        let counts = (
-            usize::try_from(change.added).unwrap_or(0),
-            usize::try_from(change.removed).unwrap_or(0),
-        );
-        files.push(DiffFile::with_counts(dfile, old_hl, new_hl, counts));
-    }
-    if !parsed.is_empty() {
-        tracing::debug!(
-            count = parsed.len(),
-            "diff entries outside the worktree manifest were ignored"
-        );
-    }
-
-    Ok(LoadedDiff {
-        files,
-        omitted_note,
-    })
-}
-
-async fn untracked_diff_file(
-    root: &Path,
-    path: &str,
-    kind: UntrackedKind,
-) -> crate::git::diff_parse::DiffFile {
-    match kind {
-        UntrackedKind::TooLarge(size) => crate::git::diff_parse::DiffFile::placeholder(
-            path.to_owned(),
-            DiffContent::TooLarge(size),
-        ),
-        UntrackedKind::Binary => {
-            crate::git::diff_parse::DiffFile::placeholder(path.to_owned(), DiffContent::Binary)
-        }
-        UntrackedKind::Text => {
-            // The snapshot already confirmed this is text; this read only fetches the content.
-            match read_untracked_file(&root.join(path)).await {
-                UntrackedFileRead::Text(text) => make_untracked_diff_file(path, &text),
-                UntrackedFileRead::TooLarge(size) => crate::git::diff_parse::DiffFile::placeholder(
-                    path.to_owned(),
-                    DiffContent::TooLarge(size),
-                ),
-                UntrackedFileRead::Binary => crate::git::diff_parse::DiffFile::placeholder(
-                    path.to_owned(),
-                    DiffContent::Binary,
-                ),
-                UntrackedFileRead::Skip => crate::git::diff_parse::DiffFile::new(
-                    path.to_owned(),
-                    Vec::new(),
-                    DiffFileStatus::Untracked,
-                ),
-            }
-        }
-    }
 }
 
 fn count_lines(dfile: &crate::git::diff_parse::DiffFile) -> (usize, usize) {
@@ -1314,7 +830,7 @@ fn count_lines(dfile: &crate::git::diff_parse::DiffFile) -> (usize, usize) {
 async fn compute_highlights(
     dfile: &crate::git::diff_parse::DiffFile,
     repo_root: &Path,
-    commit_ref: Option<&str>,
+    commit_ref: &str,
 ) -> (Option<FileHighlights>, Option<FileHighlights>) {
     let lang = HighlightLanguage::from_path(&dfile.path);
     let Some(lang) = lang else {
@@ -1335,18 +851,15 @@ async fn compute_old_highlights(
     dfile: &crate::git::diff_parse::DiffFile,
     repo_root: &Path,
     lang: HighlightLanguage,
-    commit_ref: Option<&str>,
+    commit_ref: &str,
 ) -> Option<FileHighlights> {
-    if matches!(
-        dfile.status,
-        DiffFileStatus::Added | DiffFileStatus::Untracked
-    ) {
+    if dfile.status == DiffFileStatus::Added {
         return None;
     }
 
     let old_path = dfile.old_path.as_deref().unwrap_or(&dfile.path);
-    let show_ref = commit_ref.map(|hash| format!("{hash}~1"));
-    let content = run_git_show(repo_root, old_path, show_ref.as_deref()).await?;
+    let show_ref = format!("{commit_ref}~1");
+    let content = run_git_show(repo_root, old_path, &show_ref).await?;
 
     parse_highlights(&content, lang)
 }
@@ -1355,41 +868,16 @@ async fn compute_new_highlights(
     dfile: &crate::git::diff_parse::DiffFile,
     repo_root: &Path,
     lang: HighlightLanguage,
-    commit_ref: Option<&str>,
+    commit_ref: &str,
 ) -> Option<FileHighlights> {
     if dfile.status == DiffFileStatus::Deleted {
         return None;
     }
 
-    let content = if let Some(hash) = commit_ref {
-        // Historical commit: read from git, NOT from disk — the working-tree path may not match.
-        run_git_show(repo_root, &dfile.path, Some(hash)).await?
-    } else {
-        let full_path = repo_root.join(&dfile.path);
-        tokio::fs::read_to_string(&full_path).await.ok()?
-    };
+    // Historical commit: read from git, NOT from disk — the working-tree path may not match.
+    let content = run_git_show(repo_root, &dfile.path, commit_ref).await?;
 
     parse_highlights(&content, lang)
-}
-
-/// Commit views return the button unchanged: discarding only applies to the working tree.
-fn discard_menu_button(
-    btn: Element<'_, DiffMessage>,
-    full_path: String,
-    target: DiscardTarget,
-    commit_view: bool,
-) -> Element<'_, DiffMessage> {
-    if commit_view {
-        return btn;
-    }
-    ContextMenu::new(
-        btn,
-        vec![MenuItem::new(
-            "Discard changes".into(),
-            DiffMessage::DiscardPath(full_path, target),
-        )],
-    )
-    .into()
 }
 
 fn build_tree(files: &[DiffFile]) -> Vec<widgets::TreeNode> {
@@ -1408,8 +896,6 @@ fn tree_node(name: &str, path: String, is_dir: bool) -> widgets::TreeNode {
         full_path: path,
         is_dir,
         children: Vec::new(),
-        error: None,
-        ignored: false,
     }
 }
 
@@ -1522,94 +1008,34 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_diff_working_tree_matches_snapshot_manifest() {
+    async fn load_commit_diff_loads_changed_file_from_temp_repo() {
         let (_dir, repo_path) = crate::util::test::init_temp_repo();
         std::fs::write(repo_path.join("test.txt"), b"line1\nline2 changed\nline3\n").unwrap();
-        std::fs::write(repo_path.join("staged.txt"), b"staged\n").unwrap();
-        crate::git::commands::run_git_command(&repo_path, &["add", "staged.txt"])
+        std::fs::write(repo_path.join("added.txt"), b"new\n").unwrap();
+        crate::git::commands::run_git_command(&repo_path, &["add", "-A"])
             .await
             .unwrap();
-        std::fs::write(repo_path.join("top.txt"), b"top\n").unwrap();
-        std::fs::create_dir(repo_path.join("new_dir")).unwrap();
-        std::fs::write(repo_path.join("new_dir/nested.txt"), b"nested\n").unwrap();
-        std::fs::write(repo_path.join("binary.bin"), b"a\x00b").unwrap();
-        std::fs::write(repo_path.join("empty.txt"), b"").unwrap();
-
-        let snapshot = crate::git::commands::run_git_worktree_snapshot(&repo_path)
+        crate::git::commands::run_git_command(&repo_path, &["commit", "-q", "-m", "Change"])
             .await
             .unwrap();
-        let loaded = load_diff(Some(repo_path.clone()), None).await.unwrap();
+        let hash = crate::git::commands::run_git_command(&repo_path, &["rev-parse", "HEAD"])
+            .await
+            .unwrap();
+        let hash = hash.trim();
 
-        let mut expected: Vec<String> = snapshot.changes.iter().map(|c| c.path.clone()).collect();
-        let mut actual: Vec<String> = loaded.files.iter().map(|f| f.path.clone()).collect();
-        expected.sort();
-        actual.sort();
-        assert_eq!(actual, expected, "modal files must match the manifest");
-        assert!(
-            loaded.files.iter().any(|f| f.path == "new_dir/nested.txt"),
-            "a file inside a newly created folder is listed individually"
-        );
-        let find = |path: &str| {
-            loaded
-                .files
-                .iter()
-                .find(|f| f.path == path)
-                .unwrap_or_else(|| panic!("{path} must be listed: {actual:?}"))
-        };
-        assert_eq!(
-            (
-                find("new_dir/nested.txt").add_count,
-                find("new_dir/nested.txt").remove_count
-            ),
-            (1, 0),
-            "a file inside a newly created folder opens its own diff"
-        );
-        for path in ["binary.bin", "empty.txt"] {
-            let file = find(path);
-            assert_eq!((file.add_count, file.remove_count), (0, 0), "{path}");
-        }
-        assert_eq!(find("binary.bin").content, DiffContent::Binary);
-        assert_eq!(find("empty.txt").content, DiffContent::Parseable);
-        let modal_total: usize = loaded
-            .files
+        let files = load_commit_diff(&repo_path, hash).await.unwrap();
+        let modified = files
             .iter()
-            .map(|f| f.add_count + f.remove_count)
-            .sum();
-        let footer_total = usize::try_from(snapshot.stats.added + snapshot.stats.removed).unwrap();
-        assert_eq!(
-            modal_total, footer_total,
-            "tree counts must add up to the footer totals"
-        );
-        assert!(loaded.omitted_note.is_none());
-    }
-
-    #[tokio::test]
-    async fn load_diff_rename_matches_the_footer_totals() {
-        let (_dir, repo_path) = crate::util::test::init_temp_repo();
-        crate::git::commands::run_git_command(&repo_path, &["mv", "test.txt", "renamed.txt"])
-            .await
-            .unwrap();
-        std::fs::write(
-            repo_path.join("renamed.txt"),
-            b"line1\nline2\nline3\nline4\n",
-        )
-        .unwrap();
-
-        let snapshot = crate::git::commands::run_git_worktree_snapshot(&repo_path)
-            .await
-            .unwrap();
-        assert_eq!(snapshot.changes.len(), 1, "{:?}", snapshot.changes);
-        let change = &snapshot.changes[0];
-        assert_eq!(change.path, "renamed.txt");
-        assert_eq!(change.old_path.as_deref(), Some("test.txt"));
-        assert_eq!((change.added, change.removed), (1, 0));
-        assert_eq!((snapshot.stats.added, snapshot.stats.removed), (1, 0));
-
-        let loaded = load_diff(Some(repo_path), None).await.unwrap();
-        assert_eq!(loaded.files.len(), 1, "a rename is one file");
-        let file = &loaded.files[0];
-        assert_eq!(file.path, "renamed.txt");
-        assert_eq!(file.status, DiffFileStatus::Renamed);
-        assert_eq!((file.add_count, file.remove_count), (1, 0));
+            .find(|f| f.path == "test.txt")
+            .expect("modified file listed");
+        assert_eq!(modified.status, DiffFileStatus::Modified);
+        assert_eq!((modified.add_count, modified.remove_count), (1, 1));
+        let added = files
+            .iter()
+            .find(|f| f.path == "added.txt")
+            .expect("added file listed");
+        assert_eq!(added.status, DiffFileStatus::Added);
+        assert_eq!((added.add_count, added.remove_count), (1, 0));
+        assert_eq!(files.len(), 2);
     }
 }

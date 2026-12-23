@@ -1,5 +1,4 @@
-//! Home page — native GUI chat with the Assistant in the admin's personal workspace. The
-//! workspace picker selects where the work that follows runs — never the conversation.
+//! Home page — native GUI chat with the Assistant in the admin's personal workspace.
 
 use crate::ChatDirection;
 use crate::Role;
@@ -290,8 +289,6 @@ fn cancel_recording_control() -> Element<'static, HomeMessage> {
 
 #[derive(Debug, Clone)]
 pub enum HomeMessage {
-    /// The selected workspace changed. Recorded only: the conversation does not depend on it.
-    WorkspaceChanged(String),
     InputChanged(super::editor_widget::EditorAction),
     Attach {
         attachments: Vec<super::attachment::Attachment>,
@@ -371,7 +368,6 @@ pub enum HomeMessage {
 }
 
 pub struct HomeState {
-    selected_workspace: Option<String>,
     /// Load counter: a superseded generation is dropped, so a slow load never overwrites a newer
     /// one.
     history_gen: u64,
@@ -461,7 +457,6 @@ impl HomeState {
     #[must_use]
     pub fn new() -> Self {
         Self {
-            selected_workspace: None,
             history_gen: 0,
             messages: Vec::new(),
             seen_ids: HashSet::new(),
@@ -497,8 +492,7 @@ impl HomeState {
         crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
     }
 
-    /// Open the app's own conversation: restore the draft and load. The load hangs off the screen
-    /// opening, never off a selection arriving.
+    /// Open the app's own conversation: restore the draft and load.
     pub fn open(&mut self) -> Task<HomeMessage> {
         self.restore_draft();
         self.arm_composer_focus();
@@ -513,8 +507,7 @@ impl HomeState {
         self.pending_focus = true;
     }
 
-    /// Load the conversation, independent of the selected workspace. One read carries all the cap
-    /// keeps: nothing older exists.
+    /// Load the conversation. One read carries all the cap keeps: nothing older exists.
     fn refresh_history(&mut self) -> Task<HomeMessage> {
         self.history_gen = self.history_gen.wrapping_add(1);
         let generation = self.history_gen;
@@ -736,17 +729,12 @@ impl HomeState {
     #[expect(clippy::too_many_lines)]
     pub fn view(&self, draining: bool) -> Element<'_, HomeMessage> {
         let chat_area = if self.messages.is_empty() {
-            let empty_hint = if self.selected_workspace.is_none() {
-                "No workspace selected."
-            } else {
-                "No messages yet. Type something below to start."
-            };
             // A failed read renders in place of the empty hint and stays until a successful one
             // replaces it — a log line is not enough.
             let body: Element<'_, HomeMessage> = if let Some(err) = &self.history_error {
                 super::widgets::error_banner(err)
             } else {
-                text(empty_hint)
+                text("No messages yet. Type something below to start.")
                     .color(theme::TEXT_SECONDARY)
                     .size(theme::TEXT_13)
                     .into()
@@ -963,7 +951,7 @@ impl HomeState {
                 } else {
                     "send text message"
                 },
-                id: Some(CHAT_COMPOSER_ID),
+                id: CHAT_COMPOSER_ID,
                 attachments_on_paste: true,
             },
         );
@@ -1031,10 +1019,6 @@ impl HomeState {
     #[expect(clippy::too_many_lines)]
     pub fn update(&mut self, msg: HomeMessage) -> Task<HomeMessage> {
         match msg {
-            HomeMessage::WorkspaceChanged(ws_name) => {
-                self.selected_workspace = Some(ws_name);
-                Task::none()
-            }
             HomeMessage::InputChanged(action) => match action {
                 super::editor_widget::EditorAction::PasteAttachments {
                     attachments,
@@ -1192,10 +1176,8 @@ impl HomeState {
                 let clear_task = Task::perform(
                     async move {
                         // Clear the session the admin actually talks to — the same resolution as
-                        // routing and the chat /clear command: the workspace comes from the admin's
-                        // DB record, never the GUI picker.
-                        let (effective_role, ws) =
-                            crate::users::resolve_session_target(&sender).await;
+                        // routing and the chat /clear command: the admin's personal workspace.
+                        let (effective_role, ws) = crate::users::resolve_session_target(&sender);
                         // Fail-closed: a failed abandon aborts the clear, so no divider is
                         // inserted.
                         if let Err(e) = crate::session::clear_session(
@@ -1242,7 +1224,7 @@ impl HomeState {
                 Task::batch([self.refresh_history(), toast])
             }
             HomeMessage::CopyMessage(content) => {
-                // Raw markdown copy — no toast, matching the editor's copy-path context menu.
+                // Raw markdown copy — no toast.
                 iced::clipboard::write(content)
             }
             HomeMessage::ReplyTo {
@@ -1493,11 +1475,6 @@ impl HomeState {
             },
         )?;
 
-        if self.selected_workspace.is_none() {
-            tracing::warn!("Home: attempted to send message without a workspace selected");
-            return Err(Task::none());
-        }
-
         // A command is read from the message's first character, and attachment markers lead the
         // text; the guard applies to the whole composer content, dictated part included.
         if trimmed.starts_with('/') && !self.attachments.is_empty() {
@@ -1646,7 +1623,7 @@ impl HomeState {
 
         let mut msg = crate::channels::ChannelMessage::new(sender.clone(), "gui", content);
         msg.reply_target = sender;
-        msg.workspace = self.selected_workspace.clone().unwrap_or_default();
+        msg.workspace = Self::conversation_workspace();
         msg.attachment_dirs = dirs;
         msg.optimistic_id.clone_from(&optimistic_id);
         msg.reply_reference = reply;
@@ -1881,12 +1858,11 @@ mod tests {
         );
     }
 
-    fn make_home_state(workspace: &str) -> HomeState {
+    fn make_home_state() -> HomeState {
         let mut state = HomeState::new();
         // Hermetic draft store bound to a throwaway temp dir so tests never touch the real draft
         // file.
         state.drafts = hermetic_draft_store();
-        state.selected_workspace = Some(workspace.to_string());
         state
     }
 
@@ -1925,16 +1901,11 @@ mod tests {
     }
 
     #[test]
-    fn the_chat_has_one_draft_and_a_workspace_switch_leaves_it_alone() {
-        let mut state = make_home_state("ws1");
+    fn the_chat_has_one_draft() {
+        let mut state = make_home_state();
         let _ = state.update(HomeMessage::InputChanged(EditorAction::Insert('h')));
+        assert_eq!(state.editor_content.text(), "h");
         assert_eq!(state.drafts.get().text, "h");
-
-        for picker in ["ws2", "ws1"] {
-            let _ = state.update(HomeMessage::WorkspaceChanged(picker.to_string()));
-            assert_eq!(state.editor_content.text(), "h", "case {picker}: text kept");
-            assert_eq!(state.drafts.get().text, "h", "case {picker}: one draft");
-        }
     }
 
     #[test]
@@ -2048,7 +2019,7 @@ mod tests {
         ];
         for (name, setup, expected) in cases {
             let (user, workspace, direction, role) = setup;
-            let mut state = make_home_state("ws1");
+            let mut state = make_home_state();
             let workspace = workspace.map_or_else(
                 || crate::users::personal_workspace_name(admin),
                 str::to_string,
@@ -2079,7 +2050,7 @@ mod tests {
     }
 
     #[test]
-    fn live_work_follows_the_conversation_not_the_selection() {
+    fn live_work_follows_the_conversation_workspace() {
         let personal = HomeState::conversation_workspace();
         let message = |workspace: &str, id: &str| {
             HomeMessage::ChatEvent(crate::ChatEvent::Message {
@@ -2103,9 +2074,9 @@ mod tests {
             })
         };
 
-        // The project the picker selects is where the work that follows runs — not where the
-        // conversation's live traffic lands.
-        let mut state = make_home_state("ws1");
+        // The conversation's live traffic lands only in the admin's personal workspace, never in a
+        // managed project's.
+        let mut state = make_home_state();
         state.sending = true;
         let _ = state.update(message("ws1", "project-1"));
         let _ = state.update(typing("ws1"));
@@ -2242,7 +2213,7 @@ mod tests {
             ),
         ];
         for (name, text) in cases {
-            let mut state = make_home_state("ws1");
+            let mut state = make_home_state();
             let draft = EditorBuffer::with_text(text, Some(HighlightLanguage::Markdown));
             state.editor_content = draft;
             let _task = state.send_message();
@@ -2271,7 +2242,7 @@ mod tests {
         HomeState,
         tokio::sync::mpsc::UnboundedReceiver<crate::audio::voice::VoiceCommand>,
     ) {
-        let mut state = make_home_state("ws1");
+        let mut state = make_home_state();
         let pipeline = a_recording_owns_the_field(&mut state, text);
         let _press = state.send_message();
         (state, pipeline)

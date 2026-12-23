@@ -85,8 +85,8 @@ fn editor_field_style(border_color: Color) -> impl Fn(&iced::Theme) -> container
     move |_theme: &iced::Theme| theme::container_style(theme::BG_ELEVATED, 4.0, 1.0, border_color)
 }
 
-/// Build a single-line shared-editor field with the app's standard chrome; `id` makes it
-/// click-to-focus.
+/// Build a single-line shared-editor field with the app's standard chrome; `id` is required for
+/// the field to take keyboard input.
 #[expect(clippy::too_many_arguments)] // shared preamble: 8 config args by design
 fn editor_field<'a, M: 'a>(
     buffer: &'a super::editor_widget::EditorBuffer,
@@ -95,22 +95,17 @@ fn editor_field<'a, M: 'a>(
     masked: bool,
     border_color: Color,
     width: Length,
-    id: Option<iced::widget::Id>,
+    id: iced::widget::Id,
     on_action: impl Fn(super::editor_widget::EditorAction) -> M + 'a,
 ) -> Element<'a, M> {
-    let mut editor = super::editor_widget::EditorWidget::new(buffer)
+    let editor = super::editor_widget::EditorWidget::new(buffer, id)
         .single_line(true)
         .masked(masked)
-        .show_gutter(false)
-        .code_mode(false)
         .enter(enter)
         .placeholder(placeholder)
         .padding(theme::PAD_5)
         .background(Some(theme::BG_ELEVATED))
         .keyboard_passthrough(super::is_dashboard_shortcut);
-    if let Some(id) = id {
-        editor = editor.id(id);
-    }
     let element = iced::Element::new(editor).map(on_action);
     container(element)
         .width(width)
@@ -125,7 +120,7 @@ pub fn single_line_editor<'a, M: 'a>(
     placeholder: impl Into<std::borrow::Cow<'a, str>>,
     submit_on_enter: bool,
     width: Length,
-    id: Option<iced::widget::Id>,
+    id: iced::widget::Id,
     on_action: impl Fn(super::editor_widget::EditorAction) -> M + 'a,
 ) -> Element<'a, M> {
     let enter = if submit_on_enter {
@@ -154,7 +149,7 @@ pub fn password_field_editor<'a, M: Clone + 'a>(
     show: bool,
     width: Length,
     highlight: bool,
-    id: Option<iced::widget::Id>,
+    id: iced::widget::Id,
     on_action: impl Fn(super::editor_widget::EditorAction) -> M + 'a,
     on_toggle: M,
 ) -> Element<'a, M> {
@@ -466,43 +461,8 @@ pub fn selectable_text<'a, Message: 'a>(
     })
 }
 
-#[must_use]
-pub fn tab_close_button<'a, Message: Clone + 'a>(
-    is_active: bool,
-    on_press: Message,
-) -> widget::Button<'a, Message> {
-    widget::button(
-        lucide::x::<iced::Theme, iced::Renderer>()
-            .size(theme::TEXT_12)
-            .color(if is_active {
-                theme::TEXT_SECONDARY
-            } else {
-                theme::TEXT_FAINT
-            }),
-    )
-    .on_press(on_press)
-    .style(theme::button_transparent)
-    .padding(0)
-}
-
 /// Horizontal inset (per side) the scrollable wrappers add; sites trim their padding by it.
 pub const SCROLL_H_PAD: f32 = 8.0;
-
-#[must_use]
-pub fn tab_scrollable<'a, Message: 'a>(
-    tab_buttons: Vec<Element<'a, Message>>,
-    scroll_id: widget::Id,
-    on_scroll: impl Fn(scrollable::Viewport) -> Message + 'a,
-) -> Element<'a, Message> {
-    container(hscroll(
-        row(tab_buttons).spacing(0).width(Length::Fill),
-        scroll_id,
-        on_scroll,
-    ))
-    .style(theme::surface_container_style)
-    .width(Length::Fill)
-    .into()
-}
 
 /// Shared vertical [`scrollable`]: thin scrollbar plus [`SCROLL_H_PAD`], Fill/Fill.
 #[must_use]
@@ -551,22 +511,6 @@ fn vscroll_base<'a, Message: 'a>(
     .style(theme::scrollbar_style)
 }
 
-/// Shared horizontal [`scrollable`]: the rail takes layout space only while it overflows.
-fn hscroll<'a, Message: 'a>(
-    content: impl Into<Element<'a, Message>>,
-    id: widget::Id,
-    on_scroll: impl Fn(scrollable::Viewport) -> Message + 'a,
-) -> Element<'a, Message> {
-    scrollable(container(content.into()).width(Length::Fill))
-        .width(Length::Fill)
-        .height(Length::Shrink)
-        .direction(theme::horizontal_scrollbar())
-        .style(theme::scrollbar_style)
-        .id(id)
-        .on_scroll(on_scroll)
-        .into()
-}
-
 /// The composer's horizontal inset, reused as chat vertical rhythm.
 pub const CHAT_VERTICAL_RHYTHM: f32 = 8.0;
 
@@ -601,7 +545,7 @@ pub struct ChatComposerOptions<'a, M> {
     /// Grey the send button when nothing can be sent; an attachment or a recording still sends.
     pub grey_on_empty: bool,
     pub send_tooltip: &'a str,
-    pub id: Option<iced::widget::Id>,
+    pub id: iced::widget::Id,
     pub attachments_on_paste: bool,
 }
 
@@ -616,9 +560,7 @@ pub fn chat_composer<'a, M: Clone + 'a>(
 ) -> Element<'a, M> {
     let send_msg_btn = send_msg.clone();
 
-    let mut editor = super::editor_widget::EditorWidget::new(content)
-        .show_gutter(false)
-        .code_mode(false)
+    let editor = super::editor_widget::EditorWidget::new(content, options.id)
         .enter(super::editor_widget::EnterBehavior::Submit)
         .placeholder(placeholder)
         .min_height(options.min_height)
@@ -627,9 +569,6 @@ pub fn chat_composer<'a, M: Clone + 'a>(
         .background(Some(theme::BG_ELEVATED))
         .attachments_on_paste(options.attachments_on_paste)
         .keyboard_passthrough(super::is_dashboard_shortcut);
-    if let Some(id) = options.id {
-        editor = editor.id(id);
-    }
     let input_editor: Element<'a, M> =
         container(iced::Element::new(editor).map(move |action| match action {
             super::editor_widget::EditorAction::Submit => send_msg.clone(),
@@ -708,50 +647,6 @@ pub fn diff_stats_row<'a, Message: 'a>(added: i64, removed: i64, size: f32) -> R
         .align_y(Alignment::Center)
 }
 
-/// The git diff-stats content; `None` when there is nothing to show. The file count and the "left
-/// out" warning show even at zero line counts, so no file is dropped silently.
-#[must_use]
-pub fn git_diff_stats<'a, Message: 'a>(
-    added: i64,
-    removed: i64,
-    huge_binary_file_count: usize,
-    omitted_file_count: usize,
-    size: f32,
-) -> Option<Row<'a, Message>> {
-    if added == 0 && removed == 0 && huge_binary_file_count == 0 && omitted_file_count == 0 {
-        return None;
-    }
-    let mut parts: Vec<Element<'a, Message>> = Vec::new();
-    if added != 0 || removed != 0 {
-        parts.push(diff_stats_row(added, removed, size).into());
-    }
-    if huge_binary_file_count > 0 {
-        let label = format!("{huge_binary_file_count} files");
-        parts.push(
-            lucide::files::<iced::Theme, iced::Renderer>()
-                .size(size)
-                .color(theme::TEXT_MUTED)
-                .into(),
-        );
-        parts.push(text(label).size(size).color(theme::TEXT_SECONDARY).into());
-    }
-    if omitted_file_count > 0 {
-        let label = format!("{omitted_file_count} left out");
-        parts.push(
-            lucide::triangle_alert::<iced::Theme, iced::Renderer>()
-                .size(size)
-                .color(theme::STATUS_WARNING)
-                .into(),
-        );
-        parts.push(text(label).size(size).color(theme::STATUS_WARNING).into());
-    }
-    Some(
-        Row::with_children(parts)
-            .spacing(theme::SPACE_3)
-            .align_y(Alignment::Center),
-    )
-}
-
 pub async fn debounce_sleep(ms: u64, generation: u64) -> u64 {
     tokio::time::sleep(Duration::from_millis(ms)).await;
     generation
@@ -763,9 +658,6 @@ pub struct TreeNode {
     pub full_path: String,
     pub is_dir: bool,
     pub children: Vec<TreeNode>,
-    pub error: Option<String>,
-    /// Whether gitignore marked this node ignored — rendered dimmed, never hidden.
-    pub ignored: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -774,7 +666,7 @@ pub(crate) enum TreeNavDirection {
     Down,
 }
 
-/// Shared file-tree state used by both the editor and diff dashboard pages.
+/// Shared file-tree state used by the diff dashboard page.
 pub struct FileTree {
     pub nodes: Vec<TreeNode>,
     pub expanded_dirs: HashSet<String>,
@@ -989,7 +881,7 @@ const JETBRAINS_MONO_ADVANCE: f32 = 0.6;
 const LUCIDE_ADVANCE: f32 = 1.0;
 
 /// Width in px of `chars` glyphs of JetBrains Mono at `size` px — exact for every glyph the tree
-/// renders (see [`JETBRAINS_MONO_ADVANCE`]); the workspace picker sizes itself with it too.
+/// renders (see [`JETBRAINS_MONO_ADVANCE`]). The diff tree panel sizes itself with it.
 #[must_use]
 #[expect(clippy::cast_precision_loss)] // usize glyph count → px width
 pub(crate) fn mono_text_width(chars: usize, size: f32) -> f32 {
@@ -1676,8 +1568,6 @@ mod tests {
             full_path: path.into(),
             is_dir: false,
             children: vec![],
-            error: None,
-            ignored: false,
         }
     }
 
@@ -1687,8 +1577,6 @@ mod tests {
             full_path: path.into(),
             is_dir: true,
             children,
-            error: None,
-            ignored: false,
         }
     }
 

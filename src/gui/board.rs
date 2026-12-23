@@ -1301,12 +1301,6 @@ impl BoardState {
         self.selected_ticket.is_some() || self.selected_loading || self.detail_error.is_some()
     }
 
-    /// Whether the mid-pipeline cancel confirmation is up — raised from a board card, so it can be
-    /// open with no ticket modal behind it.
-    pub(crate) const fn cancel_confirm_open(&self) -> bool {
-        self.pending_cancel.is_some()
-    }
-
     fn modal_dialog<'a>(
         content: impl Into<Element<'a, BoardMessage>>,
         width: f32,
@@ -1723,7 +1717,7 @@ impl BoardState {
                 // Board keeps its legacy always-active send button; Home greys it on empty input.
                 grey_on_empty: false,
                 send_tooltip: "send comment",
-                id: Some(iced::widget::Id::new("board_comment_composer")),
+                id: iced::widget::Id::new("board_comment_composer"),
                 attachments_on_paste: false,
             },
         ))

@@ -47,16 +47,6 @@ crate::columns! {
     }
 }
 
-crate::columns! {
-    EDITOR_TAB_COLUMNS [ET] {
-        FILE_PATH    => "file_path",
-        TAB_ORDER    => "tab_order",
-        IS_ACTIVE    => "is_active",
-        IS_DIRTY     => "is_dirty",
-        DIRTY_CONTENT => "dirty_content",
-    }
-}
-
 #[derive(Clone, Copy)]
 struct GenerationColumn {
     name: &'static str,
@@ -958,12 +948,9 @@ impl WorkspaceStore {
 
     /// Delete a workspace by name. The shared plans folder is removed first (fail-closed: a failed
     /// removal aborts the deletion), then context rows are cascaded, the Manager's session and its
-    /// plans-changes baseline are deleted, the admin's `selected_workspace` is resolved onto
-    /// [`crate::users::fallback_workspace_name`]'s pick, and every other user's selection naming it
-    /// is cleared. The research runs are cancelled and swept first, and the job rows and undelivered
-    /// stop notices are deleted in the workspace-row transaction. Returns the admin's active
-    /// project.
-    pub async fn delete(&self, name: &str) -> Result<Option<String>> {
+    /// plans-changes baseline are deleted. The research runs are cancelled and swept first, and the
+    /// job rows and undelivered stop notices are deleted in the workspace-row transaction.
+    pub async fn delete(&self, name: &str) -> Result<()> {
         // Fail-closed: boot SKIPS jobs whose workspace is unresolvable, so a failed abandon
         // followed by a deleted row would orphan them permanently. The deletion aborts instead.
         let swept = crate::jobs::abandon_workspace_research_runs(name).await?;
@@ -988,34 +975,6 @@ impl WorkspaceStore {
             db::params![manager_id.as_str()],
         )
         .await?;
-        tx.execute(
-            "UPDATE users SET selected_workspace = NULL WHERE selected_workspace = ?1",
-            db::params![name],
-        )
-        .await?;
-        let surviving = tx
-            .query_map_strict("SELECT name FROM workspaces", db::params![], |row| {
-                row.get::<String>(0)
-            })
-            .await?;
-        let next = crate::users::fallback_workspace_name(surviving.iter().map(String::as_str));
-        tx.execute(
-            "UPDATE users SET selected_workspace = ?1 WHERE name = ?2 AND \
-             (selected_workspace IS NULL \
-              OR selected_workspace NOT IN (SELECT name FROM workspaces))",
-            db::params![next, crate::users::ADMIN_USER_NAME],
-        )
-        .await?;
-        let active_now = tx
-            .query_map_strict(
-                "SELECT selected_workspace FROM users WHERE name = ?1",
-                db::params![crate::users::ADMIN_USER_NAME],
-                |row| row.get::<Option<String>>(0),
-            )
-            .await?
-            .into_iter()
-            .next()
-            .flatten();
         // Remaining job rows go with the workspace row in ONE atomic commit; CASCADE removes their
         // rosters.
         let remaining = tx
@@ -1040,7 +999,7 @@ impl WorkspaceStore {
         }
         crate::workspace_index::remove_engine(name);
         clear_pending_pickup_cooldown(name);
-        Ok(active_now)
+        Ok(())
     }
 
     pub async fn set_status(&self, name: &str, status: &WorkspaceStatus) -> Result<()> {
@@ -1446,90 +1405,6 @@ impl WorkspaceStore {
             .await?;
         Ok(())
     }
-
-    /// Save the current set of open editor tabs for a workspace. Replaces all existing records for
-    /// this workspace.
-    pub async fn save_editor_tabs(&self, name: &str, tabs: &[EditorTabRecord]) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        tx.execute(
-            "DELETE FROM editor_tabs WHERE workspace_name = ?1",
-            db::params![name],
-        )
-        .await?;
-        for tab in tabs {
-            tx.execute(
-                "INSERT INTO editor_tabs (workspace_name, file_path, tab_order, is_active, is_dirty, dirty_content) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                db::params![
-                    name,
-                    tab.file_path.clone(),
-                    i64::try_from(tab.tab_order).unwrap_or(i64::MAX),
-                    i64::from(tab.is_active),
-                    i64::from(tab.is_dirty),
-                    tab.dirty_content.clone(),
-                ],
-            )
-            .await?;
-        }
-        tx.commit().await?;
-        Ok(())
-    }
-
-    pub async fn load_editor_tabs(&self, name: &str) -> Result<Vec<EditorTabRecord>> {
-        let rows = self.conn
-            .query_map(
-                &format!("SELECT {EDITOR_TAB_COLUMNS} FROM editor_tabs WHERE workspace_name = ?1 ORDER BY tab_order"),
-                db::params![name],
-                |row| -> std::result::Result<EditorTabRecord, String> {
-                    Ok(EditorTabRecord {
-                        file_path: row
-                            .get::<String>(COL_ET_FILE_PATH)
-                            .map_err(|e| format!("failed to read file_path: {e}"))?,
-                        tab_order: usize::try_from(
-                            row.get::<i64>(COL_ET_TAB_ORDER)
-                                .map_err(|e| format!("failed to read tab_order: {e}"))?,
-                        )
-                        .unwrap_or(0),
-                        is_active: row
-                            .get::<bool>(COL_ET_IS_ACTIVE)
-                            .map_err(|e| format!("failed to read is_active: {e}"))?,
-                        is_dirty: row
-                            .get::<bool>(COL_ET_IS_DIRTY)
-                            .map_err(|e| format!("failed to read is_dirty: {e}"))?,
-                        dirty_content: row
-                            .get::<Option<String>>(COL_ET_DIRTY_CONTENT)
-                            .map_err(|e| format!("failed to read dirty_content: {e}"))?,
-                    })
-                },
-            )
-            .await?;
-        let mut tabs = Vec::new();
-        for row in rows {
-            let tab = row.map_err(|e| anyhow::anyhow!("Failed to parse editor tab row: {e}"))?;
-            if tab.file_path.is_empty() || tab.file_path.trim().is_empty() {
-                // Defense-in-depth: `file_path` is NOT NULL and DB errors propagate, but an empty
-                // string could still appear — skip rather than resolve to the workspace root.
-                warn!(
-                    workspace = %name,
-                    tab_order = tab.tab_order,
-                    "Skipping editor tab with empty file_path — would resolve to workspace root"
-                );
-                continue;
-            }
-            tabs.push(tab);
-        }
-        Ok(tabs)
-    }
-}
-
-/// A single editor tab record for persistence.
-#[derive(Debug, Clone)]
-pub struct EditorTabRecord {
-    pub file_path: String,
-    pub tab_order: usize,
-    pub is_active: bool,
-    pub is_dirty: bool,
-    /// Unsaved buffer text when `is_dirty` is true.
-    pub dirty_content: Option<String>,
 }
 
 /// The `config_kv` key holding the RFC 3339 UTC timestamp of the last nightly pass start. Not a
@@ -2076,104 +1951,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn delete_resolves_the_admin_selection_and_clears_guests() {
-        // `delete()` abandons jobs through the session store; that is a no-op — selection only.
+    async fn delete_removes_the_workspace_row() {
         crate::util::test::init_test_stores().await;
         let (store, _tmp) = test_store().await;
         crate::workspace_index::init_global();
-        for name in ["doomed_ws", "survivor_a", "survivor_b", "survivor_c"] {
+        for name in ["doomed_ws", "survivor_ws"] {
             insert_direct(&store, name, &format!("/tmp/{name}"), false, false, 0, 0).await;
         }
 
-        for (name, ws) in [
-            ("alice", Some("doomed_ws")),
-            ("bob", Some("doomed_ws")),
-            ("carol", Some("other_ws")),
-            ("dave", None),
-            (crate::users::ADMIN_USER_NAME, Some("doomed_ws")),
-        ] {
-            store
-                .conn
-                .execute(
-                    "INSERT INTO users (name, selected_workspace) VALUES (?1, ?2)",
-                    crate::db::params![name, ws],
-                )
-                .await
-                .expect("seed user");
-        }
-
-        assert_eq!(
-            store.delete("doomed_ws").await.expect("delete workspace"),
-            Some("survivor_a".to_string())
-        );
+        store.delete("doomed_ws").await.expect("delete workspace");
 
         assert!(
             store.get_by_name("doomed_ws").await.unwrap().is_none(),
             "the workspace row must be deleted"
         );
-
-        for name in ["alice", "bob"] {
-            let selected = selected_workspace(&store, name).await;
-            assert_eq!(selected, None, "{name}'s selection must be cleared");
-        }
-        assert_eq!(
-            selected_workspace(&store, crate::users::ADMIN_USER_NAME)
-                .await
-                .as_deref(),
-            Some("survivor_a")
+        assert!(
+            store.get_by_name("survivor_ws").await.unwrap().is_some(),
+            "another workspace row must survive"
         );
-
-        assert_eq!(
-            selected_workspace(&store, "carol").await.as_deref(),
-            Some("other_ws")
-        );
-        assert_eq!(selected_workspace(&store, "dave").await, None);
-
-        assert_eq!(
-            store.delete("survivor_c").await.expect("delete workspace"),
-            Some("survivor_a".to_string())
-        );
-        assert_eq!(
-            selected_workspace(&store, crate::users::ADMIN_USER_NAME)
-                .await
-                .as_deref(),
-            Some("survivor_a")
-        );
-
-        store
-            .conn
-            .execute(
-                "UPDATE users SET selected_workspace = NULL WHERE name = ?1",
-                crate::db::params![crate::users::ADMIN_USER_NAME],
-            )
-            .await
-            .expect("clear the admin selection");
-        assert_eq!(
-            store.delete("survivor_b").await.expect("delete workspace"),
-            Some("survivor_a".to_string())
-        );
-
-        assert_eq!(
-            store.delete("survivor_a").await.expect("delete workspace"),
-            None
-        );
-        assert_eq!(
-            selected_workspace(&store, crate::users::ADMIN_USER_NAME).await,
-            None
-        );
-    }
-
-    async fn selected_workspace(store: &WorkspaceStore, name: &str) -> Option<String> {
-        store
-            .conn
-            .query_optional(
-                "SELECT selected_workspace FROM users WHERE name = ?1",
-                crate::db::params![name],
-                |row| row.get::<Option<String>>(0),
-            )
-            .await
-            .expect("query user workspace")
-            .flatten()
     }
 
     #[test]

@@ -1,5 +1,5 @@
-//! Git diff parsing — unified diff output into structured data, with untracked content assembled
-//! into synthetic entries. The subprocess wrappers live in [`crate::git::commands`].
+//! Git diff parsing — unified diff output into structured data. The subprocess wrappers live in
+//! [`crate::git::commands`].
 
 use tracing::warn;
 
@@ -11,14 +11,12 @@ pub enum DiffFileStatus {
     Added,
     Deleted,
     Renamed,
-    Untracked,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffContent {
     Parseable,
     Binary,
-    TooLarge(u64),
 }
 
 #[derive(Debug, Clone)]
@@ -43,16 +41,6 @@ impl DiffFile {
         }
     }
 
-    #[must_use]
-    pub const fn placeholder(path: String, content: DiffContent) -> Self {
-        Self {
-            path,
-            old_path: None,
-            hunks: Vec::new(),
-            status: DiffFileStatus::Untracked,
-            content,
-        }
-    }
     #[must_use]
     pub(crate) fn has_parseable_content(&self) -> bool {
         matches!(self.content, DiffContent::Parseable)
@@ -249,28 +237,6 @@ pub fn parse_git_diff(diff_output: &str) -> Vec<DiffFile> {
     }
     parser.flush();
     parser.files
-}
-
-/// A [`DiffFile`] for an untracked file (all lines added).
-#[must_use]
-pub fn make_untracked_diff_file(path: &str, content: &str) -> DiffFile {
-    let lines: Vec<DiffLine> = content
-        .lines()
-        .enumerate()
-        .map(|(idx, line)| DiffLine {
-            kind: DiffLineKind::Added,
-            old_line_number: None,
-            new_line_number: Some(idx + 1),
-            content: line.trim_end_matches('\r').to_string(),
-        })
-        .collect();
-
-    let hunk = DiffHunk {
-        header: format!("@@ -0,0 +1,{} @@ new file", lines.len()),
-        lines,
-    };
-
-    DiffFile::new(path.to_string(), vec![hunk], DiffFileStatus::Untracked)
 }
 
 /// Parse the unescaped `b/` path from a `diff --git a/… b/…` line.

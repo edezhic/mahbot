@@ -1172,9 +1172,14 @@ impl SettingsState {
                     SettingsMessage::AddWorkspaceResult,
                 )
             }
-            SettingsMessage::AddWorkspaceResult(Ok(_ws)) => {
+            SettingsMessage::AddWorkspaceResult(Ok(ws)) => {
                 self.close_add_workspace_modal();
-                Task::none()
+                Task::done(SettingsMessage::WorkspaceMsg(
+                    workspaces::WorkspacesMessage::Toast(super::ToastMessage::SuccessMsg(format!(
+                        "Workspace '{}' added",
+                        ws.name
+                    ))),
+                ))
             }
             SettingsMessage::AddWorkspaceResult(Err(e)) => {
                 self.add_workspace_adding = false;
@@ -1593,7 +1598,7 @@ impl SettingsState {
                                 "@username or id",
                                 false,
                                 Length::Fill,
-                                Some(Id::from(format!("bind_input:{}", user.name))),
+                                Id::from(format!("bind_input:{}", user.name)),
                                 |action| {
                                     SettingsMessage::UserMsg(users::UsersMessage::BindInputChanged(
                                         action,
@@ -2032,16 +2037,14 @@ impl SettingsState {
         editor: &custom_roles::RoleEditor,
         max_height: f32,
     ) -> Element<'_, SettingsMessage> {
-        let prompt_editor = super::editor_widget::EditorWidget::new(&editor.prompt)
-            .show_gutter(false)
-            .code_mode(false)
-            .enter(super::editor_widget::EnterBehavior::Newline)
-            .id(iced::widget::Id::from("custom_role_prompt"))
-            .keyboard_passthrough(super::is_dashboard_shortcut)
-            .placeholder("The instructions the agents of this role must always follow")
-            .min_height(CUSTOM_ROLE_PROMPT_MIN_HEIGHT)
-            .max_height(max_height)
-            .padding(theme::PAD_5);
+        let prompt_editor =
+            super::editor_widget::EditorWidget::new(&editor.prompt, "custom_role_prompt")
+                .enter(super::editor_widget::EnterBehavior::Newline)
+                .keyboard_passthrough(super::is_dashboard_shortcut)
+                .placeholder("The instructions the agents of this role must always follow")
+                .min_height(CUSTOM_ROLE_PROMPT_MIN_HEIGHT)
+                .max_height(max_height)
+                .padding(theme::PAD_5);
         container(iced::Element::new(prompt_editor).map(|action| {
             SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::Prompt(action))
         }))
@@ -2317,7 +2320,7 @@ impl SettingsState {
                         "(skipped)",
                         false,
                         Length::Fill,
-                        Some(Id::from(format!("diagnostics:{ws_name}:{i}"))),
+                        Id::from(format!("diagnostics:{ws_name}:{i}")),
                         {
                             let name = ws_name.clone();
                             move |action| {
@@ -2532,16 +2535,16 @@ impl SettingsState {
             block = block.push(
                 container(
                     iced::Element::new(
-                        super::editor_widget::EditorWidget::new(&field.buffer)
-                            .show_gutter(false)
-                            .code_mode(false)
-                            .enter(super::editor_widget::EnterBehavior::Newline)
-                            .id(Id::from(field.id.clone()))
-                            .keyboard_passthrough(super::is_dashboard_shortcut)
-                            .placeholder(field.placeholder)
-                            .min_height(110.0)
-                            .max_height(220.0)
-                            .padding(theme::PAD_5),
+                        super::editor_widget::EditorWidget::new(
+                            &field.buffer,
+                            Id::from(field.id.clone()),
+                        )
+                        .enter(super::editor_widget::EnterBehavior::Newline)
+                        .keyboard_passthrough(super::is_dashboard_shortcut)
+                        .placeholder(field.placeholder)
+                        .min_height(110.0)
+                        .max_height(220.0)
+                        .padding(theme::PAD_5),
                     )
                     .map(move |action| {
                         SettingsMessage::WorkspaceMsg(
@@ -2722,7 +2725,7 @@ impl SettingsState {
             placeholder,
             true,
             Length::Fill,
-            Some(Id::from(field.clone())),
+            Id::from(field.clone()),
             move |action| SettingsMessage::ConfigFieldAction { key, action },
         )
     }
@@ -2764,7 +2767,7 @@ impl SettingsState {
                 self.password_visible.contains(&target),
                 Length::Fill,
                 highlight,
-                Some(Id::from(field.clone())),
+                Id::from(field.clone()),
                 move |action| SettingsMessage::PasswordFieldAction { key, action },
                 SettingsMessage::TogglePasswordVisibility(target),
             ),
@@ -3394,7 +3397,7 @@ impl SettingsState {
                 .contains(&PasswordTarget::TelegramApiId),
             Length::Fixed(375.0),
             false,
-            Some(Id::new("telegram_api_id")),
+            Id::new("telegram_api_id"),
             SettingsMessage::TelegramApiIdInput,
             SettingsMessage::TogglePasswordVisibility(PasswordTarget::TelegramApiId),
         );
@@ -3405,7 +3408,7 @@ impl SettingsState {
                 .contains(&PasswordTarget::TelegramApiHash),
             Length::Fixed(375.0),
             false,
-            Some(Id::new("telegram_api_hash")),
+            Id::new("telegram_api_hash"),
             SettingsMessage::TelegramApiHashInput,
             SettingsMessage::TogglePasswordVisibility(PasswordTarget::TelegramApiHash),
         );
@@ -3508,7 +3511,7 @@ impl SettingsState {
                     effective.clone(),
                     true,
                     Length::Fill,
-                    Some(Id::from(field.clone())),
+                    Id::from(field.clone()),
                     move |action| {
                         if matches!(action, EditorAction::Submit) {
                             order_submit.clone()
@@ -3940,7 +3943,7 @@ fn modal_dialog<'a>(
                 field.placeholder,
                 true,
                 Length::Fixed(375.0),
-                Some(Id::new(field.id)),
+                Id::new(field.id),
                 field.on_input,
             ),
             None,

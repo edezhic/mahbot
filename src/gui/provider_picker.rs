@@ -434,7 +434,7 @@ impl State {
                 self.revealed == Some(field),
                 Length::Fill,
                 false,
-                Some(field.id()),
+                field.id(),
                 move |action| Message::Field { field, action },
                 Message::ToggleReveal(field),
             )
@@ -444,7 +444,7 @@ impl State {
                 placeholder,
                 true,
                 Length::Fill,
-                Some(field.id()),
+                field.id(),
                 move |action| Message::Field { field, action },
             )
         }

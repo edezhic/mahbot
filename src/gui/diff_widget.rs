@@ -654,7 +654,7 @@ pub fn build_file_buffers(
             }
         }
 
-        // The file-header and binary/too-large placeholder rows are Iced widgets in `diff.rs`;
+        // The file-header and binary placeholder rows are Iced widgets in `diff.rs`;
         // only parseable content gets a buffer.
         if !file.has_parseable_content() {
             continue;
@@ -912,14 +912,6 @@ mod tests {
             Case {
                 name: "binary file skipped",
                 files: vec![file_with_content("binary.bin", DiffContent::Binary)],
-                ..Case::default()
-            },
-            Case {
-                name: "too large file skipped",
-                files: vec![file_with_content(
-                    "large.bin",
-                    DiffContent::TooLarge(5_000_000),
-                )],
                 ..Case::default()
             },
             Case {

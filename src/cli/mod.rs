@@ -829,8 +829,7 @@ pub(crate) const FAMILIES: &[Family] = &[
         tool: "workspace",
         reference: Some("workspace_reference.md"),
         purpose: "Work with the running product's workspaces — add, delete or re-analyse one, \
-         its commands, its profile, the active project and its maintenance — \
-         plus their tickets and board",
+         its commands, its profile and its maintenance — plus their tickets and board",
         surface: Surface::Operations(&[
             REFERENCE_OPERATION,
             operation(
@@ -992,15 +991,6 @@ pub(crate) const FAMILIES: &[Family] = &[
                          '--unit-test=' to clear it",
                     ),
                 ],
-            ),
-            operation(
-                "use",
-                "Make a workspace the active project",
-                &[flag(
-                    "workspace",
-                    FlagKind::Value,
-                    "The managed workspace to make active",
-                )],
             ),
             PROFILE_READ,
             PROFILE_CONFIRM,

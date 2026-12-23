@@ -1,7 +1,6 @@
-//! Per-account identity, workspace preference and channel bindings, in two tables of the
-//! consolidated database (`core.db`): `users` (`name`, `selected_workspace`, `granted_tools`,
-//! `memory_inventory_day`) and `user_channels` (a channel+identifier bound to an account, with its
-//! `reply_target`).
+//! Per-account identity and channel bindings, in two tables of the consolidated database
+//! (`core.db`): `users` (`name`, `granted_tools`, `memory_inventory_day`) and `user_channels` (a
+//! channel+identifier bound to an account, with its `reply_target`).
 //!
 //! Identity is independent of any channel: changing a Telegram `@username` changes nothing.
 //!
@@ -9,9 +8,9 @@
 //! guest, and all route to the single Assistant, so none stores a role.
 //!
 //! A name is the identity AND the personal-workspace folder, so a new name is refused when it
-//! collides with an existing one once case and Unicode composition are ignored. A NULL
-//! `selected_workspace` means `~/.mahbot/userspaces/<name>/`, computed on the fly — no
-//! `workspaces` row, no board pipeline, maintainer or diagnostics discovery.
+//! collides with an existing one once case and Unicode composition are ignored. Every account's
+//! workspace is `~/.mahbot/userspaces/<name>/`, computed on the fly — no `workspaces` row, no
+//! board pipeline, maintainer or diagnostics discovery.
 
 use crate::Role;
 use crate::Workspace;
@@ -48,7 +47,6 @@ pub(crate) fn store_if_ready() -> Option<&'static UserStore> {
 crate::columns! {
     USERS_COLUMNS [USERS] {
         NAME                => "name",
-        SELECTED_WORKSPACE  => "selected_workspace",
         GRANTED_TOOLS       => "granted_tools",
     }
 }
@@ -228,9 +226,6 @@ impl UserStore {
             .map(Option::flatten)
     }
 
-    async fn get_selected_workspace_name(&self, user_name: &str) -> Result<Option<String>> {
-        self.user_column("selected_workspace", user_name).await
-    }
     pub async fn user_exists(&self, name: &str) -> Result<bool> {
         let rows = self
             .conn
@@ -327,7 +322,6 @@ impl UserStore {
         Ok(UserRecordEntry {
             record: UserRecord {
                 name,
-                selected_workspace: row.get::<Option<String>>(COL_USERS_SELECTED_WORKSPACE)?,
                 granted_tools: parse_grants(row.get::<Option<String>>(COL_USERS_GRANTED_TOOLS)?)?,
                 channels,
             },
@@ -359,19 +353,6 @@ impl UserStore {
 
     pub async fn list_users(&self) -> Result<Vec<UserRecordEntry>> {
         self.list_users_where("", db::params![]).await
-    }
-
-    /// Set the account's selected managed workspace. `None` clears the column — the account's
-    /// personal workspace (computed on the fly); `Some(name)` selects that managed workspace.
-    pub(crate) async fn set_selected_workspace(
-        &self,
-        name: &str,
-        workspace_name: Option<&str>,
-    ) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        upsert_user_column(&tx, name, "selected_workspace", workspace_name).await?;
-        tx.commit().await?;
-        Ok(())
     }
 
     /// The local day (`YYYY-MM-DD`) of the last nightly memory inventory ask, if any.
@@ -566,7 +547,6 @@ pub(crate) async fn set_memory_inventory_day_in_tx(
 #[derive(Debug, Clone)]
 pub struct UserRecord {
     pub name: String,
-    pub selected_workspace: Option<String>,
     /// The `users.granted_tools` JSON array, byte-sorted; a grant recorded for the admin is listed
     /// like any other.
     pub granted_tools: Vec<String>,
@@ -761,52 +741,8 @@ pub(crate) async fn ensure_personal_workspace(name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The account's admin-aware selected workspace name — the single resolution primitive, shared by
-/// routing and the GUI.
-///
-/// Membership is admin-only: the admin gets their stored selection, a guest ALWAYS
-/// `personal:{user}`, a managed selection clamped with a warning. NULL and a missing row yield
-/// `personal:{user}`; `None` is a failed read.
-pub(crate) async fn resolve_selected_workspace_name(user_name: &str) -> Option<String> {
-    let stored = match store().get_selected_workspace_name(user_name).await {
-        Ok(stored) => stored,
-        Err(e) => {
-            warn!(user_name = %user_name, error = %e, "Failed to read selected workspace");
-            return None;
-        }
-    };
-    if is_admin_name(user_name) {
-        return Some(match stored {
-            Some(ws) if !is_personal_workspace(&ws) => ws,
-            _ => personal_workspace_name(user_name),
-        });
-    }
-    if let Some(ws) = stored
-        && !is_personal_workspace(&ws)
-    {
-        warn!(
-            user_name = %user_name,
-            workspace = %ws,
-            "guest has a managed selected_workspace — clamping to their personal workspace"
-        );
-    }
-    Some(personal_workspace_name(user_name))
-}
-
-/// The first managed name in the picker's order; start-up and a deletion share it, so a restart
-/// never changes the active project.
-#[must_use]
-pub(crate) fn fallback_workspace_name<'a>(
-    names: impl IntoIterator<Item = &'a str>,
-) -> Option<&'a str> {
-    names
-        .into_iter()
-        .filter(|name| !is_personal_workspace(name))
-        .min()
-}
-
-/// Every `workspaces` row except a personal space, in the picker's order. Consumers: the
-/// Assistant's `workspace` tool and the path tool's admin write policy.
+/// Every `workspaces` row except a personal space, name-ordered. Consumers: the Assistant's
+/// `workspace` tool and the path tool's admin write policy.
 pub async fn managed_workspaces() -> Result<Vec<Workspace>> {
     let store = crate::workspace::WORKSPACES
         .get()
@@ -817,15 +753,6 @@ pub async fn managed_workspaces() -> Result<Vec<Workspace>> {
         .into_iter()
         .filter(|ws| !is_personal_workspace(&ws.name))
         .collect())
-}
-
-/// [`resolve_selected_workspace_name`] plus the workspace: a failed read yields
-/// `Ok(Some(personal))`, and `Ok(None)` only when the stored selection does not resolve.
-async fn get_workspace(user_name: &str) -> Result<Option<Workspace>> {
-    match resolve_selected_workspace_name(user_name).await {
-        Some(ws_name) => resolve_workspace(&ws_name).await,
-        None => Ok(Some(personal_workspace_struct(user_name))),
-    }
 }
 
 /// Synthesize a personal workspace (`personal:{user}`) for a name that is not a `workspaces` row:
@@ -864,26 +791,11 @@ pub(crate) fn personal_workspace_struct(user_name: &str) -> Workspace {
     ws
 }
 
-pub async fn resolve_workspace_for_user_name(user_name: &str) -> Workspace {
-    match get_workspace(user_name).await {
-        Ok(Some(ws)) => ws,
-        Ok(None) => {
-            warn!(
-                user_name = %user_name,
-                "workspace resolution: selected_workspace points to non-existent workspace; \
-                 falling back to personal workspace",
-            );
-            personal_workspace_struct(user_name)
-        }
-        Err(e) => {
-            warn!(
-                user_name = %user_name,
-                error = %e,
-                "workspace resolution: database error; falling back to personal workspace",
-            );
-            personal_workspace_struct(user_name)
-        }
-    }
+/// The workspace an account's own turns run in: always its personal workspace, computed on the
+/// fly with no store read.
+#[must_use]
+pub fn resolve_workspace_for_user_name(user_name: &str) -> Workspace {
+    personal_workspace_struct(user_name)
 }
 
 #[must_use]
@@ -909,40 +821,11 @@ pub(crate) fn enforce_personal_pinning(
     Some(personal_workspace_name(user_name))
 }
 
-/// The Assistant always works in the user's personal workspace, giving path-dependent callers its
-/// filesystem path; other roles pass through. An empty `user_name` disables pinning, so a caller
-/// must pass a resolvable user (the voice path passes [`ADMIN_USER_NAME`]). Accepted: media written
-/// before pinning into a managed workspace's `uploads/`/`generated/` stays there, unreachable by
-/// Assistant tools.
+/// The (role, workspace) an account's messages route to — the Assistant in the account's own
+/// personal workspace, so ClearChat clears the actual recipient.
 #[must_use]
-pub fn effective_workspace_for_role(role: Role, ws: Workspace, user_name: &str) -> Workspace {
-    if !is_pinned_role(role) {
-        return ws;
-    }
-    // Asymmetric with `enforce_personal_pinning`: an already-personal name stays, even another
-    // user's.
-    if is_personal_workspace(&ws.name) {
-        return ws;
-    }
-    if user_name.is_empty() {
-        tracing::error!(
-            role = %role.as_str(),
-            workspace = %ws.name,
-            "Personal-workspace pin bypassed: pinned role with empty user_name — caller must pass a resolvable user"
-        );
-        return ws;
-    }
-    personal_workspace_struct(user_name)
-}
-
-/// The (role, workspace) an account's messages route to — the same resolution as routing, so
-/// ClearChat clears the actual recipient.
-pub async fn resolve_session_target(user_name: &str) -> (Role, Workspace) {
-    let ws = resolve_workspace_for_user_name(user_name).await;
-    (
-        Role::Assistant,
-        effective_workspace_for_role(Role::Assistant, ws, user_name),
-    )
+pub fn resolve_session_target(user_name: &str) -> (Role, Workspace) {
+    (Role::Assistant, personal_workspace_struct(user_name))
 }
 
 /// Matched exactly, or as `target:thread`. First match wins for group chats shared by several
@@ -1107,59 +990,6 @@ pub(crate) mod test_util {
                 .bind_channel("bob", "telegram", "bob")
                 .await
                 .expect("failed to bind bob telegram");
-        }
-    }
-
-    /// Run `body`, restoring the shared admin row's `selected_workspace` afterwards, including on a
-    /// panic, so a failed assertion cannot leak a test-only workspace into the sibling tests.
-    pub(crate) async fn with_admin_workspace_restored<F>(body: F)
-    where
-        F: std::future::Future<Output = ()>,
-    {
-        use futures_util::FutureExt as _;
-
-        let store = store();
-        let previous = store
-            .get_selected_workspace_name(ADMIN_USER_NAME)
-            .await
-            .expect("read admin selected_workspace");
-        let outcome = std::panic::AssertUnwindSafe(body).catch_unwind().await;
-        store
-            .set_selected_workspace(ADMIN_USER_NAME, previous.as_deref())
-            .await
-            .expect("restore admin selected_workspace");
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
-        }
-    }
-
-    /// Run `body` with the given `(path, name)` fixtures seeded into the shared workspace store,
-    /// deleting each row afterwards, including on a panic, so a failed assertion cannot leak a
-    /// test-only workspace into sibling tests that share the process-global store; the seeding is
-    /// inside the guard too. Unwinding by hand, like [`with_admin_workspace_restored`]: the cleanup
-    /// awaits the store.
-    pub(crate) async fn with_test_workspaces<F>(workspaces: &[(&str, &str)], body: F)
-    where
-        F: std::future::Future<Output = ()>,
-    {
-        use futures_util::FutureExt as _;
-
-        let outcome = std::panic::AssertUnwindSafe(async {
-            for (path, name) in workspaces {
-                crate::util::test::create_test_workspace(path, name).await;
-            }
-            body.await;
-        })
-        .catch_unwind()
-        .await;
-        for (_, name) in workspaces {
-            crate::workspace::store()
-                .delete(name)
-                .await
-                .expect("delete test workspace");
-        }
-        if let Err(panic) = outcome {
-            std::panic::resume_unwind(panic);
         }
     }
 }
@@ -1472,32 +1302,6 @@ mod tests {
     /// project or another user's; non-pinned roles pass through.
     #[test]
     fn enforce_personal_pinning_repins_pinned_roles_and_refuses_empty_user() {
-        // The resolution itself: the account's name and folder, an already-personal one passing
-        // through.
-        let project = Workspace {
-            name: "ws1".to_string(),
-            ..Default::default()
-        };
-        let personal = effective_workspace_for_role(Role::Assistant, project.clone(), "alice");
-        assert_eq!(personal.name, "personal:alice");
-        assert!(
-            personal.path.ends_with("userspaces/alice"),
-            "the personal workspace must use the userspaces path, got: {}",
-            personal.path
-        );
-        assert_eq!(
-            effective_workspace_for_role(Role::Engineer, project.clone(), "alice").name,
-            "ws1"
-        );
-        assert_eq!(
-            effective_workspace_for_role(Role::Assistant, personal, "alice").name,
-            "personal:alice"
-        );
-        assert_eq!(
-            effective_workspace_for_role(Role::Assistant, project, "").name,
-            "ws1"
-        );
-
         assert_eq!(
             enforce_personal_pinning(Role::Assistant, "proj-ws", "alice"),
             Some("personal:alice".to_string())
@@ -1519,32 +1323,5 @@ mod tests {
             enforce_personal_pinning(Role::Assistant, "proj-ws", ""),
             None
         );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(gui_admin_workspace)] // writes the shared seeded admin row
-    async fn resolve_workspace_for_user_name_is_admin_aware() {
-        crate::util::test::init_test_stores().await;
-        let store = store();
-        crate::util::test::create_test_workspace("/tmp/resolve_admin_aware_ws", "ws_admin_aware")
-            .await;
-
-        // A guest's managed selection is still clamped to the personal workspace.
-        store
-            .set_selected_workspace("u_managed", Some("ws_admin_aware"))
-            .await
-            .unwrap();
-        let ws = resolve_workspace_for_user_name("u_managed").await;
-        assert_eq!(ws.name, "personal:u_managed");
-
-        crate::users::test_util::with_admin_workspace_restored(async {
-            store
-                .set_selected_workspace(ADMIN_USER_NAME, Some("ws_admin_aware"))
-                .await
-                .unwrap();
-            let ws = resolve_workspace_for_user_name(ADMIN_USER_NAME).await;
-            assert_eq!(ws.name, "ws_admin_aware");
-        })
-        .await;
     }
 }

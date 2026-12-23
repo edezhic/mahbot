@@ -1,5 +1,4 @@
-//! Git wrappers, failures and diffs.
+//! Git wrappers and diffs.
 
 pub(crate) mod commands;
 pub(crate) mod diff_parse;
-pub(crate) mod failure;

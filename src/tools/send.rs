@@ -1140,10 +1140,6 @@ mod tests {
         let store = crate::users::store();
         store.add_user("mirror_user").await.unwrap();
         store
-            .set_selected_workspace("mirror_user", Some(&ws.name))
-            .await
-            .unwrap();
-        store
             .bind_channel("mirror_user", "spy", "mirror_user")
             .await
             .unwrap();

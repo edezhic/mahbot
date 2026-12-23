@@ -429,9 +429,7 @@ fn publish_recording(event: RecordingEvent) {
 
 pub(crate) async fn broadcast_notice(message: &str) {
     let user_name = crate::users::ADMIN_USER_NAME;
-    let ws = crate::users::resolve_workspace_for_user_name(user_name).await;
-    // Assistant conversations live in the admin's personal workspace.
-    let ws = crate::users::effective_workspace_for_role(crate::Role::Assistant, ws, user_name);
+    let ws = crate::users::resolve_workspace_for_user_name(user_name);
     crate::channels::broadcast_and_persist_agent_response(
         user_name,
         "voice",

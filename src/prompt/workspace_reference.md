@@ -10,26 +10,25 @@ Bracketed fields are the ones the action reads.
 - `reference` — this text, whole: every action, every field, and what is inert where.
 - `list` (`workspace`) — the managed workspaces, read live: name, status in parentheses together
   with `, paused`, `, maintenance on` and the reason it is waiting when its profile is unconfirmed or
-  its confirmed profile is invalid, then the project folder; the active one is marked, or the listing
-  says none is. Without `workspace`, every managed workspace; with it, only the one named. Use it for
-  any question about current state — the `<managed-workspaces>` block is a session-start snapshot and
-  carries neither state.
-- `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, active, commands.
+  its confirmed profile is invalid, then the project folder. Without `workspace`, every managed
+  workspace; with it, only the one named. Use it for any question about current state — the
+  `<managed-workspaces>` block is a session-start snapshot and carries neither state.
+- `show` (`workspace`) — one workspace: path, status, pipeline, maintenance, commands.
   The `- pipeline:` line is `paused`, `waiting for its profile to be confirmed`, `its confirmed
   profile is invalid — running on the default`, `nothing to claim` while its first discovery has not
   run or has failed, or `running`.
   A confirmed profile this build cannot read never stops the workspace: the line says it runs on the
   default, and the line under it names what cannot be read. A workspace being re-analysed is
   `running`.
-- `add` (`name`, `path`) — add a project directory and make it active; it starts pending, and its
-  pipeline does not run until its profile is confirmed. Its first discovery pass begins by itself
-  once the model provider is configured. A fresh plans folder is created for the workspace under
-  the product's data directory (`plans/<workspace>/`). Managed workspaces are for software projects
-  only — documents, notes and research files go in the personal workspace. The name is up to 40
-  ASCII letters and underscores, starting with a letter, not a name the platform reserves for a
-  device (`con`, `prn`, `aux`, `nul`, any casing), and must be unique regardless of case;
-  `path` must be an existing directory (absolute, relative or `~`, resolved where the call runs)
-  that does not overlap the product's plans folder.
+- `add` (`name`, `path`) — add a project directory; it starts pending, and its pipeline does not run
+  until its profile is confirmed. Its first discovery pass begins by itself once the model provider
+  is configured. A fresh plans folder is created for the workspace under the product's data
+  directory (`plans/<workspace>/`). Managed workspaces are for software projects only — documents,
+  notes and research files go in the personal workspace. The name is up to 40 ASCII letters and
+  underscores, starting with a letter, not a name the platform reserves for a device (`con`, `prn`,
+  `aux`, `nul`, any casing), and must be unique regardless of case; `path` must be an existing
+  directory (absolute, relative or `~`, resolved where the call runs) that does not overlap the
+  product's plans folder.
 - `delete` (`workspace`) — remove a workspace, its jobs, its research runs, its plans folder and
   the Manager's plans state and session; the project folder and the tickets stay on disk.
 - `pause` / `resume` (`workspace`) — freeze or unfreeze a pipeline: no stage advances, and every
@@ -82,7 +81,6 @@ Bracketed fields are the ones the action reads.
   it.
 - `reset_profile` (`workspace`) — return every profile field to the shipped default, keeping the
   confirmation.
-- `use` (`workspace`) — make a workspace the active project.
 - `board` (`workspace`, `phase`) — the tickets of the addressed workspaces, one line each: who
   filed it, its phase, its id and its title. Without `workspace`, every managed workspace's tickets
   come back together, each id carrying its project. Every non-archived ticket is listed, finished

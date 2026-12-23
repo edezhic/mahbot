@@ -17,7 +17,7 @@ pub enum WorkspacesMessage {
     DeleteWorkspace(String),
     ConfirmDelete(String),
     CancelDelete,
-    DeleteResult(Result<(String, Option<String>), String>),
+    DeleteResult(String, Result<(), String>),
     Reanalyze(String),
     ReanalyzeResult(Result<(), String>),
 
@@ -431,26 +431,28 @@ impl WorkspacesState {
             }
             WorkspacesMessage::ConfirmDelete(name) => {
                 self.delete_target = None;
+                let workspace_name = name.clone();
                 Task::perform(
                     async move {
                         crate::workspace::store()
                             .delete(&name)
                             .await
-                            .map(|moved_to| (name, moved_to))
                             .map_err(|e| e.to_string())
                     },
-                    WorkspacesMessage::DeleteResult,
+                    move |result| WorkspacesMessage::DeleteResult(workspace_name.clone(), result),
                 )
             }
             WorkspacesMessage::CancelDelete => {
                 self.delete_target = None;
                 Task::none()
             }
-            WorkspacesMessage::DeleteResult(Ok(_)) => {
+            WorkspacesMessage::DeleteResult(name, Ok(())) => {
                 self.load_state.clear_error();
-                Task::none()
+                Task::done(WorkspacesMessage::Toast(super::ToastMessage::SuccessMsg(
+                    format!("Workspace '{name}' deleted"),
+                )))
             }
-            WorkspacesMessage::DeleteResult(Err(e)) => {
+            WorkspacesMessage::DeleteResult(_name, Err(e)) => {
                 self.load_state.fail(e.clone());
                 Task::done(WorkspacesMessage::Toast(super::ToastMessage::Error(e)))
             }

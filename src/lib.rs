@@ -35,8 +35,7 @@ pub(crate) mod consensus;
 // a Manager why a stage's technical death stopped it.
 pub mod pipeline;
 
-// Git wrappers and diff parsing for the worktree checks, the dashboard and nightly runs; failed
-// pull/push/destination probes classified.
+// Git wrappers and diff parsing for the worktree checks, the dashboard and nightly runs.
 pub(crate) mod git;
 // Conversation persistence: the in-memory session, its store, the transcript snapshots.
 pub mod session;
@@ -47,7 +46,7 @@ pub mod users;
 pub(crate) mod personal_notes;
 // Per-workspace draft plans folders shared by the admin Assistant and each workspace's Manager.
 pub mod plans;
-// Workspace records, discovery and analysis, and the editor's open tabs.
+// Workspace records, discovery and analysis.
 pub mod workspace;
 // The per-workspace profile: who staffs the staffable stages, what verification judges by.
 pub(crate) mod workspace_profile;
@@ -59,7 +58,7 @@ pub(crate) mod address;
 pub(crate) mod outcome;
 // What one agent invocation works for: its ticket, round, run, launch, chain step or plain turn.
 pub(crate) mod work_unit;
-// The per-workspace file index shared by search, read, edit and the Git page.
+// The per-workspace file index shared by search, read and edit.
 pub mod workspace_index;
 
 // Every agent-callable tool.
