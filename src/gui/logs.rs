@@ -382,14 +382,11 @@ impl LogsState {
             .padding([theme::PAD_2, theme::PAD_8])
             .on_press_maybe((!is_active).then_some(LogMessage::ViewSelected(view)));
         container(segment)
-            .style(move |_| {
-                let background = if is_active {
-                    theme::BG_ELEVATED
-                } else {
-                    iced::Color::TRANSPARENT
-                };
-                theme::container_style(background, 4.0, 0.0, iced::Color::TRANSPARENT)
-            })
+            .style(theme::pill_style(if is_active {
+                theme::BG_ELEVATED
+            } else {
+                iced::Color::TRANSPARENT
+            }))
             .into()
     }
 

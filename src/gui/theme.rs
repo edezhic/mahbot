@@ -511,11 +511,7 @@ fn transparent_button_style(
         };
         iced::widget::button::Style {
             background: Some(Background::Color(bg)),
-            border: iced::Border {
-                radius: radius.into(),
-                width: 0.0,
-                color: Color::TRANSPARENT,
-            },
+            border: border::rounded(radius),
             ..Default::default()
         }
     }
@@ -546,11 +542,9 @@ pub fn button_danger(
     iced::widget::button::Style {
         background: Some(iced::Background::Color(base)),
         text_color: text,
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 1.0,
-            color: Color::from_rgba(1.0, 0.267, 0.4, 0.2),
-        },
+        border: border::rounded(4.0)
+            .width(1.0)
+            .color(Color::from_rgba(1.0, 0.267, 0.4, 0.2)),
         ..iced::widget::button::Style::default()
     }
 }
@@ -573,11 +567,7 @@ pub fn button_secondary(
     iced::widget::button::Style {
         background: Some(iced::Background::Color(bg)),
         text_color: text,
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 1.0,
-            color: BORDER,
-        },
+        border: border::rounded(4.0).width(1.0).color(BORDER),
         ..iced::widget::button::Style::default()
     }
 }
@@ -596,11 +586,7 @@ pub fn button_primary(
     iced::widget::button::Style {
         background: Some(iced::Background::Color(bg)),
         text_color: text,
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
+        border: border::rounded(4.0),
         ..iced::widget::button::Style::default()
     }
 }
@@ -621,11 +607,7 @@ fn button_text_style(
     iced::widget::button::Style {
         background: Some(iced::Background::Color(bg)),
         text_color: text,
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 0.0,
-            color: Color::TRANSPARENT,
-        },
+        border: border::rounded(4.0),
         ..iced::widget::button::Style::default()
     }
 }
@@ -686,11 +668,7 @@ pub fn pick_list_style(_theme: &iced::Theme, _status: pick_list::Status) -> pick
         placeholder_color: TEXT_MUTED,
         handle_color: TEXT_MUTED,
         background: Background::Color(BG_ELEVATED),
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 1.0,
-            color: BORDER_STRONG,
-        },
+        border: border::rounded(4.0).width(1.0).color(BORDER_STRONG),
     }
 }
 
@@ -698,11 +676,7 @@ pub fn pick_list_style(_theme: &iced::Theme, _status: pick_list::Status) -> pick
 pub fn pick_list_menu_style(_theme: &iced::Theme) -> iced::overlay::menu::Style {
     iced::overlay::menu::Style {
         background: Background::Color(BG_ELEVATED),
-        border: iced::Border {
-            radius: 4.0.into(),
-            width: 1.0,
-            color: BORDER_STRONG,
-        },
+        border: border::rounded(4.0).width(1.0).color(BORDER_STRONG),
         text_color: TEXT_SECONDARY,
         selected_text_color: TEXT_PRIMARY,
         selected_background: Background::Color(HOVER),
@@ -757,11 +731,7 @@ pub fn checkbox_style(_theme: &iced::Theme, status: checkbox::Status) -> checkbo
     checkbox::Style {
         background: Background::Color(background),
         icon_color: icon,
-        border: iced::Border {
-            color: border_color,
-            width: border_width,
-            radius: 4.0.into(),
-        },
+        border: border::rounded(4.0).width(border_width).color(border_color),
         text_color: Some(TEXT_PRIMARY),
     }
 }
@@ -774,11 +744,7 @@ pub(crate) fn container_style(
 ) -> container::Style {
     container::Style {
         background: Some(Background::Color(bg)),
-        border: iced::Border {
-            radius: radius.into(),
-            width,
-            color: border_color,
-        },
+        border: border::rounded(radius).width(width).color(border_color),
         ..container::Style::default()
     }
 }
@@ -806,11 +772,7 @@ pub fn bubble_style(
     move |_theme: &iced::Theme| container::Style {
         background: Some(iced::Background::Color(bg)),
         text_color,
-        border: iced::Border {
-            radius: 8.0.into(),
-            width: 0.0,
-            color: iced::Color::TRANSPARENT,
-        },
+        border: border::rounded(8.0),
         ..container::Style::default()
     }
 }
@@ -855,6 +817,11 @@ pub fn surface_container_style(_theme: &iced::Theme) -> container::Style {
 #[must_use = "style factory returns a style closure"]
 pub fn pill_style(bg: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_theme: &iced::Theme| container_style(bg, 4.0, 0.0, Color::TRANSPARENT)
+}
+
+#[must_use]
+pub fn toast_style(_theme: &iced::Theme) -> container::Style {
+    container_style(BG_ELEVATED, 20.0, 1.0, BORDER)
 }
 
 #[cfg(test)]

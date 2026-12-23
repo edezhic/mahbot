@@ -1739,22 +1739,14 @@ impl Dashboard {
                 .spacing(theme::SPACE_6)
                 .align_x(Alignment::Center);
             for toast in &self.toasts {
-                let (color, _bg) = match toast.kind {
-                    ToastKind::Success => (theme::STATUS_SUCCESS, theme::BG_ELEVATED),
-                    ToastKind::Warning => (theme::STATUS_WARNING, theme::BG_ELEVATED),
-                    ToastKind::Error => (theme::STATUS_ERROR, theme::BG_ELEVATED),
+                let color = match toast.kind {
+                    ToastKind::Success => theme::STATUS_SUCCESS,
+                    ToastKind::Warning => theme::STATUS_WARNING,
+                    ToastKind::Error => theme::STATUS_ERROR,
                 };
                 let pill = container(text(&toast.message).size(theme::TEXT_12).color(color))
                     .padding([theme::PAD_6, theme::PAD_14])
-                    .style(move |_theme: &iced::Theme| container::Style {
-                        background: Some(iced::Background::Color(theme::BG_ELEVATED)),
-                        border: iced::Border {
-                            radius: 20.0.into(),
-                            width: 1.0,
-                            color: theme::BORDER,
-                        },
-                        ..container::Style::default()
-                    });
+                    .style(theme::toast_style);
                 toast_col = toast_col.push(pill);
             }
             container(toast_col)
