@@ -127,16 +127,7 @@ async fn dump_dir(role: &Role, user_name: &str) -> Option<PathBuf> {
 /// `compaction-{sanitized_agent_id}-{seq:03}-{unix_millis}.md`: `seq` counts existing files with
 /// the prefix, and the millis keep names unique after a reclaim. `None` on `read_dir` failure.
 async fn next_dump_path(dir: &Path, agent_id: &str) -> Option<PathBuf> {
-    let sanitized: String = agent_id
-        .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect();
+    let sanitized = crate::util::safe_file_component(agent_id);
     let prefix = format!("compaction-{sanitized}-");
     let mut existing = tokio::fs::read_dir(dir).await.ok()?;
     let mut count = 0usize;

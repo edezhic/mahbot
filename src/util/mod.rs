@@ -85,6 +85,21 @@ pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A string reduced to what a file name may hold: every character but ASCII alphanumerics and
+/// `-_.` becomes `_`.
+#[must_use]
+pub(crate) fn safe_file_component(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
 pub(crate) fn listed<T: std::fmt::Display>(values: &[T], conjunction: &str) -> String {
     match values {
         [] => String::new(),

@@ -36,50 +36,46 @@ pub struct ServiceStatus {
 /// short, its order is the spawn order, and registration happens once per task.
 static SERVICES: Mutex<Vec<ServiceStatus>> = Mutex::new(Vec::new());
 
+/// `name`'s entry, pushed as `Pending` when it is not registered yet.
+fn entry<'a>(services: &'a mut Vec<ServiceStatus>, name: &'static str) -> &'a mut ServiceStatus {
+    let index = services
+        .iter()
+        .position(|service| service.name == name)
+        .unwrap_or_else(|| {
+            services.push(ServiceStatus {
+                name,
+                state: ServiceState::Pending,
+                error: None,
+            });
+            services.len() - 1
+        });
+    &mut services[index]
+}
+
 /// Note a service before its future is polled, so it reads as `Pending`; idempotent by name.
 pub fn register(name: &'static str) {
     let mut services = SERVICES.lock().unwrap_poison();
-    if services.iter().any(|service| service.name == name) {
-        return;
-    }
-    services.push(ServiceStatus {
-        name,
-        state: ServiceState::Pending,
-        error: None,
-    });
+    entry(&mut services, name);
 }
 
 /// Note that a service's future is about to be polled.
 pub fn started(name: &'static str) {
     let mut services = SERVICES.lock().unwrap_poison();
-    match services.iter_mut().find(|service| service.name == name) {
-        Some(service) => {
-            service.state = ServiceState::Running;
-            service.error = None;
-        }
-        None => services.push(ServiceStatus {
-            name,
-            state: ServiceState::Running,
-            error: None,
-        }),
-    }
+    let service = entry(&mut services, name);
+    service.state = ServiceState::Running;
+    service.error = None;
 }
 
 /// Note that a service's future ended: `error` for a panic, `None` for a clean return.
 pub fn finished(name: &'static str, error: Option<String>) {
     let mut services = SERVICES.lock().unwrap_poison();
-    let state = if error.is_some() {
+    let service = entry(&mut services, name);
+    service.state = if error.is_some() {
         ServiceState::Failed
     } else {
         ServiceState::Stopped
     };
-    match services.iter_mut().find(|service| service.name == name) {
-        Some(service) => {
-            service.state = state;
-            service.error = error;
-        }
-        None => services.push(ServiceStatus { name, state, error }),
-    }
+    service.error = error;
 }
 
 /// What every registered service is doing right now.

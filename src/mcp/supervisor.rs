@@ -28,7 +28,7 @@ fn record_dir() -> Option<PathBuf> {
 }
 
 fn record_path(name: &str) -> Option<PathBuf> {
-    Some(record_dir()?.join(format!("{}.json", super::safe_name(name))))
+    Some(record_dir()?.join(format!("{}.json", crate::util::safe_file_component(name))))
 }
 
 pub(crate) fn write_record(name: &str, pid: u32) {

@@ -4319,7 +4319,7 @@ mod tests {
         let mut assistant = listing_row(RowKind::Agent, "assistant", at(60));
         assistant.emoji = role_emoji("assistant");
         assistant.agent_id = format!("{account}_personal:assistant");
-        assistant.workspace = format!("personal:{account}");
+        assistant.workspace = crate::users::personal_workspace_name(account);
         assistant.account = Some(account.to_string());
         let mut job = listing_row(RowKind::Job, "dispatched message", at(180));
         job.emoji = job_emoji(TURN_KIND);
@@ -4330,7 +4330,7 @@ mod tests {
         job.account = Some(account.to_string());
         let mut call = listing_row(RowKind::ModelCall, "Research synthesis", at(5));
         call.emoji = "⚡";
-        call.workspace = format!("personal:{account}");
+        call.workspace = crate::users::personal_workspace_name(account);
         call.account = Some(account.to_string());
         ActiveListing {
             active: vec![worker, assistant, call],

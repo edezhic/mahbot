@@ -297,8 +297,8 @@ async fn write_media(
         .context("the server sent malformed base64 media")?;
     let name = format!(
         "{}_{}.{}",
-        super::safe_name(server),
-        super::safe_name(mime_type),
+        crate::util::safe_file_component(server),
+        crate::util::safe_file_component(mime_type),
         extension
     );
     let path = write_unique(output.media, &name, &bytes).await?;
@@ -327,8 +327,8 @@ async fn spill(spill_dir: &Path, server: &str, label: &str, text: &str) -> Strin
         .into_owned();
     let name = format!(
         "{}_{}.txt",
-        super::safe_name(server),
-        super::safe_name(label)
+        crate::util::safe_file_component(server),
+        crate::util::safe_file_component(label)
     );
     let mut answer = match write_unique(spill_dir, &name, body.as_bytes()).await {
         Ok(path) => {

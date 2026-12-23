@@ -494,7 +494,7 @@ impl AgentAddress {
             | Self::Research { workspace, .. }
             | Self::AnalyzeVerifier { workspace, .. }
             | Self::ResearchVerifier { workspace, .. }
-            | Self::Discovery { workspace, .. } => workspace.strip_prefix("personal:"),
+            | Self::Discovery { workspace, .. } => crate::users::personal_user_name(workspace),
             Self::Manager { .. }
             | Self::Ticket { .. }
             | Self::Maintainer { .. }

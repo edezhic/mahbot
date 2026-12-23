@@ -155,20 +155,6 @@ async fn refresh_status_snapshot() {
     crate::runtime_events::publish();
 }
 
-/// A string reduced to what a file name may hold.
-#[must_use]
-pub(crate) fn safe_name(name: &str) -> String {
-    name.chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.') {
-                c
-            } else {
-                '_'
-            }
-        })
-        .collect()
-}
-
 /// The one sign-in flow running now; a second `login` is refused.
 static SIGN_IN: std::sync::Mutex<Option<SignInFlow>> = std::sync::Mutex::new(None);
 

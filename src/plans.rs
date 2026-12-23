@@ -149,20 +149,14 @@ fn drop_engine(workspace: &str) {
     }
 }
 
-/// Backfill plans folders for every managed workspace; a failure is logged, never fatal.
-pub async fn ensure_all() {
-    let workspaces = match crate::workspace::store().list().await {
-        Ok(workspaces) => workspaces,
-        Err(e) => {
-            tracing::warn!(error = %e, "Failed to list workspaces for plans folder backfill");
-            return;
-        }
-    };
+/// Ensure plans folders for `workspaces`, skipping personal workspaces; a refusal or failure is
+/// logged, never fatal.
+pub(crate) async fn ensure_each(workspaces: &[Workspace]) {
     for ws in workspaces {
-        if ws.name.starts_with("personal:") {
+        if crate::users::is_personal_workspace(&ws.name) {
             continue;
         }
-        if let Some(reason) = folder_refusal(&ws) {
+        if let Some(reason) = folder_refusal(ws) {
             tracing::warn!(
                 workspace_name = %ws.name,
                 reason,
@@ -178,6 +172,18 @@ pub async fn ensure_all() {
             );
         }
     }
+}
+
+/// Backfill plans folders for every managed workspace; a failure is logged, never fatal.
+pub async fn ensure_all() {
+    let workspaces = match crate::workspace::store().list().await {
+        Ok(workspaces) => workspaces,
+        Err(e) => {
+            tracing::warn!(error = %e, "Failed to list workspaces for plans folder backfill");
+            return;
+        }
+    };
+    ensure_each(&workspaces).await;
 }
 
 /// The search-engine key of a workspace's plans folder. A colon cannot occur in a managed

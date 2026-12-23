@@ -474,7 +474,12 @@ mod tests {
         conn.execute(
             "INSERT INTO session_metadata (agent_id, last_activity, user_name, workspace_name, role) \
              VALUES (?1, ?2, ?3, ?4, 'assistant')",
-            params![agent_id, now.clone(), user, format!("personal:{user}")],
+            params![
+                agent_id,
+                now.clone(),
+                user,
+                crate::users::personal_workspace_name(user)
+            ],
         )
         .await
         .unwrap();

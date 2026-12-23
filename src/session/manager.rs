@@ -1181,24 +1181,10 @@ async fn fetch_assistant_context(
         };
         let managed: Vec<Workspace> = all
             .into_iter()
-            .filter(|w| !w.name.starts_with("personal:"))
+            .filter(|w| !crate::users::is_personal_workspace(&w.name))
             .collect();
         // The plans folders exist before the Assistant can read, list or search them.
-        for w in &managed {
-            match crate::plans::ensure_for(w).await {
-                Ok(Some(_)) => {}
-                Ok(None) => tracing::warn!(
-                    workspace_name = %w.name,
-                    reason = crate::plans::folder_refusal(w).unwrap_or("no plans folder"),
-                    "Skipping plans folder for the workspace"
-                ),
-                Err(e) => tracing::warn!(
-                    workspace_name = %w.name,
-                    error = %e,
-                    "Failed to ensure plans folder for the Assistant context"
-                ),
-            }
-        }
+        crate::plans::ensure_each(&managed).await;
         let summaries = join_all(
             managed
                 .iter()

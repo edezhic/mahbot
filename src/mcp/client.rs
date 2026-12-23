@@ -1054,7 +1054,7 @@ fn log_dir() -> Option<PathBuf> {
 fn log_path(name: &str) -> Result<PathBuf> {
     let dir = log_dir().ok_or_else(|| anyhow::anyhow!("the storage root is not resolved"))?;
     std::fs::create_dir_all(&dir).with_context(|| format!("failed to create {}", dir.display()))?;
-    Ok(dir.join(format!("{}.log", super::safe_name(name))))
+    Ok(dir.join(format!("{}.log", crate::util::safe_file_component(name))))
 }
 
 /// The tail of a local server's error file: only the newest bytes, since the file may be a crash
@@ -1101,7 +1101,9 @@ async fn death_reason(name: &str) -> String {
 /// inherit the old history.
 pub(crate) fn remove_log(name: &str) {
     if let Some(dir) = log_dir() {
-        let _ = std::fs::remove_file(dir.join(format!("{}.log", super::safe_name(name))));
+        let _ = std::fs::remove_file(
+            dir.join(format!("{}.log", crate::util::safe_file_component(name))),
+        );
     }
 }
 
