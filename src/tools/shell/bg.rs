@@ -54,6 +54,9 @@ const STOP_GRACE: Duration = Duration::from_secs(5);
 const STOP_GRACE_ENV: &str = "MAHBOT_BG_STOP_GRACE_SECS";
 /// How long `stop()` waits for the waiter to append the exit annotation after the SIGKILL.
 const STOP_ANNOTATION_WAIT: Duration = Duration::from_secs(2);
+/// An operator's override of the annotation wait, in whole seconds; named once so a rename cannot
+/// leave it silently unread.
+const STOP_ANNOTATION_WAIT_ENV: &str = "MAHBOT_BG_ANNOTATION_WAIT_SECS";
 const MAX_OUTPUT_NAME_ATTEMPTS: usize = 16;
 const FAILURE_OUTPUT_PREFIX_BYTES: usize = 400;
 
@@ -208,10 +211,6 @@ impl BackgroundSessions {
                 return Err(reason);
             }
         };
-        let stdout_file = out_file.try_clone().map_err(|e| {
-            let _ = std::fs::remove_file(&output_path);
-            format!("Failed to set up background output: {e}")
-        })?;
         let stderr_file = out_file.try_clone().map_err(|e| {
             let _ = std::fs::remove_file(&output_path);
             format!("Failed to set up background output: {e}")
@@ -220,7 +219,7 @@ impl BackgroundSessions {
             cmd.stdin(Stdio::null());
         }
         if !taken.contains(&super::Stream::Stdout) {
-            cmd.stdout(Stdio::from(stdout_file));
+            cmd.stdout(Stdio::from(out_file));
         }
         if !taken.contains(&super::Stream::Stderr) {
             cmd.stderr(Stdio::from(stderr_file));
@@ -231,7 +230,7 @@ impl BackgroundSessions {
         let mut tree = Tree::new(RunOwner::Agent);
 
         #[cfg(unix)]
-        let watchdog = match WatchdogSetup::spawn(&mut cmd, &output_path) {
+        let watchdog = match WatchdogSetup::spawn(&mut cmd) {
             Ok(w) => w,
             Err(e) => {
                 let _ = std::fs::remove_file(&output_path);
@@ -310,12 +309,9 @@ impl BackgroundSessions {
         {
             let (pgid, finished) = {
                 let guard = self.inner.lock().unwrap_poison();
-                let entry = guard.get(output_path).ok_or_else(|| {
-                    format!(
-                        "No background session found for output file: {}",
-                        output_path.display()
-                    )
-                })?;
+                let entry = guard
+                    .get(output_path)
+                    .ok_or_else(|| missing_session(output_path))?;
                 (entry.pgid, entry.finished.clone())
             };
             if finished.load(Ordering::SeqCst) {
@@ -335,12 +331,9 @@ impl BackgroundSessions {
         {
             let (command, tree, finished) = {
                 let guard = self.inner.lock().unwrap_poison();
-                let entry = guard.get(output_path).ok_or_else(|| {
-                    format!(
-                        "No background session found for output file: {}",
-                        output_path.display()
-                    )
-                })?;
+                let entry = guard
+                    .get(output_path)
+                    .ok_or_else(|| missing_session(output_path))?;
                 (
                     entry.command.clone(),
                     entry.tree.clone(),
@@ -492,12 +485,10 @@ struct WatchdogSetup {
 #[cfg(unix)]
 impl WatchdogSetup {
     /// Create the lifeline pipe and spawn the watcher as group leader, then point `cmd` at its
-    /// group.
-    fn spawn(cmd: &mut tokio::process::Command, output_path: &Path) -> Result<Self, String> {
-        let (read_end, write_end) = make_lifeline_pipe().map_err(|e| {
-            let _ = std::fs::remove_file(output_path);
-            format!("Failed to create background lifeline pipe: {e}")
-        })?;
+    /// group. The caller owns removing the output file when this fails.
+    fn spawn(cmd: &mut tokio::process::Command) -> Result<Self, String> {
+        let (read_end, write_end) = make_lifeline_pipe()
+            .map_err(|e| format!("Failed to create background lifeline pipe: {e}"))?;
         let mut watcher_cmd = tokio::process::Command::new("sh");
         watcher_cmd
             .arg("-c")
@@ -506,13 +497,9 @@ impl WatchdogSetup {
             .stdin(Stdio::from(read_end))
             .stdout(Stdio::null())
             .stderr(Stdio::null());
-        let watcher_child = match watcher_cmd.spawn() {
-            Ok(c) => c,
-            Err(e) => {
-                let _ = std::fs::remove_file(output_path);
-                return Err(format!("Failed to spawn background watchdog: {e}"));
-            }
-        };
+        let watcher_child = watcher_cmd
+            .spawn()
+            .map_err(|e| format!("Failed to spawn background watchdog: {e}"))?;
         let pgid = watcher_child
             .id()
             .expect("watcher PID available after spawn");
@@ -563,9 +550,13 @@ fn make_lifeline_pipe() -> std::io::Result<(std::os::fd::OwnedFd, std::os::fd::O
 }
 
 fn stop_annotation_wait() -> Duration {
-    crate::util::env_duration_secs(
-        "MAHBOT_BG_ANNOTATION_WAIT_SECS",
-        STOP_ANNOTATION_WAIT.as_secs(),
+    crate::util::env_duration_secs(STOP_ANNOTATION_WAIT_ENV, STOP_ANNOTATION_WAIT.as_secs())
+}
+
+fn missing_session(path: &Path) -> String {
+    format!(
+        "No background session found for output file: {}",
+        path.display()
     )
 }
 
@@ -665,17 +656,12 @@ fn append_exit_annotation(output_path: &Path, status: std::process::ExitStatus) 
 /// Read up to `max_bytes` from the START of the output file, decoded as a program's output.
 fn read_output_prefix(path: &Path, max_bytes: usize) -> Option<String> {
     use std::io::Read;
-    let mut f = File::open(path).ok()?;
     let mut buf = Vec::new();
-    let mut chunk = [0u8; 256];
-    while buf.len() < max_bytes {
-        let n = f.read(&mut chunk).ok()?;
-        if n == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    }
-    buf.truncate(max_bytes);
+    File::open(path)
+        .ok()?
+        .take(u64::try_from(max_bytes).unwrap_or(u64::MAX))
+        .read_to_end(&mut buf)
+        .ok()?;
     Some(super::windows_text::decode(&buf))
 }
 
