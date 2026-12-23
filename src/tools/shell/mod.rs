@@ -6,7 +6,8 @@
 //! the drain bound is abandoned work, its tree ended on detection ([`stop_leftover`]) and the
 //! command's own result kept. `leftovers` decides what is reported ([`LeftoverPolicy`]): an agent's
 //! command keeps its own status and names what it could not stop, while a program the product runs
-//! for itself has its leftover ended first ([`ShellRunResult::EndedWithLeftovers`]). Only a stop
+//! for itself has its leftover ended first and reports the status already produced
+//! ([`ShellRunResult::Completed`]). Only a stop
 //! that does not take is reported: the channel is retained on our side (past the retained-channel
 //! cap that guarantee ends, [`crate::util::leftover_channels`]) and named with how to stop it. The
 //! Windows runner ([`plan`]) and the grep engine ([`grep_engine`]) share the capture ([`Readers`]),
@@ -478,6 +479,10 @@ fn internal_program_command(
 
 #[derive(Debug)]
 enum ShellRunResult {
+    /// The main process exited: its own status and the output are the result. A program the product
+    /// runs for itself ends a leftover that held a capture pipe open past the drain bound first
+    /// ([`LeftoverPolicy::Program`]) and still reports this variant with the status already
+    /// produced.
     Completed {
         stdout: Vec<u8>,
         stderr: Vec<u8>,
@@ -494,14 +499,6 @@ enum ShellRunResult {
         stderr: Vec<u8>,
         status: std::process::ExitStatus,
         scope: Option<u32>,
-        elapsed: Duration,
-    },
-    /// The main process exited but a leftover held a capture pipe open past the drain bound, so the
-    /// tree was ended ([`LeftoverPolicy::Program`]). Its own status is the verdict.
-    EndedWithLeftovers {
-        stdout: Vec<u8>,
-        stderr: Vec<u8>,
-        status: std::process::ExitStatus,
         elapsed: Duration,
     },
     TimedOut {
@@ -1520,7 +1517,7 @@ async fn leftover_result(
             tree.terminate();
             cancel.cancel();
             let (stdout, stderr) = readers.collect(windows.cancel).await;
-            ShellRunResult::EndedWithLeftovers {
+            ShellRunResult::Completed {
                 stdout,
                 stderr,
                 status: end.status,
@@ -1731,7 +1728,7 @@ pub(crate) async fn run_internal_program_outcome(
 }
 
 /// The outcome a direct run reports; `ceiling` is the wall clock a stop names. A run whose own
-/// process exited is judged by the status it gave: the leftover variants are the same answer, since
+/// process exited is judged by the status it gave: the leftover variant is the same answer, since
 /// only our capture of what it printed afterwards was lost, never its verdict.
 fn program_outcome_from(result: ShellRunResult, ceiling: Option<Duration>) -> ProgramOutcome {
     match result {
@@ -1742,12 +1739,6 @@ fn program_outcome_from(result: ShellRunResult, ceiling: Option<Duration>) -> Pr
             ..
         }
         | ShellRunResult::ExitedWithLeftovers {
-            stdout,
-            stderr,
-            status,
-            ..
-        }
-        | ShellRunResult::EndedWithLeftovers {
             stdout,
             stderr,
             status,
@@ -1836,12 +1827,6 @@ fn annotate_run(
             ..
         }
         | ShellRunResult::ExitedWithLeftovers {
-            stdout,
-            stderr,
-            status,
-            ..
-        }
-        | ShellRunResult::EndedWithLeftovers {
             stdout,
             stderr,
             status,
@@ -2348,7 +2333,6 @@ impl ShellTool {
         match &mut result {
             ShellRunResult::Completed { stderr, .. }
             | ShellRunResult::ExitedWithLeftovers { stderr, .. }
-            | ShellRunResult::EndedWithLeftovers { stderr, .. }
             | ShellRunResult::TimedOut { stderr, .. }
             | ShellRunResult::MemoryExceeded { stderr, .. } => {
                 if exec_str != base.as_ref() {
@@ -2459,12 +2443,6 @@ impl ShellTool {
                 status,
                 elapsed,
                 ..
-            }
-            | ShellRunResult::EndedWithLeftovers {
-                stdout,
-                stderr,
-                status,
-                elapsed,
             } => {
                 let stdout = decode_and_strip_ansi(&stdout);
                 let stderr = decode_and_strip_ansi(&stderr);
@@ -2616,9 +2594,6 @@ impl ShellTool {
                     elapsed, status, ..
                 }
                 | ShellRunResult::ExitedWithLeftovers {
-                    elapsed, status, ..
-                }
-                | ShellRunResult::EndedWithLeftovers {
                     elapsed, status, ..
                 },
             ) => (Some(crate::util::millis_i64(*elapsed)), status.code()),
@@ -4954,8 +4929,8 @@ mod tests {
             None,
         )
         .await;
-        let ShellRunResult::EndedWithLeftovers { stdout, status, .. } = result else {
-            panic!("expected EndedWithLeftovers, got {result:?}");
+        let ShellRunResult::Completed { stdout, status, .. } = result else {
+            panic!("expected Completed, got {result:?}");
         };
         assert!(
             status.success(),
@@ -4972,14 +4947,14 @@ mod tests {
         wait_for_death(pid).await;
     }
 
-    /// A finished run whose leftover held its pipes is judged by its own exit status in both
-    /// shapers: the program outcome automations read and the annotated answer a custom tool reads.
+    /// A finished run is judged by its own exit status in both shapers: the program outcome
+    /// automations read and the annotated answer a custom tool reads.
     #[cfg(unix)]
     #[test]
-    fn a_finished_run_is_judged_by_its_own_status_whatever_held_the_pipes() {
+    fn a_finished_run_is_judged_by_its_own_status() {
         use std::os::unix::process::ExitStatusExt;
 
-        let drained = |code: i32| ShellRunResult::EndedWithLeftovers {
+        let drained = |code: i32| ShellRunResult::Completed {
             stdout: b"the report\n".to_vec(),
             stderr: Vec::new(),
             status: std::process::ExitStatus::from_raw(code << 8),
