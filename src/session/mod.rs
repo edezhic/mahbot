@@ -2357,12 +2357,9 @@ pub async fn cleanup_stale_branches() -> Result<u64> {
             let guard = format!("{PROTECTED_SESSION_GUARD}{live_predicate}");
             let deleted = delete_conversations_tx(tx, &ids_params, &live_params, &guard).await?;
             if !stale.is_empty() {
-                let numbered = (1..=ids_params.len())
-                    .map(|index| format!("?{index}"))
-                    .collect::<Vec<_>>()
-                    .join(", ");
+                let placeholders = db::sql_in_placeholders(ids_params.len());
                 let job_predicate =
-                    format!("target_agent_id IN ({numbered}) AND status <> 'launched'");
+                    format!("target_agent_id IN ({placeholders}) AND status <> 'launched'");
                 // The swept branches' own records go with them; a launched row is never touched,
                 // so a round that started between the two reads keeps its record.
                 tx.execute(

@@ -567,17 +567,14 @@ pub(crate) async fn branches_asked_by(
     if agent_ids.is_empty() {
         return Ok(asked);
     }
-    let placeholders = (0..agent_ids.len())
-        .map(|index| format!("?{}", index + 2))
-        .collect::<Vec<_>>()
-        .join(", ");
+    let placeholders = db::sql_in_placeholders(agent_ids.len());
     let mut values = vec![Value::Text(caller.to_string())];
     values.extend(agent_ids.iter().cloned().map(Value::Text));
     let rows = conn
         .query(
             &format!(
                 "{}SELECT DISTINCT l.agent_id FROM launches l \
-                 WHERE l.asker_agent_id = ?1 AND l.agent_id IN ({placeholders}) \
+                 WHERE l.asker_agent_id = ? AND l.agent_id IN ({placeholders}) \
                  AND l.id IN (SELECT id FROM kept)",
                 kept_launches_cte_sql()
             ),

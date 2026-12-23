@@ -1455,15 +1455,12 @@ impl BoardStore {
         &self,
         workspace_name: &str,
     ) -> Result<Vec<(TicketPhase, Ticket)>> {
-        // The IN-list placeholders derive from WORKING_PHASES, and the text stays invariant,
-        // keeping the statement-cache contract.
-        let phase_placeholders = (2..=WORKING_PHASES.len() + 1)
-            .map(|i| format!("?{i}"))
-            .collect::<Vec<_>>()
-            .join(", ");
+        // The IN-list placeholders derive from WORKING_PHASES via `sql_in_placeholders`, and the
+        // text stays invariant, keeping the statement-cache contract.
+        let phase_placeholders = db::sql_in_placeholders(WORKING_PHASES.len());
         let sql = format!(
             "SELECT {TICKET_COLUMNS} FROM tickets \
-             WHERE workspace_name = ?1 \
+             WHERE workspace_name = ? \
              AND phase IN ({phase_placeholders}) \
              AND is_archived = 0 \
              ORDER BY priority ASC, created_at DESC"
