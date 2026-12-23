@@ -78,11 +78,12 @@ impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for CauseCaptureLayer 
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
-        // No sink armed → drop before any work: one lock check per unrelated engine event.
-        let capturing = ARMED
+        // Drop unless a sink is armed and still empty: no task-local sink pays no lock check,
+        // an already-captured sink one lock check and drops.
+        let awaiting_cause = ARMED
             .try_with(|sink| sink.lock().unwrap_poison().is_none())
             .unwrap_or(false);
-        if !capturing {
+        if !awaiting_cause {
             return;
         }
         let mut visitor = MessageVisitor(None);
@@ -162,6 +163,32 @@ mod tests {
                 "{genuine:?} must not read as a blocked checkpoint: {e:#}"
             );
         }
+    }
+
+    /// A sink that already captured its cause ignores later events on the same scope.
+    #[tokio::test]
+    async fn the_first_captured_cause_wins() {
+        let _guard = tracing::subscriber::set_default(filtered_subscriber());
+        let sink = CauseSink::new();
+        sink.scoped(async {
+            tracing::debug!(target: ENGINE_TARGET, "PRAGMA wal_checkpoint failed: Busy");
+            tracing::debug!(target: ENGINE_TARGET, "PRAGMA wal_checkpoint failed: BusySnapshot");
+        })
+        .await;
+        let rendered = format!(
+            "{:#}",
+            sink.attach(anyhow::anyhow!(
+                "Unexpected result from PRAGMA wal_checkpoint"
+            ))
+        );
+        assert!(
+            rendered.contains("engine cause: PRAGMA wal_checkpoint failed: Busy"),
+            "the first cause must be kept: {rendered:?}"
+        );
+        assert!(
+            !rendered.contains("BusySnapshot"),
+            "a later cause must not overwrite the first: {rendered:?}"
+        );
     }
 
     /// The production stack from [`crate::logs::log_layers`]: its `EnvFilter` must stay a layer
