@@ -263,18 +263,12 @@ fn readable_content(message: &serde_json::Value) -> Option<Reading> {
         .filter(|text| !text.trim().is_empty());
     let article = crate::channels::telegram::rich::article_text(message);
     match (text, article) {
-        (Some(text), None) => {
-            // Strip the `@BotUsername` suffix Telegram appends in groups (`/new@MyBot`).
-            let text = if text.starts_with('/') {
-                text.split('@').next().unwrap_or(text)
-            } else {
-                text
-            };
-            Some(Reading {
-                content: text.to_string(),
-                article: false,
-            })
-        }
+        // Text is kept verbatim: a `/cmd@BotUsername` spelling is intentionally not recognised as
+        // a command, so it reaches the agent as ordinary text.
+        (Some(text), None) => Some(Reading {
+            content: text.to_string(),
+            article: false,
+        }),
         (Some(text), Some(article)) => Some(Reading {
             content: format!("{text}\n\n{article}"),
             article: true,
