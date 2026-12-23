@@ -64,19 +64,34 @@ impl GenerationColumn {
     };
 }
 
-/// Check the generation counter for `column`: `true` while the calling task is still the latest (OK
-/// to proceed), `false` when a newer run bumped it (stale — do not proceed).
+/// Read `column` for `workspace_name`, attaching the workspace and column to a store error.
+async fn read_generation(
+    storage: &WorkspaceStore,
+    workspace_name: &str,
+    column: GenerationColumn,
+) -> Result<i64> {
+    storage
+        .get_generation(workspace_name, column)
+        .await
+        .with_context(|| {
+            format!(
+                "failed to read {} for workspace '{workspace_name}'",
+                column.name
+            )
+        })
+}
+
+/// Check the generation counter for `column`: `Ok(true)` while the calling task is still the latest
+/// (OK to proceed), `Ok(false)` when a newer run bumped it (stale — do not proceed), `Err` when the
+/// counter could not be read.
 async fn check_generation(
     storage: &WorkspaceStore,
     workspace_name: &str,
     generation: i64,
     column: GenerationColumn,
     label: &str,
-) -> bool {
-    let current_gen = storage
-        .get_generation(workspace_name, column)
-        .await
-        .unwrap_or(generation + 1);
+) -> Result<bool> {
+    let current_gen = read_generation(storage, workspace_name, column).await?;
     if current_gen != generation {
         tracing::warn!(
             workspace_name,
@@ -86,9 +101,9 @@ async fn check_generation(
             "{} generation mismatch — skipping stale write",
             column.log_label
         );
-        return false;
+        return Ok(false);
     }
-    true
+    Ok(true)
 }
 
 /// Run workspace discovery for one role. `discovery_generation` is the counter captured at spawn
@@ -165,7 +180,7 @@ async fn run_discovery_task(
         GenerationColumn::DISCOVERY,
         "context",
     )
-    .await
+    .await?
     {
         return Ok(());
     }
@@ -231,7 +246,7 @@ async fn run_workspace_diagnostics(
         GenerationColumn::DIAGNOSTICS,
         DIAGNOSTICS_ROLE,
     )
-    .await
+    .await?
     {
         return Ok(());
     }
@@ -255,7 +270,8 @@ async fn run_workspace_diagnostics(
 /// `Done` sets `ready`; `Failed` sets `failed` (terminal); `Deferred` sets `pending` and arms the
 /// pickup cooldown. None touches `paused`: that column means the owner (or a stage death) stopped
 /// the workspace, so a freeze that landed while discovery ran stays in force. Every write is
-/// skipped when a newer [`WorkspaceStore::rediscover`] bumped the generation.
+/// skipped when a newer [`WorkspaceStore::rediscover`] bumped the generation or when the generation
+/// cannot be read.
 async fn finalize_discovery(
     storage: &WorkspaceStore,
     ws_name: &str,
@@ -264,7 +280,7 @@ async fn finalize_discovery(
     outcome: Outcome,
     errors: &[String],
 ) {
-    if !check_generation(
+    match check_generation(
         storage,
         ws_name,
         discovery_generation,
@@ -273,7 +289,16 @@ async fn finalize_discovery(
     )
     .await
     {
-        return;
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(e) => {
+            tracing::warn!(
+                workspace = ws_name,
+                error = %e,
+                "Failed to verify discovery generation — skipping final status update"
+            );
+            return;
+        }
     }
 
     match outcome {
@@ -551,13 +576,12 @@ pub fn spawn_workspace_discovery(
                     // The diagnostics generation for the guard, independent of
                     // `discovery_generation`: `set_diagnostics`/`rediscover_diagnostics` bump one,
                     // `rediscover` the other.
-                    let diag_gen = match WORKSPACES.get() {
-                        Some(s) => s
-                            .get_generation(&ws.name, GenerationColumn::DIAGNOSTICS)
-                            .await
-                            .unwrap_or(0),
-                        None => 0,
-                    };
+                    let diag_gen = read_generation(
+                        WORKSPACES.get().context("WORKSPACES not initialized")?,
+                        &ws.name,
+                        GenerationColumn::DIAGNOSTICS,
+                    )
+                    .await?;
                     run_workspace_diagnostics(&ws, diag_gen).await
                 },
             );
@@ -1702,6 +1726,25 @@ mod tests {
             ws.status,
             WorkspaceStatus::Pending,
             "Status should remain unchanged — writes skipped"
+        );
+    }
+
+    #[tokio::test]
+    async fn check_generation_surfaces_read_errors() {
+        let (store, _tmp) = test_store().await;
+        store
+            .conn
+            .execute("DROP TABLE workspaces", ())
+            .await
+            .expect("drop workspaces table");
+
+        let err = check_generation(&store, "gone", 0, GenerationColumn::DISCOVERY, "test")
+            .await
+            .expect_err("a read failure must surface, not read as a stale generation");
+        assert!(
+            err.to_string()
+                .contains("discovery_generation for workspace 'gone'"),
+            "error should name the column and workspace: {err}"
         );
     }
 
