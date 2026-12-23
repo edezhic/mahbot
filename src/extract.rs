@@ -107,12 +107,7 @@ impl Extract {
 
     /// Read a schema given as text: the command line's form.
     pub(crate) fn from_text(text: &str) -> Result<Self> {
-        if text.len() > MAX_TEXT_BYTES {
-            bail!(
-                "usage: an `{ARG}` schema is at most {} KiB of text",
-                MAX_TEXT_BYTES / 1024
-            );
-        }
+        ensure_text_cap(text.len())?;
         let text = text.trim();
         if text.is_empty() {
             bail!("usage: `{ARG}` is empty — give the JSON schema the answer must match");
@@ -126,12 +121,7 @@ impl Extract {
     fn parse(value: &Value) -> Result<Self> {
         let schema = Self(value.clone());
         let canonical = schema.canonical();
-        if canonical.len() > MAX_TEXT_BYTES {
-            bail!(
-                "usage: an `{ARG}` schema is at most {} KiB of text",
-                MAX_TEXT_BYTES / 1024
-            );
-        }
+        ensure_text_cap(canonical.len())?;
         validate_node(&schema.0, 1)?;
         Ok(schema)
     }
@@ -380,8 +370,20 @@ fn declared_types(object: &Map<String, Value>) -> Result<Vec<&'static str>> {
         .collect()
 }
 
-/// Whether a node requires anything: a `type` requires that much, except an open `object` declaring
-/// nothing else, refused like an empty node.
+/// Refuse schema text over [`MAX_TEXT_BYTES`].
+fn ensure_text_cap(len: usize) -> Result<()> {
+    if len > MAX_TEXT_BYTES {
+        bail!(
+            "usage: an `{ARG}` schema is at most {} KiB of text",
+            MAX_TEXT_BYTES / 1024
+        );
+    }
+    Ok(())
+}
+
+/// Whether a node requires anything: a `type` requires that much, except an open `object` —
+/// `additionalProperties: true` with no `properties`, `required`, `enum` or `const` — refused like
+/// an empty node.
 fn constrains_something(object: &Map<String, Value>, types: &[&str]) -> bool {
     let declares = |key: &str| match object.get(key) {
         Some(Value::Array(list)) => !list.is_empty(),

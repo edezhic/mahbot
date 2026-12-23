@@ -65,8 +65,8 @@ const RETRY_AFTER_MIN_MS: u64 = 5_000;
 /// Upper clamp for Retry-After honouring — 60 s on every scoped path.
 pub(crate) const RETRY_AFTER_MAX_MS: u64 = 60_000;
 
-// Snapshotted at operation start, so a hot reload mid-retry cannot change the schedule; invalid
-// configured values fall back to defaults.
+// Policies are compile-time constants (plus the `cfg(test)` override in `apply_test_override`) and
+// are snapshotted at operation start, so a change mid-retry cannot alter the schedule.
 #[derive(Debug, Clone)]
 pub(crate) struct RetryPolicy {
     /// Total loop attempts (default 13). The operation makes at most this many provider HTTP calls.
@@ -77,41 +77,44 @@ pub(crate) struct RetryPolicy {
 
 impl RetryPolicy {
     #[must_use]
-    fn default() -> Self {
+    fn scheduled(max_attempts: u32, base_backoff_ms: u64, max_backoff_ms: u64) -> Self {
         Self {
-            max_attempts: DEFAULT_RETRY_MAX_ATTEMPTS,
-            base_backoff_ms: DEFAULT_RETRY_BASE_BACKOFF_MS,
-            max_backoff_ms: DEFAULT_RETRY_MAX_BACKOFF_MS,
+            max_attempts,
+            base_backoff_ms,
+            max_backoff_ms,
         }
+        .apply_test_override()
     }
 
     #[must_use]
     pub(crate) fn current() -> Self {
-        Self::default().apply_test_override()
+        Self::scheduled(
+            DEFAULT_RETRY_MAX_ATTEMPTS,
+            DEFAULT_RETRY_BASE_BACKOFF_MS,
+            DEFAULT_RETRY_MAX_BACKOFF_MS,
+        )
     }
 
     /// The synthesis policy: `synthesis_max_attempts` is the TOTAL call count (1 synthesis + N-1
     /// repair rounds).
     #[must_use]
     pub(crate) fn synthesis() -> Self {
-        Self {
-            max_attempts: DEFAULT_SYNTHESIS_MAX_ATTEMPTS,
-            base_backoff_ms: DEFAULT_SYNTHESIS_BASE_BACKOFF_MS,
-            max_backoff_ms: DEFAULT_SYNTHESIS_MAX_BACKOFF_MS,
-        }
-        .apply_test_override()
+        Self::scheduled(
+            DEFAULT_SYNTHESIS_MAX_ATTEMPTS,
+            DEFAULT_SYNTHESIS_BASE_BACKOFF_MS,
+            DEFAULT_SYNTHESIS_MAX_BACKOFF_MS,
+        )
     }
 
     /// The comment-only extraction policy: a bounded count avoids stalling the pipeline (the
     /// 13-attempt budget is for verdict gates).
     #[must_use]
     pub(crate) fn comment() -> Self {
-        Self {
-            max_attempts: DEFAULT_COMMENT_MAX_ATTEMPTS,
-            base_backoff_ms: DEFAULT_RETRY_BASE_BACKOFF_MS,
-            max_backoff_ms: DEFAULT_RETRY_MAX_BACKOFF_MS,
-        }
-        .apply_test_override()
+        Self::scheduled(
+            DEFAULT_COMMENT_MAX_ATTEMPTS,
+            DEFAULT_RETRY_BASE_BACKOFF_MS,
+            DEFAULT_RETRY_MAX_BACKOFF_MS,
+        )
     }
 
     /// The continuation policy, consumed by
@@ -119,23 +122,13 @@ impl RetryPolicy {
     /// appended-only tail keeps the prefix byte-stable.
     #[must_use]
     pub(crate) fn continuation() -> Self {
-        Self {
-            max_attempts: DEFAULT_CONTINUATION_MAX_ATTEMPTS,
-            base_backoff_ms: 0,
-            max_backoff_ms: 0,
-        }
-        .apply_test_override()
+        Self::scheduled(DEFAULT_CONTINUATION_MAX_ATTEMPTS, 0, 0)
     }
 
     /// The `extract` policy: 3 attempts on a short ladder, because delivery waits on it.
     #[must_use]
     pub(crate) fn extract() -> Self {
-        Self {
-            max_attempts: DEFAULT_EXTRACT_MAX_ATTEMPTS,
-            base_backoff_ms: 1_000,
-            max_backoff_ms: 5_000,
-        }
-        .apply_test_override()
+        Self::scheduled(DEFAULT_EXTRACT_MAX_ATTEMPTS, 1_000, 5_000)
     }
 
     /// Test seam: an override installed via [`swap_test_retry_policy`] wins; poison-tolerant, and a

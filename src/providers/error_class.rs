@@ -358,7 +358,9 @@ mod tests {
                 "status {status} with body {body} must be provider-side and retryable"
             );
         }
-        // 5xx and 429 were retryable already; the provider wording does not change them.
+        // A provider-attributed 429 is `Unavailable` too (`PROVIDER_FAILURE_STATUSES` includes
+        // it, asserted above); a router-side 429 stays `Retryable`, or `InvalidRequest` with a
+        // quota hint. 5xx stay `Retryable` regardless of the provider wording.
         assert_eq!(
             classify_err(&test_err(
                 502,
