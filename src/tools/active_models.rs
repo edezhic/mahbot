@@ -153,11 +153,12 @@ fn tool_param_name(catalog_key: &str) -> Option<&'static str> {
     }
 }
 
-/// The declared image parameters, mapped to `image_gen` names; `None` when none maps. The header is
-/// the prefix written before any field, so rendering is derived from the buffer.
+/// The declared image parameters, mapped to `image_gen` names; `None` when none maps. `prefix_len`
+/// is the length of the opening line written before any field, so rendering is derived from the
+/// buffer.
 fn render_image_section(model: &str, info: &ImageModelInfo) -> Option<String> {
     let mut out = format!("Image model: {model}\n");
-    let header = out.len();
+    let prefix_len = out.len();
     let mut params: Vec<(&str, &ParameterConstraint)> = info
         .supported_parameters
         .iter()
@@ -186,7 +187,7 @@ fn render_image_section(model: &str, info: &ImageModelInfo) -> Option<String> {
             ParameterConstraint::Unknown => {}
         }
     }
-    (out.len() > header).then_some(out)
+    (out.len() > prefix_len).then_some(out)
 }
 
 /// Write a `- {label}: …` line for a non-empty optional list; an absent or empty list writes
@@ -199,11 +200,18 @@ fn push_list(out: &mut String, label: &str, values: Option<&[String]>) {
     }
 }
 
+/// Write a `- {label}: yes|no` line when `value` is `Some`.
+fn push_bool(out: &mut String, label: &str, value: Option<bool>) {
+    if let Some(value) = value {
+        let _ = writeln!(out, "- {label}: {}", if value { "yes" } else { "no" });
+    }
+}
+
 /// The declared video capabilities (named as the `video_gen` schema) plus static editing nuances;
 /// `None` when there is neither.
 fn render_video_section(model: &str, info: Option<&VideoModelInfo>) -> Option<String> {
     let mut out = format!("Video model: {model}\n");
-    let header = out.len();
+    let prefix_len = out.len();
     if let Some(info) = info {
         push_list(&mut out, "resolution", info.resolutions.as_deref());
         push_list(&mut out, "aspect_ratio", info.aspect_ratios.as_deref());
@@ -214,21 +222,13 @@ fn render_video_section(model: &str, info: Option<&VideoModelInfo>) -> Option<St
         }
         push_list(&mut out, "size", info.sizes.as_deref());
         push_list(&mut out, "frame images", info.frame_images.as_deref());
-        if let Some(audio) = info.generate_audio {
-            let _ = writeln!(
-                out,
-                "- generate_audio: {}",
-                if audio { "yes" } else { "no" }
-            );
-        }
-        if let Some(seed) = info.seed {
-            let _ = writeln!(out, "- seed: {}", if seed { "yes" } else { "no" });
-        }
+        push_bool(&mut out, "generate_audio", info.generate_audio);
+        push_bool(&mut out, "seed", info.seed);
     }
     if let Some(nuance) = crate::tools::video_gen::video_model_nuances(model) {
         let _ = writeln!(out, "- editing: {nuance}");
     }
-    (out.len() > header).then_some(out)
+    (out.len() > prefix_len).then_some(out)
 }
 
 #[cfg(test)]

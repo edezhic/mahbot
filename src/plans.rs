@@ -21,9 +21,7 @@ pub(crate) fn plans_root() -> PathBuf {
 /// The plans folder of `workspace`, or `None` when the canonical folder-name rule refuses the name.
 #[must_use]
 pub(crate) fn folder_path(workspace: &str) -> Option<PathBuf> {
-    crate::util::folder_name::folder_name_problem(workspace)
-        .is_none()
-        .then(|| plans_root().join(workspace))
+    checked_folder(workspace).ok()
 }
 
 /// The plans folder of `workspace`, or an error when the canonical folder-name rule refuses the name.
