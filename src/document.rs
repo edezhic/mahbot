@@ -1417,7 +1417,14 @@ mod tests {
     /// the other.
     #[test]
     fn a_packages_picture_and_a_drawn_page_never_share_a_name() {
-        let picture = crate::util::test::solid_png(4, 4);
+        let picture = {
+            let image = image::RgbImage::from_pixel(4, 4, image::Rgb([10, 20, 30]));
+            let mut out = Vec::new();
+            JpegEncoder::new_with_quality(&mut out, 80)
+                .encode_image(&image)
+                .expect("test JPEG must encode");
+            out
+        };
         let package = zip_fixture(&[
             ("word/document.xml", DOCX_BODY),
             ("word/media/page_1.jpg", picture.as_slice()),

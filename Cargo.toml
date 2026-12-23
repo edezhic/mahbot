@@ -165,8 +165,9 @@ paste = "1.0"
 # Enum derive helpers
 strum = { version = "0.28", features = ["derive"] }
 
-# Reference-image decode/re-encode. Codecs are deliberately PNG/JPEG/WebP only: gif and bmp are
-# unsupported anywhere in the product's routing, MIME mapping or decode.
+# Reference-image decode/re-encode. The product decodes PNG/JPEG/WebP only: gif, bmp, tiff and ico
+# are unsupported anywhere in its routing, MIME mapping or decode. `document-engine` unifies those
+# codecs into this dependency, so product decode paths gate on `util::native_image_format`.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
 
 # Dashboard syntax highlighting. Core and bash are exact-pinned: the shell guard walks the bash
@@ -202,7 +203,7 @@ resvg = { version = "0.50", default-features = false, features = ["text", "syste
 
 # The document engine: every reading, produced or edited file and page picture goes through it.
 # Exact-pinned because its reading *is* the delivered text and its writer *is* the produced file.
-document-engine = "=0.1.0"
+document-engine = "=0.2.0"
 
 [build-dependencies]
 # The icon inside the Windows executable (`build.rs`). Default `toml` feature off: the properties

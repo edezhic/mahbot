@@ -7,9 +7,11 @@
 
 ## Documents
 
-`create` also produces a document when `path` names `.docx`, `.xlsx`, `.pptx` or `.pdf`: `content` carries the blocks (or `sheets` for a workbook), with the structural fields the format takes (`slide_size`, `header`, `footer`, `metadata`). A bare name lands in the documents folder; a taken name gets a suffix, never an overwrite.
+`create` produces Word `.docx`, Excel `.xlsx`, PowerPoint `.pptx` and PDF `.pdf` documents: `content` carries the blocks (or `sheets` for a workbook), with the structural fields the format takes (`slide_size`, `header`, `footer`, `metadata`). A bare name lands in the documents folder; a taken name gets a suffix, never an overwrite.
 
-`fill_template`, `docx_edit`, `xlsx_edit`, `pptx_edit`, `pdf_merge`, `pdf_split`, `pdf_rotate`, `pdf_crop`, `pdf_resize`, `pdf_text`, `pdf_image` and `pdf_form_fill` take `path` (or `paths` for a merge) and produce a new file; the input is never modified. Their structural vocabulary — runs of text, cells, sheets, slides, pages, ranges and the output name (`file_name`) — is their own; the `pdf_*` actions also take `metadata`, the PDF's own description.
+`fill_template` fills a copy of your own sample; `docx_edit`, `xlsx_edit` and `pptx_edit` edit Word, Excel and PowerPoint documents; `pdf_merge`, `pdf_split`, `pdf_rotate`, `pdf_crop`, `pdf_resize`, `pdf_text`, `pdf_image` and `pdf_form_fill` edit PDFs. Each takes `path` (or `paths` for a merge) and produces a new file; the input is never modified. Their structural vocabulary — runs of text, cells, sheets, slides, pages, ranges and the output name (`file_name`) — is their own; the `pdf_*` actions also take `metadata`, the PDF's own description.
+
+Password-protected files are refused. The old binary `.doc`/`.xls`/`.ppt` formats are read-only — readable, never edited or saved. Unaccepted tracked changes are marked rather than passed off as final.
 
 ### Replacing text in a document
 

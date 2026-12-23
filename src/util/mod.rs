@@ -706,10 +706,16 @@ fn compress_jpeg_core(
     quality: u8,
 ) -> anyhow::Result<(Vec<u8>, RasterSizes)> {
     use image::GenericImageView;
-    let mut img = image::load_from_memory(bytes)
+    let format = native_image_format(bytes).ok_or_else(|| {
+        anyhow::anyhow!(
+            "{label} image is not one of the formats this tool decodes (PNG, JPEG, WebP)"
+        )
+    })?;
+    let mut img = image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
+        .decode()
         .with_context(|| format!("Failed to decode {label} image"))?;
-    // EXIF orientation is metadata, not pixels: `load_from_memory` returns the stored pixels, so
-    // the rotation is applied here.
+    // EXIF orientation is metadata, not pixels: the reader returns the stored pixels, so the
+    // rotation is applied here.
     if let Some(orientation) = exif_orientation(bytes) {
         img.apply_orientation(orientation);
     }
@@ -977,12 +983,20 @@ pub(crate) fn exif_orientation(bytes: &[u8]) -> Option<image::metadata::Orientat
     }
 }
 
+/// The format of a raster the product decodes — PNG, JPEG or WebP, sniffed from content. A
+/// dependency's features compile the `image` crate's other codecs in; the product never decodes
+/// them.
+pub(crate) fn native_image_format(bytes: &[u8]) -> Option<image::ImageFormat> {
+    image::guess_format(bytes)
+        .ok()
+        .filter(|format| image_format_native_label(*format).is_some())
+}
+
 /// A header-only decoder over `bytes`, its format sniffed from the content — never from the
 /// extension, which a generated picture may get wrong.
 fn raster_decoder(bytes: &[u8]) -> Option<impl image::ImageDecoder + '_> {
-    image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
+    let format = native_image_format(bytes)?;
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
         .into_decoder()
         .ok()
 }
@@ -1443,6 +1457,23 @@ mod reference_image_tests {
         assert!(decoded.len() as u64 <= CAP);
     }
 
+    #[test]
+    fn only_native_formats_are_decoded() {
+        // document-engine unifies gif/bmp/tiff/ico codecs into `image`; the product still decodes
+        // PNG, JPEG and WebP only.
+        for bytes in [
+            b"GIF89a\x01\x00\x01\x00\x00\x00\x00;".as_slice(),
+            b"BM\x00\x00\x00\x00".as_slice(),
+        ] {
+            assert!(
+                image::guess_format(bytes).is_ok(),
+                "fixture sniffs as an image"
+            );
+            assert!(native_image_format(bytes).is_none());
+            assert!(compress_jpeg_core(bytes, "test", |_, _| 1.0, 80).is_err());
+            assert!(raster_dimensions(bytes).is_none());
+        }
+    }
     #[tokio::test]
     async fn a_reference_that_cannot_be_used_is_refused_with_its_reason() {
         let cases: [(&str, &[u8], &str); 2] = [

@@ -389,8 +389,15 @@ impl Drop for TempCapture {
 
 /// Checked to decode whole: a file cut off mid-image is a broken picture.
 async fn verified_picture(bytes: Vec<u8>, name: &str) -> anyhow::Result<Vec<u8>> {
-    match tokio::task::spawn_blocking(move || (image::load_from_memory(&bytes).is_ok(), bytes))
-        .await
+    match tokio::task::spawn_blocking(move || {
+        let readable = crate::channels::contract::media_target::decode_raster_image(
+            &bytes,
+            crate::channels::contract::media_target::raster_decode_limits(),
+        )
+        .is_ok();
+        (readable, bytes)
+    })
+    .await
     {
         Ok((true, picture)) => Ok(picture),
         _ => {

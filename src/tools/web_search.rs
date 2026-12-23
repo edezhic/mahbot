@@ -426,7 +426,7 @@ async fn probe_picture_dimensions(url: &str) -> Option<(u32, u32)> {
             break;
         }
     }
-    let format = image::guess_format(&bytes).ok()?;
+    let format = crate::util::native_image_format(&bytes)?;
     image::ImageReader::with_format(std::io::Cursor::new(&bytes), format)
         .into_dimensions()
         .ok()

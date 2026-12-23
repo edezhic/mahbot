@@ -17,14 +17,14 @@ A drawn page is delivered the way every other picture is — attached to the con
 The unit is the file's own, and the range selects in it:
 
 - Text, source and markdown: lines, counted from 1. A folder, a listing or a binary takes no range — it has one answer.{{address_range_line}}
-- A PDF: pages. `pictures` on a document of more than one page needs a range and is refused without one; one page is drawn without being asked. A range narrows a PDF's embedded pictures with its pages. A page with no text layer is drawn whatever was asked, so any reading of a scanned PDF pays for drawing its pages — a ranged one for every text-less page in the document, not only the ones it delivers.
+- A PDF: pages. `pictures` on a document of more than one page needs a range and is refused without one; one page is drawn without being asked. A range narrows a PDF's embedded pictures with its pages. A page with no text layer is drawn whatever was asked, so a reading of a scanned PDF draws its text-less pages.
 - Excel: sheets; PowerPoint: slides. A range narrows the text and the page pictures to the units it selects; the embedded pictures of a package cover the whole document, and the reading says so.
 - Audio and video: seconds. Neither `offset` nor `limit` is the whole clip at overview density; either one is a span from that second. `offset: 0` is a span over the whole clip, not the overview.
 - Word and the old binary Office families have no unit a range could select: a stated range there is refused.
 
 Document-level blocks — a PDF's description, annotations and form fields — accompany any reading that returns text, whatever the range; a pictures-only reading returns none of them. A stated range that selected something says which of the document's units it covers — `pages 2-4 of 10`, `sheets 2-3 of 5: "Budget", "Forecast"`, `slides 1-4 of 12` — and one that selected nothing says so against the document's own count.
 
-Word, Excel and PowerPoint pages are drawn like PDF pages. `pictures` returns the pages the range selects, `both` returns the text, the embedded pictures and the pages, and a read with no `as` returns the text and the embedded pictures and draws no page, because a document with text is not a document of pictures. The same picture limit applies as to PDF pages, and a page that could not be drawn is named. A drawn Office page is the document laid out by the product's own renderer, not the layout the program that wrote it would show: a very large deck can come back with its later pages unpictured, and one page of it cannot be obtained without drawing the deck: an Office page is drawn whole because there is no per-page drawing for Office yet — the engine's own later work — so a page of a large document costs drawing the document. The old binary formats are read but cannot be drawn.
+Word, Excel and PowerPoint pages are drawn like PDF pages: `pictures` returns the pages the range selects, `both` returns the text, the embedded pictures and the pages, and a read with no `as` returns the text and the embedded pictures and draws no page, because a document with text is not a document of pictures. The same picture limit applies as to PDF pages, and a page that could not be drawn is named. Pages carry charts, shapes, tables, equations, notes and tracked changes as the document states. An Office page is drawn from the whole document, capped at 1000 pages, so asking for one page renders the document. The old binary `.doc`/`.xls`/`.ppt` formats are read-only and not drawn.
 
 ## Text
 
@@ -38,7 +38,7 @@ Word, Excel and PowerPoint pages are drawn like PDF pages. `pictures` returns th
 
 ## Pictures
 
-A picture of a file is delivered as a picture only when the file can be decoded: PNG, JPEG and WebP. `as: "words"` describes it instead — `[<path>: PNG image, 800×600 pixels, 120.0K]` — with the note that the picture itself was not asked for; `both` gives that description and the picture. Any other recognised format (GIF, BMP, …) is described the same way and can never be shown, because no further codec is read.
+A picture of a file is delivered as a picture when it is PNG, JPEG or WebP. `as: "words"` describes it instead — `[<path>: PNG image, 800×600 pixels, 120.0K]` — with the note that the picture itself was not asked for; `both` gives that description and the picture. Other recognised formats (GIF, BMP, …) are described by kind and size; only PNG, JPEG and WebP are shown as pictures.
 
 An image read's text is a claim about the picture, not the picture's content: the attachment note states the file's own pixel size and, when the copy handed to the model is smaller, that copy's size separately — the file's size is what the user receives. A second read of the same picture references the already-attached one.
 
@@ -56,25 +56,25 @@ A recording returns the same timeline without pictures: `pictures` and `both` ad
 
 ## Document containers
 
-PDF, Word `.doc`/`.docx`/`.docm`, Excel `.xls`/`.xlsx`/`.xlsm` and PowerPoint `.ppt`/`.pptx`/`.pptm` are converted, not returned as bytes. An encrypted file reads `password-protected`; an old binary is read as its family whatever its name; text is returned, or its path when long. Files over 10 MB are rejected, except containers, accepted up to 50 MB; a video or a recording is not subject to that gate.
+PDF, Word `.doc`/`.docx`/`.docm`, Excel `.xls`/`.xlsx`/`.xlsm` and PowerPoint `.ppt`/`.pptx`/`.pptm` are read and converted, not returned as bytes: their text, embedded pictures, charts, tables, notes and drawn pages, plus a PDF's annotations and form fields. An encrypted file reads `password-protected`; an old binary is read as its family whatever its name; text is returned, or its path when long. Files over 10 MB are rejected, except document containers, accepted up to 50 MB; a video or a recording is not subject to that gate.
 
 At most 6 pictures accompany one reading into a conversation, and the reading says how many the document holds and how many the limit left out; a PDF's page pictures come first, while a Word, Excel or PowerPoint document's own embedded pictures come first and its pages follow them. A command line that writes a folder has no such limit: every picture is written.
 
 ### Charts
 
-A chart is described where it sits (a layout's or master's included): its kind, its title, any text or label, and one series line per series — numbered when unnamed — of category: value, with a bubble's size beside its value and excess counted. A chart with no readable values says so and stays in the report.
+A chart is described where it sits (a layout's or master's included): its kind, its title, any text or label, and one series line per series — numbered when unnamed — of category: value, with a bubble's size beside its value and excess counted. A chart with no readable values says so and stays in the report. A drawn page draws its charts.
 
-### What a reading does not show
+### Reading notes
 
-Every reading says what it did not show, by kind. A missing image keeps the note saying why; what a reading never looks at is not reported. Pages and images with no text are delivered as images, at most 6 into one conversation read; a page whose text was read is not drawn; a page with neither text nor images, or that will not convert, says so.
+Every reading says what it could not show, by kind. A missing image keeps the note saying why. Pages and images with no text are delivered as images, at most 6 into one conversation read; a page whose text was read is not drawn; a page with neither text nor images, or that will not convert, says so.
 
 ### Old binary Office files
 
-`.doc`/`.xls`/`.ppt` are read only, in their family's shape. Hidden sheets and slides, merged ranges, cell comments, hyperlinks, defined names and formulas are never read. A presentation gets no title, hidden-slide, diagram or comment mark. Document stories are labelled blocks (`Headers and footers:`, `Footnotes:`, `Endnotes:`, `Comments:`), with no comment author.
+`.doc`/`.xls`/`.ppt` are read-only: readable in their family's shape, never edited or saved, and not drawn as pages. Document stories are labelled blocks (`Headers and footers:`, `Footnotes:`, `Endnotes:`, `Comments:`).
 
 ### Excel workbooks
 
-`Sheet "<name>":` blocks in workbook order, one line per valued cell (`A1: 42`). A formula is computed and its value shown beside it — `42 (=SUM(B1:B2))` — and where the file's own stored value disagrees with the computed one, the reading says so. An empty sheet says so; a chart sheet says so. Write back the stored number, not its displayed text; an unreproducible format shows the stored number, marked as such. Hidden rows, columns and sheets are marked, merged ranges where they are; comments follow the sheet's cells, a hyperlink is marked on its cell, defined names follow the last sheet as `Defined names:`. A pivot table's values and a shape's or text box's text are never read.
+`Sheet "<name>":` blocks in workbook order, one line per valued cell (`A1: 42`). A formula is computed and its value shown beside it — `42 (=SUM(B1:B2))` — and where the file's own stored value disagrees with the computed one, the reading says so. An empty sheet says so; a chart sheet says so. Write back the stored number, not its displayed text; an unreproducible format shows the stored number, marked as such. Hidden rows, columns and sheets are marked, merged ranges where they are; comments follow the sheet's cells, a hyperlink is marked on its cell, defined names follow the last sheet as `Defined names:`.
 
 ### Word documents
 
@@ -82,7 +82,7 @@ A table is a `Table N:` block, one line per row under `R1:`, one `C2:` token per
 
 ### PowerPoint presentations
 
-Each slide's text under a `Slide <n>:` block, then its comments and replies (each with the author the deck names) and its notes. A declared title, a hidden slide, diagram text and a slide with no text are marked. The deck's layouts are listed with their names, and each slide names the layout it was built on; a layout's own shapes and the theme are not read.
+Each slide's text under a `Slide <n>:` block, then its comments and replies (each with the author the deck names) and its notes. A declared title, a hidden slide, diagram text and a slide with no text are marked. The deck's layouts are listed with their names, and each slide names the layout it was built on.
 
 ### PDF
 
@@ -90,7 +90,7 @@ Text page by page: a `Page <n>:` block per page with text; a page with none, or 
 
 ### Tracked changes
 
-Unaccepted tracked changes are never passed off as final text: `[ins]…[/ins]` inserted, `[del]…[/del]` deleted, `[moved-here]…[/moved-here]` and `[moved-away]…[/moved-away]` moved, `[ins ¶]`/`[del ¶]`/`[moved-here ¶]`/`[moved-away ¶]` revising a paragraph mark; a row or cell added or removed says `(inserted)` or `(deleted)`; `[fmt]`, `[fmt ¶]`, `[fmt section]`, `(merge revised)` and `(formatting revised)` revise formatting alone. The document opens with an `Unaccepted tracked changes: …` line counting them and naming their authors.
+Unaccepted tracked changes are never passed off as final text: `[ins]…[/ins]` inserted, `[del]…[/del]` deleted, `[moved-here]…[/moved-here]` and `[moved-away]…[/moved-away]` moved, `[ins ¶]`/`[del ¶]`/`[moved-here ¶]`/`[moved-away ¶]` revising a paragraph mark; a row or cell added or removed says `(inserted)` or `(deleted)`; `[fmt]`, `[fmt ¶]`, `[fmt section]`, `(merge revised)` and `(formatting revised)` revise formatting alone. The document opens with an `Unaccepted tracked changes: …` line counting them and naming their authors. A drawn page draws unaccepted changes as revision marks.
 
 ## Output marks
 

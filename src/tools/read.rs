@@ -633,9 +633,8 @@ fn image_description(
 
 /// A picture's pixel size from its header alone — never a full decode.
 fn image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    image::ImageReader::new(std::io::Cursor::new(bytes))
-        .with_guessed_format()
-        .ok()?
+    let format = crate::util::native_image_format(bytes)?;
+    image::ImageReader::with_format(std::io::Cursor::new(bytes), format)
         .into_dimensions()
         .ok()
 }
