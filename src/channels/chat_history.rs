@@ -104,11 +104,11 @@ fn chat_history_entry_from_row(row: &Row) -> Result<ChatHistoryEntry> {
 }
 
 /// A query's rows — newest first — in the order the chat window shows them.
-fn rows_to_entries(rows: Vec<Row>) -> Result<Vec<ChatHistoryEntry>> {
-    let mut entries: Vec<ChatHistoryEntry> = Vec::with_capacity(rows.len());
-    for row in rows {
-        entries.push(chat_history_entry_from_row(&row)?);
-    }
+fn rows_to_entries(rows: &[Row]) -> Result<Vec<ChatHistoryEntry>> {
+    let mut entries = rows
+        .iter()
+        .map(chat_history_entry_from_row)
+        .collect::<Result<Vec<_>>>()?;
     entries.reverse();
     Ok(entries)
 }
@@ -186,7 +186,7 @@ impl ChatHistoryStore {
                 db::params![user_name, workspace, cap],
             )
             .await?;
-        rows_to_entries(rows)
+        rows_to_entries(&rows)
     }
 
     /// A session-clear marker the GUI renders as a separator.

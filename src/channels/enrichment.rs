@@ -455,14 +455,12 @@ async fn handle_file(
     };
 
     let copy = copy_to_uploads(path_obj, uploads_dir, name).await;
-    let replacement = match &copy {
-        Some(dest) => format!("[FILE:{}]", dest.display()),
-        None => not_saved(),
-    };
-    let saved = if copy.is_some() {
-        " — open the saved file directly"
-    } else {
-        ""
+    let (replacement, saved) = match copy {
+        Some(dest) => (
+            format!("[FILE:{}]", dest.display()),
+            " — open the saved file directly",
+        ),
+        None => (not_saved(), ""),
     };
 
     // Above the bound the file could only have come through the local Bot API server.
@@ -701,8 +699,9 @@ impl EnrichmentBatch {
             let _ = write!(body, "\n\n{annotation_block}");
         }
 
-        // Strip the markers left in the body: AUDIO is annotation-only, while FILE and IMAGE were
-        // replaced in place during the marker pass; VIDEO is stripped as well.
+        // Strip the AUDIO and VIDEO markers left in the body: AUDIO is annotation-only and VIDEO
+        // has its replacement elsewhere. FILE and IMAGE markers are left as they stand — replaced
+        // when handled, or verbatim when out of scope (`[FILE:…]`) or kept (`[IMAGE:…]` URL).
         let cleaned = MEDIA_MARKER_RE.replace_all(&body, |caps: &regex::Captures| {
             if matches!(
                 parse_media_marker(caps).0,
@@ -753,7 +752,8 @@ pub async fn enrich_message(
         let (kind, path) = parse_media_marker(&caps);
         let path_obj = std::path::Path::new(path);
 
-        match kind {
+        // FILE queues its temp file inside `handle_file`; the other kinds report it here.
+        let delete_temp = match kind {
             MediaMarkerKind::File => {
                 // `None` = an out-of-scope user-typed marker, left verbatim.
                 if let Some(replacement) = handle_file(
@@ -768,6 +768,7 @@ pub async fn enrich_message(
                 {
                     result = result.replacen(whole.as_str(), &replacement, 1);
                 }
+                false
             }
             MediaMarkerKind::Image => {
                 let action =
@@ -792,10 +793,7 @@ pub async fn enrich_message(
                         }
                     }
                 }
-                // IMAGE temp files are cleaned up only when consumed from this message.
-                if delete_temp {
-                    batch.files_to_delete.push(path_obj.to_path_buf());
-                }
+                delete_temp
             }
             MediaMarkerKind::Audio => {
                 let AudioAction {
@@ -814,9 +812,7 @@ pub async fn enrich_message(
                 if let Some(notice) = notice {
                     batch.notices.push(notice);
                 }
-                if delete_temp {
-                    batch.files_to_delete.push(path_obj.to_path_buf());
-                }
+                delete_temp
             }
             MediaMarkerKind::Video => {
                 let VideoAction {
@@ -828,10 +824,12 @@ pub async fn enrich_message(
                 if let Some(timeline) = timeline {
                     batch.annotations.push(timeline);
                 }
-                if delete_temp {
-                    batch.files_to_delete.push(path_obj.to_path_buf());
-                }
+                delete_temp
             }
+        };
+        // IMAGE, AUDIO and VIDEO temp files are cleaned up only when consumed from this message.
+        if delete_temp {
+            batch.files_to_delete.push(path_obj.to_path_buf());
         }
     }
 

@@ -80,10 +80,7 @@ impl DraftStore {
     }
 
     pub(crate) fn remove(&self) {
-        if self.path.is_none() {
-            return;
-        }
-        *self.draft.lock().unwrap_poison() = ChatDraft::default();
+        self.set(String::new(), None);
     }
 
     #[must_use]

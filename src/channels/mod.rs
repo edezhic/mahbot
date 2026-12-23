@@ -633,8 +633,8 @@ pub(crate) async fn broadcast_and_persist_agent_response(
 }
 
 /// Tell the user in the chat `msg` came from what became of the message, and keep the notice in
-/// that conversation's history. Delivery to the originating channel and the GUI history write
-/// happen together; a failed send is logged, never fatal.
+/// that conversation's history. The history write completes first; delivery to the originating
+/// channel is spawned detached, and a failed send is logged, never fatal.
 pub async fn broadcast_and_persist_notice(msg: &ChannelMessage, content: &str) {
     broadcast_and_persist_agent_response(
         &msg.user_name,

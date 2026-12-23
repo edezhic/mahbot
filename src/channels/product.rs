@@ -150,7 +150,7 @@ impl Staging for Files {
     }
 }
 
-/// Outbound http; a client is memoised per bound.
+/// Outbound http; a client is memoised per (bound, redirect policy).
 #[derive(Default)]
 struct Http(std::sync::Mutex<std::collections::HashMap<(Duration, bool), reqwest::Client>>);
 
