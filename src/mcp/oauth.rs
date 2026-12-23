@@ -718,12 +718,9 @@ fn b64url(bytes: &[u8]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
 }
 
+/// Seconds since the Unix epoch, `0` if the clock is set before it.
 fn unix_now() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |duration| {
-            i64::try_from(duration.as_secs()).unwrap_or(i64::MAX)
-        })
+    i64::try_from(crate::util::unix_millis() / 1000).unwrap_or(i64::MAX)
 }
 
 #[cfg(test)]

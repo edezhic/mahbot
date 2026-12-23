@@ -14,7 +14,7 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use super::string_property;
 use anyhow::Result;
@@ -706,16 +706,8 @@ fn short_command(command: &str) -> String {
     format!("{cut}…")
 }
 
-fn now_ms() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX)
-        })
-}
-
 fn age_ms(start_ms: u64) -> u64 {
-    now_ms().saturating_sub(start_ms)
+    crate::util::unix_millis().saturating_sub(start_ms)
 }
 
 fn format_age(ms: u64) -> String {

@@ -2181,13 +2181,7 @@ impl IdClass {
 }
 
 /// Where this process's numbering starts: the epoch time in milliseconds at the first mint.
-static ID_BASE: LazyLock<u64> = LazyLock::new(|| {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |elapsed| {
-            elapsed.as_millis().try_into().unwrap_or(u64::MAX)
-        })
-});
+static ID_BASE: LazyLock<u64> = LazyLock::new(crate::util::unix_millis);
 
 /// The id counters, seeded from [`ID_BASE`]. They only ever move forward.
 static NEXT_APP: LazyLock<AtomicU64> = LazyLock::new(|| AtomicU64::new(*ID_BASE));
