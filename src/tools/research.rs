@@ -1,9 +1,10 @@
 //! The `deep` depth of [`AnalyzeTool`](super::analyze::AnalyzeTool): the multi-round research
 //! orchestrator.
 //!
-//! Round 0 decomposes the question, round 1 runs an analyst per sub-question, then conditional gap
-//! rounds follow, with a worker prototype pass before the first gap round and after every progress
-//! round. Stopping is artifact-based — coverage completion, answerability abstention, a hard
+//! Round 0 decomposes the question, round 1 runs one analyst per sub-question, two for a high-risk
+//! one, as far as the allowance carries, then conditional gap rounds follow, with a worker
+//! prototype pass before the first gap round and after every progress round. Stopping is
+//! artifact-based — coverage completion, answerability abstention, a hard
 //! analyst-spawn cap — plus budget, deadline, shutdown and cancel, never self-assessment.
 //!
 //! Every run ends with one answer envelope — synthesized when an attempt came in clean and within
@@ -2937,7 +2938,8 @@ fn render_run_summary(
 }
 
 /// Render the recovered-from-timed-out-analysts section. Separate by design: recovered findings
-/// never entered verification. Fed to synthesis and the detail file, never into the answer.
+/// never entered verification, but they are fed to synthesis, the product-built answer and the
+/// detail file.
 fn render_recovered_findings(recovered: &[AnalystFindings], target: RenderTarget) -> String {
     if recovered.is_empty() {
         return String::new();
@@ -3623,7 +3625,7 @@ mod tests {
             round_index: 0,
             verification: vec![crate::tools::analyze::VerificationResult {
                 claim: "alpha is a real project".into(),
-                verdict: "confirmed".into(),
+                verdict: "supported".into(),
                 evidence: "primary source".into(),
                 tool_calls: 0,
                 searches: 0,
@@ -3702,7 +3704,7 @@ mod tests {
             },
             verification: vec![crate::tools::analyze::VerificationResult {
                 claim: "alpha is a real project".into(),
-                verdict: "confirmed".into(),
+                verdict: "supported".into(),
                 evidence: "primary source".into(),
                 tool_calls: 0,
                 searches: 0,

@@ -8,9 +8,10 @@
 //! no cancel action: a round is ended through the `agents` tool's `stop`.
 //!
 //! A holder with both depths declares `depth`; a fixed-depth holder does not. The Engineer,
-//! Manager, Maintainer and a guest Assistant run `quick`; the admin Assistant runs both and alone
-//! accepts `place` (a managed workspace name or absolute path) for `quick`, moving that call's
-//! execution root; a `place` on `deep` is refused outright. Mechanics and refusals live in
+//! Manager, Maintainer and a guest Assistant run `quick`; the admin Assistant runs both, and a
+//! custom role holds the depths its grants name. The admin Assistant and any custom role holding
+//! `quick` accept `place` (a managed workspace name or absolute path) for `quick`, moving that
+//! call's execution root; a `place` on `deep` is refused outright. Mechanics and refusals live in
 //! [`super::delegation`].
 //!
 //! Two decorrelated analysts per round report claim-level findings; [`crate::consensus`] groups
@@ -97,8 +98,8 @@ impl AnalyzeTool {
         Self::quick_only(Role::Assistant)
     }
 
-    /// Both depths plus `place` (honoured for `quick` only). Only the admin Assistant holds this
-    /// form.
+    /// Both depths plus `place` (honoured for `quick` only). The admin Assistant and any custom
+    /// role holding full `research` share this form.
     #[must_use]
     pub fn admin() -> Self {
         Self {
