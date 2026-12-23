@@ -162,12 +162,6 @@ impl Tool for EditTool {
                      documents folder.",
                 ),
             );
-            // `create` reads this one field for both faces: a string is a text file's whole
-            // content, an array is a document's blocks. `path`'s extension says which.
-            properties.insert("content".to_string(), json!({
-                "type": ["string", "array"],
-                "description": "(create) A text file's whole content as a string, or a document's blocks as an array."
-            }));
             // The output name belongs to the document actions; `create` names its file by `path`.
             if let Some(file_name) = properties.get_mut("file_name") {
                 *file_name = string_property(
@@ -1973,6 +1967,10 @@ mod schema_tests {
         assert!(
             schema["properties"]["path"].is_object(),
             "`path` is a top-level argument"
+        );
+        assert!(
+            schema["properties"].get("content").is_none(),
+            "`content` is declared by `create`, never shadowed at the top level"
         );
         // The replacement vocabulary belongs to the actions that take a string to find, never to
         // all fourteen.

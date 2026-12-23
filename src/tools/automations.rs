@@ -455,8 +455,8 @@ async fn run_remove(args: serde_json::Value) -> Result<String> {
     }
 }
 
-/// A name the envelope does not declare is refused rather than left to the tool; a string action is
-/// the tool's own.
+/// The action an object envelope names; an undeclared name is refused here. A plain string action
+/// is checked against the schema's declared choices by [`check_choices`] after flattening.
 fn object_action_name(args: &serde_json::Value) -> Option<&str> {
     match args.get("action") {
         Some(serde_json::Value::Object(inner)) => one_action(inner).map(|(action, _)| action),
@@ -517,18 +517,218 @@ fn resolved_schema<'a>(
     Cow::Owned(resolved)
 }
 
-/// A field it does not declare, a `required` field that is missing, and a value of the wrong
-/// declared `type`: a call failing any of them can never run, which for a stored call is an
-/// automation that deletes itself on its first firing. The shape checked is the tool's own
-/// ([`crate::tools::flatten_action`]), so it reads the very call the tool would dispatch; a
-/// multi-action envelope is resolved by the action the call names ([`resolved_schema`]). A `oneOf`
-/// of bare `required` lists means "exactly one of these sets per call" (`web_search` takes `query`
-/// or `expand`, never both).
+/// Whether a plain string is shaped like one of a schema's choice names. The alternative
+/// spellings a tool also accepts — stringified JSON, XML, CDATA, a bare URL — never are.
+fn is_choice_shaped(value: &str) -> bool {
+    !value.is_empty()
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// The action names a `oneOf` action property declares: each branch's single property key.
+fn one_of_action_names(action_property: &serde_json::Value) -> Option<Vec<&str>> {
+    action_property
+        .get("oneOf")?
+        .as_array()?
+        .iter()
+        .map(|branch| {
+            let properties = branch.get("properties")?.as_object()?;
+            if properties.len() != 1 {
+                return None;
+            }
+            properties.keys().next().map(String::as_str)
+        })
+        .collect()
+}
+
+/// The string values a property's `enum` declares.
+fn enum_choices(property: &serde_json::Value) -> Option<Vec<&str>> {
+    let choices: Vec<&str> = property
+        .get("enum")?
+        .as_array()?
+        .iter()
+        .filter_map(serde_json::Value::as_str)
+        .collect();
+    (!choices.is_empty()).then_some(choices)
+}
+
+/// The exact string choices a property declares: an `enum` of strings, or the branch names of a
+/// `oneOf` action property. `None` declares no exact choice, so any value is left to the tool.
+fn declared_choices(property: &serde_json::Value) -> Option<Vec<&str>> {
+    one_of_action_names(property).or_else(|| enum_choices(property))
+}
+
+/// Whether the tool normalizes a field's spelling before matching its declared choices: the
+/// `automations` and `stray_processes` actions, and `read`'s picture `format`. Every other field
+/// matches its declared choice exactly, so a case variant the tool would refuse is refused here
+/// too.
+fn normalizes_case(tool: &str, field: &str) -> bool {
+    matches!(
+        (tool, field),
+        ("automations" | "stray_processes", "action") | ("read", "format")
+    )
+}
+
+/// Whether a property's declared choices accept `value`; a property declaring none accepts any.
+fn choice_accepts(tool: &str, field: &str, property: &serde_json::Value, value: &str) -> bool {
+    declared_choices(property).is_none_or(|choices| {
+        choices.iter().any(|choice| {
+            if normalizes_case(tool, field) {
+                choice.eq_ignore_ascii_case(value)
+            } else {
+                *choice == value
+            }
+        })
+    })
+}
+
+/// Refuse a plain string outside the exact choices a property declares. Only a choice-shaped value
+/// is checked; a field the tool normalizes matches case-insensitively.
+fn refuse_undeclared_choice(
+    tool: &str,
+    field: &str,
+    property: &serde_json::Value,
+    value: &str,
+    hint: &str,
+) -> anyhow::Result<()> {
+    if !is_choice_shaped(value) || choice_accepts(tool, field, property, value) {
+        return Ok(());
+    }
+    anyhow::bail!("unknown {field} '{value}' — {hint}");
+}
+
+/// A `oneOf`/`anyOf` of object variants (`document`'s content blocks): a string field is refused
+/// only when every branch that constrains it refuses the value. A branch that omits the key
+/// accepts it unless it forbids extra properties.
+fn check_variant_choices(
+    tool: &str,
+    branches: &[serde_json::Value],
+    object: &serde_json::Map<String, serde_json::Value>,
+    hint: &str,
+) -> anyhow::Result<()> {
+    for (key, value) in object {
+        let Some(text) = value.as_str() else {
+            continue;
+        };
+        if !is_choice_shaped(text) {
+            continue;
+        }
+        let mut constrained = false;
+        let mut accepted = false;
+        for branch in branches {
+            let Some(property) = branch
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+                .and_then(|properties| properties.get(key))
+            else {
+                if branch.get("additionalProperties") != Some(&serde_json::Value::Bool(false)) {
+                    accepted = true;
+                    break;
+                }
+                continue;
+            };
+            if declared_choices(property).is_some() {
+                constrained = true;
+            }
+            if choice_accepts(tool, key, property, text) {
+                accepted = true;
+                break;
+            }
+        }
+        if constrained && !accepted {
+            anyhow::bail!("unknown {key} '{text}' — {hint}");
+        }
+    }
+    Ok(())
+}
+
+/// Walk the arguments beside their schema for every declared choice: a plain string outside it is
+/// a call the tool cannot dispatch, which for a stored trigger retries forever. Nested objects,
+/// array items (`edits[].op`, `modifiers[]`) and `oneOf` object variants (`content[].type`) are
+/// walked too. Only a choice-shaped string is refused: a tool may accept alternative spellings
+/// (chrome and computer's stringified JSON, XML, CDATA, bare URL), and under-refusing never costs
+/// a call the tool would run.
+fn check_choices(
+    tool: &str,
+    field: Option<&str>,
+    schema: &serde_json::Value,
+    value: &serde_json::Value,
+    hint: &str,
+) -> anyhow::Result<()> {
+    match value {
+        serde_json::Value::String(text) => {
+            refuse_undeclared_choice(tool, field.unwrap_or("value"), schema, text, hint)
+        }
+        serde_json::Value::Object(object) => {
+            // A `propertyNames` enum declares the exact keys an object takes — the `computer`
+            // `batch` steps, whose schema titles the key.
+            if let Some(names) = schema.get("propertyNames").and_then(enum_choices) {
+                let label = schema
+                    .get("title")
+                    .and_then(serde_json::Value::as_str)
+                    .or(field)
+                    .unwrap_or("value");
+                for key in object.keys() {
+                    if !names.iter().any(|name| *name == key) {
+                        anyhow::bail!("unsupported {label} '{key}' — {hint}");
+                    }
+                }
+            }
+            if let Some(properties) = schema
+                .get("properties")
+                .and_then(serde_json::Value::as_object)
+            {
+                for (key, value) in object {
+                    let Some(property) = properties.get(key) else {
+                        continue;
+                    };
+                    check_choices(tool, Some(key), property, value, hint)?;
+                }
+            } else if let Some(branches) = schema
+                .get("oneOf")
+                .or_else(|| schema.get("anyOf"))
+                .and_then(serde_json::Value::as_array)
+            {
+                check_variant_choices(tool, branches, object, hint)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => {
+            let items_schema = schema.get("items").or_else(|| {
+                let mut with_items = schema
+                    .get("oneOf")
+                    .or_else(|| schema.get("anyOf"))
+                    .and_then(serde_json::Value::as_array)?
+                    .iter()
+                    .filter_map(|branch| branch.get("items"));
+                let first = with_items.next()?;
+                with_items.next().is_none().then_some(first)
+            });
+            if let Some(items_schema) = items_schema {
+                for item in items {
+                    check_choices(tool, field, items_schema, item, hint)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
+/// A field it does not declare, a `required` field that is missing, a value of the wrong declared
+/// `type`, or a plain string outside a declared choice: a call failing any of them can never run,
+/// which for a stored call is an automation that deletes itself on its first firing. The shape
+/// checked is the tool's own ([`crate::tools::flatten_action`]), so it reads the very call the tool
+/// would dispatch; a multi-action envelope is resolved by the action the call names
+/// ([`resolved_schema`]). A `oneOf` of bare `required` lists means "exactly one of these sets per
+/// call" (`web_search` takes `query` or `expand`, never both).
 ///
 /// # Errors
 ///
 /// An undeclared field, a required field absent or null, none or more than one of a `oneOf`'s
-/// alternatives holding, a value of another JSON type, an undeclared action, or an unreadable call.
+/// alternatives holding, a value of another JSON type, an undeclared action or choice, or an
+/// unreadable call.
 pub(crate) fn refuse_unusable_arguments(
     tool: &dyn crate::Tool,
     args: &serde_json::Value,
@@ -542,11 +742,12 @@ pub(crate) fn refuse_unusable_arguments(
     }
     let args =
         crate::tools::flatten_action(args).map_err(|error| anyhow::anyhow!("{error} — {hint}"))?;
-    check_arguments(&schema, &args, hint, true)
+    check_arguments(tool.name(), &schema, &args, hint, true)
 }
 
 /// `exhaustive` is a tool's own top level, which declares everything it takes.
 fn check_arguments(
+    tool: &str,
     schema: &serde_json::Value,
     args: &serde_json::Value,
     hint: &str,
@@ -557,6 +758,9 @@ fn check_arguments(
     };
     let resolved = resolved_schema(schema, args);
     let schema = resolved.as_ref();
+    if exhaustive {
+        check_choices(tool, None, schema, args, hint)?;
+    }
     // A bare `object` property is a map the tool reads itself; refusing its keys would refuse a
     // call the tool runs.
     if exhaustive || schema.get("additionalProperties") == Some(&serde_json::Value::Bool(false)) {
@@ -630,7 +834,7 @@ fn check_arguments(
             anyhow::bail!("field '{key}' must be {expected} — {hint}");
         }
         if expected == "object" {
-            check_arguments(property, value, hint, false)?;
+            check_arguments(tool, property, value, hint, false)?;
         }
     }
     Ok(())
@@ -1092,5 +1296,218 @@ mod tests {
         assert_eq!(listed.lines().count(), 1, "got: {listed}");
         let line = listed.lines().next().expect("one line");
         assert!(line.contains("first line second line"), "got: {line}");
+    }
+
+    /// A plain string outside a field's declared choices is refused at arming — for a `oneOf`
+    /// action, an enum action, an `operation`, a nested array item and a content block — while a
+    /// declared choice, a normalized spelling and an alternative spelling the tool accepts still
+    /// pass.
+    #[test]
+    fn arming_refuses_an_undeclared_plain_string_choice_and_keeps_the_under_refusal() {
+        let hint = "hint";
+
+        let edit = crate::tools::EditTool::confined();
+        let err = refuse_unusable_arguments(&edit, &json!({ "action": "pdf_rotat" }), hint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown action 'pdf_rotat'"), "got: {err}");
+        refuse_unusable_arguments(
+            &edit,
+            &json!({ "action": "pdf_rotate", "path": "a.pdf", "degrees": 90 }),
+            hint,
+        )
+        .expect("a declared action passes");
+        let err = refuse_unusable_arguments(
+            &edit,
+            &json!({
+                "action": "docx_edit",
+                "path": "a.docx",
+                "edits": [{ "op": "replace_txt", "find": "x", "replace": "y" }],
+            }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown op 'replace_txt'"), "got: {err}");
+        let err = refuse_unusable_arguments(
+            &edit,
+            &json!({
+                "action": "create",
+                "path": "a.docx",
+                "content": [{ "type": "headng", "text": "x" }],
+            }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown type 'headng'"), "got: {err}");
+        refuse_unusable_arguments(
+            &edit,
+            &json!({
+                "action": "create",
+                "path": "a.docx",
+                "content": [{ "type": "heading", "text": "x" }],
+            }),
+            hint,
+        )
+        .expect("a declared content block type passes");
+
+        let config = crate::tools::ConfigTool;
+        let err = refuse_unusable_arguments(&config, &json!({ "action": "snapshott" }), hint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown action 'snapshott'"), "got: {err}");
+        refuse_unusable_arguments(&config, &json!({ "action": "list" }), hint)
+            .expect("a declared config action passes");
+        let err = refuse_unusable_arguments(&config, &json!({ "action": "LIST" }), hint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown action 'LIST'"), "got: {err}");
+
+        let workspace = crate::tools::WorkspaceTool;
+        let err = refuse_unusable_arguments(&workspace, &json!({ "action": "snapshott" }), hint)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("unknown action 'snapshott'"), "got: {err}");
+        refuse_unusable_arguments(&workspace, &json!({ "action": "list" }), hint)
+            .expect("a declared workspace action passes");
+
+        let mcp = crate::tools::McpTool::admin();
+        let err =
+            refuse_unusable_arguments(&mcp, &json!({ "action": "snapshott", "server": "s" }), hint)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("unknown action 'snapshott'"), "got: {err}");
+        refuse_unusable_arguments(&mcp, &json!({ "action": "describe", "server": "s" }), hint)
+            .expect("a declared mcp action passes");
+
+        let files = crate::tools::FilesTool;
+        let err =
+            refuse_unusable_arguments(&files, &json!({ "operation": "remove", "path": "x" }), hint)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("unknown operation 'remove'"), "got: {err}");
+
+        let computer = crate::tools::ComputerTool;
+        refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "{\"click\": {\"x\": 1, \"y\": 1}}" }),
+            hint,
+        )
+        .expect("stringified JSON action passes");
+        let err = refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "click", "x": 1, "y": 1, "button": "side" }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown button 'side'"), "got: {err}");
+        let err = refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "scroll", "direction": "sideways" }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown direction 'sideways'"), "got: {err}");
+        let err = refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "click", "x": 1, "y": 1, "modifiers": ["meta"] }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown modifiers 'meta'"), "got: {err}");
+        let err = refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "batch", "actions": [{ "snapshott": {} }] }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unsupported batch action 'snapshott'"),
+            "got: {err}"
+        );
+        let err = refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "batch", "actions": [{ "observe": {} }] }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unsupported batch action 'observe'"),
+            "got: {err}"
+        );
+        refuse_unusable_arguments(
+            &computer,
+            &json!({ "action": "batch", "actions": [{ "click": { "x": 1, "y": 1 } }] }),
+            hint,
+        )
+        .expect("a declared batch action passes");
+
+        let search = crate::tools::SearchTool::default();
+        let err =
+            refuse_unusable_arguments(&search, &json!({ "mode": "regex", "query": "x" }), hint)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("unknown mode 'regex'"), "got: {err}");
+        let err =
+            refuse_unusable_arguments(&search, &json!({ "mode": "EXACT", "query": "x" }), hint)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("unknown mode 'EXACT'"), "got: {err}");
+
+        let photocraft = crate::tools::PhotocraftTool;
+        let err = refuse_unusable_arguments(
+            &photocraft,
+            &json!({
+                "action": "run",
+                "input": "a.png",
+                "output": "b.png",
+                "metadata": "keep",
+            }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown metadata 'keep'"), "got: {err}");
+
+        let hyperframes =
+            crate::tools::HyperframesTool::new(crate::tools::path::PathAccess::Workspace);
+        let err = refuse_unusable_arguments(
+            &hyperframes,
+            &json!({
+                "action": "render",
+                "input": "a.html",
+                "output": "b.avi",
+                "format": "avi",
+            }),
+            hint,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("unknown format 'avi'"), "got: {err}");
+
+        let chrome =
+            crate::tools::ChromeTool::new(crate::tools::chrome::ChromeRunSessions::ephemeral());
+        refuse_unusable_arguments(&chrome, &json!({ "action": "https://example.com" }), hint)
+            .expect("a bare URL action passes");
+        let read = crate::tools::ReadTool::new(
+            crate::tools::path::PathAccess::Workspace,
+            crate::tools::chrome::ChromeRunSessions::ephemeral(),
+        );
+        refuse_unusable_arguments(&read, &json!({ "path": "a.png", "format": "jpg" }), hint)
+            .expect("the `jpg` alias passes");
+        let err =
+            refuse_unusable_arguments(&read, &json!({ "path": "a.png", "format": "gif" }), hint)
+                .unwrap_err()
+                .to_string();
+        assert!(err.contains("unknown format 'gif'"), "got: {err}");
+        let stray = crate::tools::StrayProcessesTool;
+        refuse_unusable_arguments(&stray, &json!({ "action": "LIST", "path": "x" }), hint)
+            .expect("a normalized spelling passes");
     }
 }

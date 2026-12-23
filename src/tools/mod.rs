@@ -342,8 +342,8 @@ pub(crate) fn refuse_unknown_fields(
 ///
 /// The one statement of those spellings: the document engine's normalizer and the arming check
 /// both resolve through it. A tool whose dispatch reads further spellings is read conservatively:
-/// it can under-refuse, never refuse a call the tool would run. A *string* action is left as it is,
-/// because the tool is the one that knows whether its own name is there.
+/// it can under-refuse, never refuse a call the tool would run. A *string* action is left as it is;
+/// the arming check reads a choice-shaped name against the schema's declared choices.
 pub(crate) fn flatten_action(args: &serde_json::Value) -> anyhow::Result<serde_json::Value> {
     let Some(object) = args.as_object() else {
         return Ok(args.clone());

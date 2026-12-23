@@ -299,6 +299,29 @@ fn wire_name(action: &ComputerAction) -> String {
     }
 }
 
+/// Whether a `batch` may run this action: it runs actions and waits, not a batch, observations or
+/// listings.
+fn batchable(action: &ComputerAction) -> bool {
+    !matches!(
+        action,
+        ComputerAction::Batch { .. }
+            | ComputerAction::Observe { .. }
+            | ComputerAction::Screenshot { .. }
+            | ComputerAction::Zoom { .. }
+            | ComputerAction::Apps {}
+            | ComputerAction::Windows { .. }
+            | ComputerAction::Cursor {}
+    )
+}
+
+/// The action names a `batch` step may name, for its schema's `propertyNames`.
+static BATCH_ACTION_NAMES: LazyLock<Vec<String>> = LazyLock::new(|| {
+    <ComputerAction as IntoEnumIterator>::iter()
+        .filter(batchable)
+        .map(|action| wire_name(&action))
+        .collect()
+});
+
 const EXPECTED_ACTION_SHAPE: &str = "one of: {\"observe\":{\"target\":\"a1\"}}, \
     {\"observe\":{\"changed\":true}}, {\"observe\":{\"ref\":\"e3\",\"kind\":\"button\"}}, \
     {\"observe\":{\"target\":\"a1\",\"screenshot\":true,\"mark\":true}}, \
@@ -500,7 +523,11 @@ static ACTION_ENTRIES: LazyLock<Vec<Value>> = LazyLock::new(|| {
                     "type": "array",
                     "minItems": 1,
                     "maxItems": MAX_BATCH_ACTIONS,
-                    "items": {"type": "object"},
+                    "items": {
+                        "type": "object",
+                        "title": "batch action",
+                        "propertyNames": {"enum": &*BATCH_ACTION_NAMES}
+                    },
                     "description": "Action objects to run in order."
                 },
                 "between_ms": {"type": "integer", "minimum": 0, "maximum": MAX_BATCH_BETWEEN_MS}
@@ -890,16 +917,7 @@ fn check_batch(actions: &[ComputerAction], between_ms: Option<u64>) -> anyhow::R
     let mut busy_secs = 0.0;
     for (index, item) in actions.iter().enumerate() {
         let step = index + 1;
-        if matches!(
-            item,
-            ComputerAction::Batch { .. }
-                | ComputerAction::Observe { .. }
-                | ComputerAction::Screenshot { .. }
-                | ComputerAction::Zoom { .. }
-                | ComputerAction::Apps {}
-                | ComputerAction::Windows { .. }
-                | ComputerAction::Cursor {}
-        ) {
+        if !batchable(item) {
             anyhow::bail!(
                 "batch step {step} is not an actuating action — a batch runs actions and waits, \
                  not observations or listings"

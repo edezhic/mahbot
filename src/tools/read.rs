@@ -145,7 +145,9 @@ impl PictureFormat {
             "jpeg" | "jpg" => Ok(Self::Jpeg),
             "webp" => Ok(Self::Webp),
             other => {
-                anyhow::bail!("usage: `format` must be one of png, jpeg, webp — got \"{other}\"")
+                anyhow::bail!(
+                    "usage: `format` must be one of png, jpeg, jpg, webp — got \"{other}\""
+                )
             }
         }
     }
@@ -1080,7 +1082,7 @@ fn read_parameters_schema(path_desc: &str) -> serde_json::Value {
             },
             "format": {
                 "type": "string",
-                "enum": ["png", "jpeg", "webp"],
+                "enum": ["png", "jpeg", "jpg", "webp"],
                 "description": "The format a produced picture is written in (default: png)."
             },
             "size": string_property(
