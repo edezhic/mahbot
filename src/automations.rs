@@ -197,14 +197,6 @@ impl StoredTrigger {
             Self::Unreadable => UNREADABLE_TRIGGER.to_string(),
         }
     }
-
-    /// The check's tool name alone — the automation card's headline — or the marker.
-    pub(crate) fn name(&self) -> &str {
-        match self {
-            Self::Tool(trigger) => &trigger.tool,
-            Self::Unreadable => UNREADABLE_TRIGGER,
-        }
-    }
 }
 
 fn automation_from_row(row: &db::Row) -> Result<Automation, ::turso::Error> {
@@ -544,16 +536,6 @@ pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automat
     select_automations(
         "WHERE user_name = ?1 AND status = 'active' ORDER BY next_fire_at ASC",
         db::params![user_name],
-    )
-    .await
-}
-
-/// Every active automation of every owner, ordered by owner name, then next fire time, then id —
-/// the read backing the automations page.
-pub(crate) async fn list_all_active_automations() -> Result<Vec<Automation>> {
-    select_automations(
-        "WHERE status = 'active' ORDER BY user_name ASC, next_fire_at ASC, id ASC",
-        db::params![],
     )
     .await
 }

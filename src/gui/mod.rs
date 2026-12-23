@@ -11,7 +11,6 @@
 /// The dashboard's window.
 pub mod app_window;
 pub(crate) mod attachment;
-pub(crate) mod automations;
 pub(crate) mod board;
 pub(crate) mod common;
 pub(crate) mod custom_roles;
@@ -156,7 +155,6 @@ pub enum Page {
     Editor,
     /// Reached from the floating corner group's Settings entry.
     Settings,
-    Automations,
     /// Live view of running agents and in-flight non-agent LLM work.
     RunningAgents,
 }
@@ -169,7 +167,6 @@ impl Page {
             Page::Logs => "Logs",
             Page::Editor => "Editor",
             Page::Settings => "Settings",
-            Page::Automations => "Automations",
             Page::RunningAgents => "Running Agents",
         }
     }
@@ -321,8 +318,6 @@ pub enum Message {
     OpenSessions,
     /// Cmd+O — open the Editor, when a managed workspace resolves.
     OpenEditor,
-    /// Cmd+I — open the Automations page.
-    OpenAutomations,
     /// Escape — close what the page has open, then lead back to the chat.
     EscapePressed,
     UpdateBot,
@@ -357,7 +352,6 @@ pub enum Message {
     Logs(logs::LogMessage),
     Board(board::BoardMessage),
     Sessions(sessions::SessionsMessage),
-    Automations(automations::AutomationsMessage),
     RunningAgents(running::RunningMessage),
     ProviderPicker(provider_picker::Message),
     ProviderCheck,
@@ -391,7 +385,6 @@ impl Message {
             | Message::Git(git::GitMessage::Toast(tm))
             | Message::Editor(editor::EditorMessage::Toast(tm))
             | Message::Sessions(sessions::SessionsMessage::Toast(tm))
-            | Message::Automations(automations::AutomationsMessage::Toast(tm))
             | Message::Settings(
                 settings::SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::Toast(tm))
                 | settings::SettingsMessage::UserMsg(users::UsersMessage::Toast(tm)),
@@ -426,7 +419,6 @@ impl Message {
                 | Message::OpenLogs
                 | Message::OpenSessions
                 | Message::OpenEditor
-                | Message::OpenAutomations
                 | Message::EscapePressed
                 | Message::Settings(settings::SettingsMessage::ToggleWorkspaceState(..))
                 | Message::WorkspacePick(_)
@@ -523,8 +515,6 @@ pub(crate) enum DashboardShortcut {
     Sessions,
     /// Open the Editor — Cmd/Ctrl+O, its only way in.
     Editor,
-    /// Open the Automations page — Cmd/Ctrl+I, its only way in.
-    Automations,
 }
 
 /// The dashboard shortcut a key press stands for, resolved through the physical key so a non-Latin
@@ -543,7 +533,6 @@ pub(crate) fn dashboard_shortcut(
     }
     match key.to_latin(physical_key)? {
         'f' if !modifiers.shift() => Some(DashboardShortcut::Search),
-        'i' if !modifiers.shift() => Some(DashboardShortcut::Automations),
         'k' if !modifiers.shift() => Some(DashboardShortcut::Sessions),
         'l' if !modifiers.shift() => Some(DashboardShortcut::Logs),
         'o' if !modifiers.shift() => Some(DashboardShortcut::Editor),
@@ -741,7 +730,6 @@ pub struct Dashboard {
     logs_state: logs::LogsState,
     board_state: board::BoardState,
     sessions_state: sessions::SessionsState,
-    automations_state: automations::AutomationsState,
     diff_state: diff::DiffState,
     home_state: home::HomeState,
     editor_state: editor::EditorState,
@@ -784,7 +772,6 @@ impl Dashboard {
             logs_state: logs::LogsState::new(),
             board_state: board::BoardState::new(),
             sessions_state: sessions::SessionsState::new(),
-            automations_state: automations::AutomationsState::new(),
             diff_state: diff::DiffState::new(),
             home_state: home::HomeState::new(),
             editor_state: editor::EditorState::new(),
@@ -1011,8 +998,6 @@ impl Dashboard {
                 Task::batch([snap, board_refresh])
             }
             Page::Sessions => self.sessions_state.refresh().map(Message::Sessions),
-            // The page renders only its polled list, so entering it starts a read.
-            Page::Automations => self.automations_state.refresh().map(Message::Automations),
             Page::Settings => {
                 // The workspace list comes from the map; the other lists need a read.
                 self.sync_settings_workspaces_from_map();
@@ -1053,7 +1038,7 @@ impl Dashboard {
             // The stop confirmation lives in the Running Agents body, so it holds the window only
             // while that page is drawn.
             Page::RunningAgents => self.pending_stop.is_some(),
-            Page::Sessions | Page::Automations => false,
+            Page::Sessions => false,
         }
     }
 
@@ -1169,7 +1154,6 @@ impl Dashboard {
             }
             // Escape dismisses the pending stop confirmation (Keep), never confirms.
             Page::RunningAgents => (self.pending_stop.take().is_some(), Task::none()),
-            Page::Automations => (false, Task::none()),
             Page::Logs => {
                 let (closed, task) = self.logs_state.escape();
                 (closed, task.map(Message::Logs))
@@ -1604,9 +1588,6 @@ impl Dashboard {
                 .sessions_state
                 .update(msg, &self.workspaces)
                 .map(Message::Sessions),
-            Message::Automations(msg) => {
-                self.automations_state.update(msg).map(Message::Automations)
-            }
             Message::RunningAgents(msg) => self.process_running_message(msg),
             // Auto-close the diff modal on a successful manual commit, keeping working-tree view.
             Message::DiffModal(diff::DiffMessage::CloseModal) => {
@@ -1700,16 +1681,13 @@ impl Dashboard {
                     .map(Message::Logs),
                 _ => Task::none(),
             },
-            // K and L are blocked by a dashboard overlay only; O and I, the Editor's and
-            // Automations' only way in, by any dialog.
+            // K and L are blocked by a dashboard overlay only; O, the Editor's only way in, by
+            // any dialog.
             Message::OpenLogs => self.open_from_shortcut(Page::Logs, self.overlay_modal_open()),
             Message::OpenSessions => {
                 self.open_from_shortcut(Page::Sessions, self.overlay_modal_open())
             }
             Message::OpenEditor => self.open_from_shortcut(Page::Editor, self.dialog_open()),
-            Message::OpenAutomations => {
-                self.open_from_shortcut(Page::Automations, self.dialog_open())
-            }
             Message::EscapePressed => self.process_escape(),
             Message::UpdateBot => {
                 // Opens the confirmation modal only; availability comes from the shared cache.
@@ -2238,7 +2216,6 @@ impl Dashboard {
                 .sessions_state
                 .view(&self.workspaces)
                 .map(Message::Sessions),
-            Page::Automations => self.automations_state.view().map(Message::Automations),
             Page::Editor => self
                 .editor_state
                 .view(self.overlay_modal_open(), self.editor_toolbar()),
@@ -2591,7 +2568,6 @@ impl Dashboard {
                     DashboardShortcut::Logs => Some(Message::OpenLogs),
                     DashboardShortcut::Sessions => Some(Message::OpenSessions),
                     DashboardShortcut::Editor => Some(Message::OpenEditor),
-                    DashboardShortcut::Automations => Some(Message::OpenAutomations),
                 }
             }),
             self.logs_state.subscription().map(Message::Logs),
@@ -2605,10 +2581,8 @@ impl Dashboard {
                 iced::Subscription::none()
             },
             self.home_state.subscription().map(Message::Home),
-            // The Automations page and the Settings custom-tools area re-read while shown.
+            // The Settings custom-tools area re-reads while shown.
             match self.page {
-                Page::Automations => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
-                    .map(|_| Message::Automations(automations::AutomationsMessage::Tick)),
                 // The chain records are durable, not live registry entries: the page re-reads
                 // them on the same clock.
                 Page::RunningAgents => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
@@ -4093,7 +4067,6 @@ mod tests {
             Message::OpenLogs,
             Message::OpenSessions,
             Message::OpenEditor,
-            Message::OpenAutomations,
             Message::FocusSearch,
             Message::EscapePressed,
         ] {
@@ -4121,7 +4094,6 @@ mod tests {
 
         for page in [
             Page::Editor,
-            Page::Automations,
             Page::Settings,
             Page::Sessions,
             Page::Logs,
