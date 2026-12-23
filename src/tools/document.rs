@@ -562,7 +562,7 @@ fn pdf_image_arg() -> Value {
     picture_arg(pdf_pictures().names)
 }
 
-/// `image`: a PNG, JPEG or WebP by its content; every field here NAMES A FILE.
+/// `image`: a PNG, JPEG or WebP by its extension; every field here NAMES A FILE.
 fn image_arg() -> Value {
     picture_arg(embedded_pictures().names)
 }
@@ -1530,7 +1530,7 @@ impl DocumentTool {
             "input": input.to_string_lossy(),
             "degrees": degrees,
         });
-        values["pages"] = opt_pages(args)?.engine_value();
+        values["pages"] = opt_pages(args)?;
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         self.finish_pdf(&input, args, &values, output, "rotate")
@@ -1549,7 +1549,7 @@ impl DocumentTool {
             "input": input.to_string_lossy(),
             "area": area,
         });
-        values["pages"] = opt_pages(args)?.engine_value();
+        values["pages"] = opt_pages(args)?;
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         self.finish_pdf(&input, args, &values, output, "crop").await
@@ -1577,7 +1577,7 @@ impl DocumentTool {
                  hint: give both \"width\" and \"height\" in points"
             );
         }
-        values["pages"] = opt_pages(args)?.engine_value();
+        values["pages"] = opt_pages(args)?;
         set_metadata(&mut values, opt_metadata(args)?);
         require_pdf(&input).await?;
         self.finish_pdf(&input, args, &values, output, "resize")
@@ -1597,7 +1597,7 @@ impl DocumentTool {
             "input": input.to_string_lossy(),
             "text": text,
         });
-        values["pages"] = opt_pages(args)?.engine_value();
+        values["pages"] = opt_pages(args)?;
         set_number(&mut values, args, "x")?;
         set_number(&mut values, args, "y")?;
         set_positive_number(&mut values, args, "size", &RULES.dimension_points)?;
@@ -1636,7 +1636,7 @@ impl DocumentTool {
             "input": input.to_string_lossy(),
             "image": image.to_string_lossy(),
         });
-        values["pages"] = opt_pages(args)?.engine_value();
+        values["pages"] = opt_pages(args)?;
         set_number(&mut values, args, "x")?;
         set_number(&mut values, args, "y")?;
         set_positive_number(&mut values, args, "width", &RULES.dimension_points)?;
@@ -2256,7 +2256,7 @@ fn validate_docx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
         }
         "add_paragraph" => {
             edit_string_present(object, "text", at)?;
-            require_name(object, "after", RULES.edit_text_max, at)?;
+            require_text_name(object, "after", at)?;
         }
         "add_image" => {
             edit_string_non_empty(object, "after", at)?;
@@ -2402,7 +2402,7 @@ fn require_name(
     max: usize,
     at: &str,
 ) -> Result<bool> {
-    match edit_string(object, key, at)? {
+    match optional_string(object.get(key), at, key)? {
         None => Ok(false),
         Some("") => anyhow::bail!("usage: {at}.{key} must not be empty"),
         Some(name) if name.chars().count() <= max => Ok(true),
@@ -2410,6 +2410,15 @@ fn require_name(
             "usage: {at}.{key} must be at most {max} characters, got {}",
             name.chars().count()
         ),
+    }
+}
+
+/// An optional text field under the edit-text limit: empty is refused and the over-limit refusal
+/// keeps the shorten hint.
+fn require_text_name(object: &serde_json::Map<String, Value>, key: &str, at: &str) -> Result<()> {
+    match edit_string(object, key, at)? {
+        Some("") => anyhow::bail!("usage: {at}.{key} must not be empty"),
+        _ => Ok(()),
     }
 }
 
@@ -2696,14 +2705,6 @@ fn require_taken_keys(
         }
     }
     Ok(())
-}
-
-fn require_block_keys(object: &serde_json::Map<String, Value>, at: &str, kind: &str) -> Result<()> {
-    let fields = CONTENT_BLOCKS
-        .iter()
-        .find_map(|(name, fields, _)| (*name == kind).then_some(*fields))
-        .expect("every block kind the boundary reads is one the declaration names");
-    require_taken_keys(object, at, &format!("the {kind} block"), fields, &["type"])
 }
 
 /// Content only a Word document can carry — a link, a page break, a table of contents or a
@@ -2997,23 +2998,23 @@ fn require_column(object: &serde_json::Map<String, Value>, at: &str) -> Result<(
 
 /// The pptx edit vocabulary: a slide is its 1-based number, and a text op names a fragment.
 fn validate_pptx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &str) -> Result<()> {
+    // Ahead of the arm, so an op added later cannot forget it.
+    if op != "add_slide" {
+        require_slide(object, at)?;
+    }
     match op {
         "replace_text" | "replace_notes" => {
-            require_slide(object, at)?;
             require_pptx_lookup(edit_string_non_empty(object, "find", at)?, "find", at)?;
             edit_string_present(object, "replace", at)?;
         }
         "remove_text" | "remove_paragraph" | "remove_notes" => {
-            require_slide(object, at)?;
             require_pptx_lookup(edit_string_non_empty(object, "find", at)?, "find", at)?;
         }
         "format_text" => {
-            require_slide(object, at)?;
             require_pptx_lookup(edit_string_non_empty(object, "find", at)?, "find", at)?;
             require_pptx_format(object, at)?;
         }
         "add_paragraph" => {
-            require_slide(object, at)?;
             edit_string_present(object, "text", at)?;
             // An absent anchor places the paragraph last; a blank one is refused like a blank
             // `find`.
@@ -3023,12 +3024,10 @@ fn validate_pptx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
             require_optional_level(object, at)?;
         }
         "add_image" => {
-            require_slide(object, at)?;
             edit_string_non_empty(object, "image", at)?;
             require_slide_geometry(object, at)?;
         }
         "add_table" => {
-            require_slide(object, at)?;
             // A presentation's table has no column bound (see [`require_table`]).
             require_table(object, at, None)?;
             require_slide_geometry(object, at)?;
@@ -3037,18 +3036,14 @@ fn validate_pptx_edit(object: &serde_json::Map<String, Value>, op: &str, at: &st
             if edit_integer(object, "after", at)? == Some(0) {
                 anyhow::bail!("usage: {at}.after must be a whole number of at least 1");
             }
-            require_name(object, "title", RULES.edit_text_max, at)?;
+            require_text_name(object, "title", at)?;
             require_bullets(object, at)?;
         }
-        "delete_slide" | "duplicate_slide" => {
-            require_slide(object, at)?;
-        }
+        "delete_slide" | "duplicate_slide" => {}
         "move_slide" => {
-            require_slide(object, at)?;
             require_one_based_number(object, "to", at)?;
         }
         "add_notes" => {
-            require_slide(object, at)?;
             edit_string_present(object, "text", at)?;
         }
         _ => unreachable!("the op was checked against the family's vocabulary"),
@@ -3209,17 +3204,33 @@ async fn resolve_content(
             );
         };
         let at = format!("content[{index}]");
+        let Some(fields) = CONTENT_BLOCKS
+            .iter()
+            .find_map(|(name, fields, _)| (*name == kind).then_some(*fields))
+        else {
+            anyhow::bail!(
+                "usage: content[{index}] has unknown type \"{kind}\" — hint: use {}",
+                listed(&kinds)
+            );
+        };
+        // Speaker notes exist only on a presentation: dropping the block is a loss, so it is
+        // refused ahead of the key check.
+        if kind == "notes" && format != "pptx" {
+            anyhow::bail!(
+                "usage: content[{index}] (notes) is a presentation's speaker notes — \
+                 only pptx has notes — hint: write a paragraph block instead"
+            );
+        }
+        require_taken_keys(object, &at, &format!("the {kind} block"), fields, &["type"])?;
         // Every arm produces the block to push, validating its shape and handing back what the
         // request carries.
         let resolved = match kind {
             "heading" => {
-                require_block_keys(object, &at, "heading")?;
                 require_string(object, "text", index)?;
                 require_heading_level(object, index)?;
                 block.clone()
             }
             "paragraph" => {
-                require_block_keys(object, &at, "paragraph")?;
                 require_string(object, "text", index)?;
                 // A footnote is a Word document's own; an explicit null is an absent footnote.
                 if object.get("footnote").is_some_and(|value| !value.is_null()) {
@@ -3228,21 +3239,11 @@ async fn resolve_content(
                 }
                 block.clone()
             }
-            // Speaker notes exist only on a presentation: dropping the block is a loss, so it is
-            // refused.
             "notes" => {
-                if format != "pptx" {
-                    anyhow::bail!(
-                        "usage: content[{index}] (notes) is a presentation's speaker notes — \
-                         only pptx has notes — hint: write a paragraph block instead"
-                    );
-                }
-                require_block_keys(object, &at, "notes")?;
                 require_string(object, "text", index)?;
                 block.clone()
             }
             "list" => {
-                require_block_keys(object, &at, "list")?;
                 let Some(items) = object.get("items") else {
                     anyhow::bail!("usage: content[{index}] has no \"items\"");
                 };
@@ -3251,7 +3252,6 @@ async fn resolve_content(
                 block.clone()
             }
             "table" => {
-                require_block_keys(object, &at, "table")?;
                 // The block reaches the writers as the one shape both take.
                 let table = normalize_table(object);
                 let max = (format == "docx").then_some(RULES.table_columns_max);
@@ -3262,10 +3262,7 @@ async fn resolve_content(
             "link" | "page_break" | "contents" => {
                 docx_only_block(block, object, kind, index, format, &mut contents)?
             }
-            other => anyhow::bail!(
-                "usage: content[{index}] has unknown type \"{other}\" — hint: use {}",
-                listed(&kinds)
-            ),
+            other => unreachable!("the block kind was resolved from CONTENT_BLOCKS: {other}"),
         };
         out.push(resolved);
     }
@@ -3282,7 +3279,6 @@ fn docx_only_block(
     contents: &mut bool,
 ) -> Result<Value> {
     let at = format!("content[{index}]");
-    require_block_keys(object, &at, kind)?;
     require_docx_block(format, &at, kind)?;
     let mut resolved = block.clone();
     match kind {
@@ -3307,7 +3303,6 @@ async fn resolve_image_block(
     format: &str,
     access: PathAccess,
 ) -> Result<Value> {
-    require_block_keys(object, &format!("content[{index}]"), "image")?;
     require_optional_size(object, "width", index)?;
     require_optional_size(object, "height", index)?;
     let Some(raw) = object.get("image").and_then(Value::as_str) else {
@@ -3916,24 +3911,6 @@ fn ensure_picture(path: &Path, formats: &PictureFormats) -> Result<()> {
     }
 }
 
-enum Pages {
-    /// Every page (`"all"`, an empty `pages`, or an absent one).
-    All,
-    /// 1-based page numbers, in the order the elements name them.
-    Explicit(Vec<u32>),
-}
-
-impl Pages {
-    /// The value the engine understands: `"all"`, or an array of 1-based numbers.
-    #[must_use]
-    fn engine_value(&self) -> Value {
-        match self {
-            Self::All => json!("all"),
-            Self::Explicit(pages) => json!(pages),
-        }
-    }
-}
-
 /// The raw `pages` selections a call names: an element is `"all"` or a comma-separated list of
 /// `N` and `N-M`; an `"all"` element cannot sit beside another. An absent or null `pages` yields
 /// an empty list — [`opt_pages`] treats that as every page, while [`split_groups`] refuses it.
@@ -3953,8 +3930,9 @@ fn page_selections(args: &Value) -> Result<Vec<String>> {
     Ok(selections)
 }
 
-/// Parse `pages` into the pages the action acts on: the union of every element, in their order.
-fn opt_pages(args: &Value) -> Result<Pages> {
+/// Parse `pages` into the value the engine understands — `"all"`, or the union of every
+/// element's 1-based pages in their order.
+fn opt_pages(args: &Value) -> Result<Value> {
     let mut seen = HashSet::new();
     let mut pages = Vec::new();
     let mut all = false;
@@ -3967,9 +3945,9 @@ fn opt_pages(args: &Value) -> Result<Pages> {
         pages.extend(parse_range(selection, &mut seen)?);
     }
     if all || pages.is_empty() {
-        Ok(Pages::All)
+        Ok(json!("all"))
     } else {
-        Ok(Pages::Explicit(pages))
+        Ok(json!(pages))
     }
 }
 
@@ -5054,8 +5032,9 @@ mod tests {
         .to_string();
         assert!(err.contains("takes no argument \"metadata\""), "got: {err}");
     }
-    /// Arming resolves the action's own entry and validates `metadata` as an object, so a stored
-    /// call cannot pass arming only to fail at firing.
+    /// Arming resolves the action's own entry and checks the call's declared shape — fields,
+    /// required keys, types and declared choices — so an undeclared or wrong-typed `metadata`
+    /// field is refused before firing; bounds and format rules are left to firing.
     #[test]
     fn arming_accepts_metadata_only_where_declared_and_keeps_its_constraints() {
         let tool = crate::tools::edit::EditTool::confined();
