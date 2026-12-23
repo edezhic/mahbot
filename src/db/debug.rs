@@ -1088,9 +1088,6 @@ fn print_usage() {
 mod tests {
     use super::*;
 
-    // Every test that lets a read start under the process-global read limit shares
-    // `serial(read_limit)`.
-
     /// Entry names of a store directory: the no-new-files proof for a read-only open (sorted).
     fn dir_names(dir: &Path) -> std::collections::BTreeSet<String> {
         std::fs::read_dir(dir)
@@ -1147,7 +1144,6 @@ mod tests {
             .collect()
     }
 
-    #[serial_test::serial(read_limit)]
     #[tokio::test]
     async fn run_debug_reads_one_store_and_the_whole_set_without_creating_anything() {
         let (_store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
@@ -1249,7 +1245,6 @@ mod tests {
         b
     }
 
-    #[serial_test::serial(read_limit)]
     #[tokio::test]
     async fn run_debug_without_an_instance_reads_committed_wal() {
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");

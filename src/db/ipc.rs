@@ -52,8 +52,7 @@ const IPC_PIPE_PREFIX: &str = r"\\.\pipe\mahbot-debug-";
 /// [`crate::db::read_limit`].
 const IPC_BOUND_TIMEOUT_SECS: u64 = 15;
 
-/// [`IPC_BOUND_TIMEOUT_SECS`], overridable via `MAHBOT_IPC_BOUND_TIMEOUT_SECS` (0 = one attempt),
-/// so a test can exercise the refusal at once.
+/// [`IPC_BOUND_TIMEOUT_SECS`], overridable via `MAHBOT_IPC_BOUND_TIMEOUT_SECS` (0 = one attempt).
 pub(crate) fn ipc_bound_timeout() -> std::time::Duration {
     crate::util::env_duration_secs("MAHBOT_IPC_BOUND_TIMEOUT_SECS", IPC_BOUND_TIMEOUT_SECS)
 }
@@ -1036,8 +1035,6 @@ mod tests {
     }
 
     /// End-to-end: the listener serves a read-only query over the local socket.
-    /// `serial(read_limit)`: the bounded retry relies on that knob.
-    #[serial_test::serial(read_limit)]
     #[tokio::test]
     async fn ipc_query_serves_readonly_queries_end_to_end() {
         let (store, dir) = crate::open_test_store!(crate::logs::LogStore, "log");
@@ -1279,8 +1276,6 @@ mod tests {
 
     /// End-to-end: the same listener serves the OPERATION shape, and the tool named is one no
     /// family fronts — which proves the frame is not served as a diagnostic query.
-    /// `serial(ipc_bound)`: the wait is read from that knob.
-    #[serial_test::serial(ipc_bound)]
     #[tokio::test]
     async fn ipc_call_serves_an_operation_frame_end_to_end() {
         // This bare listener declares itself ready (the signal `bootstrap_mahbot` sends).
