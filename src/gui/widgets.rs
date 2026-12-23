@@ -74,7 +74,7 @@ pub fn page_with_dialog<'a, Message: 'a>(
     stack([page(content), dialog]).into()
 }
 
-/// Closed [`page_with_dialog`] layer: zero-size and `Stack`-rooted, keeping widget state.
+/// Closed modal layer: zero-size and `Stack`-rooted, keeping widget state.
 #[must_use]
 pub fn no_dialog<'a, Message: 'a>() -> Element<'a, Message> {
     stack([empty_stack_placeholder()]).into()
@@ -764,15 +764,12 @@ impl FileTree {
         Some(pos)
     }
 
-    /// Expand a directory and focus its first child; the caller has already updated the tree.
+    /// Expand a directory and focus its first child.
     pub fn expand_dir_and_focus_first_child<Message: 'static>(
         &mut self,
         path: &str,
     ) -> Task<Message> {
-        debug_assert!(
-            self.expanded_dirs.contains(path),
-            "expand_dir_and_focus_first_child: path must be in expanded_dirs before calling"
-        );
+        self.expanded_dirs.insert(path.to_string());
         self.rebuild_visible();
         if let Some(dir_idx) = self.focus_path(path) {
             if dir_idx + 1 < self.visible_tree_nodes.len() {
@@ -783,14 +780,9 @@ impl FileTree {
         Task::none()
     }
 
-    /// Collapse an expanded directory and keep focus on it, returning a scroll-into-view task; the
-    /// caller has already removed `path` from `expanded_dirs` and updated `nodes`.
+    /// Collapse an expanded directory and keep focus on it, returning a scroll-into-view task.
     pub fn collapse_dir_and_keep_focus<Message: 'static>(&mut self, path: &str) -> Task<Message> {
-        debug_assert!(
-            !self.expanded_dirs.contains(path),
-            "collapse_dir_and_keep_focus: path must have been removed from expanded_dirs \
-             before calling"
-        );
+        self.expanded_dirs.remove(path);
         self.rebuild_visible();
         if self.focus_path(path).is_some() {
             return scroll_to_tree_focus(self, ScrollMode::SnapToTop);
@@ -1682,22 +1674,20 @@ mod tests {
                 tree.nodes[0].children.clear();
             }
             if expand {
-                tree.expanded_dirs.insert("src".into());
                 assert!(
                     tree.visible_tree_nodes.is_empty(),
                     "case {name}: no rows yet"
                 );
                 let _task = tree.expand_dir_and_focus_first_child::<()>("src");
             } else {
+                tree.expanded_dirs.insert("src".into());
                 if rebuilt {
-                    tree.expanded_dirs.insert("src".into());
                     tree.rebuild_visible();
                     assert_eq!(
                         tree.visible_tree_nodes.len(),
                         3,
                         "case {name}: expanded rows"
                     );
-                    tree.expanded_dirs.remove("src");
                 }
                 let _task = tree.collapse_dir_and_keep_focus::<()>("src");
             }

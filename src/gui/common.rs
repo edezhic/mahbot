@@ -377,8 +377,7 @@ fn bounded_receiver<T: Clone>(
     (tx.receiver_count() <= 100).then(|| tx.subscribe())
 }
 
-/// Broadcast-stream producer for the chat and logs pages: subscribes to `source` and forwards
-/// events through `emit`.
+/// Broadcast-stream producer: subscribes to `source` and forwards events through `emit`.
 pub(crate) fn broadcast_stream_producer<Msg, T, E>(
     capacity: usize,
     source: &'static std::sync::OnceLock<tokio::sync::broadcast::Sender<T>>,
@@ -438,7 +437,7 @@ where
     )
 }
 
-/// The body of [`coalesced_broadcast_producer`], for tests.
+/// The body of [`coalesced_broadcast_producer`].
 async fn coalesce_loop<Msg, T, F>(
     mut rx: broadcast::Receiver<T>,
     mut output: iced::futures::channel::mpsc::Sender<Msg>,

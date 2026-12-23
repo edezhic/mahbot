@@ -480,28 +480,11 @@ impl WorkspacesState {
                     profile: None,
                     profile_error: None,
                 });
-                self.pending_profile = Some(name.clone());
-                let asked = name.clone();
-                Task::perform(async move { read_profile(&name).await }, move |result| {
-                    WorkspacesMessage::SettingsProfileOpened(asked, result)
-                })
+                self.reopen_profile(name)
             }
-            WorkspacesMessage::SettingsProfileOpened(workspace, Ok(read)) => {
-                if self.pending_profile.as_deref() != Some(workspace.as_str()) {
-                    return Task::none();
-                }
-                self.pending_profile = None;
-                if let Some(settings) = self.settings.as_mut()
-                    && settings.workspace == workspace
-                {
-                    settings.profile = Some(ProfileEditor::new(workspace, read));
-                    settings.profile_error = None;
-                }
-                Task::none()
-            }
-            WorkspacesMessage::SettingsProfileOpened(workspace, Err(e)) => {
+            WorkspacesMessage::SettingsProfileOpened(workspace, result) => {
                 // A failure for a closed dialog or a superseded row must not consume the pending
-                // marker that later click owns.
+                // marker that a later click owns.
                 if self.pending_profile.as_deref() != Some(workspace.as_str()) {
                     return Task::none();
                 }
@@ -509,8 +492,16 @@ impl WorkspacesState {
                 if let Some(settings) = self.settings.as_mut()
                     && settings.workspace == workspace
                 {
-                    settings.profile = None;
-                    settings.profile_error = Some(e);
+                    match result {
+                        Ok(read) => {
+                            settings.profile = Some(ProfileEditor::new(workspace, read));
+                            settings.profile_error = None;
+                        }
+                        Err(e) => {
+                            settings.profile = None;
+                            settings.profile_error = Some(e);
+                        }
+                    }
                 }
                 Task::none()
             }
@@ -676,12 +667,7 @@ impl WorkspacesState {
                     // Nothing changed: re-read rather than write, which would bump the timestamp.
                     settings.profile = None;
                     settings.profile_error = None;
-                    self.pending_profile = Some(name.clone());
-                    let asked = name.clone();
-                    return Task::perform(
-                        async move { read_profile(&name).await },
-                        move |result| WorkspacesMessage::SettingsProfileOpened(asked, result),
-                    );
+                    return self.reopen_profile(name);
                 }
                 let reopen = name.clone();
                 Task::perform(save_profile(name, edits), move |result| {
@@ -751,6 +737,15 @@ impl WorkspacesState {
         })
     }
 
+    /// Re-read `name`'s profile for the open settings dialog, marking it pending.
+    fn reopen_profile(&mut self, name: String) -> Task<WorkspacesMessage> {
+        self.pending_profile = Some(name.clone());
+        let asked = name.clone();
+        Task::perform(async move { read_profile(&name).await }, move |result| {
+            WorkspacesMessage::SettingsProfileOpened(asked, result)
+        })
+    }
+
     /// On success the profile half re-reads; the diagnostics draft is left alone.
     fn finish_profile(
         &mut self,
@@ -771,12 +766,7 @@ impl WorkspacesState {
             Ok(()) => {
                 settings.profile = None;
                 settings.profile_error = None;
-                self.pending_profile = Some(workspace.clone());
-                let asked = workspace.clone();
-                Task::perform(
-                    async move { read_profile(&workspace).await },
-                    move |result| WorkspacesMessage::SettingsProfileOpened(asked, result),
-                )
+                self.reopen_profile(workspace)
             }
             Err(e) => {
                 if let Some(editor) = settings.profile.as_mut() {

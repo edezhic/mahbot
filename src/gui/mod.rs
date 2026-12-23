@@ -1920,17 +1920,15 @@ fn render_normal_ticket_list(board_state: &board::BoardState) -> Element<'_, Mes
         section_hint("No tickets")
     } else {
         let mut groups = Column::new().spacing(theme::SPACE_8);
-        if !in_progress.is_empty() {
-            groups = groups.push(group_section("In Progress", &in_progress, board_state));
-        }
-        if !queued.is_empty() {
-            groups = groups.push(group_section("Queued", &queued, board_state));
-        }
-        if !pending.is_empty() {
-            groups = groups.push(group_section("Pending", &pending, board_state));
-        }
-        if !completed.is_empty() {
-            groups = groups.push(group_section("Completed", &completed, board_state));
+        for (label, tickets) in [
+            ("In Progress", &in_progress),
+            ("Queued", &queued),
+            ("Pending", &pending),
+            ("Completed", &completed),
+        ] {
+            if !tickets.is_empty() {
+                groups = groups.push(group_section(label, tickets, board_state));
+            }
         }
         widgets::vscroll(groups)
     }
@@ -2384,7 +2382,7 @@ impl Dashboard {
     fn render_update_confirm(&self) -> Element<'_, Message> {
         if !self.show_update_confirm {
             // The Stack type stays stable across open/close (see `empty_stack_placeholder`).
-            return iced::widget::stack([widgets::empty_stack_placeholder()]).into();
+            return widgets::no_dialog();
         }
         let mode_desc = match crate::self_update::update_mode() {
             crate::self_update::UpdateMode::Downloaded => {

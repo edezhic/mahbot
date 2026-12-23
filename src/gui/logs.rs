@@ -424,7 +424,7 @@ impl LogsState {
         // modal.
         let confirm_layer: Element<'_, LogMessage> = match self.pending_clear {
             Some(view) => Self::clear_confirm_dialog(view),
-            None => stack([widgets::empty_stack_placeholder()]).into(),
+            None => widgets::no_dialog(),
         };
         stack([page, confirm_layer]).into()
     }
@@ -541,27 +541,23 @@ impl LogsState {
             .style(theme::button_text_danger)
             .on_press(LogMessage::RequestClear);
 
+        let search_editor = super::widgets::single_line_editor(
+            &self.search_buffer.buffer,
+            "search",
+            false,
+            Length::Fill,
+            iced::widget::Id::new("logs_search"),
+            LogMessage::SearchInput,
+        );
         let search_input: Element<'_, LogMessage> = if self.focus_search {
-            container(super::widgets::single_line_editor(
-                &self.search_buffer.buffer,
-                "search",
-                false,
-                Length::Fill,
-                iced::widget::Id::new("logs_search"),
-                LogMessage::SearchInput,
-            ))
-            .padding(theme::PAD_2)
-            .style(|_| theme::container_style(iced::Color::TRANSPARENT, 4.0, 1.0, theme::ACCENT))
-            .into()
+            container(search_editor)
+                .padding(theme::PAD_2)
+                .style(|_| {
+                    theme::container_style(iced::Color::TRANSPARENT, 4.0, 1.0, theme::ACCENT)
+                })
+                .into()
         } else {
-            super::widgets::single_line_editor(
-                &self.search_buffer.buffer,
-                "search",
-                false,
-                Length::Fill,
-                iced::widget::Id::new("logs_search"),
-                LogMessage::SearchInput,
-            )
+            search_editor
         };
 
         let search_group = row![

@@ -340,7 +340,6 @@ impl DiffState {
             DiffMessage::ToggleDir(path) => {
                 self.file_tree.tree_focused = true;
                 if self.file_tree.expanded_dirs.contains(&path) {
-                    self.file_tree.expanded_dirs.remove(&path);
                     return self
                         .file_tree
                         .collapse_dir_and_keep_focus::<DiffMessage>(&path);
@@ -388,13 +387,11 @@ impl DiffState {
                     return Task::none();
                 };
                 if self.file_tree.focused_is_expanded_dir() {
-                    self.file_tree.expanded_dirs.remove(&path);
                     return self
                         .file_tree
                         .collapse_dir_and_keep_focus::<DiffMessage>(&path);
                 }
                 if is_dir {
-                    self.file_tree.expanded_dirs.insert(path.clone());
                     return self
                         .file_tree
                         .expand_dir_and_focus_first_child::<DiffMessage>(&path);
@@ -407,7 +404,6 @@ impl DiffState {
                 };
 
                 if self.file_tree.focused_is_expanded_dir() {
-                    self.file_tree.expanded_dirs.remove(&path);
                     return self
                         .file_tree
                         .collapse_dir_and_keep_focus::<DiffMessage>(&path);
@@ -425,7 +421,6 @@ impl DiffState {
                 }
 
                 if !self.file_tree.expanded_dirs.contains(&path) {
-                    self.file_tree.expanded_dirs.insert(path.clone());
                     return self
                         .file_tree
                         .expand_dir_and_focus_first_child::<DiffMessage>(&path);

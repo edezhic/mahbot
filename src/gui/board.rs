@@ -1357,13 +1357,13 @@ impl BoardState {
                 Self::modal_dialog(self.modal_detail(), 720.0)
             }
         } else {
-            iced::widget::stack([widgets::empty_stack_placeholder()]).into()
+            widgets::no_dialog()
         };
 
         let confirm_layer = if let Some(ref ticket_id) = self.pending_cancel {
             Self::cancel_confirm_dialog(ticket_id)
         } else {
-            iced::widget::stack([widgets::empty_stack_placeholder()]).into()
+            widgets::no_dialog()
         };
 
         // Stack sizes from its first child: with the modal closed `detail_layer` is a zero-size

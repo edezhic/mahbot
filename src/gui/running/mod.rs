@@ -562,15 +562,6 @@ fn stop_confirm_dialog(target: &StopTarget) -> Element<'static, RunningMessage> 
     )
 }
 
-/// Fallback label for workspaces outside the managed set.
-fn fallback_workspace_label(workspace: &str) -> String {
-    if workspace.is_empty() {
-        "workspace".to_string()
-    } else {
-        format!("{workspace} (external)")
-    }
-}
-
 /// Resolve a workspace's display label for section ordering.
 fn workspace_label_for(
     name: &str,
@@ -581,7 +572,7 @@ fn workspace_label_for(
     } else if workspaces.contains_key(name) {
         name.to_string()
     } else {
-        fallback_workspace_label(name)
+        format!("{name} (external)")
     }
 }
 

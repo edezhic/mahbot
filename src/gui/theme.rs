@@ -375,7 +375,7 @@ pub const fn ticket_label_color(label: TicketLabel) -> (Color, Color) {
 static TIMESTAMP_PARSE_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// An ISO 8601 timestamp as a local-time label ("Jun 5, 21:54"). Storage stays UTC; only the
-/// displayed wall-clock is converted. On parse failure the first 16 characters are returned.
+/// displayed wall-clock is converted. On parse failure the first 16 bytes are returned.
 #[must_use]
 pub fn format_timestamp(ts: &str) -> String {
     if let Ok(dt) = crate::db::parse_utc_timestamp(ts) {
