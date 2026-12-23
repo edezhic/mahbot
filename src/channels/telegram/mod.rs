@@ -1998,7 +1998,8 @@ impl TelegramChannel {
         }
     }
 
-    /// A pause that a stop ends early, so a contended store cannot hold a token change up.
+    /// A pause that a stop ends early, so a contended store, a network backoff or a handshake retry
+    /// cannot hold a token change, drain or shutdown up.
     async fn intake_pause(&self, duration: Duration) {
         tokio::select! {
             () = self.cancel.cancelled() => {}
@@ -2962,7 +2963,7 @@ impl TelegramChannel {
             Ok(r) => r,
             Err(e) => {
                 tracing::info!("Telegram poll error: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                self.intake_pause(Duration::from_secs(5)).await;
                 return PollOutcome::Transport;
             }
         };
@@ -2971,7 +2972,7 @@ impl TelegramChannel {
             Ok(d) => d,
             Err(e) => {
                 tracing::warn!("Telegram parse error: {e}");
-                tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                self.intake_pause(Duration::from_secs(5)).await;
                 return PollOutcome::Transport;
             }
         };
@@ -3008,7 +3009,7 @@ impl TelegramChannel {
     /// unconfirmed.
     async fn open_intake(&self) -> Option<IntakeSlot> {
         loop {
-            if self.cancel.is_cancelled() || self.services.wind_down.is_draining() {
+            if self.cancel.is_cancelled() || self.services.wind_down.is_aborting() {
                 tracing::info!("Telegram intake stopping during its startup handshake");
                 return None;
             }
@@ -3016,7 +3017,7 @@ impl TelegramChannel {
                 Ok(account_id) => account_id,
                 Err(err) => {
                     tracing::warn!("Startup handshake: getMe failed: {err}; retrying in 5s");
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    self.intake_pause(Duration::from_secs(5)).await;
                     continue;
                 }
             };
@@ -3029,11 +3030,11 @@ impl TelegramChannel {
                 }
                 PollOutcome::Conflict => {
                     tracing::debug!("Startup handshake: slot busy (409), retrying in 5s");
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    self.intake_pause(Duration::from_secs(5)).await;
                 }
                 PollOutcome::Error(desc) => {
                     tracing::warn!("Startup handshake: API error: {desc}; retrying in 5s");
-                    tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                    self.intake_pause(Duration::from_secs(5)).await;
                 }
                 PollOutcome::Transport => {} // sleep already applied by helper
             }
@@ -3464,19 +3465,15 @@ impl TelegramChannel {
     }
 
     /// The intake proper, once the handshake resolved the account and fetched the opening batch:
-    /// the sweep, the long-poll loop, and the queue of held batches. This half never parses or
-    /// downloads anything, so a multi-gigabyte attachment cannot stop the platform being polled.
+    /// the long-poll loop and the queue of held batches. This half never parses or downloads
+    /// anything, so a multi-gigabyte attachment cannot stop the platform being polled.
     async fn intake_loop(
         &self,
         batch_tx: &tokio::sync::mpsc::Sender<HeldBatch>,
         intake: &std::sync::Arc<dyn IntakeJournal>,
         handshake: Vec<serde_json::Value>,
+        mut aged_at: Instant,
     ) {
-        // The sweep runs before anything is taken up: a row that outlived the retention bound must
-        // never stand in for a later event the platform re-used the id of.
-        self.age_out_record().await;
-        let mut aged_at = Instant::now();
-
         // The handshake's batch was fetched at offset 0, before any position existed, so it is
         // input of unknown age — as is every batch behind it until a fetch comes back short.
         let page_full = handshake.len() >= UPDATES_PAGE;
@@ -3522,14 +3519,14 @@ impl TelegramChannel {
                                 "Telegram polling conflict (409). \
                                  Ensure only one `mahbot` process is using this bot token."
                             );
-                            tokio::time::sleep(std::time::Duration::from_secs(35)).await;
+                            self.intake_pause(Duration::from_secs(35)).await;
                             continue;
                         }
                         PollOutcome::Error(desc) => {
                             // Informational: the poll retries every 5s, so an unhealthy API would
                             // flood the issues view.
                             tracing::info!("Telegram getUpdates API error: {desc}");
-                            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+                            self.intake_pause(Duration::from_secs(5)).await;
                             continue;
                         }
                         PollOutcome::Transport => continue,
@@ -3857,12 +3854,17 @@ impl Channel for TelegramChannel {
             windows,
         );
 
+        // The sweep runs before anything is taken up: a row that outlived the retention bound must
+        // never stand in for a later event the platform re-used the id of.
+        self.age_out_record().await;
+        let aged_at = Instant::now();
+
         // Two halves, one future: the poll loop records a batch and queues it, the processor parses
         // it and hands the parts to the collector. The offset advances only on what was recorded.
         let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<HeldBatch>(BATCH_QUEUE);
         let fetch_intake = intake.clone();
         let fetch = async move {
-            self.intake_loop(&batch_tx, &fetch_intake, slot.updates)
+            self.intake_loop(&batch_tx, &fetch_intake, slot.updates, aged_at)
                 .await;
         };
         let process_intake = intake.clone();
