@@ -534,10 +534,8 @@ fn produced_image_count(response: &serde_json::Value) -> u64 {
 /// Turn one served response into the file the reply embeds: every failure here is billed, never
 /// retried.
 async fn save_response(ws: &Workspace, response: &serde_json::Value) -> anyhow::Result<PathBuf> {
-    let (b64_json, media_type) = match extract_response_image(response) {
-        Ok(x) => x,
-        Err(err) => anyhow::bail!("Image generation response error: {err}"),
-    };
+    let (b64_json, media_type) = extract_response_image(response)
+        .map_err(|err| anyhow::anyhow!("Image generation response error: {err}"))?;
     let bytes = match STANDARD.decode(b64_json.as_bytes()) {
         Ok(bytes) => bytes,
         Err(e) => {
@@ -596,7 +594,7 @@ async fn plan_step(
     // Capability comes from the catalog: a membership miss forces one refresh, an outage degrades
     // to fail-open, and a confirmed absent or text-only model refuses the call before it is sent.
     match resolve_image_model(crate::config::DEFAULT_PROVIDER_ENDPOINT, model).await {
-        Err(e) => anyhow::bail!("{e}"),
+        Err(e) => Err(e),
         Ok(None) => {
             if let Some(size) = size_arg {
                 tracing::debug!(size, "Image generation: size dropped — catalog unavailable");
@@ -604,8 +602,7 @@ async fn plan_step(
             Ok((None, None))
         }
         Ok(Some(info)) => {
-            let size = eligibility(model, &info, reference_count, size_arg)
-                .map_err(|reason| anyhow::anyhow!("{reason}"))?;
+            let size = eligibility(model, &info, reference_count, size_arg)?;
             Ok((Some(info), size))
         }
     }
@@ -618,11 +615,11 @@ fn eligibility(
     info: &ImageModelInfo,
     references: usize,
     size_arg: Option<&str>,
-) -> Result<Option<(&'static str, String)>, String> {
+) -> anyhow::Result<Option<(&'static str, String)>> {
     if references > 0 {
         validate_reference_count(model, info, references)?;
     }
-    resolve_size(model, size_arg, info).map_err(|e| e.to_string())
+    resolve_size(model, size_arg, info)
 }
 
 fn request_aspect_ratio(
@@ -1004,25 +1001,25 @@ fn validate_reference_count(
     model: &str,
     info: &ImageModelInfo,
     count: usize,
-) -> Result<(), String> {
+) -> anyhow::Result<()> {
     let Some(max) = info
         .range_max("input_references")
         .map(super::effective_reference_max)
     else {
         // The model declares no reference input at all.
-        return Err(format!(
+        anyhow::bail!(
             "Model `{model}` does not support reference images. \
              Retry without this generation's reference images."
-        ));
+        );
     };
     #[expect(clippy::cast_possible_wrap)]
     if count as i64 <= max {
         return Ok(());
     }
-    Err(format!(
+    anyhow::bail!(
         "Model `{model}` supports at most {max} reference image(s), got {count}. \
          Retry with fewer images.",
-    ))
+    )
 }
 
 /// Resolve the requested `size` to the request-body key and value the model accepts. The model
@@ -1154,31 +1151,10 @@ fn find_closest_aspect_ratio(width: u32, height: u32) -> Option<&'static str> {
         .map(|(name, _)| *name)
 }
 
-/// Why a 2xx response could not become an image — billed either way, never retried.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum ExtractImageError {
-    Provider { err_type: String, message: String },
-    NoImageData,
-}
-
-impl std::fmt::Display for ExtractImageError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Provider { err_type, message } => write!(f, "{err_type}: {message}"),
-            Self::NoImageData => {
-                write!(f, "response did not contain image data (data[].b64_json)")
-            }
-        }
-    }
-}
-
 /// Extract the first non-empty `data[].b64_json` payload and its optional `media_type`: raw base64
 /// (not a data URI), `media_type` possibly absent (PNG default). `Err` when the body carries a
-/// provider `error` object — a billed 200-with-error — or lacks image data; the variant is only
-/// formatted via `Display`.
-fn extract_response_image(
-    body: &serde_json::Value,
-) -> Result<(String, Option<String>), ExtractImageError> {
+/// provider `error` object — a billed 200-with-error — or lacks image data.
+fn extract_response_image(body: &serde_json::Value) -> anyhow::Result<(String, Option<String>)> {
     if let Some(err) = body.get("error") {
         let err_type = err
             .get("type")
@@ -1188,26 +1164,24 @@ fn extract_response_image(
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("no details");
-        return Err(ExtractImageError::Provider {
-            err_type: err_type.to_string(),
-            message: message.to_string(),
-        });
+        anyhow::bail!("{err_type}: {message}");
     }
-    let Some(data) = body.get("data").and_then(|v| v.as_array()) else {
-        return Err(ExtractImageError::NoImageData);
-    };
-    for entry in data {
-        if let Some(b64) = entry.get("b64_json").and_then(|v| v.as_str())
-            && !b64.is_empty()
-        {
-            let media_type = entry
-                .get("media_type")
-                .and_then(|v| v.as_str())
-                .map(String::from);
-            return Ok((b64.to_string(), media_type));
-        }
-    }
-    Err(ExtractImageError::NoImageData)
+    body.get("data")
+        .and_then(|v| v.as_array())
+        .and_then(|data| {
+            data.iter().find_map(|entry| {
+                let b64 = entry.get("b64_json").and_then(|v| v.as_str())?;
+                if b64.is_empty() {
+                    return None;
+                }
+                let media_type = entry
+                    .get("media_type")
+                    .and_then(|v| v.as_str())
+                    .map(String::from);
+                Some((b64.to_string(), media_type))
+            })
+        })
+        .ok_or_else(|| anyhow::anyhow!("response did not contain image data (data[].b64_json)"))
 }
 
 #[must_use]
@@ -1447,6 +1421,39 @@ mod tests {
         assert_eq!(
             produced_image_count(&json!({"error": {"message": "no"}})),
             0
+        );
+    }
+
+    #[tokio::test]
+    async fn response_errors_keep_their_wording() {
+        let err = extract_response_image(&json!({
+            "error": {"type": "content_policy", "message": "nope"}
+        }))
+        .expect_err("a billed error body is refused");
+        assert_eq!(err.to_string(), "content_policy: nope");
+
+        let err = extract_response_image(&json!({"error": {}}))
+            .expect_err("a bare error body is refused");
+        assert_eq!(err.to_string(), "provider error: no details");
+
+        let err = extract_response_image(&json!({"data": [{"b64_json": ""}]}))
+            .expect_err("empty image data is refused");
+        assert_eq!(
+            err.to_string(),
+            "response did not contain image data (data[].b64_json)"
+        );
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), "image-gen-errors");
+        let err = save_response(
+            &ws,
+            &json!({"error": {"type": "content_policy", "message": "nope"}}),
+        )
+        .await
+        .expect_err("a billed error body is refused");
+        assert_eq!(
+            err.to_string(),
+            "Image generation response error: content_policy: nope"
         );
     }
 
