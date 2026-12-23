@@ -324,20 +324,12 @@ impl AgentsTool {
     /// The Telegram `/agents` reply for a control-plane caller: the admin sees every active agent,
     /// a guest only its own account's work. The rows carry no internal ids.
     pub async fn telegram_listing_for_account(user_name: &str, is_admin: bool) -> Result<String> {
-        let listing = Self::for_account(user_name, is_admin)
-            .active_listing()
-            .await?;
-        Ok(render_telegram_listing(&listing, user_name, Utc::now()))
-    }
-
-    /// The holder a control-plane caller reads the listing as: the admin sees all, a guest only its
-    /// own account's work.
-    fn for_account(user_name: &str, is_admin: bool) -> Self {
         let mut tool = Self::build(Role::Assistant, None, None, false, &[], !is_admin);
         if !is_admin {
             tool.caller = Some(crate::address::AgentAddress::assistant(user_name).id());
         }
-        tool
+        let listing = tool.active_listing().await?;
+        Ok(render_telegram_listing(&listing, user_name, Utc::now()))
     }
 
     const WATCH: [AgentsAction; 2] = [AgentsAction::Stop, AgentsAction::Result];
@@ -474,10 +466,6 @@ impl AgentsTool {
             object.remove("action");
         }
         rest
-    }
-
-    fn sender(&self) -> String {
-        self.caller_role.as_str().to_string()
     }
 
     /// The calling agent's id, when this holder is confined to its own work.
@@ -799,9 +787,9 @@ impl AgentsTool {
                             .as_ref()
                             .map(|call| call.tool.clone())
                             .unwrap_or_default(),
-                        job.latest
-                            .as_ref()
-                            .and_then(|call| parse_timestamp(&call.recorded_at)),
+                        job.latest.as_ref().and_then(|call| {
+                            crate::db::parse_utc_timestamp(&call.recorded_at).ok()
+                        }),
                     ),
                 };
                 ListingRow {
@@ -818,7 +806,7 @@ impl AgentsTool {
                         .filter(|ticket| !ticket.is_empty()),
                     account: crate::util::none_if_empty(&job.row.user_name),
                     activity_at,
-                    started_at: parse_timestamp(&job.row.created_at),
+                    started_at: crate::db::parse_utc_timestamp(&job.row.created_at).ok(),
                     agent_id: String::new(),
                     job_id: job.row.id.clone(),
                 }
@@ -896,16 +884,9 @@ impl AgentsTool {
                 self.visible_job(&target, "", ""),
                 "usage: `{job_id}` is not this holder's work"
             );
-            let queued = Queued::measure(conn, &[job_id.to_string()], None).await?;
-            anyhow::ensure!(
-                !queued.reports.is_empty(),
-                "usage: research round `{job_id}` is over and nothing of it is left to deliver"
-            );
-            crate::jobs::withdraw_pending(conn, &queued.ids).await?;
-            return Ok(format!(
-                "Stopped research round `{job_id}`{}.",
-                queued.clause("result")
-            ));
+            let dropped =
+                Self::withdraw_finished_round(conn, job_id, &[job_id.to_string()]).await?;
+            return Ok(format!("Stopped research round `{job_id}`{dropped}."));
         };
         let ticket = job.ticket_id.as_deref().unwrap_or_default();
         anyhow::ensure!(
@@ -990,21 +971,31 @@ impl AgentsTool {
     async fn stop_cleanup(job_id: &str) -> Result<String> {
         let conn = &crate::session::store().conn;
         // The run's result waits under the run's own id, which the cleanup pass reuses.
-        let queued = Queued::measure(
+        let dropped = Self::withdraw_finished_round(
             conn,
+            job_id,
             &[job_id.to_string(), crate::jobs::report_id(job_id)],
-            None,
         )
         .await?;
+        Ok(format!(
+            "Stopped research round `{job_id}` — the cleanup pass keeps running{dropped}."
+        ))
+    }
+
+    /// Withdraw the result a finished research round left waiting under `waiting_ids`, refusing
+    /// when nothing of it is left to deliver; returns the reply's dropped-result clause.
+    async fn withdraw_finished_round(
+        conn: &Connection,
+        job_id: &str,
+        waiting_ids: &[String],
+    ) -> Result<String> {
+        let queued = Queued::measure(conn, waiting_ids, None).await?;
         anyhow::ensure!(
             !queued.reports.is_empty(),
             "usage: research round `{job_id}` is over and nothing of it is left to deliver"
         );
         crate::jobs::withdraw_pending(conn, &queued.ids).await?;
-        Ok(format!(
-            "Stopped research round `{job_id}` — the cleanup pass keeps running{}.",
-            queued.clause("result")
-        ))
+        Ok(queued.clause("result"))
     }
 
     /// End a chain: nothing of it is left to run, and the reports its steps queued are dropped. A
@@ -1330,7 +1321,7 @@ impl AgentsTool {
     /// its first step.
     async fn message(&self, ws: &Workspace, args: &Value) -> Result<String> {
         let note = crate::tools::get_dispatch_message(args)?;
-        let sender = self.sender();
+        let sender = self.caller_role.as_str().to_string();
         let agent_id = if let Some(agent_id) = self.resolve_agent(args).await? {
             agent_id
         } else {
@@ -1503,23 +1494,14 @@ impl ListingRow {
 /// Order rows most recent activity first; rows with no timestamp go after, in a stable tie-break.
 fn sorted_rows(mut rows: Vec<ListingRow>) -> Vec<ListingRow> {
     rows.sort_by(|a, b| {
-        match (a.at(), b.at()) {
-            (Some(a_at), Some(b_at)) => b_at.cmp(&a_at),
-            (Some(_), None) => std::cmp::Ordering::Less,
-            (None, Some(_)) => std::cmp::Ordering::Greater,
-            (None, None) => std::cmp::Ordering::Equal,
-        }
-        .then_with(|| a.label.cmp(&b.label))
-        .then_with(|| a.workspace.cmp(&b.workspace))
-        .then_with(|| a.agent_id.cmp(&b.agent_id))
-        .then_with(|| a.job_id.cmp(&b.job_id))
+        b.at()
+            .cmp(&a.at())
+            .then_with(|| a.label.cmp(&b.label))
+            .then_with(|| a.workspace.cmp(&b.workspace))
+            .then_with(|| a.agent_id.cmp(&b.agent_id))
+            .then_with(|| a.job_id.cmp(&b.job_id))
     });
     rows
-}
-
-/// Parse a stored timestamp, omitting it when it is missing or malformed.
-fn parse_timestamp(ts: &str) -> Option<DateTime<Utc>> {
-    crate::db::parse_utc_timestamp(ts).ok()
 }
 
 /// A relative age label: "12s ago", "3m ago", "2h ago", "3d ago".
@@ -1624,14 +1606,9 @@ fn render_tool_row(row: &ListingRow, now: DateTime<Utc>) -> String {
             if let Some(started) = row.started_at {
                 parts.push(format_age(now.signed_duration_since(started)));
             }
-            if !row.activity.is_empty() {
-                let age = row
-                    .activity_at
-                    .map(|at| format_age(now.signed_duration_since(at)));
-                parts.push(match age {
-                    Some(age) => format!("latest: {} {age}", row.activity),
-                    None => format!("latest: {}", row.activity),
-                });
+            let latest = tool_activity(row, now);
+            if !latest.is_empty() {
+                parts.push(format!("latest: {latest}"));
             }
         }
     }
@@ -4057,29 +4034,41 @@ mod tests {
         );
     }
 
+    /// Register a live engineer branch, publish its current turn's transcript snapshot five seconds
+    /// old and record a stale tool call from an earlier turn; the returned guard keeps it live.
+    async fn live_branch_with_stale_call(
+        branch_name: &str,
+        ws: &str,
+        history: Vec<crate::ChatMessage>,
+    ) -> (String, crate::util::test::RunningAgent) {
+        open_test_log_store().await;
+        let branch = crate::address::AgentAddress::worker_branch(branch_name).id();
+        let running = crate::util::test::RunningAgent::register(
+            &branch,
+            Role::Engineer,
+            &crate::workspace::test_ws(ws),
+            crate::work_unit::WorkUnit::Turn,
+        );
+        running.publish(history, chrono::Utc::now() - chrono::Duration::seconds(5));
+        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
+        record_tool_call(&branch, "shell", &stale_at).await;
+        (branch, running)
+    }
+
     /// A live agent shows the newest tool step of its current turn from its live session snapshot,
     /// with the step's own fresh age — never a stale call recorded in the tool-call history.
     #[tokio::test]
     async fn a_live_agent_shows_its_live_step_not_its_recorded_call() {
         let _guard = crate::util::test::lock_and_init_management_stores().await;
-        open_test_log_store().await;
-        let branch = crate::address::AgentAddress::worker_branch("live-step").id();
-        let running = crate::util::test::RunningAgent::register(
-            &branch,
-            Role::Engineer,
-            &crate::workspace::test_ws("agents-live-step"),
-            crate::work_unit::WorkUnit::Turn,
-        );
-        let step_at = chrono::Utc::now() - chrono::Duration::seconds(5);
-        running.publish(
+        let (branch, _running) = live_branch_with_stale_call(
+            "live-step",
+            "agents-live-step",
             vec![
                 crate::ChatMessage::user("do the work"),
                 assistant_tool_call("edit"),
             ],
-            step_at,
-        );
-        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
-        record_tool_call(&branch, "shell", &stale_at).await;
+        )
+        .await;
 
         let listed = AgentsTool::admin().list().await.expect("the listing");
         let row = row_line(&listed, &branch);
@@ -4098,25 +4087,16 @@ mod tests {
     #[tokio::test]
     async fn a_live_agent_with_no_step_yet_shows_its_live_state() {
         let _guard = crate::util::test::lock_and_init_management_stores().await;
-        open_test_log_store().await;
-        let branch = crate::address::AgentAddress::worker_branch("no-step").id();
-        let running = crate::util::test::RunningAgent::register(
-            &branch,
-            Role::Engineer,
-            &crate::workspace::test_ws("agents-no-step"),
-            crate::work_unit::WorkUnit::Turn,
-        );
-        let step_at = chrono::Utc::now() - chrono::Duration::seconds(5);
-        running.publish(
+        let (branch, _running) = live_branch_with_stale_call(
+            "no-step",
+            "agents-no-step",
             vec![
                 crate::ChatMessage::user("first"),
                 assistant_tool_call("read"),
                 crate::ChatMessage::user("second"),
             ],
-            step_at,
-        );
-        let stale_at = (chrono::Utc::now() - chrono::Duration::hours(2)).to_rfc3339();
-        record_tool_call(&branch, "shell", &stale_at).await;
+        )
+        .await;
 
         let listed = AgentsTool::admin().list().await.expect("the listing");
         let row = row_line(&listed, &branch);
@@ -4278,9 +4258,9 @@ mod tests {
     }
 
     /// Relative ages round down to the largest whole unit; clock skew is zero, never negative, and
-    /// a malformed timestamp is omitted.
+    /// a malformed timestamp is refused.
     #[test]
-    fn relative_ages_round_down_and_invalid_timestamps_are_omitted() {
+    fn relative_ages_round_down_and_invalid_timestamps_are_refused() {
         for (secs, expected) in [
             (0, "0s ago"),
             (59, "59s ago"),
@@ -4298,8 +4278,8 @@ mod tests {
             );
         }
         assert_eq!(format_age(chrono::Duration::seconds(-30)), "0s ago");
-        assert!(parse_timestamp("not-a-timestamp").is_none());
-        assert!(parse_timestamp("2026-12-18T15:51:14.330140+00:00").is_some());
+        assert!(crate::db::parse_utc_timestamp("not-a-timestamp").is_err());
+        assert!(crate::db::parse_utc_timestamp("2026-12-18T15:51:14.330140+00:00").is_ok());
     }
 
     fn listing_row(
@@ -4323,52 +4303,47 @@ mod tests {
         }
     }
 
+    /// The listing both renderers are asserted against: a busy worker, a quiet assistant, a
+    /// dispatched job and an in-flight model call, owned by `account`.
+    fn listing_fixture(now: chrono::DateTime<chrono::Utc>, account: &str) -> ActiveListing {
+        let at = |secs| Some(now - chrono::Duration::seconds(secs));
+        let mut worker = listing_row(RowKind::Agent, "worker", at(120));
+        worker.emoji = role_emoji("worker");
+        worker.agent_id = "worker_draft".to_string();
+        worker.workspace = "mahbot_ws".to_string();
+        worker.activity = "shell".to_string();
+        worker.activity_at = at(12);
+        worker.branch = Some("draft".to_string());
+        worker.ticket = Some("mahbot_ws-272".to_string());
+        worker.account = Some(account.to_string());
+        let mut assistant = listing_row(RowKind::Agent, "assistant", at(60));
+        assistant.emoji = role_emoji("assistant");
+        assistant.agent_id = format!("{account}_personal:assistant");
+        assistant.workspace = format!("personal:{account}");
+        assistant.account = Some(account.to_string());
+        let mut job = listing_row(RowKind::Job, "dispatched message", at(180));
+        job.emoji = job_emoji(TURN_KIND);
+        job.job_id = "job_1".to_string();
+        job.activity = "edit".to_string();
+        job.activity_at = at(12);
+        job.ticket = Some("ws-7".to_string());
+        job.account = Some(account.to_string());
+        let mut call = listing_row(RowKind::ModelCall, "Research synthesis", at(5));
+        call.emoji = "⚡";
+        call.workspace = format!("personal:{account}");
+        call.account = Some(account.to_string());
+        ActiveListing {
+            active: vec![worker, assistant, call],
+            jobs: vec![job],
+        }
+    }
+
     /// The tool listing keeps the ids, shows relative times instead of raw timestamps, always names
     /// the branch, and drops the board suffix and the `working` fallback.
     #[test]
     fn the_tool_listing_keeps_ids_and_shows_relative_times_without_the_board_suffix() {
         let now = chrono::Utc::now();
-        let mut worker = listing_row(
-            RowKind::Agent,
-            "worker",
-            Some(now - chrono::Duration::seconds(120)),
-        );
-        worker.agent_id = "worker_draft".to_string();
-        worker.workspace = "mahbot_ws".to_string();
-        worker.activity = "shell".to_string();
-        worker.activity_at = Some(now - chrono::Duration::seconds(12));
-        worker.branch = Some("draft".to_string());
-        worker.ticket = Some("mahbot_ws-272".to_string());
-        let mut quiet = listing_row(
-            RowKind::Agent,
-            "assistant",
-            Some(now - chrono::Duration::seconds(60)),
-        );
-        quiet.agent_id = "admin_personal:assistant".to_string();
-        quiet.workspace = "personal:admin".to_string();
-        let mut job = listing_row(
-            RowKind::Job,
-            "dispatched message",
-            Some(now - chrono::Duration::seconds(180)),
-        );
-        job.job_id = "job_1".to_string();
-        job.activity = "edit".to_string();
-        job.activity_at = Some(now - chrono::Duration::seconds(12));
-        job.ticket = Some("ws-7".to_string());
-        let mut call = listing_row(
-            RowKind::ModelCall,
-            "Research synthesis",
-            Some(now - chrono::Duration::seconds(5)),
-        );
-        call.workspace = "personal:guest".to_string();
-
-        let text = render_tool_listing(
-            &ActiveListing {
-                active: vec![worker, quiet, call],
-                jobs: vec![job],
-            },
-            now,
-        );
+        let text = render_tool_listing(&listing_fixture(now, "admin"), now);
         assert!(
             text.contains(
                 "- worker `worker_draft` in mahbot_ws — branch draft — shell 12s ago [ticket mahbot_ws-272]"
@@ -4386,7 +4361,7 @@ mod tests {
             "{text}"
         );
         assert!(
-            text.contains("- Research synthesis — a model call in flight in personal:guest"),
+            text.contains("- Research synthesis — a model call in flight in personal:admin"),
             "{text}"
         );
         assert!(!text.contains("board owns its life"), "{text}");
@@ -4402,52 +4377,7 @@ mod tests {
     #[test]
     fn the_telegram_reply_is_board_style_without_internal_ids() {
         let now = chrono::Utc::now();
-        let mut worker = listing_row(
-            RowKind::Agent,
-            "worker",
-            Some(now - chrono::Duration::seconds(120)),
-        );
-        worker.emoji = role_emoji("worker");
-        worker.agent_id = "worker_draft".to_string();
-        worker.workspace = "mahbot_ws".to_string();
-        worker.activity = "shell".to_string();
-        worker.activity_at = Some(now - chrono::Duration::seconds(12));
-        worker.branch = Some("draft".to_string());
-        worker.ticket = Some("mahbot_ws-272".to_string());
-        worker.account = Some("liliana".to_string());
-        let mut assistant = listing_row(
-            RowKind::Agent,
-            "assistant",
-            Some(now - chrono::Duration::seconds(60)),
-        );
-        assistant.emoji = role_emoji("assistant");
-        assistant.agent_id = "liliana_personal:assistant".to_string();
-        assistant.workspace = "personal:liliana".to_string();
-        assistant.account = Some("liliana".to_string());
-        let mut job = listing_row(
-            RowKind::Job,
-            "dispatched message",
-            Some(now - chrono::Duration::seconds(180)),
-        );
-        job.emoji = job_emoji(TURN_KIND);
-        job.job_id = "job_1".to_string();
-        job.workspace = "ws".to_string();
-        job.activity = "edit".to_string();
-        job.activity_at = Some(now - chrono::Duration::seconds(12));
-        job.ticket = Some("ws-7".to_string());
-        job.account = Some("liliana".to_string());
-        let mut call = listing_row(
-            RowKind::ModelCall,
-            "Research synthesis",
-            Some(now - chrono::Duration::seconds(5)),
-        );
-        call.emoji = "⚡";
-        call.workspace = "personal:liliana".to_string();
-        call.account = Some("liliana".to_string());
-        let listing = ActiveListing {
-            active: vec![worker, assistant, call],
-            jobs: vec![job],
-        };
+        let listing = listing_fixture(now, "liliana");
 
         let admin = render_telegram_listing(&listing, crate::users::ADMIN_USER_NAME, now);
         assert!(admin.contains("Active agents (3):"), "{admin}");
