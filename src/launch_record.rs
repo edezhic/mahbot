@@ -505,35 +505,41 @@ pub(crate) async fn pending_launch(conn: &Connection, id: &str) -> Result<Option
     .context("read a pending launch record")
 }
 
-/// Every pending launch of `agent_id`, oldest first.
-pub(crate) async fn pending_launches_for(conn: &Connection, agent_id: &str) -> Result<Vec<Launch>> {
+/// Pending launches oldest first; `filter` is an optional ` WHERE ...` clause with its leading
+/// space, empty when every pending launch qualifies.
+async fn pending_launches(
+    conn: &Connection,
+    filter: &str,
+    params: impl db::IntoParams + Send + 'static,
+    context: &'static str,
+) -> Result<Vec<Launch>> {
     let rows = conn
         .query(
             &format!(
                 "SELECT {LAUNCH_COLUMNS} FROM launches l \
-                 JOIN pending_jobs p ON p.launch_id = l.id \
-                 WHERE l.agent_id = ?1 ORDER BY p.created_at, p.id"
+                 JOIN pending_jobs p ON p.launch_id = l.id{filter} ORDER BY p.created_at, p.id"
             ),
-            params![agent_id],
+            params,
         )
         .await
-        .context("list a conversation's pending launches")?;
+        .context(context)?;
     rows.iter().map(decode_launch).collect()
+}
+
+/// Every pending launch of `agent_id`, oldest first.
+pub(crate) async fn pending_launches_for(conn: &Connection, agent_id: &str) -> Result<Vec<Launch>> {
+    pending_launches(
+        conn,
+        " WHERE l.agent_id = ?1",
+        params![agent_id],
+        "list a conversation's pending launches",
+    )
+    .await
 }
 
 /// Every pending launch row, oldest first.
 pub(crate) async fn all_pending_launches(conn: &Connection) -> Result<Vec<Launch>> {
-    let rows = conn
-        .query(
-            &format!(
-                "SELECT {LAUNCH_COLUMNS} FROM launches l \
-                 JOIN pending_jobs p ON p.launch_id = l.id ORDER BY p.created_at, p.id"
-            ),
-            (),
-        )
-        .await
-        .context("list pending launch records")?;
-    rows.iter().map(decode_launch).collect()
+    pending_launches(conn, "", (), "list pending launch records").await
 }
 
 /// Every pending launch whose asker is `caller`, oldest first: the dispatches a conversation is
@@ -542,18 +548,13 @@ pub(crate) async fn pending_dispatches_asked_by(
     conn: &Connection,
     caller: &str,
 ) -> Result<Vec<Launch>> {
-    let rows = conn
-        .query(
-            &format!(
-                "SELECT {LAUNCH_COLUMNS} FROM launches l \
-                 JOIN pending_jobs p ON p.launch_id = l.id \
-                 WHERE l.asker_agent_id = ?1 ORDER BY p.created_at, p.id"
-            ),
-            params![caller],
-        )
-        .await
-        .context("list pending dispatches asked by a conversation")?;
-    rows.iter().map(decode_launch).collect()
+    pending_launches(
+        conn,
+        " WHERE l.asker_agent_id = ?1",
+        params![caller],
+        "list pending dispatches asked by a conversation",
+    )
+    .await
 }
 
 /// Which of `agent_ids` had `caller` as their asker, through the launch records.
