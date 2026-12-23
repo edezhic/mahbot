@@ -921,9 +921,7 @@ impl SettingsState {
                 self.handle_field_action(key, action)
             }
             SettingsMessage::TogglePasswordVisibility(target) => {
-                if self.password_visible.contains(&target) {
-                    self.password_visible.remove(&target);
-                } else {
+                if !self.password_visible.remove(&target) {
                     self.password_visible.insert(target);
                 }
                 Task::none()
@@ -1557,7 +1555,7 @@ impl SettingsState {
 
         let section_content = column![rows];
 
-        section_with_header_action("Workspaces", plus_btn, section_content)
+        section("Workspaces", section_content).with_action(plus_btn)
     }
 
     #[expect(clippy::too_many_lines)]
@@ -1733,7 +1731,7 @@ impl SettingsState {
 
         let plus_btn = section_plus_button("Add user", SettingsMessage::ToggleAddUserModal);
 
-        section_with_header_action("Users", plus_btn, column![rows])
+        section("Users", column![rows]).with_action(plus_btn)
     }
 
     fn custom_tools_section(&self) -> Element<'_, SettingsMessage> {
@@ -1750,7 +1748,7 @@ impl SettingsState {
             rows = rows.push(Self::custom_tool_card(listing));
         }
 
-        section("Custom Tools", rows)
+        section("Custom Tools", rows).into()
     }
 
     /// One custom tool: a card with the tool's name, plus a warning glyph when its file cannot be
@@ -1870,14 +1868,10 @@ impl SettingsState {
             rows = rows.push(Self::custom_role_card(role));
         }
 
-        section_with_header_action(
-            "Custom roles",
-            section_plus_button(
-                "Add role",
-                SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::OpenCreate),
-            ),
-            rows,
-        )
+        section("Custom roles", rows).with_action(section_plus_button(
+            "Add role",
+            SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::OpenCreate),
+        ))
     }
 
     /// One custom role: name, behaviour label, tool count and two actions; the prompt is not here.
@@ -2199,28 +2193,19 @@ impl SettingsState {
     }
 
     fn custom_role_delete_dialog(name: &str) -> Element<'_, SettingsMessage> {
-        dialog::confirm_dialog(
-            dialog::dialog_title(format!("Delete custom role {name}?")),
-            dialog::dialog_body([
-                "This removes the role's record. Automations addressed to it can no longer wake \
-                 anyone, and the role's continued branches can never be resumed.",
-            ]),
-            [
-                dialog::DialogAction::secondary(
-                    "Keep",
-                    SettingsMessage::CustomRolesMsg(
-                        custom_roles::CustomRolesMessage::DismissDelete,
-                    ),
-                ),
-                dialog::DialogAction::danger(
-                    "Delete",
-                    SettingsMessage::CustomRolesMsg(
-                        custom_roles::CustomRolesMessage::ConfirmDelete,
-                    ),
-                ),
-            ],
+        confirm_dialog(
+            format!("Delete custom role {name}?"),
+            "This removes the role's record. Automations addressed to it can no longer wake \
+             anyone, and the role's continued branches can never be resumed.",
+            dialog::DialogAction::secondary(
+                "Keep",
+                SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::DismissDelete),
+            ),
+            dialog::DialogAction::danger(
+                "Delete",
+                SettingsMessage::CustomRolesMsg(custom_roles::CustomRolesMessage::ConfirmDelete),
+            ),
         )
-        .into()
     }
 
     fn custom_roles_modal(&self) -> Option<Element<'_, SettingsMessage>> {
@@ -2623,26 +2608,21 @@ impl SettingsState {
     }
 
     fn user_delete_dialog(user_name: &str) -> Element<'_, SettingsMessage> {
-        dialog::confirm_dialog(
-            dialog::dialog_title(format!("Delete user {user_name}?")),
-            dialog::dialog_body(["This permanently removes the user and all their \
-                 channel bindings (including Telegram) — their access is cut \
-                 immediately. Their sessions, chat history, and userspace \
-                 files are preserved."]),
-            [
-                dialog::DialogAction::secondary(
-                    "Keep user",
-                    SettingsMessage::UserMsg(users::UsersMessage::CancelDelete),
-                ),
-                dialog::DialogAction::danger(
-                    "Delete",
-                    SettingsMessage::UserMsg(users::UsersMessage::ConfirmDelete(
-                        user_name.to_string(),
-                    )),
-                ),
-            ],
+        confirm_dialog(
+            format!("Delete user {user_name}?"),
+            "This permanently removes the user and all their \
+             channel bindings (including Telegram) — their access is cut \
+             immediately. Their sessions, chat history, and userspace \
+             files are preserved.",
+            dialog::DialogAction::secondary(
+                "Keep user",
+                SettingsMessage::UserMsg(users::UsersMessage::CancelDelete),
+            ),
+            dialog::DialogAction::danger(
+                "Delete",
+                SettingsMessage::UserMsg(users::UsersMessage::ConfirmDelete(user_name.to_string())),
+            ),
         )
-        .into()
     }
 
     fn add_workspace_dialog(&self) -> Element<'_, SettingsMessage> {
@@ -2837,7 +2817,7 @@ impl SettingsState {
         if rows.is_empty() {
             return None;
         }
-        Some(section("Application", Column::from_iter(rows)))
+        Some(section("Application", Column::from_iter(rows)).into())
     }
 
     fn provider_section(&self) -> Element<'_, SettingsMessage> {
@@ -2905,6 +2885,7 @@ impl SettingsState {
                         .on_press(SettingsMessage::OpenModelsPopup),
                 ),
         )
+        .into()
     }
 
     fn models_body(&self) -> Column<'_, SettingsMessage> {
@@ -2976,7 +2957,7 @@ impl SettingsState {
     fn audio_section(&self) -> Element<'_, SettingsMessage> {
         let column = Self::wake_word_rows(Column::new());
         let column = column.push(self.tts_row());
-        section("Audio", column)
+        section("Audio", column).into()
     }
 
     /// The speech-output row: the toggle and the engine's state. What the machine can play outranks
@@ -3240,7 +3221,7 @@ impl SettingsState {
             integrations = integrations.push(area);
         }
         integrations = integrations.push(self.mcp_servers_section());
-        section("Integrations", integrations)
+        section("Integrations", integrations).into()
     }
 
     fn mcp_servers_section(&self) -> Element<'_, SettingsMessage> {
@@ -3307,7 +3288,7 @@ impl SettingsState {
             }
             column = column.push(line);
         }
-        section("MCP servers", column)
+        section("MCP servers", column).into()
     }
 
     fn telegram_bot_api_area(&self) -> Option<Element<'_, SettingsMessage>> {
@@ -3472,23 +3453,18 @@ impl SettingsState {
     }
 
     fn switch_to_cloud_dialog() -> Element<'static, SettingsMessage> {
-        dialog::confirm_dialog(
-            dialog::dialog_title("Switch back to the cloud Bot API?"),
-            dialog::dialog_body([
-                "The bot returns to Telegram's cloud API, and the local Bot API server is \
-                 removed together with everything it holds: the installed server, its state \
-                 directory and the bot's login there. Files are limited by the cloud again — \
-                 20 MB to the bot, 50 MB from it.",
-            ]),
-            [
-                dialog::DialogAction::secondary(
-                    "Keep the local server",
-                    SettingsMessage::DismissSwitchToCloud,
-                ),
-                dialog::DialogAction::danger("Switch back", SettingsMessage::ConfirmSwitchToCloud),
-            ],
+        confirm_dialog(
+            "Switch back to the cloud Bot API?",
+            "The bot returns to Telegram's cloud API, and the local Bot API server is \
+             removed together with everything it holds: the installed server, its state \
+             directory and the bot's login there. Files are limited by the cloud again — \
+             20 MB to the bot, 50 MB from it.",
+            dialog::DialogAction::secondary(
+                "Keep the local server",
+                SettingsMessage::DismissSwitchToCloud,
+            ),
+            dialog::DialogAction::danger("Switch back", SettingsMessage::ConfirmSwitchToCloud),
         )
-        .into()
     }
 
     fn about_section() -> Element<'static, SettingsMessage> {
@@ -3569,42 +3545,60 @@ impl SettingsState {
     }
 }
 
-fn section<'a>(
-    title: &'static str,
-    content: Column<'a, SettingsMessage>,
+/// One-paragraph confirm dialog with a keep action and a destructive confirm action.
+fn confirm_dialog<'a>(
+    title: impl Into<String>,
+    body: &'a str,
+    keep: dialog::DialogAction<'a, SettingsMessage>,
+    confirm: dialog::DialogAction<'a, SettingsMessage>,
 ) -> Element<'a, SettingsMessage> {
-    section_impl(title, None, content)
-}
-
-fn section_with_header_action<'a>(
-    title: &'static str,
-    action: Element<'a, SettingsMessage>,
-    content: Column<'a, SettingsMessage>,
-) -> Element<'a, SettingsMessage> {
-    section_impl(title, Some(action), content)
-}
-
-fn section_impl<'a>(
-    title: &'static str,
-    action: Option<Element<'a, SettingsMessage>>,
-    content: Column<'a, SettingsMessage>,
-) -> Element<'a, SettingsMessage> {
-    let styled_title = widgets::section_heading(title);
-
-    let header: Element<'a, SettingsMessage> = match action {
-        Some(btn) => row![styled_title, Space::new().width(Length::Fill), btn,]
-            .align_y(Alignment::Center)
-            .into(),
-        None => styled_title.into(),
-    };
-
-    column![
-        header,
-        Space::new().height(4),
-        content.spacing(theme::SPACE_4)
-    ]
-    .spacing(theme::SPACE_2)
+    dialog::confirm_dialog(
+        dialog::dialog_title(title),
+        dialog::dialog_body([body]),
+        [keep, confirm],
+    )
     .into()
+}
+
+fn section<'a>(title: &'static str, content: Column<'a, SettingsMessage>) -> Section<'a> {
+    Section { title, content }
+}
+
+/// A settings section; the header carries an action only when [`Section::with_action`] adds one.
+struct Section<'a> {
+    title: &'static str,
+    content: Column<'a, SettingsMessage>,
+}
+
+impl<'a> Section<'a> {
+    fn with_action(self, action: Element<'a, SettingsMessage>) -> Element<'a, SettingsMessage> {
+        self.build(Some(action))
+    }
+
+    fn build(self, action: Option<Element<'a, SettingsMessage>>) -> Element<'a, SettingsMessage> {
+        let styled_title = widgets::section_heading(self.title);
+
+        let header: Element<'a, SettingsMessage> = match action {
+            Some(btn) => row![styled_title, Space::new().width(Length::Fill), btn,]
+                .align_y(Alignment::Center)
+                .into(),
+            None => styled_title.into(),
+        };
+
+        column![
+            header,
+            Space::new().height(4),
+            self.content.spacing(theme::SPACE_4)
+        ]
+        .spacing(theme::SPACE_2)
+        .into()
+    }
+}
+
+impl<'a> From<Section<'a>> for Element<'a, SettingsMessage> {
+    fn from(section: Section<'a>) -> Self {
+        section.build(None)
+    }
 }
 
 const FIELD_ROW_INLINE_PAD: f32 = 188.0;
@@ -3964,11 +3958,7 @@ fn modal_dialog<'a>(
 
     let submit_btn = button(text(busy.unwrap_or(submit_label)).size(theme::TEXT_13))
         .style(theme::button_secondary)
-        .on_press_maybe(if busy.is_some() || !submit_enabled {
-            None
-        } else {
-            Some(on_submit)
-        });
+        .on_press_maybe((busy.is_none() && submit_enabled).then_some(on_submit));
     col = col.push(dialog::dialog_footer_row([submit_btn.into()]));
 
     dialog::dialog_shell(col, 620.0, 24.0).into()
@@ -4082,8 +4072,6 @@ mod tests {
         );
     }
 
-    /// Every config key rendered here must be a real config field (`TEXT_INPUT_KEYS ∪
-    /// IMMEDIATE_KEYS ⊆ ConfigData::string_fields()`), or it stages forever.
     /// The media models are single editable fields in the Models popup, never lists.
     #[test]
     fn media_models_are_single_model_settings() {
@@ -4099,6 +4087,8 @@ mod tests {
         }
     }
 
+    /// Every config key rendered here must be a real config field (`TEXT_INPUT_KEYS ∪
+    /// IMMEDIATE_KEYS ⊆ ConfigData::string_fields()`), or it stages forever.
     #[test]
     fn settings_config_keys_are_real_config_fields() {
         let known: Vec<&'static str> = ConfigData::STRUCT_FIELDS_DEFAULT
