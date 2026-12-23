@@ -1,6 +1,6 @@
-//! Nightly memory inventory: ask each account's Assistant to tidy a memory file or notes folder
-//! that has grown past its tidy trigger — memory well below the ceiling where the render starts
-//! cutting it, notes past the file-count threshold.
+//! Nightly personal-workspace maintenance reminder: ask each account's Assistant to tidy its
+//! personal workspace. The admin is asked every night; a guest only once its memory file or notes
+//! folder has grown past its tidy trigger.
 //!
 //! At most one ask per account per local day, recorded in the same transaction as the pending
 //! notice so a crash neither asks twice nor loses an ask.
@@ -23,28 +23,13 @@ const TURN_WAIT: Duration = Duration::from_mins(10);
 
 const TURN_POLL: Duration = Duration::from_secs(5);
 
-/// Why the nightly inventory reminder fired.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Reason {
-    Memory,
-    Notes,
-    Both,
-}
-
-impl Reason {
-    /// Memory is due past [`crate::prompt::MEMORY_TIDY_TRIGGER_CHARS`] characters, notes past
-    /// [`crate::personal_notes::NOTES_TIDY_TRIGGER_FILES`] files.
-    fn due(memory: &str, note_files: usize) -> Option<Self> {
-        match (
-            crate::prompt::memory_tidy_due(memory),
-            crate::personal_notes::tidy_due(note_files),
-        ) {
-            (true, true) => Some(Self::Both),
-            (true, false) => Some(Self::Memory),
-            (false, true) => Some(Self::Notes),
-            (false, false) => None,
-        }
-    }
+/// The admin is reminded every night; a guest only past the tidy trigger — memory over
+/// [`crate::prompt::MEMORY_TIDY_TRIGGER_CHARS`] characters, notes over
+/// [`crate::personal_notes::NOTES_TIDY_TRIGGER_FILES`] files.
+fn due(is_admin: bool, memory: &str, note_files: usize) -> bool {
+    is_admin
+        || crate::prompt::memory_tidy_due(memory)
+        || crate::personal_notes::tidy_due(note_files)
 }
 
 pub async fn run_memory_inventory_loop() {
@@ -87,22 +72,23 @@ async fn inventory_pass() {
             continue;
         }
 
+        let is_admin = crate::users::is_admin_name(&user);
         let memory = read_memory(&user).await;
         let memory = memory.trim();
         let root = crate::users::personal_workspace_path(&user);
         let note_files = tokio::task::spawn_blocking(move || crate::personal_notes::count(&root))
             .await
             .unwrap_or(0);
-        let Some(reason) = Reason::due(memory, note_files) else {
+        if !due(is_admin, memory, note_files) {
             continue;
-        };
+        }
 
         let agent_id = crate::address::AgentAddress::assistant(&user).id();
         let job = match crate::agent::message_router::commit_assistant_notice(
             &store.conn,
             &agent_id,
             &user,
-            notice(memory, note_files, reason),
+            notice(is_admin),
             async |tx| crate::users::set_memory_inventory_day_in_tx(tx, &user, &today).await,
         )
         .await
@@ -132,36 +118,14 @@ async fn read_memory(user: &str) -> String {
     tokio::fs::read_to_string(path).await.unwrap_or_default()
 }
 
-/// The notice for `reason`, trimmed `memory` and `note_files`: the asset's sections are the
-/// memory-whole opening, memory-cut opening, notes-only opening, both-whole opening, both-cut
-/// opening and the shared body.
-fn notice(memory: &str, note_files: usize, reason: Reason) -> String {
-    let memory = memory.trim();
-    let sections = crate::prompt::load_prompt_sections("memory_inventory_notice.md");
-    let opening_index = match (reason, crate::prompt::memory_renders_whole(memory)) {
-        (Reason::Memory, true) => 0,
-        (Reason::Memory, false) => 1,
-        (Reason::Notes, _) => 2,
-        (Reason::Both, true) => 3,
-        (Reason::Both, false) => 4,
-    };
-    let opening = sections.get(opening_index);
-    let body = sections.get(5);
-    crate::prompt::substitute(
-        &format!(
-            "{}\n\n{}",
-            opening.map_or("", String::as_str),
-            body.map_or("", String::as_str)
-        ),
-        &[
-            ("{{memory_chars}}", &memory.chars().count().to_string()),
-            (
-                "{{ceiling_chars}}",
-                &crate::prompt::MAX_MEMORY_FILE_CHARS.to_string(),
-            ),
-            ("{{note_count}}", &note_files.to_string()),
-        ],
-    )
+/// The reminder text: the asset's first section for the admin, its second for guests.
+fn notice(is_admin: bool) -> String {
+    let sections =
+        crate::prompt::load_prompt_sections("personal_workspace_maintenance_reminder.md");
+    sections
+        .get(usize::from(!is_admin))
+        .cloned()
+        .unwrap_or_default()
 }
 
 /// Wait for the assistant's queued turn, so accounts are asked one at a time; `false` means
@@ -198,69 +162,55 @@ mod tests {
     use super::*;
 
     #[test]
-    fn the_trigger_fires_on_either_condition() {
+    fn the_admin_is_due_every_night_and_a_guest_only_past_the_trigger() {
         let at = "a".repeat(crate::prompt::MEMORY_TIDY_TRIGGER_CHARS);
         let over = "a".repeat(crate::prompt::MEMORY_TIDY_TRIGGER_CHARS + 1);
-        assert_eq!(Reason::due(&at, 10), None);
-        assert_eq!(Reason::due(&over, 10), Some(Reason::Memory));
-        assert_eq!(Reason::due(&at, 11), Some(Reason::Notes));
-        assert_eq!(Reason::due(&over, 11), Some(Reason::Both));
-        assert_eq!(Reason::due("", 10), None);
+        assert!(due(true, "", 0));
+        assert!(!due(false, &at, 10));
+        assert!(due(false, &over, 10));
+        assert!(due(false, &at, 11));
+        assert!(due(false, &over, 11));
     }
 
     #[test]
-    fn the_notice_tells_the_truth_for_each_regime() {
-        let whole = notice(&"a".repeat(15_000), 0, Reason::Memory);
-        assert!(whole.contains("15000 characters"), "{whole}");
-        assert!(whole.contains("still reaches you whole"), "{whole}");
-        assert!(whole.contains("20000"), "{whole}");
-        assert!(whole.contains("memory has grown"), "{whole}");
-        assert!(!whole.contains("only its first"), "{whole}");
+    fn each_notice_has_its_own_text_and_tag() {
+        let admin = notice(true);
+        assert!(
+            admin.starts_with("<personal-workspace-maintenance-reminder>"),
+            "{admin}"
+        );
+        assert!(
+            admin.ends_with("</personal-workspace-maintenance-reminder>"),
+            "{admin}"
+        );
+        assert!(admin.contains("the nightly reminder"), "{admin}");
+        assert!(admin.contains("Custom tools:"), "{admin}");
+        assert!(admin.contains("Managed workspaces' plans:"), "{admin}");
+        assert!(admin.contains("delete or archive"), "{admin}");
+        assert!(admin.contains("call `sleep`"), "{admin}");
+        assert!(!admin.contains("{{"), "{admin}");
 
-        // The render's own boundary: 20,000 still whole, 20,001 cut.
-        assert!(notice(&"a".repeat(20_000), 0, Reason::Memory).contains("still reaches you whole"));
-        assert!(notice(&"a".repeat(20_001), 0, Reason::Memory).contains("only its first 20000"));
-
-        let cut = notice(&"a".repeat(25_000), 0, Reason::Memory);
-        assert!(cut.contains("25000 characters"), "{cut}");
-        assert!(cut.contains("only its first 20000"), "{cut}");
-        assert!(cut.contains("`read`"), "{cut}");
-        assert!(!cut.contains("still reaches you whole"), "{cut}");
-    }
-
-    #[test]
-    fn a_notes_only_notice_does_not_assume_memory_exists() {
-        let notes = notice("", 11, Reason::Notes);
-        assert!(notes.contains("11"), "{notes}");
-        assert!(notes.contains("notes/"), "{notes}");
-        assert!(notes.contains("too many notes"), "{notes}");
-        assert!(notes.contains("review what is still relevant"), "{notes}");
-        assert!(notes.contains("no target length"), "{notes}");
-        assert!(notes.contains("call `sleep`"), "{notes}");
-        assert!(!notes.contains("memory file holds"), "{notes}");
-        assert!(!notes.contains("MEMORY.md"), "{notes}");
-    }
-
-    #[test]
-    fn a_both_notice_names_both_triggers() {
-        let both = notice(&"a".repeat(15_000), 12, Reason::Both);
-        assert!(both.contains("15000 characters"), "{both}");
-        assert!(both.contains("still reaches you whole"), "{both}");
-        assert!(both.contains("12"), "{both}");
-        assert!(both.contains("memory has grown"), "{both}");
-        assert!(both.contains("too many notes"), "{both}");
-
-        let cut = notice(&"a".repeat(20_001), 12, Reason::Both);
-        assert!(cut.contains("only its first 20000"), "{cut}");
-        assert!(cut.contains("memory has grown"), "{cut}");
-        assert!(cut.contains("too many notes"), "{cut}");
-    }
-
-    #[test]
-    fn the_body_is_shared_and_ends_with_sleep() {
-        let body = notice(&"a".repeat(15_000), 0, Reason::Memory);
-        assert!(body.contains("no target length"), "{body}");
-        assert!(body.contains("call `sleep`"), "{body}");
-        assert!(body.ends_with("</memory-inventory-notice>"), "{body}");
+        let guest = notice(false);
+        assert!(
+            guest.starts_with("<personal-workspace-maintenance-reminder>"),
+            "{guest}"
+        );
+        assert!(
+            guest.ends_with("</personal-workspace-maintenance-reminder>"),
+            "{guest}"
+        );
+        assert!(
+            guest.contains("a reminder to maintain your personal workspace"),
+            "{guest}"
+        );
+        assert!(
+            guest.contains("Your user has not seen this message"),
+            "{guest}"
+        );
+        assert!(guest.contains("into `archive/`"), "{guest}");
+        assert!(guest.contains("call `sleep`"), "{guest}");
+        assert!(!guest.contains("Custom tools:"), "{guest}");
+        assert!(!guest.contains("Managed workspaces' plans:"), "{guest}");
+        assert!(!guest.contains("{{"), "{guest}");
     }
 }

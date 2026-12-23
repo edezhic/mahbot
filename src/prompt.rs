@@ -226,12 +226,6 @@ pub(crate) fn memory_tidy_due(memory: &str) -> bool {
     memory.chars().count() > MEMORY_TIDY_TRIGGER_CHARS
 }
 
-/// The nightly notice asks the same question, so its claim and the truncation marker of the same
-/// turn cannot disagree.
-pub(crate) fn memory_renders_whole(memory: &str) -> bool {
-    truncation_point(memory.trim(), MAX_MEMORY_FILE_CHARS).is_none()
-}
-
 fn push_truncated(out: &mut String, text: &str, limit: usize) {
     if let Some(idx) = truncation_point(text, limit) {
         out.push_str(&text[..idx]);
