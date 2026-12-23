@@ -531,8 +531,9 @@ async fn dump_over_ipc(read: Read<'_>, root: &Path, physical: &str, label: &str)
                 .first()
                 .and_then(|r| r.first())
                 .map(ipc::WireValue::format)
-                .unwrap_or_default();
-            writeln!(out, "\n[table] {name}\n{sql}\nrows: {count}\n").expect("writing to a String");
+                .ok_or_else(|| anyhow!("row count query returned no rows on '{physical}'"))?;
+            write!(out, "\n[table] {name}\n{sql}\nrows: {count}\n")
+                .expect("writing to a String cannot fail");
         }
         out
     };
