@@ -2475,6 +2475,17 @@ mod tests {
         format!("s{}", TEST_ID.fetch_add(1, Ordering::Relaxed))
     }
 
+    /// Move a session's `last_activity` back by `age`, past a TTL window under test.
+    async fn backdate(conn: &crate::db::Connection, agent_id: &str, age: ChronoDuration) {
+        let past = (Utc::now() - age).to_rfc3339();
+        conn.execute(
+            "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+            params![past, agent_id],
+        )
+        .await
+        .unwrap();
+    }
+
     fn launch_record(
         id: &str,
         role: crate::Role,
@@ -2605,15 +2616,7 @@ mod tests {
             .await
             .unwrap();
         // Backdate past the TTL window — the literal is deliberate, so a widened window fails here.
-        let past = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
-        store()
-            .conn
-            .execute(
-                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-                crate::db::params![past, stale.as_str()],
-            )
-            .await
-            .unwrap();
+        backdate(&store().conn, &stale, ChronoDuration::hours(3)).await;
 
         let fresh = format!("ticket_{}", unique_key());
         store()
@@ -2639,8 +2642,9 @@ mod tests {
     }
 
     /// A transient session with durable work of its own is never purged, however old its traffic.
-    /// The three purge tests share one key: a purge scans the whole store, so one running while a
-    /// sibling writes its protecting row deletes it out from under the assertion.
+    /// The purge tests serialize on the `transient_purge` key: a purge scans the whole store, so
+    /// one running while a sibling writes its protecting row deletes it out from under the
+    /// assertion.
     #[tokio::test]
     #[serial_test::serial(transient_purge, handover_records)]
     async fn a_suspended_waits_transient_session_survives_the_ttl_purge() {
@@ -2658,13 +2662,7 @@ mod tests {
                 .await
                 .unwrap();
             // Backdate past the TTL window: the age is not what saves it.
-            let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
-            conn.execute(
-                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-                crate::db::params![past, id.as_str()],
-            )
-            .await
-            .unwrap();
+            backdate(conn, id.as_str(), ChronoDuration::hours(3)).await;
         }
         for (job_id, target) in [
             ("ttl_suspended_round", &with_round),
@@ -2743,13 +2741,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
-        conn.execute(
-            "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-            crate::db::params![past, conversation.as_str()],
-        )
-        .await
-        .unwrap();
+        backdate(conn, &conversation, ChronoDuration::hours(3)).await;
         let record = format!("ttl_record_{}", unique_key());
         conn.execute(
             "INSERT INTO jobs (id, kind, status, workspace_name, role, created_at, updated_at, \
@@ -2833,13 +2825,7 @@ mod tests {
                 )
                 .await
                 .unwrap();
-            let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
-            conn.execute(
-                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-                crate::db::params![past, agent_id.as_str()],
-            )
-            .await
-            .unwrap();
+            backdate(conn, agent_id.as_str(), ChronoDuration::hours(3)).await;
         }
 
         cleanup_old_transient_sessions().await.unwrap();
@@ -2902,13 +2888,7 @@ mod tests {
                 .await
                 .unwrap();
             // Backdated past the TTL window: age is not what saves them.
-            let past = (Utc::now() - ChronoDuration::hours(3)).to_rfc3339();
-            conn.execute(
-                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-                crate::db::params![past, id.as_str()],
-            )
-            .await
-            .unwrap();
+            backdate(conn, id.as_str(), ChronoDuration::hours(3)).await;
         }
 
         cleanup_old_transient_sessions().await.unwrap();
@@ -2957,13 +2937,7 @@ mod tests {
                 .unwrap();
             // Backdated past the week window — the literal is deliberate, so a widened window
             // fails here.
-            let past = (Utc::now() - ChronoDuration::days(8)).to_rfc3339();
-            conn.execute(
-                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-                crate::db::params![past, id.as_str()],
-            )
-            .await
-            .unwrap();
+            backdate(conn, id.as_str(), ChronoDuration::days(8)).await;
         }
 
         // A running branch is never swept out from under its agent.
@@ -3350,13 +3324,7 @@ mod tests {
             )
             .await
             .unwrap();
-        let past = (Utc::now() - ChronoDuration::days(8)).to_rfc3339();
-        conn.execute(
-            "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
-            params![past, branch.as_str()],
-        )
-        .await
-        .unwrap();
+        backdate(conn, &branch, ChronoDuration::days(8)).await;
         let launch = launch_record(
             &format!("pending_launch_{k}"),
             crate::Role::Worker,
