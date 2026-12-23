@@ -52,7 +52,7 @@ where
     F: FnOnce(String) -> Fut,
     Fut: std::future::Future<Output = Result<()>>,
 {
-    let day = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let day = crate::usage::local_day();
     let digest = digest(text);
     match record(sender, &day, &digest).await {
         Ok(Recorded::Slot) => {}

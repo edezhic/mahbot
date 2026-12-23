@@ -72,7 +72,7 @@ async fn inventory_pass() {
         }
     };
 
-    let today = chrono::Local::now().format("%Y-%m-%d").to_string();
+    let today = crate::usage::local_day();
     for entry in accounts {
         let user = entry.record.name;
         let asked_today = match store.memory_inventory_day(&user).await {

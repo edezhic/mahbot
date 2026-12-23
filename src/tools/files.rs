@@ -296,7 +296,7 @@ async fn move_item(root: &Path, source: &Item, args: &serde_json::Value) -> Resu
             source.relative.clone()
         };
         PathBuf::from(ARCHIVE_DIR)
-            .join(chrono::Local::now().format("%Y-%m-%d").to_string())
+            .join(crate::usage::local_day())
             .join(mirrored)
     } else {
         let target_name: &OsStr = match &name {

@@ -454,7 +454,10 @@ impl AgentRegistry {
         if live.is_empty() {
             return (None, Vec::new());
         }
-        let in_list = format!("{column} IN ({})", vec!["?"; live.len()].join(", "));
+        let in_list = format!(
+            "{column} IN ({})",
+            crate::db::sql_in_placeholders(live.len())
+        );
         (Some(in_list), live)
     }
 

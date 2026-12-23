@@ -1164,7 +1164,7 @@ impl<'a> JobRowBuilder<'a> {
         columns.push("updated_at");
         values.push(crate::db::Value::Text(timestamps.clone()));
         values.push(crate::db::Value::Text(timestamps));
-        let placeholders = vec!["?"; values.len()].join(", ");
+        let placeholders = db::sql_in_placeholders(values.len());
         let table = "jobs";
         let sql = format!(
             "INSERT INTO {table} ({}) VALUES ({placeholders})",

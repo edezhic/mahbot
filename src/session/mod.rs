@@ -1151,7 +1151,7 @@ impl SessionStore {
 
     /// Like [`Self::list_sessions_with_metadata_checked`], but excludes sessions whose `agent_id`
     /// starts with any of the given prefixes (`"manager_"`, `"ticket_"`, …) via parameterised
-    /// `NOT LIKE ?N` placeholders — no string interpolation into SQL. A chain-step session is
+    /// `NOT LIKE ?` placeholders — no string interpolation into SQL. A chain-step session is
     /// always listed through its pending envelope (`keep_agent_ids`) — so a one-off role's transient
     /// `rolerun_` conversation would not lose its chain entirely.
     ///
@@ -1166,12 +1166,7 @@ impl SessionStore {
             return self.list_sessions_with_metadata_checked().await;
         }
 
-        let excluded = exclude_prefixes
-            .iter()
-            .enumerate()
-            .map(|(i, _)| format!("sm.agent_id NOT LIKE ?{}", i + 1))
-            .collect::<Vec<_>>()
-            .join(" AND ");
+        let excluded = vec!["sm.agent_id NOT LIKE ?"; exclude_prefixes.len()].join(" AND ");
 
         let mut params: Vec<db::Value> = exclude_prefixes
             .iter()
@@ -1180,12 +1175,11 @@ impl SessionStore {
         let kept = if keep_agent_ids.is_empty() {
             String::new()
         } else {
-            let first = params.len() + 1;
-            let placeholders: Vec<String> = (0..keep_agent_ids.len())
-                .map(|offset| format!("?{}", first + offset))
-                .collect();
             params.extend(keep_agent_ids.iter().cloned().map(db::Value::Text));
-            format!(" OR sm.agent_id IN ({})", placeholders.join(", "))
+            format!(
+                " OR sm.agent_id IN ({})",
+                db::sql_in_placeholders(keep_agent_ids.len())
+            )
         };
 
         self.conn
@@ -2096,7 +2090,7 @@ async fn delete_conversations_tx(
     if ids.is_empty() {
         return Ok(0);
     }
-    let placeholders = vec!["?"; ids.len()].join(", ");
+    let placeholders = db::sql_in_placeholders(ids.len());
     let mut params = ids.to_vec();
     params.extend_from_slice(extra_params);
     // The guard is re-applied through `session_metadata`, which carries every column it names
@@ -2387,7 +2381,7 @@ pub async fn cleanup_stale_branches() -> Result<u64> {
     let surviving: std::collections::BTreeSet<String> = if stale.is_empty() {
         std::collections::BTreeSet::new()
     } else {
-        let ids = vec!["?"; stale.len()].join(", ");
+        let ids = db::sql_in_placeholders(stale.len());
         match session_store
             .conn
             .query(
