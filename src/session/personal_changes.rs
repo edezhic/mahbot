@@ -16,8 +16,8 @@
 //!
 //! What the folder's git rules exclude is not the user's material: [`Rules`] answers that while the
 //! set is gathered (a plans folder hides nothing). The session-start `<workspace-structure>`
-//! picture ([`personal_folder_picture`]) walks the same predicate ([`is_skipped`]) and rules, so
-//! the two blocks can never describe different material.
+//! picture ([`personal_folder_picture`]) walks through the same [`watched_walk`], so the two
+//! blocks can never describe different material.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
@@ -96,6 +96,16 @@ enum FolderKind {
     Plans,
 }
 
+impl FolderKind {
+    /// The prompt asset for this folder's change report.
+    fn changes_asset(self) -> &'static str {
+        match self {
+            Self::Personal => "context/personal_changes.md",
+            Self::Plans => "context/plans_changes.md",
+        }
+    }
+}
+
 /// Whether the walker should skip `entry` and, for a directory, its whole subtree: only what the
 /// product or the OS keeps is pruned (`.git`, `.DS_Store`); a user's dotfile is the user's
 /// material. In a personal folder the product's own root items (`MEMORY.md`, `generated/`,
@@ -105,7 +115,7 @@ enum FolderKind {
 /// folder has none of those product areas, so only `.DS_Store` and `.git` directories are skipped.
 ///
 /// This predicate and [`Rules`] define the watched material: [`scan`] and
-/// [`personal_folder_picture`] both walk through them. The sibling enumerations
+/// [`personal_folder_picture`] both walk through [`watched_walk`]. The sibling enumerations
 /// ([`crate::tools::custom`], `research_cleanup`) are named here so a new product-owned path lands
 /// in both places.
 fn is_skipped(entry: &ignore::DirEntry, owner_folder: bool, kind: FolderKind) -> bool {
@@ -186,6 +196,21 @@ impl Rules {
             .unwrap_poison()
             .hidden(&self.root, rel, is_dir)
     }
+}
+
+/// The one walk over `rules`' folder: [`scan`] and [`personal_folder_picture`] both use it, so the
+/// report and the picture can never watch different material.
+fn watched_walk(rules: &Rules) -> ignore::Walk {
+    let kind = rules.kind;
+    let owner_folder = kind == FolderKind::Personal && is_owner_personal_folder(&rules.root);
+    let walk_rules = rules.clone();
+    WalkBuilder::new(&rules.root)
+        .standard_filters(false)
+        .follow_links(false)
+        .filter_entry(move |entry| {
+            !is_skipped(entry, owner_folder, kind) && !walk_rules.hides(entry)
+        })
+        .build()
 }
 
 impl RulesState {
@@ -317,18 +342,10 @@ pub(crate) fn personal_folder_picture(root: &Path) -> Option<String> {
         tracing::warn!(root = %root.display(), error = %e, "personal-workspace folder unreadable");
         return None;
     }
-    let owner_folder = is_owner_personal_folder(root);
     let rules = Rules::new(root, FolderKind::Personal);
     let mut folders: BTreeMap<String, usize> = BTreeMap::new();
     let mut root_files = 0usize;
-    for result in WalkBuilder::new(root)
-        .standard_filters(false)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            !is_skipped(entry, owner_folder, FolderKind::Personal) && !rules.hides(entry)
-        })
-        .build()
-    {
+    for result in watched_walk(&rules) {
         let entry = match result {
             Ok(entry) => entry,
             Err(e) => {
@@ -479,7 +496,6 @@ impl Scan {
 /// directory is not reported; the walk never descends into a symlink, so replacing a real directory
 /// with a link reports the files behind it as removed.
 fn scan(root: &Path, previous: Option<&Snapshot>, mode: Scan, rules: &Rules) -> Option<Snapshot> {
-    let kind = rules.kind;
     let stores = mode.stores();
     if std::fs::read_dir(root).is_err() {
         // Fail open — no report, no baseline, and never a blocked turn.
@@ -488,17 +504,8 @@ fn scan(root: &Path, previous: Option<&Snapshot>, mode: Scan, rules: &Rules) -> 
     }
     let mut out = Snapshot::new();
     let whole_walk = mode == Scan::Whole;
-    let owner_folder = kind == FolderKind::Personal && is_owner_personal_folder(root);
-    let walk_rules = rules.clone();
     let stop = crate::shutdown::shutdown_token();
-    for result in WalkBuilder::new(root)
-        .standard_filters(false)
-        .follow_links(false)
-        .filter_entry(move |entry| {
-            !is_skipped(entry, owner_folder, kind) && !walk_rules.hides(entry)
-        })
-        .build()
-    {
+    for result in watched_walk(rules) {
         // A forced stop gives up a whole-folder walk rather than hold the exit.
         if whole_walk && stop.is_cancelled() {
             return None;
@@ -680,52 +687,52 @@ fn render(changes: &Changes, asset: &str) -> Option<String> {
 /// Prepend the between-turns change report to `msg`: the Assistant's personal-workspace report or
 /// the Manager's workspace plans-folder report; unchanged for other roles and when there is nothing
 /// to say. This is the only prepend site the message-append path uses, and it resolves the folder
-/// exactly like [`refresh_after_turn`], so the block can only describe a folder whose baseline is
-/// also the one being advanced.
+/// through [`watched_folder`] exactly like [`refresh_after_turn`], so the block can only describe a
+/// folder whose baseline is also the one being advanced.
 pub(crate) async fn prepend_changes(msg: &str, workspace: &Workspace, role: &Role) -> String {
+    let Some((agent_id, root, kind)) = watched_folder(workspace, role, true).await else {
+        return msg.to_string();
+    };
+    prepend_for(msg, &agent_id, root, kind).await
+}
+
+/// The watched folder of `role` — its agent id, root and kind: the Assistant's personal folder or a
+/// workspace's plans folder. `create_plans` creates a missing plans folder (prepend); without it a
+/// folder the product never created is left alone (refresh). `None` for other roles or when the
+/// folder cannot be resolved.
+async fn watched_folder(
+    workspace: &Workspace,
+    role: &Role,
+    create_plans: bool,
+) -> Option<(String, PathBuf, FolderKind)> {
     match role {
         Role::Assistant => {
-            let Some(user_name) = personal_account_of(workspace) else {
-                return msg.to_string();
-            };
-            let root = crate::users::personal_workspace_path(&user_name);
-            let agent_id = crate::address::AgentAddress::assistant(&user_name).id();
-            prepend_for(
-                msg,
-                &agent_id,
-                root,
+            let user_name = personal_account_of(workspace)?;
+            Some((
+                crate::address::AgentAddress::assistant(&user_name).id(),
+                crate::users::personal_workspace_path(&user_name),
                 FolderKind::Personal,
-                "context/personal_changes.md",
-            )
-            .await
+            ))
         }
         Role::Manager => {
-            // A plans folder the product never created is created here; a failure fails open.
-            let Ok(Some(root)) = crate::plans::ensure_for(workspace).await else {
-                return msg.to_string();
+            let root = if create_plans {
+                // A failure to create fails open.
+                crate::plans::ensure_for(workspace).await.ok()??
+            } else {
+                crate::plans::folder_for(workspace)?
             };
-            let agent_id = crate::address::AgentAddress::manager(&workspace.name).id();
-            prepend_for(
-                msg,
-                &agent_id,
+            Some((
+                crate::address::AgentAddress::manager(&workspace.name).id(),
                 root,
                 FolderKind::Plans,
-                "context/plans_changes.md",
-            )
-            .await
+            ))
         }
-        _ => msg.to_string(),
+        _ => None,
     }
 }
 
 /// Prepend the report for one folder whose baseline is stored under `agent_id`.
-async fn prepend_for(
-    msg: &str,
-    agent_id: &str,
-    root: PathBuf,
-    kind: FolderKind,
-    asset: &str,
-) -> String {
+async fn prepend_for(msg: &str, agent_id: &str, root: PathBuf, kind: FolderKind) -> String {
     // The first observation is still walking: report nothing rather than a delta from an unsettled
     // baseline.
     if ESTABLISHING.lock().unwrap_poison().contains_key(agent_id) {
@@ -754,7 +761,7 @@ async fn prepend_for(
     let Some(Some(changes)) = scanned.ok() else {
         return msg.to_string();
     };
-    match render(&changes, asset) {
+    match render(&changes, kind.changes_asset()) {
         Some(block) => format!("{block}\n\n{msg}"),
         None => msg.to_string(),
     }
@@ -767,31 +774,10 @@ pub(crate) async fn refresh_after_turn(role: &Role, workspace: &Workspace, recor
     if !recorded {
         return;
     }
-    match role {
-        Role::Assistant => {
-            let Some(user_name) = personal_account_of(workspace) else {
-                return;
-            };
-            refresh(
-                &crate::address::AgentAddress::assistant(&user_name).id(),
-                crate::users::personal_workspace_path(&user_name),
-                FolderKind::Personal,
-            )
-            .await;
-        }
-        Role::Manager => {
-            let Some(root) = crate::plans::folder_for(workspace) else {
-                return;
-            };
-            refresh(
-                &crate::address::AgentAddress::manager(&workspace.name).id(),
-                root,
-                FolderKind::Plans,
-            )
-            .await;
-        }
-        _ => {}
-    }
+    let Some((agent_id, root, kind)) = watched_folder(workspace, role, false).await else {
+        return;
+    };
+    refresh(&agent_id, root, kind).await;
 }
 
 fn personal_account_of(workspace: &Workspace) -> Option<String> {
@@ -1555,6 +1541,27 @@ mod tests {
         assert!(out.starts_with("<plans-changes>"), "{out}");
         assert!(out.contains("changed: draft.md"), "{out}");
         assert!(out.ends_with("\n\nhello"), "{out}");
+        crate::plans::remove(&name).await.unwrap();
+    }
+
+    /// A plans folder is created on the prepend path only; refresh resolves an existing one and
+    /// leaves a missing one alone, and other roles watch nothing.
+    #[tokio::test]
+    async fn watched_folder_creates_only_when_asked() {
+        let name = format!("watched_folder_{}", crate::generate_id());
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = crate::workspace::test_ws_named(&dir.path().to_string_lossy(), &name);
+        assert!(watched_folder(&ws, &Role::Worker, true).await.is_none());
+        let (_, existing, kind) = watched_folder(&ws, &Role::Manager, false).await.unwrap();
+        assert_eq!(kind, FolderKind::Plans);
+        assert_eq!(Some(&existing), crate::plans::folder_for(&ws).as_ref());
+        assert!(!existing.exists(), "refresh leaves a missing folder alone");
+
+        let (agent_id, root, kind) = watched_folder(&ws, &Role::Manager, true).await.unwrap();
+        assert_eq!(agent_id, crate::address::AgentAddress::manager(&name).id());
+        assert_eq!(kind, FolderKind::Plans);
+        assert_eq!(root, existing);
+        assert!(root.exists());
         crate::plans::remove(&name).await.unwrap();
     }
 }
