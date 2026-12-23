@@ -466,7 +466,7 @@ mod tests {
     /// `/errors` answers with the three newest ERROR/WARN rows in full, newest recorded first; an
     /// empty store answers plainly, and a missing store is a failure, never "no errors".
     #[tokio::test]
-    #[serial_test::serial(provider, log_surface)] // the log store seam is process-global
+    #[serial_test::serial(log_surface)] // the log store seam is process-global
     async fn errors_listing_shows_the_three_newest_issues_in_full() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let admin = crate::users::ADMIN_USER_NAME;
@@ -509,7 +509,7 @@ mod tests {
 
     /// With no logs store open the reply is a plain failure, never "no errors".
     #[tokio::test]
-    #[serial_test::serial(provider, log_surface)]
+    #[serial_test::serial(log_surface)]
     async fn errors_listing_without_a_log_store_reports_failure() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let answer = ProductOperations

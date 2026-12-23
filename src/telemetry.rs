@@ -165,6 +165,7 @@ struct QueueState {
     bytes: usize,
 }
 
+#[derive(Default)]
 struct Queue {
     state: std::sync::Mutex<QueueState>,
     /// A push after the drain found the queue empty leaves a permit behind, so nothing is missed.
@@ -181,7 +182,7 @@ static DRAIN_STARTED: OnceLock<()> = OnceLock::new();
 static WIPE_GATE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(crate) fn start() {
-    let queue = QUEUE.get_or_init(Queue::new);
+    let queue = QUEUE.get_or_init(Queue::default);
     if DRAIN_STARTED.set(()).is_ok() {
         tokio::spawn(drain(queue));
     }
@@ -198,15 +199,22 @@ pub(crate) fn recording() -> bool {
     sink().is_some()
 }
 
-/// `None` when nothing would take it: no queue, or no store for it to reach ([`has_store`]).
+/// `None` when nothing would take it: no queue, or no store for it to reach. In the product they
+/// appear together, so a record produced with no store finds no queue either; only the test seam
+/// ([`swap_test_log_store`]) can separate them.
 fn sink() -> Option<&'static Queue> {
     let queue = QUEUE.get()?;
-    has_store().then_some(queue)
+    #[cfg(test)]
+    if TEST_LOG_STORE.read().unwrap_poison().is_some() {
+        return Some(queue);
+    }
+    LOG_STORE.get().is_some().then_some(queue)
 }
 
-/// `strip` trims the covered parts out of a record the delete only partly covers — a covered row
-/// left in a record that still lands would reappear behind the wipe.
-pub(crate) async fn wipe<S, D>(strip: S, delete: D) -> anyhow::Result<u64>
+/// `keep` keeps a record's surviving parts: `false` drops it, `true` keeps it — possibly trimmed
+/// of the covered parts the delete only partly covers, since a covered row left in a record that
+/// still lands would reappear behind the wipe.
+pub(crate) async fn wipe<S, D>(keep: S, delete: D) -> anyhow::Result<u64>
 where
     S: FnMut(&mut TelemetryRecord) -> bool,
     D: std::future::Future<Output = anyhow::Result<u64>>,
@@ -214,19 +222,12 @@ where
     let _gate = WIPE_GATE.lock().await;
     let deleted = delete.await?;
     if let Some(queue) = QUEUE.get() {
-        queue.purge(strip);
+        queue.purge(keep);
     }
     Ok(deleted)
 }
 
 impl Queue {
-    fn new() -> Self {
-        Self {
-            state: std::sync::Mutex::new(QueueState::default()),
-            wake: tokio::sync::Notify::new(),
-        }
-    }
-
     /// The producing path's whole cost and its overflow outcome
     /// ([`crate::logs::record_telemetry_drop`]).
     fn push(&self, record: TelemetryRecord) {
@@ -257,12 +258,12 @@ impl Queue {
         *self.state.lock().unwrap_poison() = QueueState::default();
     }
 
-    /// Take the records `strip` drops out of the queue, charging the bytes the survivors gave up.
-    fn purge(&self, mut strip: impl FnMut(&mut TelemetryRecord) -> bool) {
+    /// Take the records `keep` drops out of the queue, charging the bytes the survivors gave up.
+    fn purge(&self, mut keep: impl FnMut(&mut TelemetryRecord) -> bool) {
         let mut state = self.state.lock().unwrap_poison();
         let mut freed = 0;
         state.items.retain_mut(|queued| {
-            if !strip(&mut queued.record) {
+            if !keep(&mut queued.record) {
                 freed += queued.bytes;
                 return false;
             }
@@ -370,16 +371,6 @@ fn note_write_failure(record: &TelemetryRecord, error: &anyhow::Error) {
     }
 }
 
-/// In the product they appear together, so a record produced with no store finds no queue either;
-/// only the test seam ([`swap_test_log_store`]) can separate them.
-fn has_store() -> bool {
-    #[cfg(test)]
-    if TEST_LOG_STORE.read().unwrap_poison().is_some() {
-        return true;
-    }
-    LOG_STORE.get().is_some()
-}
-
 /// The active log store: the boot store, or a test's override. Shared with the durable usage
 /// accounting writes, so both see the same store (and the same test seam).
 pub(crate) fn log_store() -> Option<LogStore> {
@@ -394,11 +385,11 @@ pub(crate) fn log_store() -> Option<LogStore> {
 static TEST_LOG_STORE: std::sync::RwLock<Option<LogStore>> = std::sync::RwLock::new(None);
 
 /// Returns the previous override so a guard can restore it. The redirect is PROCESS-GLOBAL while
-/// set, so a test must hold the serial keys covering every global it touches and filter its queries
-/// by a test-unique identifier.
+/// set, so a test must hold the `log_surface` serial key and filter its queries by a test-unique
+/// identifier.
 #[cfg(test)]
 pub(crate) fn swap_test_log_store(store: Option<LogStore>) -> Option<LogStore> {
-    QUEUE.get_or_init(Queue::new).clear();
+    QUEUE.get_or_init(Queue::default).clear();
     let mut guard = TEST_LOG_STORE.write().unwrap_poison();
     let previous = guard.take();
     *guard = store;
@@ -489,11 +480,11 @@ mod tests {
     /// A full queue drops a record instead of waiting, and the drop is counted on its own number.
     #[tokio::test]
     // the seam is process-global, and so are the failure counters this asserts on
-    #[serial_test::serial(provider, log_surface)]
+    #[serial_test::serial(log_surface)]
     async fn a_full_queue_drops_records_and_counts_them_apart_from_write_failures() {
         let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
         let _seam = crate::util::test::install_test_log_store(store.clone());
-        let queue = Queue::new();
+        let queue = Queue::default();
         let before = crate::logs::log_write_error_info();
 
         // Six records at a sixth of the byte budget each: five fit, the sixth is dropped.
@@ -523,7 +514,7 @@ mod tests {
     /// With the log store's one connection held, the path that produced a record still finishes,
     /// and the record lands once the connection is free.
     #[tokio::test]
-    #[serial_test::serial(provider)] // the telemetry store seam is process-global
+    #[serial_test::serial(log_surface)] // the telemetry store seam is process-global
     async fn producing_a_record_never_waits_for_a_stalled_store() {
         let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
         let _seam = crate::util::test::install_test_log_store(store.clone());
@@ -574,7 +565,7 @@ mod tests {
 
     /// What the clear's scope reaches never lands after it, and what the scope leaves still does.
     #[tokio::test]
-    #[serial_test::serial(provider)] // the telemetry store seam is process-global
+    #[serial_test::serial(log_surface)] // the telemetry store seam is process-global
     async fn a_wipe_leaves_no_queued_row_of_the_log_scope_behind() {
         let (store, _tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
         let _seam = crate::util::test::install_test_log_store(store.clone());

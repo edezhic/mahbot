@@ -262,7 +262,7 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
 /// One delivered file leaves one repair record, however many kinds or spellings named it, and a
 /// repaired marker the kind's gate refuses leaves none: the row counts deliveries, not markers.
 #[tokio::test]
-#[serial_test::serial(provider)] // the telemetry store seam is process-global
+#[serial_test::serial(log_surface)] // the telemetry store seam is process-global
 async fn a_delivered_file_leaves_one_repair_record() {
     let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
     let _seam = crate::util::test::install_test_log_store(store.clone());
@@ -352,7 +352,7 @@ async fn a_delivered_file_leaves_one_repair_record() {
 /// A marker record for a path under no workspace carries no workspace at all, rather than an
 /// unrelated one: the per-workspace counts stay honest.
 #[tokio::test]
-#[serial_test::serial(provider)] // the telemetry store seam is process-global
+#[serial_test::serial(log_surface)] // the telemetry store seam is process-global
 async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
     let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
     let _seam = crate::util::test::install_test_log_store(store.clone());
@@ -3704,7 +3704,7 @@ fn agents_is_a_typed_command_and_ignores_trailing_arguments() {
 /// Literal text reaches Telegram verbatim: markdown-looking text is not restyled and a
 /// `[IMAGE:…]`-shaped string in a log line is neither uploaded nor refused.
 #[tokio::test]
-#[serial_test::serial(provider, log_surface)] // the telemetry store seam is process-global
+#[serial_test::serial(log_surface)] // the telemetry store seam is process-global
 async fn literal_send_delivers_text_verbatim_without_reading_markers() {
     crate::users::test_util::init_test_store().await;
     let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");

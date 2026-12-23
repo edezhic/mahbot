@@ -5156,7 +5156,7 @@ mod tests {
     /// A stop that took is not an incident: only the residual case writes the durable warning row,
     /// so a stopped leftover leaves the log store as it found it.
     #[cfg(unix)]
-    #[serial_test::serial(provider)] // the telemetry store seam is process-global
+    #[serial_test::serial(log_surface)] // the telemetry store seam is process-global
     #[tokio::test]
     async fn a_stopped_leftover_writes_no_warning_row() {
         let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");

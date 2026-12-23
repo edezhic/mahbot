@@ -257,42 +257,6 @@ impl LlmOperationCtx {
     }
 }
 
-fn llm_request_record_meta(
-    call: &LlmCallMeta,
-    duration_ms: u64,
-    attempts: u32,
-    response: Option<&crate::ChatResponse>,
-    finish_reason: Option<&str>,
-    failure_class: Option<&'static str>,
-) -> LlmRequestRecord {
-    let usage = response.and_then(|r| r.usage.as_ref());
-    LlmRequestRecord {
-        purpose: call.meta.purpose,
-        agent_id: call.meta.agent_id.clone(),
-        role: call.meta.role.clone(),
-        workspace: call.meta.workspace.clone(),
-        ticket_id: call.meta.ticket_id.clone(),
-        model: call.model.clone(),
-        routing: call.routing(),
-        input_tokens: usage.and_then(|u| u.input_tokens),
-        output_tokens: usage.and_then(|u| u.output_tokens),
-        cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
-        cache_miss_tokens: usage.and_then(|u| u.cache_miss_tokens),
-        cost: usage.and_then(|u| u.cost),
-        cost_details: usage
-            .and_then(|u| u.cost_details.as_ref())
-            .map(serde_json::Value::to_string),
-        upstream_provider: response.and_then(|r| r.upstream_provider.clone()),
-        system_fingerprint: response.and_then(|r| r.system_fingerprint.clone()),
-        duration_ms,
-        retry_attempts: attempts,
-        finish_reason: finish_reason.map(str::to_string),
-        failure_class: failure_class.map(str::to_string),
-        success: failure_class.is_none(),
-        recorded_at: crate::db::now(),
-    }
-}
-
 /// Best-effort, fail-open; skips requests carrying no metadata (context-free calls).
 ///
 /// `upstream_provider` / `system_fingerprint` / `cost` / `cost_details` come only from a successful
@@ -308,15 +272,33 @@ fn record_llm_operation(
     let Some(call) = LlmCallMeta::from_request(request) else {
         return;
     };
+    let usage = response.and_then(|r| r.usage.as_ref());
     crate::telemetry::enqueue(crate::telemetry::TelemetryRecord::LlmRequest(
-        llm_request_record_meta(
-            &call,
+        LlmRequestRecord {
+            purpose: call.meta.purpose,
+            agent_id: call.meta.agent_id.clone(),
+            role: call.meta.role.clone(),
+            workspace: call.meta.workspace.clone(),
+            ticket_id: call.meta.ticket_id.clone(),
+            model: call.model.clone(),
+            routing: call.routing(),
+            input_tokens: usage.and_then(|u| u.input_tokens),
+            output_tokens: usage.and_then(|u| u.output_tokens),
+            cached_input_tokens: usage.and_then(|u| u.cached_input_tokens),
+            cache_miss_tokens: usage.and_then(|u| u.cache_miss_tokens),
+            cost: usage.and_then(|u| u.cost),
+            cost_details: usage
+                .and_then(|u| u.cost_details.as_ref())
+                .map(serde_json::Value::to_string),
+            upstream_provider: response.and_then(|r| r.upstream_provider.clone()),
+            system_fingerprint: response.and_then(|r| r.system_fingerprint.clone()),
             duration_ms,
-            attempts,
-            response,
-            finish_reason,
-            failure_class,
-        ),
+            retry_attempts: attempts,
+            finish_reason: finish_reason.map(str::to_string),
+            failure_class: failure_class.map(str::to_string),
+            success: failure_class.is_none(),
+            recorded_at: crate::db::now(),
+        },
     ));
 }
 

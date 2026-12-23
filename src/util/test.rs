@@ -727,9 +727,9 @@ impl crate::channels::Channel for SpyChannel {
 /// Redirect the telemetry queue's writes to a caller-owned logs store until the guard drops.
 ///
 /// The boot `LOG_STORE` is a `OnceCell` set by `init_tracing`, which tests never run, so recording
-/// is otherwise a silent no-op. The redirect is PROCESS-GLOBAL: callers hold the serial_test keys
-/// for every global their test touches and filter by a test-unique identifier, awaiting
-/// [`crate::telemetry::drain_for_test`] before reading the rows.
+/// is otherwise a silent no-op. The redirect is PROCESS-GLOBAL: callers hold the `log_surface`
+/// serial key (plus any other global their test touches) and filter by a test-unique identifier,
+/// awaiting [`crate::telemetry::drain_for_test`] before reading the rows.
 pub(crate) fn install_test_log_store(store: crate::logs::LogStore) -> TestLogStoreGuard {
     let previous = crate::telemetry::swap_test_log_store(Some(store));
     TestLogStoreGuard { previous }
