@@ -581,20 +581,15 @@ pub(crate) fn send_guard<M: 'static>(
             None
         }
     };
-    if matches!(rules, SendRules::Chat { .. }) {
-        if sending {
-            return Err(Task::none());
-        }
-        if let Some(task) = over_limit_task() {
-            return Err(task);
-        }
-    } else {
-        if let Some(task) = over_limit_task() {
-            return Err(task);
-        }
-        if sending {
-            return Err(Task::none());
-        }
+    let chat = matches!(rules, SendRules::Chat { .. });
+    if chat && sending {
+        return Err(Task::none());
+    }
+    if let Some(task) = over_limit_task() {
+        return Err(task);
+    }
+    if !chat && sending {
+        return Err(Task::none());
     }
     Ok(trimmed)
 }

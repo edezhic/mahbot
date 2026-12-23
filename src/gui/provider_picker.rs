@@ -229,12 +229,11 @@ impl State {
             text("Choose your model provider")
                 .size(theme::TEXT_24)
                 .color(theme::TEXT_PRIMARY),
-            text(
+            widgets::secondary_text(
                 "MahBot runs your agents on a language model. Pick where its requests go — you \
-                 can change this later in Settings."
-            )
-            .size(theme::TEXT_13)
-            .color(theme::TEXT_SECONDARY),
+                 can change this later in Settings.",
+                theme::TEXT_13
+            ),
         ]
         .width(Length::Fill)
         .spacing(theme::SPACE_6);
@@ -313,13 +312,8 @@ impl State {
 
         let mut content = column![
             mouse_area(
-                column![
-                    header,
-                    text(summary)
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_SECONDARY)
-                ]
-                .spacing(theme::SPACE_4)
+                column![header, widgets::secondary_text(summary, theme::TEXT_12)]
+                    .spacing(theme::SPACE_4)
             )
             .on_press(Message::Select(choice))
         ]
@@ -414,14 +408,9 @@ impl State {
     }
 
     fn labeled<'a>(label: &'a str, field: Element<'a, Message>) -> Element<'a, Message> {
-        column![
-            text(label)
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY),
-            field,
-        ]
-        .spacing(theme::SPACE_4)
-        .into()
+        column![widgets::secondary_text(label, theme::TEXT_12), field,]
+            .spacing(theme::SPACE_4)
+            .into()
     }
 
     /// Masked for a credential, plain otherwise.

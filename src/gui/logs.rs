@@ -489,9 +489,7 @@ impl LogsState {
                     .size(theme::TEXT_14)
                     .color(theme::STATUS_WARNING),
                 Space::new().width(theme::SPACE_6),
-                text(report.join(" "))
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_SECONDARY),
+                widgets::secondary_text(report.join(" "), theme::TEXT_12),
             ]
             .align_y(Alignment::Center),
         )
@@ -527,9 +525,10 @@ impl LogsState {
             row![
                 prev_button,
                 Space::new().width(theme::SPACE_8),
-                text(format!("Page {} of {}", page + 1, total_pages))
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_SECONDARY),
+                widgets::secondary_text(
+                    format!("Page {} of {}", page + 1, total_pages),
+                    theme::TEXT_12
+                ),
                 Space::new().width(theme::SPACE_8),
                 next_button,
             ]

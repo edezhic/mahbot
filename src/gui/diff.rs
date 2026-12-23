@@ -435,7 +435,7 @@ impl DiffState {
         if let Some(ref err) = self.error {
             widgets::error_banner(err)
         } else if let Some(ref s) = self.status_message {
-            diff_pane_container(text(s).size(theme::TEXT_13).color(theme::TEXT_SECONDARY))
+            diff_pane_container(widgets::secondary_text(s, theme::TEXT_13))
         } else if self.diff_loading && !self.diff_has_loaded {
             diff_pane_container(widgets::loading_text())
         } else {
@@ -550,10 +550,8 @@ impl DiffState {
         let guide = widgets::tree_guide_prefix(ancestor_mask, depth, is_last);
         let icon_element: Element<'_, DiffMessage> =
             icon.size(widgets::TREE_ICON_SIZE).color(icon_color).into();
-        let name_element: Element<'_, DiffMessage> = text(&node.name)
-            .size(widgets::TREE_FONT_SIZE)
-            .color(theme::TEXT_SECONDARY)
-            .into();
+        let name_element: Element<'_, DiffMessage> =
+            widgets::secondary_text(&node.name, widgets::TREE_FONT_SIZE).into();
 
         let header_row = widgets::tree_row(guide, icon_element, name_element, None);
 
@@ -610,10 +608,7 @@ impl DiffState {
         };
 
         let counts: Element<'_, DiffMessage> = match counts_slot(file) {
-            CountsSlot::Binary => text("binary")
-                .size(theme::TEXT_10)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
+            CountsSlot::Binary => widgets::secondary_text("binary", theme::TEXT_10).into(),
             CountsSlot::Stats { added, removed } => {
                 widgets::diff_stats_row(added, removed, 10.0).into()
             }

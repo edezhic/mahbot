@@ -440,24 +440,13 @@ pub(crate) fn format_compact_tokens(tokens: u64) -> String {
 
 #[must_use]
 pub fn workspace_status_color(status: WorkspaceStatus) -> (Color, Color) {
-    match status {
-        WorkspaceStatus::Ready => (
-            Color::from_rgb(0.133, 0.773, 0.369),
-            badge_bg(Color::from_rgb(0.133, 0.773, 0.369)),
-        ),
-        WorkspaceStatus::Analyzing => (
-            Color::from_rgb(0.851, 0.557, 0.0),
-            badge_bg(Color::from_rgb(0.851, 0.557, 0.0)),
-        ),
-        WorkspaceStatus::Failed => (
-            Color::from_rgb(0.957, 0.247, 0.369),
-            badge_bg(Color::from_rgb(0.957, 0.247, 0.369)),
-        ),
-        WorkspaceStatus::Pending => (
-            Color::from_rgb(0.631, 0.631, 0.631),
-            badge_bg(Color::from_rgb(0.631, 0.631, 0.631)),
-        ),
-    }
+    let color = match status {
+        WorkspaceStatus::Ready => Color::from_rgb(0.133, 0.773, 0.369),
+        WorkspaceStatus::Analyzing => Color::from_rgb(0.851, 0.557, 0.0),
+        WorkspaceStatus::Failed => Color::from_rgb(0.957, 0.247, 0.369),
+        WorkspaceStatus::Pending => Color::from_rgb(0.631, 0.631, 0.631),
+    };
+    (color, badge_bg(color))
 }
 
 pub const ANIM_LOG_FADE_MS: u64 = 100;

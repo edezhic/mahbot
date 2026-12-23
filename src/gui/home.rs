@@ -734,10 +734,11 @@ impl HomeState {
             let body: Element<'_, HomeMessage> = if let Some(err) = &self.history_error {
                 super::widgets::error_banner(err)
             } else {
-                text("No messages yet. Type something below to start.")
-                    .color(theme::TEXT_SECONDARY)
-                    .size(theme::TEXT_13)
-                    .into()
+                super::widgets::secondary_text(
+                    "No messages yet. Type something below to start.",
+                    theme::TEXT_13,
+                )
+                .into()
             };
             container(body)
                 .width(Length::Fill)
@@ -815,11 +816,10 @@ impl HomeState {
                             if let Some(ts) = msg.timestamp.as_deref() {
                                 let label = theme::format_relative_time(ts, chrono::Local::now());
                                 if !label.is_empty() {
-                                    icon_row = icon_row.push(
-                                        text(label)
-                                            .size(theme::TEXT_11)
-                                            .color(theme::TEXT_SECONDARY),
-                                    );
+                                    icon_row = icon_row.push(super::widgets::secondary_text(
+                                        label,
+                                        theme::TEXT_11,
+                                    ));
                                 }
                             }
                             column![icon_row, content].spacing(theme::SPACE_4).into()

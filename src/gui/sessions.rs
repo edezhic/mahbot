@@ -751,25 +751,24 @@ impl SessionsState {
                                             let mut meta_row =
                                                 iced::widget::Row::new().width(Length::Fill);
                                             if let Some(count) = count_label {
-                                                meta_row = meta_row.push(
-                                                    text(count)
-                                                        .size(theme::TEXT_11)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                );
+                                                meta_row = meta_row.push(widgets::secondary_text(
+                                                    count,
+                                                    theme::TEXT_11,
+                                                ));
                                             }
                                             meta_row =
                                                 meta_row.push(Space::new().width(Length::Fill));
                                             if let Some(token) = &item.token_label {
-                                                meta_row = meta_row.push(
-                                                    text(token)
-                                                        .size(theme::TEXT_11)
-                                                        .color(theme::TEXT_SECONDARY),
-                                                );
+                                                meta_row = meta_row.push(widgets::secondary_text(
+                                                    token,
+                                                    theme::TEXT_11,
+                                                ));
                                             }
                                             meta_row.push(Space::new().width(Length::Fill)).push(
-                                                text(&item.timestamp_label)
-                                                    .size(theme::TEXT_11)
-                                                    .color(theme::TEXT_SECONDARY),
+                                                widgets::secondary_text(
+                                                    &item.timestamp_label,
+                                                    theme::TEXT_11,
+                                                ),
                                             )
                                         },
                                         text(&item.agent_id)
@@ -906,7 +905,7 @@ fn author_label<'a>(role: crate::ChatRole) -> Option<Element<'a, SessionsMessage
         crate::ChatRole::Tool => "Tool",
         crate::ChatRole::Assistant => return None,
     };
-    let label = text(name).size(theme::TEXT_11).color(theme::TEXT_SECONDARY);
+    let label = widgets::secondary_text(name, theme::TEXT_11);
     Some(align_bubble(label, BubbleSide::Left))
 }
 
@@ -1223,9 +1222,7 @@ fn render_tool_round<'a>(
                     lucide::arrow_down_to_line::<iced::Theme, iced::Renderer>()
                         .size(theme::TEXT_11)
                         .color(theme::TEXT_MUTED),
-                    text("(no result)")
-                        .size(theme::TEXT_10)
-                        .color(theme::TEXT_SECONDARY),
+                    widgets::secondary_text("(no result)", theme::TEXT_10),
                 ]
                 .spacing(theme::SPACE_4)
                 .align_y(Alignment::Center),

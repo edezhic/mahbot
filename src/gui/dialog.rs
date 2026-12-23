@@ -59,10 +59,7 @@ pub fn dialog_body<'a, Message: 'a>(
     let mut col = column![].spacing(theme::SPACE_8);
     for paragraph in paragraphs {
         col = col.push(
-            text(paragraph.into())
-                .size(theme::TEXT_13)
-                .color(theme::TEXT_SECONDARY)
-                .width(Length::Fill),
+            super::widgets::secondary_text(paragraph.into(), theme::TEXT_13).width(Length::Fill),
         );
     }
     col.into()

@@ -1485,9 +1485,7 @@ impl SettingsState {
                         // The path hugs the row's right edge, clipped at the left when too long
                         // (`Wrapping::None` — iced text has no ellipsis).
                         container(
-                            text(&ws_item.path)
-                                .size(theme::TEXT_12)
-                                .color(theme::TEXT_SECONDARY)
+                            widgets::secondary_text(&ws_item.path, theme::TEXT_12)
                                 .wrapping(text::Wrapping::None)
                                 .width(Length::Fill)
                                 .align_x(text::Alignment::Right),
@@ -1577,10 +1575,7 @@ impl SettingsState {
                         widgets::error_banner(err)
                     } else if us.bind_target.as_deref() == Some(&user.name) {
                         let mut row_elements: Vec<Element<'_, SettingsMessage>> = vec![
-                            text("Telegram:")
-                                .size(theme::TEXT_12)
-                                .color(theme::TEXT_SECONDARY)
-                                .into(),
+                            widgets::secondary_text("Telegram:", theme::TEXT_12).into(),
                             Space::new().width(theme::SPACE_8).into(),
                             widgets::single_line_editor(
                                 &us.bind_input.buffer,
@@ -1630,9 +1625,7 @@ impl SettingsState {
                                 .size(theme::TEXT_11)
                                 .color(theme::TEXT_MUTED),
                             Space::new().width(theme::SPACE_6),
-                            text(display)
-                                .size(theme::TEXT_12)
-                                .color(theme::TEXT_SECONDARY),
+                            widgets::secondary_text(display, theme::TEXT_12),
                             Space::new().width(theme::SPACE_4),
                             if us.binding {
                                 let e: Element<'_, SettingsMessage> = text("Unbinding...")
@@ -1685,14 +1678,13 @@ impl SettingsState {
                 // The admin holds the whole catalogue implicitly, so a grant line would misstate
                 // what they can call.
                 if !is_admin && !user.granted_tools.is_empty() {
-                    card_body = card_body.push(
-                        text(format!(
+                    card_body = card_body.push(widgets::secondary_text(
+                        format!(
                             "Tools: {}",
                             crate::users::render_grants(&user.granted_tools)
-                        ))
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_SECONDARY),
-                    );
+                        ),
+                        theme::TEXT_12,
+                    ));
                 }
 
                 let user_row = container(card_body)
@@ -1791,10 +1783,7 @@ impl SettingsState {
             }
             ToolListing::Usable(entry) => {
                 body = body.push(
-                    text(&entry.description)
-                        .size(theme::TEXT_13)
-                        .color(theme::TEXT_SECONDARY)
-                        .width(Length::Fill),
+                    widgets::secondary_text(&entry.description, theme::TEXT_13).width(Length::Fill),
                 );
                 for param in &entry.params {
                     body = body.push(
@@ -1818,9 +1807,7 @@ impl SettingsState {
                                 (theme::TEXT_SECONDARY, theme::HOVER),
                                 widgets::PILL_COMPACT,
                             ),
-                            text(&param.description)
-                                .size(theme::TEXT_12)
-                                .color(theme::TEXT_SECONDARY)
+                            widgets::secondary_text(&param.description, theme::TEXT_12)
                                 .width(Length::Fill),
                         ]
                         .spacing(theme::SPACE_6)
@@ -1880,12 +1867,8 @@ impl SettingsState {
             )
             .push(
                 row![
-                    text(role.behavior.to_string())
-                        .size(theme::TEXT_11)
-                        .color(theme::TEXT_SECONDARY),
-                    text(format!("{} tools", role.tools.len()))
-                        .size(theme::TEXT_11)
-                        .color(theme::TEXT_SECONDARY),
+                    widgets::secondary_text(role.behavior.to_string(), theme::TEXT_11),
+                    widgets::secondary_text(format!("{} tools", role.tools.len()), theme::TEXT_11),
                 ]
                 .spacing(theme::SPACE_10),
             );
@@ -2073,11 +2056,7 @@ impl SettingsState {
             {
                 Some(vocab) => {
                     let held = editor.held_kinds(&label);
-                    tool_rows = tool_rows.push(
-                        text(shown)
-                            .size(theme::TEXT_12)
-                            .color(theme::TEXT_SECONDARY),
-                    );
+                    tool_rows = tool_rows.push(widgets::secondary_text(shown, theme::TEXT_12));
                     for kind in vocab {
                         let kind = (*kind).to_string();
                         let on = held.iter().any(|k| k == &kind);
@@ -2122,9 +2101,7 @@ impl SettingsState {
         }
 
         column![
-            text("Tools")
-                .size(theme::TEXT_13)
-                .color(theme::TEXT_SECONDARY),
+            widgets::secondary_text("Tools", theme::TEXT_13),
             widgets::vscroll(tool_rows),
         ]
         .spacing(theme::SPACE_4)
@@ -2142,10 +2119,11 @@ impl SettingsState {
             .map(str::to_string)
             .collect::<Vec<String>>();
         let mut rows = vec![
-            text("Custom tools (your shared folder's scripts)")
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
+            widgets::secondary_text(
+                "Custom tools (your shared folder's scripts)",
+                theme::TEXT_12,
+            )
+            .into(),
         ];
         if editor.scripts.is_empty() && unavailable.is_empty() {
             rows.push(
@@ -2299,9 +2277,7 @@ impl SettingsState {
         {
             rows_col = rows_col.push(
                 row![
-                    text(*label)
-                        .size(theme::TEXT_12)
-                        .color(theme::TEXT_SECONDARY)
+                    widgets::secondary_text(*label, theme::TEXT_12)
                         .width(Length::Fixed(120.0))
                         .align_y(Alignment::Center),
                     widgets::single_line_editor(
@@ -2390,27 +2366,23 @@ impl SettingsState {
         }
         if let Some(err) = profile.unreadable.as_deref() {
             body = body.push(widgets::error_banner(err));
-            body = body.push(
-                text(if profile.unconfirmed {
+            body = body.push(widgets::secondary_text(
+                if profile.unconfirmed {
                     "This profile cannot be read, and the workspace is not confirmed yet — reset \
                      it to the default to make it readable, then confirm it."
                 } else {
                     "This profile cannot be read — the workspace runs on the default profile \
                      until it is reset."
-                })
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY),
-            );
+                },
+                theme::TEXT_12,
+            ));
         } else {
             if profile.unconfirmed {
-                body = body.push(
-                    text(
-                        "This profile is not confirmed yet — the workspace's pipeline waits until \
+                body = body.push(widgets::secondary_text(
+                    "This profile is not confirmed yet — the workspace's pipeline waits until \
                          it is, so an edit here takes effect only after that.",
-                    )
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_SECONDARY),
-                );
+                    theme::TEXT_12,
+                ));
             }
             for slot in &profile.slots {
                 body = body.push(Self::profile_slot_block(slot));
@@ -2462,10 +2434,7 @@ impl SettingsState {
                     .size(theme::TEXT_13)
                     .color(theme::TEXT_PRIMARY)
                     .font(theme::FONT_BOLD),
-                text(slot.runs.clone())
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_SECONDARY)
-                    .width(Length::Fill),
+                widgets::secondary_text(slot.runs.clone(), theme::TEXT_12).width(Length::Fill),
                 widgets::badge_pill(
                     slot.origin.clone(),
                     (theme::TEXT_SECONDARY, theme::HOVER),
@@ -2511,9 +2480,7 @@ impl SettingsState {
             if !field.in_force.is_empty() {
                 block = block.push(
                     container(widgets::vscroll_sized(
-                        text(&field.in_force)
-                            .size(theme::TEXT_11)
-                            .color(theme::TEXT_SECONDARY),
+                        widgets::secondary_text(&field.in_force, theme::TEXT_11),
                         Length::Fill,
                         Length::Fixed(96.0),
                     ))
@@ -3661,10 +3628,7 @@ fn inline_warning(msg: &str, left_pad: f32) -> Element<'_, SettingsMessage> {
 }
 
 fn disabled_status() -> Element<'static, SettingsMessage> {
-    text("Disabled")
-        .size(theme::TEXT_13)
-        .color(theme::TEXT_SECONDARY)
-        .into()
+    widgets::secondary_text("Disabled", theme::TEXT_13).into()
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -3785,7 +3749,7 @@ fn field_row_with_error<'a>(
 
     if let Some(h) = hint {
         row_widget = row_widget.push(Space::new().width(theme::SPACE_8));
-        row_widget = row_widget.push(text(h).size(theme::TEXT_10).color(theme::TEXT_SECONDARY));
+        row_widget = row_widget.push(widgets::secondary_text(h, theme::TEXT_10));
     }
 
     let row_elem: Element<'a, SettingsMessage> = row_widget.into();

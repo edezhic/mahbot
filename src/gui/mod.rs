@@ -1666,7 +1666,7 @@ impl Dashboard {
                         text("MahBot failed to start")
                             .size(20)
                             .color(theme::STATUS_ERROR),
-                        text(err).size(theme::TEXT_14).color(theme::TEXT_SECONDARY),
+                        widgets::secondary_text(err, theme::TEXT_14),
                     ]
                     .spacing(theme::SPACE_12)
                     .padding(theme::PAGE_PADDING),
@@ -1820,9 +1820,7 @@ fn render_diff_modal<'a>(diff_state: &'a diff::DiffState, workspace: &str) -> El
     let subject = format!("{hash} in workspace {workspace}");
     let header: Element<'_, Message> = column![
         widgets::section_heading(msg),
-        text(subject)
-            .size(theme::TEXT_12)
-            .color(theme::TEXT_SECONDARY),
+        widgets::secondary_text(subject, theme::TEXT_12),
     ]
     .spacing(theme::SPACE_2)
     .padding(iced::Padding {
@@ -1893,9 +1891,7 @@ fn ticket_sidebar(board_state: &board::BoardState) -> Element<'_, Message> {
 fn section_hint(label: &str) -> Element<'_, Message> {
     column![
         Space::new().height(8),
-        text(label)
-            .size(theme::TEXT_12)
-            .color(theme::TEXT_SECONDARY),
+        widgets::secondary_text(label, theme::TEXT_12),
     ]
     .spacing(theme::SPACE_4)
     .padding(theme::PAD_8)
@@ -1955,9 +1951,7 @@ fn group_section<'a>(
     tickets: &[&'a Ticket],
     board_state: &'a board::BoardState,
 ) -> Element<'a, Message> {
-    let header = text(label)
-        .size(theme::TEXT_11)
-        .color(theme::TEXT_SECONDARY);
+    let header = widgets::secondary_text(label, theme::TEXT_11);
 
     let mut cards = Column::new().spacing(theme::SPACE_2);
     for ticket in tickets {
@@ -2575,9 +2569,7 @@ fn voice_status_badge(
     label: String,
     icon: Option<iced::widget::text::Text<'static, iced::Theme, iced::Renderer>>,
 ) -> Element<'static, Message> {
-    let label = text(label)
-        .size(theme::TEXT_12)
-        .color(theme::TEXT_SECONDARY);
+    let label = widgets::secondary_text(label, theme::TEXT_12);
     let content: Element<'static, Message> = match icon {
         Some(icon) => Row::with_children(vec![
             icon.size(theme::TEXT_12)

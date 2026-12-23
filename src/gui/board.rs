@@ -1218,9 +1218,7 @@ impl BoardState {
             let added = ticket.lines_added.unwrap_or(0);
             let removed = ticket.lines_removed.unwrap_or(0);
             let stats_parts = row![
-                text("\u{2387} ")
-                    .size(theme::TEXT_10)
-                    .color(theme::TEXT_SECONDARY),
+                widgets::secondary_text("\u{2387} ", theme::TEXT_10),
                 diff_stats_row::<BoardMessage>(added, removed, 10.0),
             ]
             .spacing(0)
@@ -1267,9 +1265,7 @@ impl BoardState {
                     text(&ticket.title)
                         .size(theme::TEXT_13)
                         .color(theme::TEXT_PRIMARY),
-                    text(&ticket.id)
-                        .size(theme::TEXT_10)
-                        .color(theme::TEXT_SECONDARY),
+                    widgets::secondary_text(&ticket.id, theme::TEXT_10),
                 ]
                 .spacing(theme::SPACE_2),
             )
@@ -1319,13 +1315,12 @@ impl BoardState {
             if self.selected_loading {
                 Self::modal_dialog(
                     column![
-                        text("Loading details\u{2026}")
-                            .size(theme::TEXT_16)
-                            .color(theme::TEXT_SECONDARY),
+                        widgets::secondary_text("Loading details\u{2026}", theme::TEXT_16),
                         Space::new().height(12),
-                        text("Fetching ticket information\u{2026}")
-                            .size(theme::TEXT_13)
-                            .color(theme::TEXT_SECONDARY),
+                        widgets::secondary_text(
+                            "Fetching ticket information\u{2026}",
+                            theme::TEXT_13
+                        ),
                     ]
                     .align_x(Alignment::Center),
                     400.0,
@@ -1339,7 +1334,7 @@ impl BoardState {
                             .size(theme::TEXT_16)
                             .color(theme::STATUS_ERROR),
                         Space::new().height(12),
-                        text(err).size(theme::TEXT_13).color(theme::TEXT_SECONDARY),
+                        widgets::secondary_text(err, theme::TEXT_13),
                         Space::new().height(16),
                         button(
                             text("Close")
@@ -1438,12 +1433,7 @@ impl BoardState {
         if let Some(el) = Self::render_comments(ticket, &self.expanded_comments, &self.comments_md)
         {
             sections.push(Space::new().height(12).into());
-            sections.push(
-                text("Comments:")
-                    .size(theme::TEXT_16)
-                    .color(theme::TEXT_SECONDARY)
-                    .into(),
-            );
+            sections.push(widgets::secondary_text("Comments:", theme::TEXT_16).into());
             sections.push(el);
         }
 
@@ -1486,38 +1476,24 @@ impl BoardState {
 
         let show_updated = created.is_empty() || created != updated;
 
+        let sep = || -> Element<'_, BoardMessage> {
+            widgets::secondary_text(" · ", theme::TEXT_12).into()
+        };
         let mut meta_els: Vec<Element<'_, BoardMessage>> = vec![
-            text(&ticket.id)
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-            text(" · ")
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-            text(format!("Workspace: {}", ticket.workspace_name))
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-            text(" · ")
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-            text(format!("Created: {created}"))
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
+            widgets::secondary_text(&ticket.id, theme::TEXT_12).into(),
+            sep(),
+            widgets::secondary_text(
+                format!("Workspace: {}", ticket.workspace_name),
+                theme::TEXT_12,
+            )
+            .into(),
+            sep(),
+            widgets::secondary_text(format!("Created: {created}"), theme::TEXT_12).into(),
         ];
         if show_updated {
             meta_els.extend([
-                text(" · ")
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_SECONDARY)
-                    .into(),
-                text(format!("Updated: {updated}"))
-                    .size(theme::TEXT_12)
-                    .color(theme::TEXT_SECONDARY)
-                    .into(),
+                sep(),
+                widgets::secondary_text(format!("Updated: {updated}"), theme::TEXT_12).into(),
             ]);
         }
 
@@ -1541,10 +1517,8 @@ impl BoardState {
         let metadata_block: Element<'_, BoardMessage> = if secondary.is_empty() {
             first_row
         } else {
-            let second_row: Element<'_, BoardMessage> = text(secondary.join(" · "))
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY)
-                .into();
+            let second_row: Element<'_, BoardMessage> =
+                widgets::secondary_text(secondary.join(" · "), theme::TEXT_12).into();
             column![first_row, second_row]
                 .spacing(theme::SPACE_2)
                 .into()
@@ -1615,20 +1589,16 @@ impl BoardState {
         let total_deletions: i64 = stats.files.iter().map(|f| f.deletions).sum();
         let file_count = stats.files.len();
         let mut summary_parts: Vec<Element<'_, BoardMessage>> = Vec::new();
-        summary_parts.push(
-            text(format!("{hash:.8}"))
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-        );
+        summary_parts.push(widgets::secondary_text(format!("{hash:.8}"), theme::TEXT_11).into());
         summary_parts.push(Space::new().width(theme::SPACE_6).into());
         summary_parts.push(
-            text(format!(
-                "{file_count} file{} changed",
-                if file_count == 1 { "" } else { "s" }
-            ))
-            .size(theme::TEXT_11)
-            .color(theme::TEXT_SECONDARY)
+            widgets::secondary_text(
+                format!(
+                    "{file_count} file{} changed",
+                    if file_count == 1 { "" } else { "s" }
+                ),
+                theme::TEXT_11,
+            )
             .into(),
         );
         summary_parts
@@ -1731,10 +1701,7 @@ impl BoardState {
         comment: &crate::pipeline::board::TicketComment,
     ) -> Element<'_, BoardMessage> {
         if let Some(name) = comment.role_name.as_deref() {
-            return text(name)
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_SECONDARY)
-                .into();
+            return widgets::secondary_text(name, theme::TEXT_11).into();
         }
         if let Some((icon, color)) = theme::comment_author_icon(&comment.role) {
             return icon.size(theme::TEXT_14).color(color).into();
@@ -1742,10 +1709,7 @@ impl BoardState {
         // User comments show the bare user name; "system" and legacy labels render as plain muted
         // text.
         let label = comment.role.strip_prefix("user:").unwrap_or(&comment.role);
-        text(label)
-            .size(theme::TEXT_11)
-            .color(theme::TEXT_SECONDARY)
-            .into()
+        widgets::secondary_text(label, theme::TEXT_11).into()
     }
 
     fn render_comments<'a>(
@@ -1803,9 +1767,7 @@ impl BoardState {
                     button(
                         row![
                             icon.color(theme::TEXT_SECONDARY),
-                            text(label)
-                                .size(theme::TEXT_11)
-                                .color(theme::TEXT_SECONDARY),
+                            widgets::secondary_text(label, theme::TEXT_11),
                         ]
                         .spacing(theme::SPACE_2)
                         .align_y(Alignment::Center),
@@ -1823,7 +1785,7 @@ impl BoardState {
                 .spacing(theme::SPACE_6);
             let ts = theme::format_relative_time(&comment.created_at, chrono::Local::now());
             if !ts.is_empty() {
-                header = header.push(text(ts).size(theme::TEXT_11).color(theme::TEXT_SECONDARY));
+                header = header.push(widgets::secondary_text(ts, theme::TEXT_11));
             }
 
             let mut comment_col = Column::new().spacing(theme::SPACE_4);

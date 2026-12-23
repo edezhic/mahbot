@@ -438,19 +438,9 @@ fn render_group(
     } else {
         title.clone()
     };
-    header_parts.push(
-        text(header)
-            .size(theme::TEXT_12)
-            .color(theme::TEXT_SECONDARY)
-            .into(),
-    );
+    header_parts.push(widgets::secondary_text(header, theme::TEXT_12).into());
     if group.run_lifetime {
-        header_parts.push(
-            text("run active")
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_SECONDARY)
-                .into(),
-        );
+        header_parts.push(widgets::secondary_text("run active", theme::TEXT_11).into());
     }
     if let Some((label, target)) = group_stop(group) {
         header_parts.push(Space::new().width(Length::Fill).into());
@@ -621,11 +611,10 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         first_row = first_row.push(role_name);
     }
     if let Some(branch) = branch {
-        first_row = first_row.push(
-            text(format!("· {branch}"))
-                .size(theme::TEXT_13)
-                .color(theme::TEXT_SECONDARY),
-        );
+        first_row = first_row.push(widgets::secondary_text(
+            format!("· {branch}"),
+            theme::TEXT_13,
+        ));
     }
     content = content.push(first_row.push(render_metrics(token_count, &elapsed)));
     // The line each visible group renders, and the card-level placeholder while none has one.
@@ -673,9 +662,7 @@ fn trace_line_text(line: &str) -> iced::widget::Text<'static, iced::Theme, iced:
 }
 
 fn clanking_placeholder() -> iced::widget::Text<'static, iced::Theme, iced::Renderer> {
-    text("clanking")
-        .size(theme::TEXT_13)
-        .color(theme::TEXT_SECONDARY)
+    widgets::secondary_text("clanking", theme::TEXT_13)
 }
 
 /// Render the card's metrics: session-token count and elapsed run time, as compact labeled
@@ -689,9 +676,7 @@ fn render_metrics(token_count: Option<u64>, elapsed: &str) -> Element<'static, R
     if let Some(token_count) = token_count {
         metrics = metrics.push(
             tooltip(
-                text(theme::format_compact_tokens(token_count))
-                    .size(theme::TEXT_11)
-                    .color(theme::TEXT_SECONDARY),
+                widgets::secondary_text(theme::format_compact_tokens(token_count), theme::TEXT_11),
                 render_metric_tooltip(format!("Session tokens: {token_count}")),
                 tooltip::Position::Top,
             )
@@ -701,9 +686,7 @@ fn render_metrics(token_count: Option<u64>, elapsed: &str) -> Element<'static, R
     }
     metrics = metrics.push(
         tooltip(
-            text(elapsed.to_owned())
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_SECONDARY),
+            widgets::secondary_text(elapsed.to_owned(), theme::TEXT_11),
             render_metric_tooltip("Elapsed run time since the agent started".to_string()),
             tooltip::Position::Top,
         )
@@ -816,21 +799,19 @@ fn render_trace_group<'a>(
             .split_last()
             .expect("a trace group always carries at least one step");
         if !earlier.is_empty() {
-            column = column.push(
-                text(collapsed_calls_line(earlier))
-                    .size(theme::TEXT_10)
-                    .color(theme::TEXT_SECONDARY),
-            );
+            column = column.push(widgets::secondary_text(
+                collapsed_calls_line(earlier),
+                theme::TEXT_10,
+            ));
         }
         for entry in newest.calls {
             column = column.push(tool_row(entry));
         }
     } else {
-        column = column.push(
-            text(collapsed_calls_line(&group.steps))
-                .size(theme::TEXT_10)
-                .color(theme::TEXT_SECONDARY),
-        );
+        column = column.push(widgets::secondary_text(
+            collapsed_calls_line(&group.steps),
+            theme::TEXT_10,
+        ));
     }
     column.into()
 }
@@ -860,9 +841,7 @@ fn reasoning_tooltip<'a>(
         return line;
     };
     let tooltip_content: Element<'static, RunningMessage> = container(
-        text(reasoning.to_string())
-            .size(theme::TEXT_11)
-            .color(theme::TEXT_SECONDARY)
+        widgets::secondary_text(reasoning.to_string(), theme::TEXT_11)
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
     )
     .max_width(MAX_TOOL_TOOLTIP_WIDTH)
@@ -999,13 +978,9 @@ fn render_call_row(call: &CallRow) -> Element<'static, RunningMessage> {
         lucide::zap::<iced::Theme, iced::Renderer>()
             .size(theme::TEXT_16)
             .color(theme::ACCENT),
-        text(purpose)
-            .size(theme::TEXT_12)
-            .color(theme::TEXT_SECONDARY),
+        widgets::secondary_text(purpose, theme::TEXT_12),
         Space::new().width(Length::Fill),
-        text(elapsed)
-            .size(theme::TEXT_11)
-            .color(theme::TEXT_SECONDARY),
+        widgets::secondary_text(elapsed, theme::TEXT_11),
     ]
     .spacing(theme::SPACE_6)
     .align_y(Alignment::Center)

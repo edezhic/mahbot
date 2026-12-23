@@ -182,9 +182,7 @@ pub(crate) fn tool_block<Message: 'static>(
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .into(),
             // WordOrGlyph: a long unbroken value must fold, not overflow the card.
-            ToolBlockView::Compact => text(args_text)
-                .size(theme::TEXT_11)
-                .color(theme::TEXT_SECONDARY)
+            ToolBlockView::Compact => widgets::secondary_text(args_text, theme::TEXT_11)
                 .wrapping(iced::widget::text::Wrapping::WordOrGlyph)
                 .into(),
         };

@@ -9,7 +9,7 @@ use std::sync::{LazyLock, Mutex};
 
 use ::image as image_crate;
 use iced::alignment::{Horizontal, Vertical};
-use iced::widget::{container, image, row, text};
+use iced::widget::{container, image, row};
 use iced::{Alignment, ContentFit, Element, Length};
 
 use super::media_markers::{BoundedLruCache, CachedImage, cached_image};
@@ -364,9 +364,10 @@ fn file_chip<'a, M: Clone + 'a>(name: &'a str, remove: M) -> Element<'a, M> {
             .height(Length::Fixed(CHIP_THUMB))
             .center_x(Length::Fixed(CHIP_THUMB))
             .center_y(Length::Fixed(CHIP_THUMB)),
-            text(crate::util::truncate(name, CHIP_NAME_MAX_CHARS))
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY),
+            super::widgets::secondary_text(
+                crate::util::truncate(name, CHIP_NAME_MAX_CHARS),
+                theme::TEXT_12
+            ),
             super::widgets::compact_x_button(
                 theme::TEXT_SECONDARY,
                 theme::composer_icon(theme::TEXT_12),

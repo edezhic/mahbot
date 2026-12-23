@@ -361,6 +361,15 @@ pub fn section_subheading<'a>(
         .color(theme::TEXT_SECONDARY)
 }
 
+/// Secondary-colored text at an explicit size.
+#[must_use]
+pub fn secondary_text<'a>(
+    content: impl IntoFragment<'a>,
+    size: f32,
+) -> iced::widget::Text<'a, iced::Theme, iced::Renderer> {
+    text(content).size(size).color(theme::TEXT_SECONDARY)
+}
+
 pub const ACTION_ICON_SIZE: f32 = theme::TEXT_16;
 
 /// Shared icon/action button wrapped in a tooltip; `padding` must mirror the original site.
