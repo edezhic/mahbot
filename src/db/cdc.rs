@@ -10,10 +10,10 @@
 //! consumers must be idempotent, and the ticket materializer runs before the broadcast so the
 //! chronicle misses no tickets transition.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 use std::time::Duration;
 
 use turso::core::types::{ImmutableRecordRef, ValueRef};
@@ -171,13 +171,14 @@ impl TableInfo {
     }
 }
 
-static TABLE_INFO: OnceLock<Mutex<HashMap<String, TableInfo>>> = OnceLock::new();
+static TABLE_INFO: LazyLock<Mutex<HashMap<String, TableInfo>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 /// Per-table broadcast senders: the drainer derives `subscribed_tables` from these keys and
 /// [`broadcast_event`] sends via them, so every consumed non-tickets table MUST have an entry, on
 /// the SAME channel as its dedicated slot below — otherwise rows are pruned un-broadcast.
-static TABLES: OnceLock<Mutex<HashMap<String, tokio::sync::broadcast::Sender<ChangeEvent>>>> =
-    OnceLock::new();
+static TABLES: LazyLock<Mutex<HashMap<String, tokio::sync::broadcast::Sender<ChangeEvent>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 static TICKET_SENDER: OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> = OnceLock::new();
 
@@ -211,11 +212,7 @@ fn init_table_sender(
     let tx = slot
         .get_or_init(|| tokio::sync::broadcast::channel(CHANNEL_CAPACITY).0)
         .clone();
-    TABLES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_poison()
-        .insert(table.to_string(), tx);
+    TABLES.lock().unwrap_poison().insert(table.to_string(), tx);
 }
 
 /// Warm the sender before the iced application runs, so the GUI's subscription always has a source.
@@ -277,10 +274,7 @@ pub(crate) fn subscribe(table: &str) -> tokio::sync::broadcast::Receiver<ChangeE
     if table == "tickets" {
         return ticket_sender().subscribe();
     }
-    let mut map = TABLES
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .unwrap_poison();
+    let mut map = TABLES.lock().unwrap_poison();
     map.entry(table.to_string())
         .or_insert_with(|| {
             let (tx, _rx) = tokio::sync::broadcast::channel(CHANNEL_CAPACITY);
@@ -350,13 +344,8 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
     // Cache table_info per batch for multi-row transactions.
     let mut infos: HashMap<String, TableInfo> = HashMap::new();
     // Tables with a subscriber; other tables are pruned without being decoded.
-    let subscribed_tables: std::collections::HashSet<String> = {
-        let mut s = std::collections::HashSet::new();
-        if let Some(map) = TABLES.get().and_then(|m| m.lock().ok()) {
-            s.extend(map.keys().cloned());
-        }
-        s
-    };
+    let subscribed_tables: HashSet<String> =
+        TABLES.lock().unwrap_poison().keys().cloned().collect();
     // Highest change_id fully delivered — the prune bound.
     let mut prune_up_to: i64 = -1;
     for row in &rows {
@@ -467,12 +456,7 @@ fn broadcast_event(event: &ChangeEvent) {
         let _ = ticket_sender().send(event.clone());
         return;
     }
-    let Some(map) = TABLES.get() else {
-        return;
-    };
-    let Ok(map) = map.lock() else {
-        return;
-    };
+    let map = TABLES.lock().unwrap_poison();
     if let Some(tx) = map.get(&event.table) {
         let _ = tx.send(event.clone());
     }
@@ -510,10 +494,7 @@ fn resolve_pk(
 async fn cached_table_info(conn: &Connection, table: &str) -> anyhow::Result<TableInfo> {
     // Fast path: an unchanged cached map. The clone drops the guard before the await below, so the
     // future stays `Send`.
-    let cached = TABLE_INFO
-        .get()
-        .and_then(|m| m.lock().ok())
-        .and_then(|g| g.get(table).cloned());
+    let cached = TABLE_INFO.lock().unwrap_poison().get(table).cloned();
     if let Some(info) = cached {
         let fresh_count = conn
             .upkeep()
@@ -525,8 +506,8 @@ async fn cached_table_info(conn: &Connection, table: &str) -> anyhow::Result<Tab
         }
     }
     let info = TableInfo::query(conn, table).await?;
-    let map = TABLE_INFO.get_or_init(|| Mutex::new(HashMap::new()));
-    map.lock()
+    TABLE_INFO
+        .lock()
         .unwrap_poison()
         .insert(table.to_string(), info.clone());
     Ok(info)
