@@ -1638,7 +1638,7 @@ fn program_outcome(success: bool, detail: String, stdout: &[u8], stderr: &[u8]) 
 }
 
 /// Run `program` with `args` in `cwd` under the OWNER's environment and return the raw run result;
-/// the bounds live in [`run_bounded`]. A direct run's leftover is ended
+/// the bounds live in [`run_bounded_within`]. A direct run's leftover is ended
 /// ([`LeftoverPolicy::Program`]).
 async fn run_program(
     cwd: &Path,
@@ -1648,9 +1648,10 @@ async fn run_program(
     owner: RunOwner,
     spill: Option<CompleteOutput>,
 ) -> ShellRunResult {
-    run_bounded(
+    run_bounded_within(
         build_program_command_with(program, args, cwd, env),
         owner,
+        Some(DEFAULT_SHELL_TIMEOUT),
         spill,
     )
     .await
@@ -1675,14 +1676,6 @@ async fn run_bounded_within(
         spill,
     )
     .await
-}
-
-async fn run_bounded(
-    cmd: tokio::process::Command,
-    owner: RunOwner,
-    spill: Option<CompleteOutput>,
-) -> ShellRunResult {
-    run_bounded_within(cmd, owner, Some(DEFAULT_SHELL_TIMEOUT), spill).await
 }
 
 /// Run `program` with `args` in `cwd` and report the run as an outcome: a non-zero exit is a failed
@@ -1923,8 +1916,8 @@ fn raw_streams(stdout: &str, stderr: &str) -> String {
     }
 }
 
-/// Decode both raw streams into [`raw_streams`]' reading: a custom tool and an automation's trigger
-/// show a check exactly as the check produced it.
+/// Decode both raw streams into [`raw_streams`]' reading: a custom tool, an automation's trigger and
+/// a stopped unfiltered run show output exactly as the process produced it.
 fn decode_raw_streams(stdout: &[u8], stderr: &[u8]) -> String {
     raw_streams(
         &decode_and_strip_ansi(stdout),
@@ -2115,10 +2108,7 @@ impl ShellTool {
         if !self.unfiltered {
             return captured_tails(stdout, stderr);
         }
-        let output = raw_streams(
-            &decode_and_strip_ansi(stdout),
-            &decode_and_strip_ansi(stderr),
-        );
+        let output = decode_raw_streams(stdout, stderr);
         if output.trim().is_empty() {
             return String::new();
         }
