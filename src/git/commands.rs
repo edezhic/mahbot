@@ -143,17 +143,6 @@ pub async fn run_git_status(repo_path: &Path) -> anyhow::Result<String> {
     .await
 }
 
-/// Run `git status --porcelain --untracked-files=all`: `-uall` names individual files inside
-/// untracked directories rather than collapsing them to `dir/`. It is the snapshot's one unbounded
-/// read, while content reads stay capped.
-async fn run_git_status_all(repo_path: &Path) -> anyhow::Result<String> {
-    run_git_command(
-        repo_path,
-        &["status", "--porcelain", "--untracked-files=all"],
-    )
-    .await
-}
-
 /// Run `git show HEAD:<path>` or `git show <ref>:<path>`; `None` when the file is absent there, or
 /// when git fails. Callers build the parent ref themselves (`{hash}~1`).
 pub async fn run_git_show(
@@ -287,18 +276,6 @@ async fn run_git_trimmed(repo_path: &Path, args: &[&str]) -> anyhow::Result<Stri
     Ok(run_git_command(repo_path, args).await?.trim().to_string())
 }
 
-/// [`run_git_trimmed`] with extra environment variables set.
-async fn run_git_trimmed_env(
-    repo_path: &Path,
-    env: &[(&str, &OsStr)],
-    args: &[&str],
-) -> anyhow::Result<String> {
-    Ok(run_git_command_env(repo_path, env, args)
-        .await?
-        .trim()
-        .to_string())
-}
-
 /// Whether `git status --porcelain` output holds any unstaged change: a line whose worktree column
 /// (byte 1) is non-space. Byte-level rather than a record parse, so an entry whose path no parser
 /// accepts still counts.
@@ -337,22 +314,19 @@ pub async fn run_git_worktree_identity(repo_path: &Path) -> anyhow::Result<(Stri
     // Seed from the repository's own index: unseeded, a tracked path matched by `.gitignore` is
     // dropped, so the tree would disagree with a real `git add -A`.
     if let Ok(path) = run_git_trimmed(repo_path, &["rev-parse", "--git-path", "index"]).await {
-        let path = PathBuf::from(path);
-        let path = if path.is_absolute() {
-            path
-        } else {
-            repo_path.join(path)
-        };
-        match tokio::fs::copy(&path, &index).await {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                warn!(error = %e, path = %path.display(), "Could not seed the throwaway git index");
-            }
-            _ => {}
+        let path = repo_path.join(path);
+        if let Err(e) = tokio::fs::copy(&path, &index).await
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            warn!(error = %e, path = %path.display(), "Could not seed the throwaway git index");
         }
     }
     let env = [("GIT_INDEX_FILE", index.as_os_str())];
-    run_git_trimmed_env(repo_path, &env, &["add", "-A"]).await?;
-    let tree = run_git_trimmed_env(repo_path, &env, &["write-tree"]).await?;
+    run_git_command_env(repo_path, &env, &["add", "-A"]).await?;
+    let tree = run_git_command_env(repo_path, &env, &["write-tree"])
+        .await?
+        .trim()
+        .to_string();
     Ok((run_git_head(repo_path).await?, tree))
 }
 
@@ -451,20 +425,11 @@ pub fn parse_numstat_lines(stdout: &str) -> Vec<NumstatEntry> {
         .collect()
 }
 
-/// Run `git diff --numstat <range...>` and return the per-file entries.
-async fn run_git_diff_numstat(
-    repo_path: &Path,
-    range: &[&str],
-) -> anyhow::Result<Vec<NumstatEntry>> {
-    let mut args = vec!["diff", "--numstat"];
-    args.extend_from_slice(range);
-    let stdout = run_git_command(repo_path, &args).await?;
-    Ok(parse_numstat_lines(&stdout))
-}
-
 /// Run `git diff --numstat <range...>` and sum the line stats across all files.
 async fn numstat_totals(repo_path: &Path, range: &[&str]) -> anyhow::Result<(i64, i64)> {
-    let entries = run_git_diff_numstat(repo_path, range).await?;
+    let mut args = vec!["diff", "--numstat"];
+    args.extend_from_slice(range);
+    let entries = parse_numstat_lines(&run_git_command(repo_path, &args).await?);
     Ok((
         entries.iter().filter_map(|entry| entry.additions).sum(),
         entries.iter().filter_map(|entry| entry.deletions).sum(),
@@ -475,11 +440,6 @@ pub async fn git_is_installed() -> bool {
     let mut cmd = git_command(None);
     cmd.arg("--version");
     cmd.output().await.is_ok_and(|o| o.status.success())
-}
-
-/// Whether the repo has any commits (spawn/git failures count as `false`).
-async fn git_has_commits(repo_path: &Path) -> bool {
-    run_git_head(repo_path).await.is_ok()
 }
 
 async fn run_git_empty_tree(repo_path: &Path) -> anyhow::Result<String> {
@@ -998,19 +958,18 @@ async fn run_git_network(
         });
     };
 
+    let stderr = String::from_utf8_lossy(&stderr_buf).trim().to_string();
+    let stdout = String::from_utf8_lossy(&stdout_buf).trim().to_string();
     if !status.success() {
         return Err(GitNetworkFailure::Exited {
             command,
             status: status.code(),
-            stderr: String::from_utf8_lossy(&stderr_buf).trim().to_string(),
-            stdout: String::from_utf8_lossy(&stdout_buf).trim().to_string(),
+            stderr,
+            stdout,
         });
     }
 
-    Ok(GitNetworkOutput {
-        stderr: String::from_utf8_lossy(&stderr_buf).trim().to_string(),
-        stdout: String::from_utf8_lossy(&stdout_buf).trim().to_string(),
-    })
+    Ok(GitNetworkOutput { stderr, stdout })
 }
 
 /// Aggregate working-tree diff statistics for the GUI footer.
@@ -1179,23 +1138,22 @@ async fn classify_untracked_changes(
             omitted += 1;
             continue;
         }
-        match read_untracked_file_with_meta(&full_path, &meta).await {
+        let (kind, added) = match read_untracked_file_with_meta(&full_path, &meta).await {
             UntrackedFileRead::Text(text) => {
                 bytes_read += meta.len();
                 #[expect(clippy::cast_possible_wrap)] // line count fits i64
                 let added = text.lines().count() as i64;
-                changes.push(untracked_change(path, UntrackedKind::Text, added));
+                (UntrackedKind::Text, added)
             }
             UntrackedFileRead::Binary => {
                 bytes_read += meta.len();
-                changes.push(untracked_change(path, UntrackedKind::Binary, 0));
+                (UntrackedKind::Binary, 0)
             }
             // A file that grew between the metadata read and the content read.
-            UntrackedFileRead::TooLarge(size) => {
-                changes.push(untracked_change(path, UntrackedKind::TooLarge(size), 0));
-            }
-            UntrackedFileRead::Skip => {}
-        }
+            UntrackedFileRead::TooLarge(size) => (UntrackedKind::TooLarge(size), 0),
+            UntrackedFileRead::Skip => continue,
+        };
+        changes.push(untracked_change(path, kind, added));
     }
     (changes, omitted)
 }
@@ -1205,15 +1163,21 @@ async fn classify_untracked_changes(
 pub async fn run_git_worktree_snapshot(repo_path: &Path) -> anyhow::Result<GitWorktreeSnapshot> {
     let repo_root =
         resolve_git_top_level(repo_path).context("Failed to resolve the repository top-level")?;
-    let porcelain = run_git_status_all(&repo_root).await?;
+    // `-uall` names individual files inside untracked directories rather than collapsing them to
+    // `dir/`. This is the snapshot's one unbounded read, while content reads stay capped.
+    let porcelain = run_git_command(
+        &repo_root,
+        &["status", "--porcelain", "--untracked-files=all"],
+    )
+    .await?;
     let file_statuses = parse_git_status_porcelain(&porcelain);
     let untracked = parse_untracked_from_porcelain(&porcelain);
 
     let (tracked, unborn_head) = match run_git_worktree_numstat(&repo_root, "HEAD").await {
         Ok(entries) => (entries, false),
-        // `git_has_commits` separates an unborn HEAD from other numstat failures — an unborn repo
+        // `run_git_head` separates an unborn HEAD from other numstat failures — an unborn repo
         // still yields the full change set.
-        Err(_) if !git_has_commits(&repo_root).await => {
+        Err(_) if run_git_head(&repo_root).await.is_err() => {
             let base = run_git_empty_tree(&repo_root).await?;
             (
                 run_git_worktree_numstat(&repo_root, &base)

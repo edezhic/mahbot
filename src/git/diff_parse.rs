@@ -119,11 +119,9 @@ impl DiffParser {
         }
     }
 
-    /// `diff --git`: flush the previous file, reset counters, create a new entry.
+    /// `diff --git`: flush the previous file and create a new entry.
     fn handle_diff_git_header(&mut self, line: &str) {
         self.flush();
-        self.old_counter = 0;
-        self.new_counter = 0;
 
         if let Some(path) = parse_diff_git_line(line) {
             self.current_file = Some(DiffFile::new(path, Vec::new(), DiffFileStatus::Modified));
@@ -275,7 +273,7 @@ pub fn make_untracked_diff_file(path: &str, content: &str) -> DiffFile {
     DiffFile::new(path.to_string(), vec![hunk], DiffFileStatus::Untracked)
 }
 
-/// Parse the `b/` path from a `diff --git a/… b/…` line.
+/// Parse the unescaped `b/` path from a `diff --git a/… b/…` line.
 ///
 /// `core.quotepath` (on by default) C-quotes paths with trigger characters (`"`, `\`, control
 /// chars, bytes ≥0x80); spaces do not. Either side may be quoted on its own, and a quoted side
@@ -287,7 +285,7 @@ pub fn make_untracked_diff_file(path: &str, content: &str) -> DiffFile {
 fn parse_diff_git_line(line: &str) -> Option<String> {
     let rest = line.strip_prefix("diff --git ")?;
     let b_part = find_b_part(rest)?;
-    extract_b_path(b_part)
+    Some(unquote_c_style(b_part)?.strip_prefix("b/")?.to_string())
 }
 
 /// Locate the b-part: splitting on the first space is unreliable, so search for ` b/` or ` "b/`.
@@ -324,12 +322,6 @@ fn find_b_part(rest: &str) -> Option<&str> {
             rest.find(" b/").map(|idx| &rest[idx + 1..])
         }
     }
-}
-
-/// Extract the unescaped path from the b-part token.
-fn extract_b_path(b_part: &str) -> Option<String> {
-    let path = unquote_c_style(b_part)?;
-    Some(path.strip_prefix("b/")?.to_string())
 }
 
 /// Parse a range token like `-10,7` or `+10` from a hunk header; `None` when malformed.
