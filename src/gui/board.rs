@@ -1654,10 +1654,7 @@ impl BoardState {
             ))
             .width(Length::Fill)
             .padding([theme::PAD_10, theme::PAD_2])
-            .style(theme::bubble_style(
-                theme::BG_SURFACE,
-                Some(theme::TEXT_PRIMARY),
-            ))
+            .style(theme::chat_bubble_style(false))
             .into()
         } else {
             container(
@@ -1665,10 +1662,7 @@ impl BoardState {
             )
             .width(Length::Fill)
             .padding(theme::PAD_10)
-            .style(theme::bubble_style(
-                theme::BG_SURFACE,
-                Some(theme::TEXT_PRIMARY),
-            ))
+            .style(theme::chat_bubble_style(false))
             .into()
         })
     }
@@ -1799,10 +1793,7 @@ impl BoardState {
                 container(comment_col)
                     .width(Length::Fill)
                     .padding(theme::PAD_10)
-                    .style(theme::bubble_style(
-                        theme::BG_SURFACE,
-                        Some(theme::TEXT_PRIMARY),
-                    )),
+                    .style(theme::chat_bubble_style(false)),
             );
         }
 

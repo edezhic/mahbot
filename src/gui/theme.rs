@@ -69,16 +69,20 @@ const fn badge_bg(fg: Color) -> Color {
     Color::from_rgba(fg.r, fg.g, fg.b, 0.1)
 }
 
+/// The badge (foreground, background) pair for a foreground colour: the background is always
+/// [`badge_bg`] of the foreground.
+const fn badge_pair(fg: Color) -> (Color, Color) {
+    (fg, badge_bg(fg))
+}
+
 /// The badge (foreground, background) color for a [`crate::Role`], read from
 /// [`crate::agent::role::role_info()`], the single source of truth, so an unnamed role cannot fall
 /// through to black.
 #[must_use]
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub const fn role_badge_color_for(role: &crate::Role) -> (Color, Color) {
-    let info = crate::agent::role::role_info(role);
-    let (r, g, b) = info.badge_fg;
-    let fg = Color::from_rgb(r, g, b);
-    (fg, badge_bg(fg))
+    let (r, g, b) = crate::agent::role::role_info(role).badge_fg;
+    badge_pair(Color::from_rgb(r, g, b))
 }
 
 /// The badge (foreground, background) for a role name: canonical names, derivative names with a
@@ -98,8 +102,7 @@ pub fn role_badge_color(role: &str) -> (Color, Color) {
         return role_badge_color_for(&r);
     }
 
-    // The background member must stay `badge_bg(fg)`: consumers render it directly.
-    (TEXT_MUTED, badge_bg(TEXT_MUTED))
+    badge_pair(TEXT_MUTED)
 }
 
 /// Returns the Lucide icon widget for a given agent role; callers apply `.size()`, `.color()` and
@@ -440,13 +443,12 @@ pub(crate) fn format_compact_tokens(tokens: u64) -> String {
 
 #[must_use]
 pub fn workspace_status_color(status: WorkspaceStatus) -> (Color, Color) {
-    let color = match status {
-        WorkspaceStatus::Ready => Color::from_rgb(0.133, 0.773, 0.369),
-        WorkspaceStatus::Analyzing => Color::from_rgb(0.851, 0.557, 0.0),
-        WorkspaceStatus::Failed => Color::from_rgb(0.957, 0.247, 0.369),
-        WorkspaceStatus::Pending => Color::from_rgb(0.631, 0.631, 0.631),
-    };
-    (color, badge_bg(color))
+    match status {
+        WorkspaceStatus::Ready => badge_pair(Color::from_rgb(0.133, 0.773, 0.369)),
+        WorkspaceStatus::Analyzing => badge_pair(Color::from_rgb(0.851, 0.557, 0.0)),
+        WorkspaceStatus::Failed => badge_pair(Color::from_rgb(0.957, 0.247, 0.369)),
+        WorkspaceStatus::Pending => badge_pair(Color::from_rgb(0.631, 0.631, 0.631)),
+    }
 }
 
 pub const ANIM_LOG_FADE_MS: u64 = 100;
@@ -796,6 +798,7 @@ pub fn scrim_style(_theme: &iced::Theme) -> container::Style {
     )
 }
 
+#[must_use = "style factory returns a style closure"]
 pub fn bubble_style(
     bg: Color,
     text_color: Option<Color>,
@@ -810,6 +813,17 @@ pub fn bubble_style(
         },
         ..container::Style::default()
     }
+}
+
+/// The bubble style for chat, ticket-description and comment bubbles: [`BG_ELEVATED`] when
+/// `elevated` (user and assistant chat bubbles), [`BG_SURFACE`] otherwise, both with
+/// [`TEXT_PRIMARY`] text.
+#[must_use = "style factory returns a style closure"]
+pub fn chat_bubble_style(elevated: bool) -> impl Fn(&iced::Theme) -> container::Style {
+    bubble_style(
+        if elevated { BG_ELEVATED } else { BG_SURFACE },
+        Some(TEXT_PRIMARY),
+    )
 }
 
 #[must_use]
@@ -838,6 +852,7 @@ pub fn surface_container_style(_theme: &iced::Theme) -> container::Style {
     container_style(BG_SURFACE, 0.0, 0.0, Color::TRANSPARENT)
 }
 
+#[must_use = "style factory returns a style closure"]
 pub fn pill_style(bg: Color) -> impl Fn(&iced::Theme) -> container::Style {
     move |_theme: &iced::Theme| container_style(bg, 4.0, 0.0, Color::TRANSPARENT)
 }

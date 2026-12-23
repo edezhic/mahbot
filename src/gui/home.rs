@@ -830,14 +830,7 @@ impl HomeState {
 
                     let bubble = container(bubble_body)
                         .padding(theme::PAD_10)
-                        .style(theme::bubble_style(
-                            if is_user {
-                                theme::BG_ELEVATED
-                            } else {
-                                theme::BG_SURFACE
-                            },
-                            Some(theme::TEXT_PRIMARY),
-                        ))
+                        .style(theme::chat_bubble_style(is_user))
                         .width(Length::FillPortion(3));
 
                     // Quote header for a replied-to message, above the bubble inside the same

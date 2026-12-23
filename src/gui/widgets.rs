@@ -620,10 +620,7 @@ pub fn chat_composer<'a, M: Clone + 'a>(
 
     container(column![input_editor, toolbar].spacing(theme::SPACE_6))
         .padding(theme::PAD_10)
-        .style(theme::bubble_style(
-            theme::BG_ELEVATED,
-            Some(theme::TEXT_PRIMARY),
-        ))
+        .style(theme::chat_bubble_style(true))
         .width(Length::Fill)
         .into()
 }

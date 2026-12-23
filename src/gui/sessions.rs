@@ -922,14 +922,7 @@ fn bubble_row(
     };
     let bubble: Element<'_, SessionsMessage> = container(body)
         .padding(theme::PAD_10)
-        .style(theme::bubble_style(
-            if assistant {
-                theme::BG_ELEVATED
-            } else {
-                theme::BG_SURFACE
-            },
-            Some(theme::TEXT_PRIMARY),
-        ))
+        .style(theme::chat_bubble_style(assistant))
         .width(Length::FillPortion(3))
         .into();
     let bubble: Element<'_, SessionsMessage> = match menu {
