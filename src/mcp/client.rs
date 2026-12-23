@@ -31,7 +31,8 @@ use super::render;
 use super::store::{self, ServerKind, ServerRow, ServerState};
 use super::{credentials, transport};
 
-/// How long a start may take: the handshake, including TLS, and one catalogue list.
+/// How long one handshake may take, including TLS; each catalogue list has its own bound
+/// ([`CATALOGUE_TIMEOUT`]), and a start that renews its credential repeats both once.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// The bound on one catalogue list: a server that answers the handshake and then hangs must not
@@ -330,17 +331,13 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
         .insert(name.to_string(), Arc::clone(&connection));
     // A connection begun after shutdown must not outlive it.
     if crate::shutdown::shutdown_token().is_cancelled() {
-        if take_back(name, &connection).await {
-            mark_dropped(name).await;
-        }
+        take_back(name, &connection).await;
         anyhow::bail!("the product is shutting down");
     }
     // A disable, a removal or a reconfiguration that landed while this start finished owns the
     // connection.
     if !store::claim_holds(&claim).await {
-        if take_back(name, &connection).await {
-            mark_dropped(name).await;
-        }
+        take_back(name, &connection).await;
         anyhow::bail!("'{name}' changed while it was starting — try again");
     }
     if row.kind == ServerKind::Local {
@@ -349,8 +346,8 @@ pub(crate) async fn connect(name: &str) -> Result<Arc<Connection>> {
     Ok(connection)
 }
 
-/// Take `connection` out of the cache and stop it, unless an owner action or a later call replaced
-/// the entry.
+/// Take `connection` out of the cache, stop it and demote its record to `not started`, unless an
+/// owner action or a later call replaced the entry.
 async fn take_back(name: &str, connection: &Arc<Connection>) -> bool {
     let mut cached = CONNECTIONS.lock().await;
     if !cached
@@ -362,6 +359,7 @@ async fn take_back(name: &str, connection: &Arc<Connection>) -> bool {
     cached.remove(name);
     drop(cached);
     connection.stop().await;
+    mark_dropped(name).await;
     true
 }
 
@@ -384,9 +382,7 @@ async fn release(name: &str, connection: &Arc<Connection>) {
 /// token.
 async fn discard(name: &str, kind: ServerKind, connection: &Arc<Connection>) {
     if kind == ServerKind::Local {
-        if take_back(name, connection).await {
-            mark_dropped(name).await;
-        }
+        take_back(name, connection).await;
     } else {
         release(name, connection).await;
     }
@@ -407,7 +403,6 @@ async fn take_back_and_report(
     if !take_back(name, connection).await {
         return None;
     }
-    mark_dropped(name).await;
     if !reports_death(kind, exited) {
         return None;
     }
@@ -594,7 +589,6 @@ async fn open_once(
 async fn abandon_start(row: &ServerRow, child: Option<LocalProcess>) -> StartFailure {
     if let Some(mut process) = child {
         process.stop();
-        super::supervisor::clear_record(&row.name);
     }
     mark_dropped(&row.name).await;
     StartFailure {
@@ -606,7 +600,8 @@ async fn abandon_start(row: &ServerRow, child: Option<LocalProcess>) -> StartFai
 }
 
 /// Read the catalogue a connected server reports; each list is bounded, and one that fails keeps
-/// what the record held.
+/// what the record held. A tools list answered with `method not found` is a server offering no
+/// tools, not a failure, so it clears the stored tools.
 async fn read_catalogue(peer: &Peer<RoleClient>, row: &ServerRow, era: String) -> store::Catalogue {
     let (tools, outcome) =
         match tokio::time::timeout(CATALOGUE_TIMEOUT, peer.list_all_tools()).await {
@@ -772,9 +767,10 @@ async fn open_remote(
 }
 
 /// Whether a failed request is the server refusing it for want of authorization: rmcp types only
-/// the refusal carrying a `WWW-Authenticate` challenge, and one without it survives only as the
-/// status in the transport's text. A `403` is not one, and neither is a JSON-RPC error — a tool
-/// reporting `401 Unauthorized` for its own upstream must not drop the connection.
+/// the refusal carrying a `WWW-Authenticate` challenge, and one without it is recovered from the
+/// transport's typed or textual status ([`http_status`]). A `403` is not one, and neither is a
+/// JSON-RPC error — a tool reporting `401 Unauthorized` for its own upstream must not drop the
+/// connection.
 fn refused_authorization(typed: bool, error: &(dyn std::error::Error + 'static)) -> bool {
     typed || (json_rpc_error(error).is_none() && http_status(error) == Some(401))
 }
@@ -1252,8 +1248,10 @@ const STATE_ONLY_PAUSE_MS: [u64; 4] = [50, 100, 200, 250];
 
 /// One call, with every confirmation the server asks for answered before it is sent again: the
 /// current revision returns `input_required` with the confirmations to answer and the state to
-/// echo. `RunningService::call_tool` is not used: it would serialise every other call to the same
-/// server behind its 120 s timeout, and it answers each round with whatever the handler returned.
+/// echo. `RunningService::call_tool` is not used: MahBot answers each request itself through
+/// [`consent::answer`], words its own `Unanswered` sentences and round cap, refuses task and
+/// unknown responses, and keeps `Service` errors apart from `Unanswered` for its retry and discard
+/// paths.
 async fn call_rounds(
     peer: &Peer<RoleClient>,
     server: &str,
@@ -1425,9 +1423,7 @@ pub(crate) async fn get_prompt(
 /// A call that timed out leaves a peer that accepted the request and stopped answering: the
 /// connection is dropped.
 async fn timed_out(row: &ServerRow, connection: &Arc<Connection>, what: &str) -> anyhow::Error {
-    if take_back(&row.name, connection).await {
-        mark_dropped(&row.name).await;
-    }
+    take_back(&row.name, connection).await;
     anyhow::anyhow!(
         "{what} on '{}' timed out — the connection was dropped; the next call reconnects",
         row.name
@@ -1821,7 +1817,8 @@ mod tests {
     }
 
     /// A refusal without a challenge is still a refusal: rmcp types only the one carrying
-    /// `WWW-Authenticate`, and the status in the transport's text is the only other trace.
+    /// `WWW-Authenticate`, and the status is recovered from the transport's typed or textual
+    /// status.
     #[test]
     fn an_unchallenged_refusal_is_still_an_authorization_refusal() {
         use rmcp::transport::streamable_http_client::{HttpStatusError, StreamableHttpError};

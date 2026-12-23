@@ -257,17 +257,14 @@ pub(crate) async fn watch_store() {
 /// Turn a connection on or off; idempotent.
 pub(crate) async fn set_enabled(name: &str, enabled: bool) -> anyhow::Result<()> {
     let row = store::store().require(name).await?;
+    let disabled = row.state == ServerState::Disabled;
+    if enabled != disabled {
+        return Ok(());
+    }
+    client::forget_all(name).await;
     if enabled {
-        if row.state != ServerState::Disabled {
-            return Ok(());
-        }
-        client::forget_all(name).await;
         store::store().enable(name).await?;
     } else {
-        if row.state == ServerState::Disabled {
-            return Ok(());
-        }
-        client::forget_all(name).await;
         cancel_sign_in(name);
         store::store()
             .set_state(
