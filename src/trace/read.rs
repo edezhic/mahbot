@@ -186,7 +186,7 @@ impl Reader {
 
 /// Read one line into `line`, keeping at most `cap` bytes; report whether a newline ended it and
 /// the bytes consumed.
-pub(crate) fn read_capped_line(
+fn read_capped_line(
     reader: &mut impl BufRead,
     line: &mut Vec<u8>,
     cap: usize,

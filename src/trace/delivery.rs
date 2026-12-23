@@ -55,10 +55,6 @@ static REPORTED_FAILURE: LazyLock<Mutex<Option<String>>> = LazyLock::new(|| Mute
 static REPORTED_UNREADABLE: LazyLock<Mutex<HashSet<u64>>> =
     LazyLock::new(|| Mutex::new(HashSet::new()));
 
-pub(crate) async fn deliver_after_boot(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
-    deliver(store, root).await
-}
-
 /// The delivery loop: a panic the service survives reaches the issues view within seconds.
 pub async fn run_delivery_loop(store: std::sync::Arc<LogStore>) {
     let Some(root) = crate::config::storage_root() else {
@@ -79,7 +75,7 @@ pub async fn run_delivery_loop(store: std::sync::Arc<LogStore>) {
 
 /// Deliver every complete record since the stored position, returning rows inserted. Each batch
 /// commits rows and position together, so a failed commit re-reads rather than skipping.
-async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
+pub(crate) async fn deliver(store: &LogStore, root: &Path) -> anyhow::Result<u64> {
     let path = super::path(root);
     let stored = stored_position(store).await?;
     let stored_anchor = stored_value(store, ANCHOR_KEY).await?;
@@ -195,8 +191,7 @@ fn read_pass(
     }))
 }
 
-/// The first [`ANCHOR_BYTES`] bytes as text — every event begins with the tag, so it is valid UTF-8
-/// — leaving the cursor where it stopped.
+/// The first [`ANCHOR_BYTES`] bytes as text — every event begins with the tag, so it is valid UTF-8.
 fn head_of(file: &mut std::fs::File) -> std::io::Result<String> {
     use std::io::Read as _;
     let mut buffer = Vec::with_capacity(ANCHOR_BYTES);

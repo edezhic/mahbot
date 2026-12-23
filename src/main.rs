@@ -1030,7 +1030,7 @@ fn main() -> Result<()> {
     }
 
     // The service owns the root from here; the record says how this launch started.
-    let _ = mahbot::trace::record_start(&storage_root, &launch);
+    mahbot::trace::record_start(&storage_root, &launch);
     // The waiting launcher's first word: the service is alive and writing its own record.
     mahbot::detach::report_started();
 

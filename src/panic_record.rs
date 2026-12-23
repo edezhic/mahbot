@@ -5,7 +5,7 @@
 //! before the abort, possibly before the logs store is open and while holding any store or queue
 //! lock — so it is one append of one rendered block, and the file is the record
 //! ([`crate::trace::delivery`] delivers it into `logs`). Repeats are collapsed per run by
-//! [`crate::trace::record_once`]. A panic the interface does not contain keeps its report; one
+//! [`crate::trace::record_once_now`]. A panic the interface does not contain keeps its report; one
 //! raised before `main` installs the hook — the first thing it does, after the death recorders
 //! and the hand-off marker — cannot be recorded, and one whose storage root cannot be resolved
 //! goes to the launch's original stream ([`crate::trace::fallback_write`]).
@@ -64,6 +64,7 @@ fn install_at(root: Option<PathBuf>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::trace::read::Header;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     type PanicHook = std::sync::Arc<dyn Fn(&std::panic::PanicHookInfo<'_>) + Send + Sync>;
@@ -96,7 +97,7 @@ mod tests {
     }
 
     /// Every event in the root's trace file, read through the parser the delivery path uses.
-    fn events(root: &std::path::Path) -> Vec<(String, String)> {
+    fn events(root: &std::path::Path) -> Vec<(Header, String)> {
         let text = std::fs::read_to_string(crate::trace::path(root)).unwrap_or_default();
         let mut events = Vec::new();
         let mut lines = text.lines();
@@ -105,28 +106,16 @@ mod tests {
                 continue;
             };
             let body: Vec<&str> = lines.by_ref().take(parsed.lines).collect();
-            events.push((header.to_string(), body.join("\n")));
+            events.push((parsed, body.join("\n")));
         }
         events
     }
 
-    fn kind(header: &str) -> String {
-        crate::trace::read::parse_header(header.as_bytes())
-            .map(|parsed| parsed.kind)
-            .unwrap_or_default()
-    }
-
-    fn fields(header: &str) -> std::collections::HashMap<String, String> {
-        crate::trace::read::parse_header(header.as_bytes())
-            .map(|parsed| parsed.fields)
-            .unwrap_or_default()
-    }
-
     /// The panic events whose body is `message` — another test may have panicked too.
-    fn panics_saying(root: &std::path::Path, message: &str) -> Vec<(String, String)> {
+    fn panics_saying(root: &std::path::Path, message: &str) -> Vec<(Header, String)> {
         events(root)
             .into_iter()
-            .filter(|(header, body)| kind(header) == "panic" && body == message)
+            .filter(|(header, body)| header.kind == "panic" && body == message)
             .collect()
     }
 
@@ -153,7 +142,7 @@ mod tests {
         );
         let records = panics_saying(root.path(), MARKER);
         assert_eq!(records.len(), 1, "one panic, one event");
-        let fields = fields(&records[0].0);
+        let fields = &records[0].0.fields;
         assert_eq!(
             fields["pid"],
             std::process::id().to_string(),
@@ -191,7 +180,7 @@ mod tests {
         );
         let records = panics_saying(root.path(), MARKER);
         assert_eq!(records.len(), 1);
-        assert_eq!(fields(&records[0].0)["contained"], "false");
+        assert_eq!(records[0].0.fields["contained"], "false");
     }
 
     /// A panic raised in a loop is one event per distinct panic; the repeats are counted in a
@@ -222,7 +211,7 @@ mod tests {
         crate::trace::flush_suppressed(root.path());
         let suppressed = events(root.path())
             .into_iter()
-            .filter(|(header, _)| kind(header) == "suppressed")
+            .filter(|(header, _)| header.kind == "suppressed")
             .count();
         assert_eq!(
             suppressed, 1,

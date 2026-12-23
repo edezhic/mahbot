@@ -407,7 +407,7 @@ fn announce(ready: Ready, root: &Path, pid: u32) -> ! {
                 ));
                 std::process::exit(1);
             }
-            let _ = crate::trace::record_launch_failed(
+            crate::trace::record_launch_failed(
                 root,
                 pid,
                 "the service ended before it reported starting",

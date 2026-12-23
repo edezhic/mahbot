@@ -92,7 +92,7 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
     // stream.
     crate::trace::report_owed_failures();
     crate::trace::report_dropped_records();
-    if let Err(e) = crate::trace::delivery::deliver_after_boot(&log_store, &root).await {
+    if let Err(e) = crate::trace::delivery::deliver(&log_store, &root).await {
         crate::trace::delivery::report_failure(&e);
     }
     crate::workspace_index::init_global(); // sync — no I/O

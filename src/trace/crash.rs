@@ -191,38 +191,25 @@ mod unix {
             if let Some(root) = &root {
                 store_path(&crate::trace::path(root));
             }
-            store_tunables(&tunables());
+            // The two seams: how long the handler waits, and how long the detail is made to take.
+            BOUND_MS.store(
+                env_ms("MAHBOT_TRACE_CRASH_BOUND_MS").unwrap_or(DEFAULT_BOUND_MS),
+                Ordering::Relaxed,
+            );
+            SLOW_MS.store(
+                env_ms("MAHBOT_TRACE_CRASH_SLOW_MS").unwrap_or(0),
+                Ordering::Relaxed,
+            );
             install_handlers();
             start_helper(root);
         });
     }
 
-    /// The two seams: how long the handler waits, and how long the detail is made to take.
-    struct Tunables {
-        bound_ms: u64,
-        slow_ms: u64,
-    }
-
-    fn tunables() -> Tunables {
-        Tunables {
-            bound_ms: env_ms("MAHBOT_TRACE_CRASH_BOUND_MS").unwrap_or(DEFAULT_BOUND_MS),
-            slow_ms: env_ms("MAHBOT_TRACE_CRASH_SLOW_MS").unwrap_or(0),
-        }
-    }
-
-    fn store_tunables(tunables: &Tunables) {
-        BOUND_MS.store(tunables.bound_ms, Ordering::Relaxed);
-        SLOW_MS.store(tunables.slow_ms, Ordering::Relaxed);
-    }
-
+    /// A millisecond tunable from the environment: floored at one, because the handler must wait
+    /// at all, and capped, because the bound exists so a dying process does not hang.
     fn env_ms(name: &str) -> Option<u64> {
-        ms_value(std::env::var(name).ok().as_deref())
-    }
-
-    /// A millisecond tunable: floored at one, because the handler must wait at all, and capped,
-    /// because the bound exists so a dying process does not hang.
-    fn ms_value(value: Option<&str>) -> Option<u64> {
-        value?
+        std::env::var(name)
+            .ok()?
             .parse::<u64>()
             .ok()
             .map(|ms| ms.clamp(1, MAX_TUNABLE_MS))

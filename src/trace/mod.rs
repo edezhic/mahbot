@@ -239,7 +239,7 @@ impl Sink {
         Ok(())
     }
 
-    /// Append one rendered event with one write call, flushing anything held.
+    /// Append one rendered event, flushing anything held before it.
     fn write(&mut self, root: &Path, bytes: &[u8]) -> std::io::Result<()> {
         let mut local = None;
         // The service keeps its file open until it restarts; other roots open per event.
@@ -918,8 +918,7 @@ pub(crate) fn launch_line() -> Option<String> {
 }
 
 /// Record how this launch started: one line per start, with pid and time.
-#[must_use]
-pub fn record_start(root: &Path, launch: &Launch) -> bool {
+pub fn record_start(root: &Path, launch: &Launch) {
     let mut event = Event::new(KIND_START)
         .field("pid", std::process::id().to_string())
         .field("via", launch.via)
@@ -930,7 +929,7 @@ pub fn record_start(root: &Path, launch: &Launch) -> bool {
     if let Some(invocation) = &launch.invocation {
         event = event.field("invocation", invocation.clone());
     }
-    record(root, event)
+    let _ = record(root, event);
 }
 
 /// Whether `root`'s file already holds a `start` event for `pid`, read over a bounded byte window
@@ -963,15 +962,14 @@ const START_SCAN_BYTES: u64 = 1 << 20;
 
 /// The launcher's line when the service died before writing its own; not [`KIND_START`].
 #[cfg(unix)]
-#[must_use]
-pub(crate) fn record_launch_failed(root: &Path, pid: u32, reason: &str) -> bool {
-    record(
+pub(crate) fn record_launch_failed(root: &Path, pid: u32, reason: &str) {
+    let _ = record(
         root,
         Event::new(KIND_START_FAILED)
             .field("pid", pid.to_string())
             .field("via", "launcher")
             .body(reason),
-    )
+    );
 }
 
 /// Install the capture of the service's own output into the file, one event per line.
@@ -1087,17 +1085,15 @@ mod tests {
         reported: u64,
         owed_flag: bool,
         owed: Vec<String>,
-        root: Option<PathBuf>,
     }
 
     impl GlobalsGuard {
-        fn capture(root: Option<PathBuf>) -> Self {
+        fn capture() -> Self {
             Self {
                 dropped: DROPPED_RECORDS.load(Ordering::Relaxed),
                 reported: DROPS_REPORTED.load(Ordering::Relaxed),
                 owed_flag: OWED_REPORT.load(Ordering::Acquire),
                 owed: OWED.lock().unwrap_poison().clone(),
-                root,
             }
         }
     }
@@ -1108,12 +1104,6 @@ mod tests {
             DROPS_REPORTED.store(self.reported, Ordering::Relaxed);
             OWED_REPORT.store(self.owed_flag, Ordering::Release);
             *OWED.lock().unwrap_poison() = std::mem::take(&mut self.owed);
-            if let Some(root) = &self.root {
-                REPORTED_WRITE_FAILURE
-                    .lock()
-                    .unwrap_poison()
-                    .retain(|(reported, _)| reported != root);
-            }
         }
     }
 
@@ -1121,7 +1111,7 @@ mod tests {
     #[test]
     #[serial_test::serial(trace_drops)] // the counter is process-global
     fn the_pending_buffer_never_holds_more_than_its_bound() {
-        let _globals = GlobalsGuard::capture(None);
+        let _globals = GlobalsGuard::capture();
         let mut sink = Sink::new();
         let before = DROPPED_RECORDS.load(Ordering::Relaxed);
         sink.hold(&vec![0_u8; MAX_PENDING_BYTES + 1]);

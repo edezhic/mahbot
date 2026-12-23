@@ -400,7 +400,7 @@ fn writer_loop(rx: &Receiver<Vec<u8>>, root: &Path) {
         reported = report_dropped_lines(reported);
     }
     report_dropped_lines(reported);
-    DRAINED.store(true, Ordering::Release);
+    WRITER_EXITED.store(true, Ordering::Release);
 }
 
 /// Report the drops since the last report through the ordinary activity log, never the sinking one;
@@ -421,7 +421,7 @@ fn report_dropped_lines(reported: u64) -> u64 {
 #[cfg(unix)]
 const FLUSH_MS: u64 = 500;
 
-static DRAINED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static WRITER_EXITED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// At exit, close the pipe's writing ends and wait (bounded) for the writer: `exit` kills the
 /// forwarding threads, and the last lines — the reason a launch was refused — must still reach the
@@ -436,7 +436,7 @@ fn register_exit_flush() {
 extern "C" fn flush_at_exit() {
     detach_standard_streams();
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(FLUSH_MS);
-    while !DRAINED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
+    while !WRITER_EXITED.load(Ordering::Acquire) && std::time::Instant::now() < deadline {
         std::thread::sleep(std::time::Duration::from_millis(1));
     }
 }
