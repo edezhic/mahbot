@@ -1174,8 +1174,8 @@ pub(crate) fn resolve_tool_path_with_base(
     Ok(workspace_root.join(expanded))
 }
 
-/// A `~`-prefixed spelling that names another user (`~user…`) rather than the caller's own home —
-/// [`crate::util::expand_tilde`] would answer it with `$HOME/user…`.
+/// A `~`-prefixed spelling that names another user (`~user…`) rather than the caller's own home.
+/// Only `/` counts as the tilde separator, so `~\…` is foreign too.
 fn is_foreign_tilde(path: &str) -> bool {
     path.starts_with('~') && path != "~" && !path.starts_with("~/")
 }

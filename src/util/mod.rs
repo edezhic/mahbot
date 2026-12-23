@@ -436,15 +436,17 @@ pub(crate) fn base64_decode(s: &str) -> Option<Vec<u8>> {
     STANDARD.decode(s).ok()
 }
 
+/// Expand a leading `~` or `~/…` against the home directory; `~user…` is left as written.
 #[must_use]
 pub(crate) fn expand_tilde(path: &str) -> PathBuf {
-    if let Some(stripped) = path.strip_prefix('~') {
-        let home = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE"));
-        if let Ok(home) = home {
-            return PathBuf::from(home).join(stripped.trim_start_matches('/'));
-        }
+    let rest = match path.strip_prefix('~') {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
+        _ => return PathBuf::from(path),
+    };
+    match std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
+        Ok(home) => PathBuf::from(home).join(rest.trim_start_matches('/')),
+        Err(_) => PathBuf::from(path),
     }
-    PathBuf::from(path)
 }
 
 #[cfg(windows)]
