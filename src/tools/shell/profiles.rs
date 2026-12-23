@@ -144,23 +144,20 @@ fn small_util(matcher: &str, max_lines: usize) -> Profile {
 
 /// A cargo subcommand profile (build/check/clippy): strips compilation noise, keeps stderr
 /// warnings/errors, and signals clean success via `on_empty`; `fail_msg` covers an all-stripped
-/// non-zero exit — pass `Some("[cargo clippy: failed]")` to avoid a contradictory
+/// non-zero exit, e.g. `"[cargo clippy: failed]"`, to avoid a contradictory
 /// `[cargo clippy: ok] (failed)`.
 fn cargo_tool(
     matcher: &str,
     max_lines: usize,
     ok_msg: &'static str,
-    fail_msg: Option<&'static str>,
+    fail_msg: &'static str,
 ) -> Profile {
-    let mut p = Profile::new(matcher)
+    Profile::new(matcher)
         .strip_set(&CARGO_COMPILE_STRIP)
         .keep_stderr(CARGO_COMPILE_KEEP_STDERR)
         .max(max_lines)
-        .on_empty(ok_msg);
-    if let Some(msg) = fail_msg {
-        p = p.on_fail(msg);
-    }
-    p
+        .on_empty(ok_msg)
+        .on_fail(fail_msg)
 }
 
 fn lint_tool(matcher: &str, max_lines: usize, ok_msg: &'static str) -> Profile {
@@ -246,13 +243,13 @@ pub(super) static PROFILES: LazyLock<Vec<Profile>> = LazyLock::new(|| {
             r"^cargo\s+(build|check)\b",
             50,
             "[cargo: ok]",
-            Some("[cargo: failed]"),
+            "[cargo: failed]",
         ),
         cargo_tool(
             r"^cargo\s+clippy\b",
             50,
             "[cargo clippy: ok]",
-            Some("[cargo clippy: failed]"),
+            "[cargo clippy: failed]",
         ),
         Profile::new(r"^cargo\s+fmt\b")
             .max(50)
