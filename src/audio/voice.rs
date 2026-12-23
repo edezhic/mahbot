@@ -1008,75 +1008,95 @@ pub fn enrollment_prompt_for_sample(sample: usize) -> &'static str {
     "Say the wake word clearly"
 }
 
-/// Segment raw audio into utterances from per-frame VAD decisions, with the boundary algorithm of
-/// the enrollment streaming handler. Pure with respect to VAD state — it never touches
-/// [`VAD_DETECTOR`]; the caller supplies one decision per [`HOP_LENGTH`] frame. The result is
-/// raw audio segments (**not** VAD-subsampled), with no context padding so segmentation matches
-/// streaming.
-fn segment_utterances_by_vad(raw_audio: &[f32], vad_decisions: &[bool]) -> Vec<Vec<f32>> {
-    let frame_length = FRAME_LENGTH;
-    let hop_length = HOP_LENGTH;
-    let consecutive_required = ENROLLMENT_VAD_CONSECUTIVE_REQUIRED;
-    let silence_threshold_samples = ENROLLMENT_SILENCE_THRESHOLD_SAMPLES;
+/// Boundary state machine of one enrollment utterance stream: confirms sustained speech, tracks
+/// trailing silence, and accumulates the utterance's raw audio. Pure with respect to the VAD — the
+/// caller supplies the decision for each [`HOP_LENGTH`] hop.
+#[derive(Debug, Default, PartialEq)]
+struct UtteranceTracker {
+    buf: Vec<f32>,
+    had_speech: bool,
+    silence_samples: usize,
+    speech_end_len: usize,
+    positives_in_a_row: usize,
+}
 
-    assert!(
-        !vad_decisions.is_empty(),
-        "segment_utterances_by_vad: vad_decisions must not be empty",
-    );
-    assert!(
-        raw_audio.len() >= frame_length,
-        "segment_utterances_by_vad: raw_audio too short \
-         ({} < {frame_length})",
-        raw_audio.len(),
-    );
+/// What one VAD hop did to the utterance boundary.
+#[derive(Debug)]
+enum UtteranceEvent {
+    /// Non-speech while no utterance was active.
+    Silence,
+    /// Trailing silence of an active utterance, below the end threshold.
+    TrailingSilence { silence_samples: usize },
+    /// Trailing silence reached the end threshold and closed the utterance.
+    Completed {
+        audio: Vec<f32>,
+        silence_samples: usize,
+    },
+    /// Speech confirmed the utterance; `already_had_speech` marks a continuation and
+    /// `was_waiting_for_silence` a resume after a brief gap.
+    SpeechConfirmed {
+        already_had_speech: bool,
+        was_waiting_for_silence: bool,
+    },
+    /// Speech below the consecutive threshold.
+    SpeechPending,
+}
 
-    let mut utterances: Vec<Vec<f32>> = Vec::new();
-    let mut utterance_buf: Vec<f32> = Vec::new();
-    let mut utterance_had_speech = false;
-    let mut utterance_silence_samples: usize = 0;
-    let mut utterance_speech_end_len: usize = 0;
-    let mut vad_positives_in_a_row: usize = 0;
+impl UtteranceTracker {
+    fn new() -> Self {
+        Self::default()
+    }
 
-    for (frame_idx, &is_speech) in vad_decisions.iter().enumerate() {
-        let frame_start = frame_idx * hop_length;
+    fn reset(&mut self) {
+        *self = Self::default();
+    }
 
+    /// Feed one [`HOP_LENGTH`] hop with its VAD decision and report the boundary transition.
+    fn push_hop(&mut self, hop: &[f32], is_speech: bool) -> UtteranceEvent {
         if is_speech {
-            let hop_end = (frame_start + hop_length).min(raw_audio.len());
-            if hop_end > frame_start {
-                utterance_buf.extend_from_slice(&raw_audio[frame_start..hop_end]);
-            }
+            self.buf.extend_from_slice(hop);
+            self.positives_in_a_row += 1;
 
-            vad_positives_in_a_row += 1;
-
-            if vad_positives_in_a_row >= consecutive_required {
-                utterance_had_speech = true;
-                utterance_speech_end_len = utterance_buf.len();
-                utterance_silence_samples = 0;
-            } else if utterance_had_speech {
-                utterance_speech_end_len = utterance_buf.len();
-                utterance_silence_samples = 0;
+            if self.positives_in_a_row >= ENROLLMENT_VAD_CONSECUTIVE_REQUIRED {
+                let already_had_speech = self.had_speech;
+                let was_waiting_for_silence = self.silence_samples > 0;
+                self.had_speech = true;
+                self.speech_end_len = self.buf.len();
+                self.silence_samples = 0;
+                UtteranceEvent::SpeechConfirmed {
+                    already_had_speech,
+                    was_waiting_for_silence,
+                }
+            } else {
+                if self.had_speech {
+                    self.speech_end_len = self.buf.len();
+                    self.silence_samples = 0;
+                }
+                UtteranceEvent::SpeechPending
             }
         } else {
-            vad_positives_in_a_row = 0;
+            self.positives_in_a_row = 0;
+            if !self.had_speech {
+                return UtteranceEvent::Silence;
+            }
 
-            if utterance_had_speech {
-                utterance_silence_samples += hop_length;
+            self.silence_samples += HOP_LENGTH;
+            let silence_samples = self.silence_samples;
+            if silence_samples < ENROLLMENT_SILENCE_THRESHOLD_SAMPLES {
+                return UtteranceEvent::TrailingSilence { silence_samples };
+            }
 
-                if utterance_silence_samples >= silence_threshold_samples {
-                    utterance_buf.truncate(utterance_speech_end_len);
-                    if !utterance_buf.is_empty() {
-                        utterances.push(std::mem::take(&mut utterance_buf));
-                    }
-                    utterance_speech_end_len = 0;
-                    utterance_had_speech = false;
-                    utterance_silence_samples = 0;
-                    vad_positives_in_a_row = 0;
-                }
+            self.buf.truncate(self.speech_end_len);
+            let audio = std::mem::take(&mut self.buf);
+            self.had_speech = false;
+            self.silence_samples = 0;
+            self.speech_end_len = 0;
+            UtteranceEvent::Completed {
+                audio,
+                silence_samples,
             }
         }
     }
-
-    utterances
 }
 
 enum StartAttempt {
@@ -1094,15 +1114,8 @@ struct Wake {
     /// Whether the retained part of the recording held speech; a recording with none delivers
     /// nothing.
     recording_had_speech: bool,
-    frame_vad: Vec<bool>,
-    frame_raw_audio: Vec<f32>,
-    /// Utterances already emitted by [`segment_utterances_by_vad`], kept across calls within a
-    /// session.
-    emitted_utterances: usize,
-    utterance_had_speech: bool,
-    utterance_silence_samples: usize,
+    utterance_tracker: UtteranceTracker,
     enrollment_no_speech_frame_count: usize,
-    vad_positives_in_a_row: usize,
     vad_threshold: f32,
     /// Earshot detector for enrollment mode, so a mode transition cannot contaminate the global
     /// [`VAD_DETECTOR`]: `None` outside enrollment.
@@ -1140,13 +1153,8 @@ impl Wake {
         Self {
             post_fire_discard_samples: 0,
             recording_had_speech: false,
-            frame_vad: Vec::new(),
-            frame_raw_audio: Vec::new(),
-            emitted_utterances: 0,
-            utterance_had_speech: false,
-            utterance_silence_samples: 0,
+            utterance_tracker: UtteranceTracker::new(),
             enrollment_no_speech_frame_count: 0,
-            vad_positives_in_a_row: 0,
             vad_threshold: VAD_THRESHOLD,
             enrollment_vad: None,
             audio_buffer: Vec::new(),
@@ -1290,15 +1298,10 @@ impl PipelineCtx {
         self.wake.negative_audio_buf.clear();
         self.wake.segment_silence_hops = 0;
 
-        self.wake.utterance_had_speech = false;
-        self.wake.utterance_silence_samples = 0;
+        self.wake.utterance_tracker.reset();
         self.wake.enrollment_no_speech_frame_count = 0;
-        self.wake.vad_positives_in_a_row = 0;
         self.wake.enrollment_pending.clear();
         self.wake.noise_rms_estimate = None;
-        self.wake.frame_vad.clear();
-        self.wake.frame_raw_audio.clear();
-        self.wake.emitted_utterances = 0;
 
         self.wake.phase3_audio_buf.clear();
         self.wake.phase3_silence_samples = 0;
@@ -1663,9 +1666,7 @@ impl PipelineCtx {
         }
 
         self.wake.negative_audio_buf.clear();
-        self.wake.utterance_silence_samples = 0;
-        self.wake.utterance_had_speech = false;
-        self.wake.vad_positives_in_a_row = 0;
+        self.wake.utterance_tracker.reset();
 
         self.collecting_negatives = true;
         self.wake.phase3_start_time = Some(Instant::now());
@@ -2642,45 +2643,35 @@ fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
     }
 }
 
-/// Handle audio during enrollment: accumulate VAD decisions and raw audio, then run
-/// [`segment_utterances_by_vad`] and queue newly completed utterances in `enrollment_pending` for
-/// the main loop. Non-VAD frames before the first speech and between utterances accumulate into
-/// `negative_audio_buf` as real negatives. No speech for ~5 s raises the "speak louder" warning.
+/// Handle audio during enrollment: feed each hop's VAD decision to [`UtteranceTracker`] and queue
+/// completed utterances in `enrollment_pending` for the main loop. Non-VAD frames before the first
+/// speech and between utterances accumulate into `negative_audio_buf` as real negatives. No speech
+/// for ~5 s raises the "speak louder" warning.
 fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize, total: usize) {
     ctx.wake.audio_buffer.extend_from_slice(samples);
-
-    // Store the ORIGINAL mic samples (not sub-sampled, not framed), so
-    // [`segment_utterances_by_vad`] can read frames at hop stride aligned with
-    // `ctx.wake.frame_vad`.
-    ctx.wake.frame_raw_audio.extend_from_slice(samples);
 
     let len = ctx.wake.audio_buffer.len();
     let mut consumed = 0;
     while consumed + FRAME_LENGTH <= len {
-        let frame = &ctx.wake.audio_buffer[consumed..consumed + FRAME_LENGTH];
+        let hop = &ctx.wake.audio_buffer[consumed..consumed + HOP_LENGTH];
 
         // Feed only the NEW hop, not the full 512-sample frame, so Earshot's internal state is not
         // double-fed.
-        let is_speech = enrollment_is_speech(
-            &mut ctx.wake.enrollment_vad,
-            ctx.wake.vad_threshold,
-            &frame[..HOP_LENGTH],
-        );
-        ctx.wake.frame_vad.push(is_speech);
+        let is_speech =
+            enrollment_is_speech(&mut ctx.wake.enrollment_vad, ctx.wake.vad_threshold, hop);
 
-        if is_speech {
-            ctx.wake.vad_positives_in_a_row += 1;
-            ctx.wake.enrollment_no_speech_frame_count = 0;
-
-            if ctx.wake.vad_positives_in_a_row >= ENROLLMENT_VAD_CONSECUTIVE_REQUIRED {
-                // Sustained speech confirmed: run the real-time side effects inside the frame loop
-                // — noise RMS capture, negative audio collection, UI status.
-
-                let was_waiting_for_silence = ctx.wake.utterance_silence_samples > 0;
+        match ctx.wake.utterance_tracker.push_hop(hop, is_speech) {
+            UtteranceEvent::SpeechPending => {
+                ctx.wake.enrollment_no_speech_frame_count = 0;
+            }
+            UtteranceEvent::SpeechConfirmed {
+                already_had_speech,
+                was_waiting_for_silence,
+            } => {
+                ctx.wake.enrollment_no_speech_frame_count = 0;
 
                 // First transition from silence to sustained speech: capture the ambient noise RMS
-                // (no AGC, so that is the true room floor).
-                let already_had_speech = ctx.wake.utterance_had_speech;
+                // (no AGC, so that is the true room floor) and bank the negative audio before it.
                 if !already_had_speech {
                     if ctx.wake.negative_audio_buf.len() >= MIN_NEGATIVE_AUDIO_LEN {
                         let mut state = voice_state().write().unwrap_poison();
@@ -2713,40 +2704,27 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
                 if !already_had_speech || was_waiting_for_silence {
                     set_status(VoiceStatus::ListeningDuringEnrollment { sample, total });
                 }
-                ctx.wake.utterance_had_speech = true;
-                ctx.wake.utterance_silence_samples = 0;
-            } else if ctx.wake.utterance_had_speech {
-                // One VAD-positive frame after sustained speech: reset silence, which rides over
-                // brief VAD gaps in continuous speech.
-                ctx.wake.utterance_silence_samples = 0;
             }
-        } else {
-            ctx.wake.vad_positives_in_a_row = 0;
-
-            if ctx.wake.utterance_had_speech {
-                ctx.wake.utterance_silence_samples += HOP_LENGTH;
-
-                // Inline silence reset, partly duplicating the extracted boundary logic, so
-                // post-utterance silence in the same chunk still accumulates into
-                // `negative_audio_buf`.
-                let silence_ui_check = ctx.wake.utterance_silence_samples;
-
-                if ctx.wake.utterance_silence_samples >= ENROLLMENT_SILENCE_THRESHOLD_SAMPLES {
-                    ctx.wake.utterance_had_speech = false;
-                    ctx.wake.utterance_silence_samples = 0;
-                    ctx.wake.enrollment_no_speech_frame_count = 0;
-                    ctx.wake.vad_positives_in_a_row = 0;
-                }
-
-                // First 200ms of silence shows "Keep silent to confirm…", using the pre-reset
-                // snapshot.
-                if silence_ui_check < SILENCE_UI_GATE_SAMPLES {
+            UtteranceEvent::TrailingSilence { silence_samples } => {
+                // First 200ms of silence shows "Keep silent to confirm…".
+                if silence_samples < SILENCE_UI_GATE_SAMPLES {
                     set_status(VoiceStatus::WaitingForSilenceDuringEnrollment { sample, total });
                 }
-            } else {
-                ctx.wake
-                    .negative_audio_buf
-                    .extend_from_slice(&frame[..HOP_LENGTH]);
+            }
+            UtteranceEvent::Completed {
+                audio,
+                silence_samples,
+            } => {
+                ctx.wake.enrollment_no_speech_frame_count = 0;
+                if silence_samples < SILENCE_UI_GATE_SAMPLES {
+                    set_status(VoiceStatus::WaitingForSilenceDuringEnrollment { sample, total });
+                }
+                if !audio.is_empty() {
+                    ctx.wake.enrollment_pending.push_back(audio);
+                }
+            }
+            UtteranceEvent::Silence => {
+                ctx.wake.negative_audio_buf.extend_from_slice(hop);
 
                 // Pre-speech silence: count consecutive non-VAD frames and, at
                 // [`ENROLLMENT_NO_SPEECH_TIMEOUT_FRAMES`], warn so the user speaks louder.
@@ -2767,26 +2745,6 @@ fn handle_enrollment_audio(samples: &[f32], ctx: &mut PipelineCtx, sample: usize
 
     if consumed > 0 {
         ctx.wake.audio_buffer.drain(..consumed);
-    }
-
-    // Hand the accumulated audio and VAD decisions to the same boundary algorithm;
-    // `emitted_utterances` counts what was already processed.
-    if !ctx.wake.frame_vad.is_empty() {
-        let utterances = segment_utterances_by_vad(&ctx.wake.frame_raw_audio, &ctx.wake.frame_vad);
-
-        while utterances.len() > ctx.wake.emitted_utterances {
-            let new_idx = ctx.wake.emitted_utterances;
-            ctx.wake.emitted_utterances += 1;
-
-            let utterance = utterances[new_idx].clone();
-            ctx.wake.enrollment_pending.push_back(utterance);
-
-            ctx.wake.utterance_had_speech = false;
-            ctx.wake.utterance_silence_samples = 0;
-            ctx.wake.vad_positives_in_a_row = 0;
-            ctx.wake.enrollment_no_speech_frame_count = 0;
-            // `noise_rms_estimate` is not reset here: the main loop consumes it later.
-        }
     }
 }
 
@@ -2821,9 +2779,8 @@ struct Phase3Progress {
     completed_chunks: Vec<Vec<f32>>,
 }
 
-/// Pure Phase-3 frame processing over caller-supplied VAD decisions, mirroring
-/// [`segment_utterances_by_vad`]: state is threaded explicitly and the decision per hop is
-/// injected, so tests drive segmentation deterministically.
+/// Pure Phase-3 frame processing over caller-supplied VAD decisions: state is threaded explicitly
+/// and the decision per hop is injected, so tests drive segmentation deterministically.
 ///
 /// Frames start at the `processed` watermark, not the buffer head, so each hop reaches the VAD and
 /// the speech counter exactly once across mic chunks — the counter must stay a monotone 1:1 record
@@ -2892,8 +2849,8 @@ fn process_phase3_frames(
 /// Process incoming audio for Phase 3: extend [`Wake::phase3_audio_buf`] and run
 /// [`process_phase3_frames`], feeding each hop to the Phase-3 VAD exactly once. Finished chunks
 /// land in `voice_state().owner_negative_chunks` via [`push_owner_negative_chunk`], where they
-/// survive a mic reset. It touches none of the enrollment path's state — no `frame_vad` or
-/// `frame_raw_audio`, and no no-speech warning counter.
+/// survive a mic reset. It touches none of the enrollment path's state — no [`UtteranceTracker`]
+/// and no no-speech warning counter.
 fn handle_negative_collection_audio(samples: &[f32], ctx: &mut PipelineCtx) {
     ctx.wake.phase3_audio_buf.extend_from_slice(samples);
     let progress = process_phase3_frames(
@@ -3365,13 +3322,14 @@ mod tests {
         ctx.wake.post_fire_discard_samples = 1000;
         ctx.wake.recording_had_speech = true;
         ctx.wake.negative_audio_buf = vec![0.5; 50];
-        ctx.wake.frame_vad = vec![true; 3];
-        ctx.wake.frame_raw_audio = vec![0.5; 200];
-        ctx.wake.emitted_utterances = 2;
-        ctx.wake.utterance_had_speech = true;
-        ctx.wake.utterance_silence_samples = 500;
+        ctx.wake.utterance_tracker = UtteranceTracker {
+            buf: vec![0.5; 50],
+            had_speech: true,
+            silence_samples: 500,
+            speech_end_len: 50,
+            positives_in_a_row: 5,
+        };
         ctx.wake.enrollment_no_speech_frame_count = 3;
-        ctx.wake.vad_positives_in_a_row = 5;
         ctx.wake.enrollment_pending.push_back(vec![0.5; 50]);
         ctx.wake.noise_rms_estimate = Some(0.1);
         ctx.collecting_negatives = true;
@@ -3395,14 +3353,8 @@ mod tests {
         assert!(!ctx.wake.recording_had_speech);
         assert!(ctx.wake.negative_audio_buf.is_empty());
 
-        assert!(ctx.wake.frame_vad.is_empty());
-        assert!(ctx.wake.frame_raw_audio.is_empty());
-        assert_eq!(ctx.wake.emitted_utterances, 0);
-
-        assert!(!ctx.wake.utterance_had_speech);
-        assert_eq!(ctx.wake.utterance_silence_samples, 0);
+        assert_eq!(ctx.wake.utterance_tracker, UtteranceTracker::default());
         assert_eq!(ctx.wake.enrollment_no_speech_frame_count, 0);
-        assert_eq!(ctx.wake.vad_positives_in_a_row, 0);
         assert!(ctx.wake.enrollment_pending.is_empty());
         assert!(ctx.wake.noise_rms_estimate.is_none());
 
@@ -3480,5 +3432,87 @@ mod tests {
         let state = voice_state().read().unwrap_poison();
         assert!(state.enrollment_embeddings.is_empty());
         assert!(state.negative_audio_chunks.is_empty());
+    }
+
+    fn speech_hop(value: f32) -> Vec<f32> {
+        vec![value; HOP_LENGTH]
+    }
+
+    /// Drive trailing silence to the end threshold and return the completed utterance.
+    fn finish_utterance(tracker: &mut UtteranceTracker) -> Vec<f32> {
+        let silence_hops = ENROLLMENT_SILENCE_THRESHOLD_SAMPLES / HOP_LENGTH;
+        for _ in 1..silence_hops {
+            assert!(matches!(
+                tracker.push_hop(&[0.0; HOP_LENGTH], false),
+                UtteranceEvent::TrailingSilence { .. }
+            ));
+        }
+        match tracker.push_hop(&[0.0; HOP_LENGTH], false) {
+            UtteranceEvent::Completed { audio, .. } => audio,
+            other => panic!("expected Completed, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn utterance_tracker_confirms_speech_and_cuts_trailing_silence() {
+        let mut tracker = UtteranceTracker::new();
+        let first = speech_hop(0.1);
+        let second = speech_hop(0.2);
+
+        assert!(matches!(
+            tracker.push_hop(&first, true),
+            UtteranceEvent::SpeechConfirmed {
+                already_had_speech: false,
+                was_waiting_for_silence: false,
+            }
+        ));
+
+        // Brief silence does not end the utterance; resumed speech continues it.
+        assert!(matches!(
+            tracker.push_hop(&[0.9; HOP_LENGTH], false),
+            UtteranceEvent::TrailingSilence { silence_samples } if silence_samples == HOP_LENGTH
+        ));
+        assert!(matches!(
+            tracker.push_hop(&second, true),
+            UtteranceEvent::SpeechConfirmed {
+                already_had_speech: true,
+                was_waiting_for_silence: true,
+            }
+        ));
+
+        let audio = finish_utterance(&mut tracker);
+        let mut expected = first;
+        expected.extend_from_slice(&second);
+        assert_eq!(
+            audio, expected,
+            "mid-utterance and trailing silence must not enter the utterance"
+        );
+        assert_eq!(tracker, UtteranceTracker::default());
+    }
+
+    #[test]
+    fn utterance_tracker_emits_each_utterance_separately() {
+        let mut tracker = UtteranceTracker::new();
+        let first = speech_hop(0.1);
+        let second = speech_hop(0.2);
+
+        assert!(matches!(
+            tracker.push_hop(&first, true),
+            UtteranceEvent::SpeechConfirmed { .. }
+        ));
+        assert_eq!(finish_utterance(&mut tracker), first);
+
+        assert!(matches!(
+            tracker.push_hop(&[0.0; HOP_LENGTH], false),
+            UtteranceEvent::Silence
+        ));
+        assert!(matches!(
+            tracker.push_hop(&second, true),
+            UtteranceEvent::SpeechConfirmed {
+                already_had_speech: false,
+                was_waiting_for_silence: false,
+            }
+        ));
+        assert_eq!(finish_utterance(&mut tracker), second);
     }
 }
