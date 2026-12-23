@@ -48,11 +48,7 @@ static OWNED: tokio::sync::Mutex<Option<Owned>> = tokio::sync::Mutex::const_new(
 static ENSURE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 pub(super) fn root() -> Option<PathBuf> {
-    Some(
-        crate::config::default_config_dir()
-            .ok()?
-            .join("telegram-bot-api"),
-    )
+    Some(crate::config::storage_root()?.join("telegram-bot-api"))
 }
 
 /// TDLib's own state, kept stable across binary updates so the bot's session survives one.
@@ -438,22 +434,29 @@ pub(super) async fn alive(instance: &Instance) -> bool {
     verify(instance) && probe(instance.port).await
 }
 
+/// The recorded server, only when its start time proves it is the process this product started.
+/// A stale record is cleared and `None` returned, as for no record at all: whatever that pid names
+/// now is not this product's server — neither signalled nor handed the token, and after a reboot
+/// it may name any process of this user.
+fn take_verified_record() -> Option<Instance> {
+    let instance = read_record()?;
+    if verify(&instance) {
+        return Some(instance);
+    }
+    tracing::debug!(
+        pid = instance.pid,
+        "telegram-bot-api: the record names no process this product started"
+    );
+    clear_record();
+    None
+}
+
 /// Adopt one that proves itself and answers, stop one that does not, and leave no record pointing
 /// at either.
 pub(super) async fn adopt_or_reap() {
-    let Some(instance) = read_record() else {
+    let Some(instance) = take_verified_record() else {
         return;
     };
-    if !verify(&instance) {
-        // Whatever that pid names now, it is not this product's server: neither signalled nor
-        // handed the token.
-        tracing::debug!(
-            pid = instance.pid,
-            "telegram-bot-api: the record names no process this product started"
-        );
-        clear_record();
-        return;
-    }
     if probe(instance.port).await {
         tracing::info!(
             port = instance.port,
@@ -481,19 +484,9 @@ async fn stop_process() {
         clear_record();
         return;
     }
-    let Some(instance) = read_record() else {
+    let Some(instance) = take_verified_record() else {
         return;
     };
-    // Never signal a pid the record cannot prove: after a reboot it may name any process of this
-    // user.
-    if !verify(&instance) {
-        tracing::debug!(
-            pid = instance.pid,
-            "telegram-bot-api: the record names no process this product started"
-        );
-        clear_record();
-        return;
-    }
     terminate_pid(instance.pid).await;
     if crate::util::process_alive(instance.pid) {
         tracing::warn!(
@@ -653,5 +646,33 @@ mod tests {
             start: start + 1,
             ..record
         }));
+    }
+
+    #[test]
+    fn a_stale_record_is_cleared_and_a_proven_one_kept() {
+        let pid = std::process::id();
+        let start =
+            crate::util::process_identity(pid).expect("the current process has a start time");
+        let proven = Instance {
+            pid,
+            port: 1,
+            version: None,
+            credentials: String::new(),
+            start,
+        };
+        let path = record_path().expect("the record path resolves");
+
+        write_record(&Instance {
+            start: 0,
+            ..proven.clone()
+        })
+        .expect("write the record");
+        assert!(take_verified_record().is_none());
+        assert!(!path.exists());
+
+        write_record(&proven).expect("write the record");
+        assert!(take_verified_record().is_some());
+        assert!(path.exists());
+        clear_record();
     }
 }
