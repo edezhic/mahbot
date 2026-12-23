@@ -745,10 +745,13 @@ impl EditorBuffer {
             };
 
             self.edit_text(|text| {
+                let ranges = line_ranges(text);
                 let mut new_text = text.to_string();
-                for line_idx in sl..=el {
-                    let offset = line_col_to_byte_offset(&new_text, line_idx, 0);
-                    new_text.insert(offset, '\t');
+                // Bottom-up, so byte offsets of earlier lines stay valid.
+                for line_idx in (sl..=el).rev() {
+                    if let Some(&(line_start, _)) = ranges.get(line_idx) {
+                        new_text.insert(line_start, '\t');
+                    }
                 }
                 (new_text, None)
             });
@@ -791,23 +794,19 @@ impl EditorBuffer {
 
             let mut modified_lines: Vec<usize> = Vec::new();
             self.edit_text(|text| {
+                let ranges = line_ranges(text);
                 let mut new_text = text.to_string();
 
                 // Bottom-up, so byte offsets of earlier lines stay valid.
                 for line_idx in (sl..=el).rev() {
-                    let line_text = new_text.lines().nth(line_idx).unwrap_or("").to_string();
-                    let leading_count = line_text
-                        .chars()
-                        .take_while(|c| *c == ' ' || *c == '\t')
-                        .count();
-                    if leading_count == 0 {
+                    let Some(&(line_start, _)) = ranges.get(line_idx) else {
+                        continue;
+                    };
+                    if !matches!(text.as_bytes().get(line_start), Some(b' ' | b'\t')) {
                         continue;
                     }
                     modified_lines.push(line_idx);
-                    let remove_count = 1.min(leading_count);
-                    let remove_bytes = line_text[..remove_count].len();
-                    let line_start = line_col_to_byte_offset(&new_text, line_idx, 0);
-                    new_text.replace_range(line_start..line_start + remove_bytes, "");
+                    new_text.remove(line_start);
                 }
 
                 (new_text, None)
@@ -837,21 +836,14 @@ impl EditorBuffer {
                 .map(|l| l.text().to_string())
                 .unwrap_or_default();
 
-            let leading_spaces = line_text
-                .chars()
-                .take_while(|c| *c == ' ' || *c == '\t')
-                .count();
-            if leading_spaces == 0 {
+            if !matches!(line_text.as_bytes().first(), Some(b' ' | b'\t')) {
                 return;
             }
-
-            let remove_count = 1.min(leading_spaces);
-            let remove_bytes = line_text[..remove_count].len();
 
             self.edit_text(|text| {
                 let mut new_text = text.to_string();
                 let line_start = line_col_to_byte_offset(text, cl, 0);
-                new_text.replace_range(line_start..line_start + remove_bytes, "");
+                new_text.remove(line_start);
                 let new_col = self.cursor_col.get().saturating_sub(1);
                 (new_text, Some((cl, new_col)))
             });
@@ -987,8 +979,9 @@ impl EditorBuffer {
         let mut replacements: Vec<(usize, usize, String)> = Vec::new();
         let mut first_toggled_col = None;
 
+        let ranges = line_ranges(&text);
         for line_idx in start_line..=end_line {
-            let Some((ls, le)) = line_byte_range(&text, line_idx) else {
+            let Some(&(ls, le)) = ranges.get(line_idx) else {
                 continue;
             };
             let line_slice = &text[ls..le];
@@ -1328,25 +1321,20 @@ fn line_col_to_byte_offset(text: &str, line: usize, col: usize) -> usize {
     byte_offset
 }
 
-fn line_byte_range(text: &str, line_idx: usize) -> Option<(usize, usize)> {
-    if text.is_empty() {
-        return (line_idx == 0).then_some((0, 0));
-    }
-    let mut current = 0usize;
-    let mut start = 0usize;
+/// Byte ranges of every logical line, matching `line_col_to_byte_offset`'s line indexing: each
+/// range includes its trailing `\n`, and empty text or a trailing newline yields a final empty
+/// range at `text.len()`.
+fn line_ranges(text: &str) -> Vec<(usize, usize)> {
+    let mut ranges = Vec::new();
+    let mut start = 0;
     for (i, b) in text.bytes().enumerate() {
         if b == b'\n' {
-            if current == line_idx {
-                return Some((start, i + 1));
-            }
-            current += 1;
+            ranges.push((start, i + 1));
             start = i + 1;
         }
     }
-    if current == line_idx {
-        return Some((start, text.len()));
-    }
-    None
+    ranges.push((start, text.len()));
+    ranges
 }
 
 fn split_line_body_and_ending(line: &str) -> (&str, &str) {
@@ -1361,16 +1349,15 @@ fn split_line_body_and_ending(line: &str) -> (&str, &str) {
 
 fn logical_lines(text: &str) -> Vec<(String, String)> {
     let mut lines = Vec::new();
-    let mut idx = 0;
-    while let Some((ls, le)) = line_byte_range(text, idx) {
-        // The post-loop range is empty: the phantom line after a trailing newline. Excluding it
-        // keeps a trailing newline from being treated as a movable empty line.
+    for (ls, le) in line_ranges(text) {
+        // The final range is empty when text is empty or ends with a newline: the phantom line
+        // after a trailing newline. Excluding it keeps a trailing newline from being treated as a
+        // movable empty line.
         if ls == le {
             break;
         }
         let (body, ending) = split_line_body_and_ending(&text[ls..le]);
         lines.push((body.to_string(), ending.to_string()));
-        idx += 1;
     }
     if lines.is_empty() {
         lines.push((String::new(), String::new()));

@@ -50,6 +50,22 @@ fn test_multiline_indent_preserves_selection() {
 }
 
 #[test]
+fn test_multiline_unindent_mixed_whitespace() {
+    let buf = EditorBuffer::with_text(" a\nb\n\tc", None);
+    buf.move_to(0, 0);
+    buf.perform_action(EditorAction::SelectTo { line: 2, col: 100 });
+
+    buf.perform_action(EditorAction::Unindent);
+    assert_eq!(buf.text(), "a\nb\nc");
+    assert!(buf.cursor().selection.is_some());
+
+    // Lines with no leading whitespace are a no-op.
+    buf.perform_action(EditorAction::Unindent);
+    assert_eq!(buf.text(), "a\nb\nc");
+    assert!(buf.cursor().selection.is_some());
+}
+
+#[test]
 fn test_line_col_roundtrip() {
     let text = "hello\nworld\nfoo";
     for (line, line_text) in text.lines().enumerate() {
@@ -78,6 +94,37 @@ fn test_line_helpers_preserve_crlf_on_move_down() {
         detect_line_ending(text),
     );
     assert_eq!(reassemble_lines(&lines), "a\r\nc\r\nb");
+}
+
+#[test]
+fn test_line_ranges_matches_line_indexing() {
+    let cases: &[(&str, &[(usize, usize)])] = &[
+        ("", &[(0, 0)]),
+        ("a", &[(0, 1)]),
+        ("a\n", &[(0, 2), (2, 2)]),
+        ("a\nb", &[(0, 2), (2, 3)]),
+        ("a\r\nb\r\n", &[(0, 3), (3, 6), (6, 6)]),
+    ];
+    for &(text, expected) in cases {
+        assert_eq!(line_ranges(text), expected, "line_ranges({text:?})");
+    }
+}
+
+#[test]
+fn test_multiline_toggle_line_comment_roundtrip() {
+    let original = "fn a() {}\n    fn b() {}\n";
+    let buf = EditorBuffer::with_text(original, Some(HighlightLanguage::Rust));
+    buf.move_to(0, 0);
+    buf.perform_action(EditorAction::SelectTo { line: 1, col: 100 });
+
+    buf.perform_action(EditorAction::ToggleLineComment);
+    assert_eq!(buf.text(), "// fn a() {}\n    // fn b() {}\n");
+    assert_eq!(buf.cursor().line, 0);
+    assert_eq!(buf.cursor().column, 3);
+
+    buf.perform_action(EditorAction::SelectTo { line: 1, col: 100 });
+    buf.perform_action(EditorAction::ToggleLineComment);
+    assert_eq!(buf.text(), original);
 }
 
 #[test]
