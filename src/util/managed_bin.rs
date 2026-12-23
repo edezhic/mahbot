@@ -85,39 +85,9 @@ pub(crate) fn download_client() -> Result<&'static reqwest::Client, String> {
         .map_err(Clone::clone)
 }
 
-/// One page of a GitHub release listing — the only place a prerelease is named, which is why such a
-/// stream is read here. `subject` names what is looked up, since the failure is recorded verbatim.
-/// `None` is JSON that is not a release array (an API error, a proxy's answer).
-pub(crate) async fn release_page(
-    url: &str,
-    page: u32,
-    subject: &str,
-) -> Result<Option<Vec<serde_json::Value>>, String> {
-    let separator = if url.contains('?') { '&' } else { '?' };
-    let url = format!("{url}{separator}per_page={LISTING_PAGE_SIZE}&page={page}");
-    let response = download_client()?
-        .get(&url)
-        .timeout(METADATA_TIMEOUT)
-        .send()
-        .await
-        .map_err(|e| format!("{subject} could not be fetched: {}", request_reason(&e)))?;
-    if !response.status().is_success() {
-        return Err(format!(
-            "{subject} could not be fetched: HTTP {}",
-            response.status()
-        ));
-    }
-    let listing: serde_json::Value = response
-        .json()
-        .await
-        .map_err(|e| format!("{subject} could not be read: {}", request_reason(&e)))?;
-    Ok(match listing {
-        serde_json::Value::Array(releases) => Some(releases),
-        _ => None,
-    })
-}
-
-pub(crate) async fn fetch_sha256_sums(url: &str, subject: &str) -> Result<String, String> {
+/// Fetches a release's small metadata file on the metadata timeout; `subject` names what is looked
+/// up, since the failure is recorded verbatim.
+async fn metadata_get(url: &str, subject: &str) -> Result<reqwest::Response, String> {
     let response = download_client()?
         .get(url)
         .timeout(METADATA_TIMEOUT)
@@ -130,7 +100,33 @@ pub(crate) async fn fetch_sha256_sums(url: &str, subject: &str) -> Result<String
             response.status()
         ));
     }
-    response
+    Ok(response)
+}
+
+/// One page of a GitHub release listing — the only place a prerelease is named, which is why such a
+/// stream is read here. `subject` names what is looked up, since the failure is recorded verbatim.
+/// `None` is JSON that is not a release array (an API error, a proxy's answer).
+pub(crate) async fn release_page(
+    url: &str,
+    page: u32,
+    subject: &str,
+) -> Result<Option<Vec<serde_json::Value>>, String> {
+    let separator = if url.contains('?') { '&' } else { '?' };
+    let url = format!("{url}{separator}per_page={LISTING_PAGE_SIZE}&page={page}");
+    let response = metadata_get(&url, subject).await?;
+    let listing: serde_json::Value = response
+        .json()
+        .await
+        .map_err(|e| format!("{subject} could not be read: {}", request_reason(&e)))?;
+    Ok(match listing {
+        serde_json::Value::Array(releases) => Some(releases),
+        _ => None,
+    })
+}
+
+pub(crate) async fn fetch_sha256_sums(url: &str, subject: &str) -> Result<String, String> {
+    metadata_get(url, subject)
+        .await?
         .text()
         .await
         .map_err(|e| format!("{subject} could not be read: {}", request_reason(&e)))
