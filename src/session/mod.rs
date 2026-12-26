@@ -478,6 +478,7 @@ pub(crate) enum MetadataColumn {
     Provider,
     ContextBlockLen,
     ContextVersion,
+    LastActivity,
 }
 
 impl MetadataColumn {
@@ -489,6 +490,7 @@ impl MetadataColumn {
             Self::Provider => "provider",
             Self::ContextBlockLen => "context_block_len",
             Self::ContextVersion => "context_version",
+            Self::LastActivity => "last_activity",
         }
     }
 }
@@ -760,6 +762,44 @@ impl SessionStore {
         serde_json::from_str(&raw).ok()
     }
 
+    /// The session's own last activity (its last transcript write); `None` when missing or
+    /// unreadable.
+    async fn last_activity(&self, agent_id: &str) -> Option<DateTime<Utc>> {
+        let raw = self
+            .get_metadata_value(agent_id, MetadataColumn::LastActivity)
+            .await?;
+        db::parse_utc_timestamp(&raw).ok()
+    }
+
+    /// The provider recorded for a conversation, dropped when the session has been idle for
+    /// [`crate::providers::selection::PIN_IDLE_RESET_HOURS`] hours: the stored pin is cleared and
+    /// the model's in-process outage marks are forgotten.
+    pub(crate) async fn provider_for_resume(
+        &self,
+        agent_id: &str,
+    ) -> Option<crate::providers::selection::StoredProvider> {
+        let stored = self.get_provider(agent_id).await?;
+        if !crate::providers::selection::pin_expired(self.last_activity(agent_id).await, Utc::now())
+        {
+            return Some(stored);
+        }
+        tracing::info!(
+            agent_id = %agent_id,
+            model = %stored.model,
+            provider = %stored.provider,
+            "Session idle — dropping the pinned provider"
+        );
+        crate::providers::selection::forget_outages(&stored.model);
+        if let Err(e) = self.set_provider(agent_id, None).await {
+            tracing::warn!(
+                agent_id = %agent_id,
+                error = %e,
+                "Failed to clear the idle session's provider"
+            );
+        }
+        None
+    }
+
     /// Record the conversation's provider; returns whether the row took it.
     pub(crate) async fn set_provider(
         &self,
@@ -922,10 +962,11 @@ impl SessionStore {
     }
 }
 
-/// `/clear`: delete the session's rows and reset its transcript metadata; the conversation remains
-/// and its `activity_at` moves forward. `running` rows live in the new session.
+/// `/clear`: delete the session's rows and reset its transcript metadata and pinned provider; the
+/// conversation remains and its `activity_at` moves forward. `running` rows live in the new session.
 pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
     let store = store();
+    let stored = store.get_provider(agent_id).await;
     let conversation = agent_id.to_string();
     crate::db::write_tx(&store.conn, move |tx| {
         let conversation = conversation.clone();
@@ -938,7 +979,7 @@ pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
             let now = db::now();
             tx.execute(
                 "UPDATE session_metadata SET message_count = 0, token_length = 0, \
-                 context_version = 0, last_activity = ?1 WHERE agent_id = ?2",
+                 context_version = 0, provider = NULL, last_activity = ?1 WHERE agent_id = ?2",
                 params![now.as_str(), conversation.as_str()],
             )
             .await?;
@@ -947,6 +988,9 @@ pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
         })
     })
     .await?;
+    if let Some(stored) = stored {
+        crate::providers::selection::forget_outages(&stored.model);
+    }
     crate::agent::conversation_loop::forget_media_failures(agent_id);
     Ok(
         "Session cleared — the conversation stays open and the next message starts a new session."
@@ -1350,6 +1394,18 @@ mod tests {
             .set_token_length(&agent_id, Some(1234))
             .await
             .expect("seed token length");
+        let model = format!("session-clear/{}", crate::generate_id());
+        let pin = crate::providers::selection::StoredProvider {
+            model: model.clone(),
+            provider: "second".to_string(),
+        };
+        assert!(
+            store
+                .set_provider(&agent_id, Some(&pin))
+                .await
+                .expect("seed provider")
+        );
+        crate::providers::selection::force_outage(&model, "first", std::time::Instant::now());
         store
             .conn
             .execute(
@@ -1386,12 +1442,125 @@ mod tests {
             Some(0)
         );
         assert_eq!(rows[0].get::<i64>(2).expect("context_version"), 0);
+        assert_eq!(
+            store.get_provider(&agent_id).await,
+            None,
+            "the pinned provider is dropped"
+        );
+        assert!(
+            !crate::providers::selection::is_failing(&model, "first"),
+            "the model's outage marks are forgotten"
+        );
 
         let tx = store.conn.begin_tx().await.expect("begin cleanup tx");
         crate::conversations::delete_tx(&tx, &agent_id)
             .await
             .expect("delete conversation");
         tx.commit().await.expect("commit cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_active_session_keeps_its_pinned_provider() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+        let agent_id = format!("session_pin_active_{}", crate::generate_id());
+        store
+            .batch_append(&agent_id, &[ChatMessage::user("hi")])
+            .await
+            .expect("seed session");
+        let pin = crate::providers::selection::StoredProvider {
+            model: format!("session-pin-active/{}", crate::generate_id()),
+            provider: "first".to_string(),
+        };
+        assert!(
+            store
+                .set_provider(&agent_id, Some(&pin))
+                .await
+                .expect("seed provider")
+        );
+        assert_eq!(store.provider_for_resume(&agent_id).await, Some(pin));
+        assert!(
+            store.get_provider(&agent_id).await.is_some(),
+            "the pin stays stored"
+        );
+        store.delete(&agent_id).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_idle_session_drops_its_pinned_provider_and_outage_marks() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+        let agent_id = format!("session_pin_idle_{}", crate::generate_id());
+        store
+            .batch_append(&agent_id, &[ChatMessage::user("hi")])
+            .await
+            .expect("seed session");
+        let model = format!("session-pin-idle/{}", crate::generate_id());
+        let pin = crate::providers::selection::StoredProvider {
+            model: model.clone(),
+            provider: "second".to_string(),
+        };
+        assert!(
+            store
+                .set_provider(&agent_id, Some(&pin))
+                .await
+                .expect("seed provider")
+        );
+        crate::providers::selection::force_outage(&model, "first", std::time::Instant::now());
+        let idle_since =
+            Utc::now() - chrono::Duration::hours(crate::providers::selection::PIN_IDLE_RESET_HOURS);
+        store
+            .conn
+            .execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                params![idle_since.to_rfc3339(), agent_id.clone()],
+            )
+            .await
+            .expect("age the session");
+
+        assert_eq!(store.provider_for_resume(&agent_id).await, None);
+        assert_eq!(
+            store.get_provider(&agent_id).await,
+            None,
+            "the dropped pin is persisted"
+        );
+        assert!(
+            !crate::providers::selection::is_failing(&model, "first"),
+            "the model's outage marks are forgotten"
+        );
+        store.delete(&agent_id).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_last_activity_counts_as_idle() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+        let agent_id = format!("session_pin_unreadable_{}", crate::generate_id());
+        store
+            .batch_append(&agent_id, &[ChatMessage::user("hi")])
+            .await
+            .expect("seed session");
+        let pin = crate::providers::selection::StoredProvider {
+            model: format!("session-pin-unreadable/{}", crate::generate_id()),
+            provider: "first".to_string(),
+        };
+        assert!(
+            store
+                .set_provider(&agent_id, Some(&pin))
+                .await
+                .expect("seed provider")
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE session_metadata SET last_activity = 'not-a-timestamp' WHERE agent_id = ?1",
+                params![agent_id.clone()],
+            )
+            .await
+            .expect("corrupt activity");
+        assert_eq!(store.provider_for_resume(&agent_id).await, None);
+        assert_eq!(store.get_provider(&agent_id).await, None);
+        store.delete(&agent_id).await.expect("cleanup");
     }
 
     #[test]

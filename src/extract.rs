@@ -193,10 +193,15 @@ pub(crate) async fn transform(
         &[("{{schema}}", &extract.canonical()), ("{{answer}}", answer)],
     );
     let mut request = crate::agent::chat_request(step.role, None, Vec::new());
-    // The call runs on the provider and model recorded for the step's conversation; nothing
-    // recorded falls back to the role's model.
+    // The call runs on the provider and model recorded for the step's conversation, unless the
+    // session has been idle long enough to drop the pin; nothing recorded falls back to the role's
+    // model.
     let recorded = match step.conversation {
-        Some(conversation) => crate::session::store().get_provider(conversation).await,
+        Some(conversation) => {
+            crate::session::store()
+                .provider_for_resume(conversation)
+                .await
+        }
         None => None,
     };
     if let Some(stored) = &recorded {
@@ -689,6 +694,83 @@ mod tests {
             sent.contains(&escaped),
             "the schema is rendered into the same turn: {sent}"
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(config_persist, provider, drain)]
+    async fn an_idle_conversation_drops_its_pin_before_extraction() {
+        use crate::providers::selection;
+
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        let model = format!("extraction/idle-reset/{}", crate::generate_id());
+        assert!(crate::config::CONFIG.set_string_field("worker_model", &model));
+        let _order = crate::config::test_slot_routing_order(
+            crate::config::ModelSlot::Worker,
+            &model,
+            "first, second",
+        );
+        let conversation = format!("extract_idle_{}", crate::generate_id());
+        let store = crate::session::store();
+        store
+            .batch_append(&conversation, &[crate::ChatMessage::user("q")])
+            .await
+            .expect("seed session");
+        let pin = selection::StoredProvider {
+            model: model.clone(),
+            provider: "second".to_string(),
+        };
+        assert!(
+            store
+                .set_provider(&conversation, Some(&pin))
+                .await
+                .expect("seed pin")
+        );
+        selection::force_outage(&model, "first", std::time::Instant::now());
+        let idle_since =
+            chrono::Utc::now() - chrono::Duration::hours(selection::PIN_IDLE_RESET_HOURS);
+        store
+            .conn
+            .execute(
+                "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = ?2",
+                crate::db::params![idle_since.to_rfc3339(), conversation.clone()],
+            )
+            .await
+            .expect("age the session");
+
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let schema = schema(json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "required": ["a"],
+        }));
+        let step = StepContext {
+            role: crate::Role::Worker,
+            usage_role: None,
+            usage_user: None,
+            workspace: "ws",
+            conversation: Some(&conversation),
+            parent: None,
+        };
+        transform(&schema, &step, "the answer")
+            .await
+            .expect("the transformation returns JSON");
+
+        let fingerprints = fake.request_fingerprints.lock().unwrap().clone();
+        assert!(
+            fingerprints[0].contains(r#"provider: Some("first")"#),
+            "the reset selects from the top of the priority list: {}",
+            fingerprints[0]
+        );
+        assert_eq!(
+            store.get_provider(&conversation).await,
+            None,
+            "the dropped pin is persisted"
+        );
+        store.delete(&conversation).await.expect("cleanup");
     }
 
     #[tokio::test]

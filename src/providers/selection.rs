@@ -3,9 +3,11 @@
 //! A conversation holds exactly ONE entry of the model's priority list: **choosing** takes the
 //! first candidate with no outage on record, **leaving** it needs an outage that has outlasted
 //! [`MOVE_AFTER`] — a blip is waited out, because the prompt cache lives at the provider that wrote
-//! it. The held entry is kept without re-evaluation against the top while it serves; an exhausted
-//! list falls back to the top entry. Only a listed provider can be held, so an edit that leaves it
-//! listed changes nothing, while deleting it from the list re-selects on the next call.
+//! it. The held entry is kept without re-evaluation against the top while it serves, until the
+//! session has been idle for [`PIN_IDLE_RESET_HOURS`] hours: the caller drops the pin and the
+//! model's outage marks then, so the next call selects from the top again. An exhausted list falls
+//! back to the top entry. Only a listed provider can be held, so an edit that leaves it listed
+//! changes nothing, while deleting it from the list re-selects on the next call.
 //!
 //! Availability is learned from our own calls and lives in memory only, so a restart gives every
 //! provider a fresh chance. Every retry ladder applies the same switching rule — this module owns
@@ -15,11 +17,16 @@ use std::collections::HashMap;
 use std::sync::RwLock;
 use std::time::{Duration, Instant};
 
+use chrono::{DateTime, Utc};
+
 use crate::config::{CONFIG, ModelSlot, is_default_endpoint, parse_provider_order};
 use crate::util::UnwrapPoison;
 
 /// How long a provider must keep failing before a conversation may leave it.
 pub(crate) const MOVE_AFTER: Duration = Duration::from_secs(300);
+
+/// Hours of session inactivity after which a conversation drops its pinned provider.
+pub(crate) const PIN_IDLE_RESET_HOURS: i64 = 4;
 
 /// The durable pair: the provider held and the model it was chosen for.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -233,6 +240,20 @@ pub(crate) fn note_success(model: &str, provider: &str) {
     }
 }
 
+/// Drop the outage record for `model` — a reset conversation retries from the top of the list.
+pub(crate) fn forget_outages(model: &str) {
+    OUTAGES.write().unwrap_poison().remove(model);
+}
+
+/// Whether a session idle since `last_activity` drops its pinned provider: at least
+/// [`PIN_IDLE_RESET_HOURS`] hours, or a missing or unreadable activity time.
+#[must_use]
+pub(crate) fn pin_expired(last_activity: Option<DateTime<Utc>>, now: DateTime<Utc>) -> bool {
+    last_activity.is_none_or(|at| {
+        now.signed_duration_since(at) >= chrono::Duration::hours(PIN_IDLE_RESET_HOURS)
+    })
+}
+
 /// In-memory outage clock, model then provider; unpersisted, so a restart forgives.
 static OUTAGES: std::sync::LazyLock<RwLock<HashMap<String, HashMap<String, Instant>>>> =
     std::sync::LazyLock::new(|| RwLock::new(HashMap::new()));
@@ -309,6 +330,33 @@ mod tests {
             candidates_of(&["first", "second"]),
             Some(&current),
         );
+        assert_eq!(resolved.slug(), Some("first"));
+    }
+
+    #[test]
+    fn a_pin_expires_at_four_hours_of_inactivity() {
+        let now = Utc::now();
+        let window = chrono::Duration::hours(PIN_IDLE_RESET_HOURS);
+        assert!(pin_expired(None, now), "no activity time counts as idle");
+        assert!(
+            pin_expired(Some(now - window), now),
+            "exactly four hours is idle"
+        );
+        assert!(
+            !pin_expired(Some(now - window + chrono::Duration::seconds(1)), now),
+            "under four hours keeps the pin"
+        );
+    }
+
+    #[test]
+    fn forgetting_outages_lets_a_fresh_selection_take_the_top() {
+        let model = "selection/forget-outages";
+        force_outage(model, "first", long_ago());
+        assert!(is_failing(model, "first"));
+        forget_outages(model);
+        assert!(!is_failing(model, "first"));
+        let resolved =
+            ProviderSelection::resolve_with(model, candidates_of(&["first", "second"]), None);
         assert_eq!(resolved.slug(), Some("first"));
     }
 

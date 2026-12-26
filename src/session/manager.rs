@@ -112,12 +112,13 @@ fn role_opening(text: &str) -> String {
 }
 
 impl Session {
-    /// Begin a turn: load the persisted history, token length and provider, record the persisted
-    /// prefix and publish the initial transcript snapshot.
+    /// Begin a turn: load the persisted history, token length and provider (dropping a pin whose
+    /// session has been idle long enough), record the persisted prefix and publish the initial
+    /// transcript snapshot.
     pub(crate) async fn init(&mut self, agent_id: &str) -> Result<()> {
         self.history = crate::session::store().load(agent_id).await;
         self.token_length = crate::session::store().get_token_length(agent_id).await;
-        self.provider = crate::session::store().get_provider(agent_id).await;
+        self.provider = crate::session::store().provider_for_resume(agent_id).await;
         self.persisted_len = self.history.len();
         self.publish_transcript();
         Ok(())
