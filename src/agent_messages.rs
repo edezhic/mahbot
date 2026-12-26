@@ -1368,7 +1368,7 @@ pub(crate) async fn settle_cleanups() {
     }
 }
 
-/// One destination of a turn's answer.
+/// One destination of a turn's delivery.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Destination {
     /// A user's chat: a row to the user (`addressee = user:<name>`) + broadcast + channels,
@@ -1559,9 +1559,26 @@ struct TurnCommit {
     discovery: Vec<DiscoveryAnswer>,
 }
 
+/// One settled request row's place in the turn's delivery order.
+enum RowDelivery {
+    /// A plain request row: its destination receives the turn's answer once.
+    Answer(Destination),
+    /// A schema row's own answer, returned to an asking conversation on its own.
+    Schema {
+        destination: Destination,
+        text: String,
+        row: Box<AgentMessage>,
+    },
+}
+
 /// Complete a turn in one transaction: settle every `running` row of `addressee`, transform each
-/// row's answer by its own schema, insert note rows to request senders, insert the user's
-/// row to the user, and return the deliveries to perform after commit.
+/// row's answer by its own schema, write the turn's deliveries, and return them to perform after
+/// commit.
+///
+/// The answer belongs to the turn, not to a request row: each destination receives the turn's
+/// answer once, however many request rows the turn settled. A schema row's answer stays on its row
+/// (returned to an asking conversation on its own, never sent into a user chat), and a failure
+/// notice is its own delivery, never glued to the answer.
 ///
 /// `result` is the turn's raw answer or its failure. Schema transformations run before the
 /// transaction (they are model calls); the transaction itself is DB-only.
@@ -1588,7 +1605,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             });
             continue;
         }
-        let has_schema = row.work.as_ref().and_then(|w| w.get("schema")).is_some();
+        let has_schema = row_has_schema(&row);
         match transform_row(&conversation, &row, &result.raw_answer).await {
             Ok(answer) => {
                 if has_schema && answer.trim().is_empty() {
@@ -1668,97 +1685,141 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 .collect();
             conversations::touch_tx(tx, addressee).await?;
 
-            // One delivery per destination per turn, merged in id order.
-            let mut deliveries: Vec<Delivery> = Vec::new();
-            let mut destination_index: HashMap<Destination, usize> = HashMap::new();
+            // The answer belongs to the turn, not to a request row: each destination receives it
+            // once, a schema row's own answer is returned to an asking conversation on its own, and
+            // a failure notice is its own delivery.
             let role_label = conv_ref
                 .role()
                 .map(|role| role.as_str().to_string())
                 .unwrap_or_default();
-
-            // The conversation's owner: a (non-guest) Assistant's own chat, the admin assistant
-            // conversation for a manager, none for every other conversation. A manager's owner
-            // conversation is created only when the turn has an answer to deliver to it.
-            let owner = match conv_ref.kind {
-                Kind::Assistant if is_admin_viewer(conv_ref) => Some(Destination::UserChat {
-                    user: conv_ref.account.clone(),
-                }),
-                Kind::Manager
-                    if result_ref.failure.is_none()
-                        && !result_ref.raw_answer.trim().is_empty()
-                        && !settled_now.is_empty() =>
-                {
-                    let spec = conversations::NewConversation::new(Kind::Assistant)
-                        .account(crate::users::ADMIN_USER_NAME);
-                    let admin = conversations::ensure_named_tx(tx, &spec).await?;
-                    Some(Destination::Conversation(admin.id))
-                }
-                _ => None,
-            };
-
-            let mut failed_notifications: Vec<(Destination, String, AgentMessage)> = Vec::new();
+            let mut answer_candidates: HashMap<Destination, Vec<AgentMessage>> = HashMap::new();
+            let mut failed_candidates: HashMap<(Destination, String), Vec<AgentMessage>> =
+                HashMap::new();
+            let mut failed_order: Vec<(Destination, String)> = Vec::new();
+            let mut non_schema_rows: Vec<AgentMessage> = Vec::new();
+            let mut planned: Vec<RowDelivery> = Vec::new();
             for settled_row in &settled_now {
                 let row = &settled_row.row;
+                let schema = row_has_schema(row);
+                if !schema {
+                    non_schema_rows.push(row.clone());
+                }
                 if !row.is_request {
                     continue;
                 }
-                let destination = sender_destination_tx(tx, row).await?;
-                let Some(destination) = destination else {
+                let Some(destination) = sender_destination_tx(tx, row).await? else {
                     continue;
                 };
                 match settled_row.status {
+                    Status::Done if schema => {
+                        // A schema answer is row data: it never goes into a user chat, and returns
+                        // to an asking conversation on its own.
+                        if matches!(destination, Destination::Conversation(_)) {
+                            planned.push(RowDelivery::Schema {
+                                destination,
+                                text: settled_row.answer.clone().unwrap_or_default(),
+                                row: Box::new(row.clone()),
+                            });
+                        }
+                    }
                     Status::Done => {
-                        push_delivery(
-                            &mut deliveries,
-                            &mut destination_index,
-                            &role_label,
-                            destination,
-                            settled_row.answer.clone().unwrap_or_default(),
-                            row,
-                        );
+                        answer_candidates
+                            .entry(destination.clone())
+                            .or_default()
+                            .push(row.clone());
+                        planned.push(RowDelivery::Answer(destination));
                     }
                     Status::Failed if row.parent.is_none() => {
-                        failed_notifications.push((
-                            destination,
-                            settled_row.reason.clone().unwrap_or_default(),
-                            row.clone(),
-                        ));
+                        let key = (destination, settled_row.reason.clone().unwrap_or_default());
+                        if !failed_candidates.contains_key(&key) {
+                            failed_order.push(key.clone());
+                        }
+                        failed_candidates.entry(key).or_default().push(row.clone());
                     }
                     _ => {}
                 }
             }
-            // The owner receives the turn's answer once, when the turn produced one — unless a request row
-            // already delivers to that same destination (one delivery per destination per turn).
-            if result_ref.failure.is_none()
-                && let Some(owner) = owner
-                && !destination_index.contains_key(&owner)
-                && let Some(mut source) = settled_now
-                    .first()
-                    .map(|settled_row| settled_row.row.clone())
-            {
-                source.channel = settled_now
-                    .iter()
-                    .fold(String::new(), |channel, settled_row| {
-                        pick_answer_channel(&channel, &settled_row.row.channel)
-                    });
-                push_delivery(
-                    &mut deliveries,
-                    &mut destination_index,
-                    &role_label,
-                    owner,
-                    result_ref.raw_answer.clone(),
-                    &source,
-                );
+            let mut deliveries: Vec<Delivery> = Vec::new();
+            let mut delivered: HashSet<Destination> = HashSet::new();
+            let mut answered: HashSet<Destination> = HashSet::new();
+            for item in planned {
+                match item {
+                    RowDelivery::Answer(destination) => {
+                        if !answered.insert(destination.clone()) {
+                            continue;
+                        }
+                        let Some(source) = answer_candidates
+                            .get(&destination)
+                            .and_then(|candidates| pick_source(candidates))
+                        else {
+                            continue;
+                        };
+                        if let Some(delivery) = delivery_for(
+                            &role_label,
+                            destination.clone(),
+                            result_ref.raw_answer.clone(),
+                            source,
+                        ) {
+                            delivered.insert(destination);
+                            deliveries.push(delivery);
+                        }
+                    }
+                    RowDelivery::Schema {
+                        destination,
+                        text,
+                        row,
+                    } => {
+                        if let Some(delivery) =
+                            delivery_for(&role_label, destination.clone(), text, &row)
+                        {
+                            delivered.insert(destination);
+                            deliveries.push(delivery);
+                        }
+                    }
+                }
             }
-            for (destination, reason, row) in failed_notifications {
-                push_delivery(
-                    &mut deliveries,
-                    &mut destination_index,
-                    &role_label,
-                    destination,
-                    reason,
-                    &row,
-                );
+            // The conversation's owner: a (non-guest) Assistant's own chat, the admin assistant
+            // conversation for a manager, none for every other conversation. It receives the turn's
+            // answer once when the turn produced one and no delivery already targets it — never for
+            // a turn that settled only schema rows.
+            if result_ref.failure.is_none()
+                && !result_ref.raw_answer.trim().is_empty()
+                && !non_schema_rows.is_empty()
+            {
+                let owner = match conv_ref.kind {
+                    Kind::Assistant if is_admin_viewer(conv_ref) => Some(Destination::UserChat {
+                        user: conv_ref.account.clone(),
+                    }),
+                    Kind::Manager => {
+                        let spec = conversations::NewConversation::new(Kind::Assistant)
+                            .account(crate::users::ADMIN_USER_NAME);
+                        let admin = conversations::ensure_named_tx(tx, &spec).await?;
+                        Some(Destination::Conversation(admin.id))
+                    }
+                    _ => None,
+                };
+                if let Some(owner) = owner
+                    && !delivered.contains(&owner)
+                    && let Some(source) = pick_source(&non_schema_rows)
+                    && let Some(delivery) =
+                        delivery_for(&role_label, owner, result_ref.raw_answer.clone(), source)
+                {
+                    deliveries.push(delivery);
+                }
+            }
+            // Failure notices: their own delivery, never merged into the answer, and an identical
+            // notice for one destination is sent once.
+            for key in failed_order {
+                let Some(source) = failed_candidates
+                    .get(&key)
+                    .and_then(|candidates| pick_source(candidates))
+                else {
+                    continue;
+                };
+                let (destination, reason) = key;
+                if let Some(delivery) = delivery_for(&role_label, destination, reason, source) {
+                    deliveries.push(delivery);
+                }
             }
 
             // The workspace keys whose folders anchor the turn's outbound media markers: the
@@ -1875,53 +1936,42 @@ fn work_without_transient(work: Option<Value>) -> Option<String> {
     Some(work.to_string())
 }
 
-/// Add one answer text to the turn's deliveries: merge into the destination's existing delivery
-/// when there is one (in `id` order), else start it from the source row's context.
-fn push_delivery(
-    deliveries: &mut Vec<Delivery>,
-    destination_index: &mut HashMap<Destination, usize>,
+/// Whether a row's answer is transformed by its own extraction schema.
+fn row_has_schema(row: &AgentMessage) -> bool {
+    row.work.as_ref().and_then(|w| w.get("schema")).is_some()
+}
+
+/// The row a delivery anchors on: the oldest with a non-empty, non-silent channel, else the oldest
+/// with a non-empty channel, else the oldest row. An empty-channel automation row or a silent
+/// (`agents_api`) row never anchors a reply when a user-facing row settled with it.
+fn pick_source(rows: &[AgentMessage]) -> Option<&AgentMessage> {
+    rows.iter()
+        .find(|row| !row.channel.is_empty() && !crate::chat::is_silent_channel(&row.channel))
+        .or_else(|| rows.iter().find(|row| !row.channel.is_empty()))
+        .or_else(|| rows.first())
+}
+
+/// One delivery anchored on `source`, or `None` when its text is blank.
+fn delivery_for(
     role: &str,
     destination: Destination,
     text: String,
     source: &AgentMessage,
-) {
+) -> Option<Delivery> {
     if text.trim().is_empty() {
-        return;
+        return None;
     }
-    if let Some(&index) = destination_index.get(&destination) {
-        let existing = &mut deliveries[index];
-        if !existing.text.is_empty() {
-            existing.text.push_str("\n\n");
-        }
-        existing.text.push_str(&text);
-        existing.channel = pick_answer_channel(&existing.channel, &source.channel);
-    } else {
-        destination_index.insert(destination.clone(), deliveries.len());
-        deliveries.push(Delivery {
-            destination,
-            text,
-            role: Some(role.to_string()),
-            parent: Some(source.id),
-            workspace: source.workspace.clone(),
-            workspaces: Vec::new(),
-            account: source.account.clone(),
-            channel: source.channel.clone(),
-            row_id: None,
-        });
-    }
-}
-
-/// The answer row's channel across the request rows of the turn: the first non-empty, non-silent
-/// channel; when every one is silent, the silent one; when every one is empty, empty.
-fn pick_answer_channel(current: &str, candidate: &str) -> String {
-    let silent = |channel: &str| crate::chat::is_silent_channel(channel);
-    if candidate.is_empty() {
-        return current.to_string();
-    }
-    if current.is_empty() || (silent(current) && !silent(candidate)) {
-        return candidate.to_string();
-    }
-    current.to_string()
+    Some(Delivery {
+        destination,
+        text,
+        role: Some(role.to_string()),
+        parent: Some(source.id),
+        workspace: source.workspace.clone(),
+        workspaces: Vec::new(),
+        account: source.account.clone(),
+        channel: source.channel.clone(),
+        row_id: None,
+    })
 }
 
 /// The destination a request row's sender names, or `None` for a code kind, `system` or a one-way
@@ -3300,13 +3350,21 @@ mod tests {
         assert_eq!(row.workspace, crate::users::personal_workspace_name(admin));
         assert!(row.finished_at.is_some());
 
-        // A silent channel still gets its answer row; only the broadcast/delivery skips it.
+        // A silent channel still gets its answer row; only the broadcast/delivery skips it. A
+        // reminder with no channel settled beside it does not turn the reply visible.
         let silent_id = insert_message(
             NewMessage::new(assistant.id.clone(), user_sender(admin), "silent")
                 .request(true)
                 .workspace(crate::users::personal_workspace_name(admin))
                 .account(admin)
                 .channel(crate::chat::CHANNEL_AGENTS_API),
+        )
+        .await;
+        insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "reminder")
+                .request(true)
+                .workspace(crate::users::personal_workspace_name(admin))
+                .account(admin),
         )
         .await;
         drain(&assistant.id).await.expect("drain");
@@ -3356,13 +3414,458 @@ mod tests {
         let deliveries = complete_turn(&assistant.id, TurnResult::answered("the answer"))
             .await
             .expect("complete turn");
-        assert_eq!(deliveries.len(), 1, "one destination, one merged delivery");
+        assert_eq!(deliveries.len(), 1, "one destination, one delivery");
+        assert_eq!(
+            deliveries[0].text, "the answer",
+            "the answer is not repeated"
+        );
         assert_eq!(
             deliveries[0].workspaces,
             vec![personal, "relay_ws".to_string()],
             "the turn's folder comes first, then every drained row's workspace"
         );
         remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_delivers_one_answer_for_a_user_message_and_an_automation_reminder() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let personal = crate::users::personal_workspace_name(admin);
+        let user_row = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "hello")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        // An automation reminder has the same sender and destination, with no channel.
+        let reminder = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "reminder")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1, "one turn, one answer, one delivery");
+        let delivery = &deliveries[0];
+        assert_eq!(
+            delivery.text, "the answer",
+            "the answer is never concatenated"
+        );
+        assert_eq!(delivery.channel, "telegram");
+        assert_eq!(
+            delivery.parent,
+            Some(user_row),
+            "anchored on the user's row"
+        );
+        let outbound = get(conn, delivery.row_id.expect("row to user"))
+            .await
+            .unwrap()
+            .expect("outbound row");
+        assert_eq!(outbound.text, "the answer");
+        assert_eq!(outbound.parent, Some(user_row));
+        for id in [user_row, reminder] {
+            let request = get(conn, id).await.unwrap().expect("request row");
+            assert_eq!(request.status, Status::Done);
+            assert_eq!(
+                request.answer.as_deref(),
+                Some("the answer"),
+                "each settled request row keeps its own answer"
+            );
+        }
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_anchors_the_reply_on_the_oldest_user_facing_row() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let personal = crate::users::personal_workspace_name(admin);
+        // Oldest: an automation reminder with no channel.
+        insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "reminder")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin),
+        )
+        .await;
+        // Next: a silent (agents_api) request, which must not suppress the Telegram reply.
+        insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "silent")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel(crate::chat::CHANNEL_AGENTS_API),
+        )
+        .await;
+        let telegram_row = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "hello")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "also")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel(crate::chat::CHANNEL_CHAT_API),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1, "one destination, one delivery");
+        assert_eq!(
+            deliveries[0].channel, "telegram",
+            "the oldest human row's channel anchors the reply"
+        );
+        assert_eq!(deliveries[0].parent, Some(telegram_row));
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn complete_turn_keeps_a_schema_answer_out_of_the_chat() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let personal = crate::users::personal_workspace_name(admin);
+        let user_row = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "hello")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        let schema_row = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "extract")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram")
+                .work(Some(serde_json::json!({
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } },
+                        "required": ["a"],
+                        "additionalProperties": false,
+                    }
+                }))),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(
+            deliveries.len(),
+            1,
+            "only the turn's chat answer is delivered"
+        );
+        assert_eq!(deliveries[0].text, "the raw answer");
+        assert_eq!(deliveries[0].parent, Some(user_row));
+        assert!(
+            !deliveries[0].text.contains(r#"{"a":"one"}"#),
+            "the schema answer never goes into the chat"
+        );
+        let schema_request = get(conn, schema_row).await.unwrap().expect("schema row");
+        assert_eq!(schema_request.status, Status::Done);
+        assert_eq!(
+            schema_request.answer.as_deref(),
+            Some(r#"{"a":"one"}"#),
+            "the schema row keeps its own answer for agents result"
+        );
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn complete_turn_returns_a_schema_answer_to_the_asking_conversation_on_its_own() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let asker = create_conversation(
+            Kind::Branch,
+            &format!("schema_asker_{}", crate::generate_id()),
+            &format!("schema-asker-{}", crate::generate_id()),
+        )
+        .await;
+        let agent = create_conversation(
+            Kind::Branch,
+            &format!("schema_agent_{}", crate::generate_id()),
+            &format!("schema-agent-{}", crate::generate_id()),
+        )
+        .await;
+        let plain_row = insert_message(
+            NewMessage::new(agent.id.clone(), asker.id.clone(), "work")
+                .request(true)
+                .workspace("ws")
+                .account(agent.account.clone())
+                .channel("telegram"),
+        )
+        .await;
+        let schema_row = insert_message(
+            NewMessage::new(agent.id.clone(), asker.id.clone(), "extract")
+                .request(true)
+                .workspace("ws")
+                .account(agent.account.clone())
+                .channel("telegram")
+                .work(Some(serde_json::json!({
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } },
+                        "required": ["a"],
+                        "additionalProperties": false,
+                    }
+                }))),
+        )
+        .await;
+        drain(&agent.id).await.expect("drain");
+        let deliveries = complete_turn(&agent.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(
+            deliveries.len(),
+            2,
+            "the turn answer and the schema answer are separate deliveries"
+        );
+        assert_eq!(deliveries[0].text, "the raw answer");
+        assert_eq!(deliveries[0].parent, Some(plain_row));
+        assert_eq!(deliveries[1].text, r#"{"a":"one"}"#);
+        assert_eq!(deliveries[1].parent, Some(schema_row));
+        let conn = &crate::session::store().conn;
+        let notes = rows_for(conn, &asker.id).await.expect("asker rows");
+        assert_eq!(notes.len(), 2);
+        assert_eq!(notes[0].text, "the raw answer");
+        assert_eq!(notes[1].text, r#"{"a":"one"}"#);
+        remove_conversation(&agent.id).await;
+        remove_conversation(&asker.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_keeps_failure_notices_out_of_the_turn_answer() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let personal = crate::users::personal_workspace_name(admin);
+        let user_row = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "hello")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        // An invalid schema fails the transform without a model call: both rows fail with the same
+        // reason for the same destination. The older row is silent; the notice must use the
+        // user-facing row's channel.
+        let bad_schema = serde_json::json!({
+            "schema": { "type": "object", "required": ["missing"] }
+        });
+        let mut failed_ids = Vec::new();
+        for channel in [crate::chat::CHANNEL_AGENTS_API, "telegram"] {
+            failed_ids.push(
+                insert_message(
+                    NewMessage::new(assistant.id.clone(), user_sender(admin), "extract")
+                        .request(true)
+                        .workspace(personal.clone())
+                        .account(admin)
+                        .channel(channel)
+                        .work(Some(bad_schema.clone())),
+                )
+                .await,
+            );
+        }
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(
+            deliveries.len(),
+            2,
+            "the answer and one failure notice are separate deliveries"
+        );
+        let answer = &deliveries[0];
+        assert_eq!(answer.text, "the raw answer");
+        assert_eq!(answer.parent, Some(user_row));
+        let notice = &deliveries[1];
+        let first_failure = get(conn, failed_ids[0]).await.unwrap().expect("failed row");
+        let second_failure = get(conn, failed_ids[1]).await.unwrap().expect("failed row");
+        assert_eq!(first_failure.status, Status::Failed);
+        assert_eq!(second_failure.status, Status::Failed);
+        assert_eq!(first_failure.reason, second_failure.reason);
+        assert_eq!(
+            notice.text,
+            first_failure.reason.clone().unwrap_or_default()
+        );
+        assert_eq!(notice.channel, "telegram");
+        assert_eq!(notice.parent, Some(failed_ids[1]));
+        assert!(
+            !notice.text.contains(&answer.text),
+            "a failure notice is never glued to the turn's answer"
+        );
+        assert!(
+            !notice.text.contains("\n\n"),
+            "identical failure notices for one destination are not doubled"
+        );
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn complete_turn_sends_no_chat_reply_for_a_schema_only_turn() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let personal = crate::users::personal_workspace_name(admin);
+        let schema_row = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "extract")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram")
+                .work(Some(serde_json::json!({
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } },
+                        "required": ["a"],
+                        "additionalProperties": false,
+                    }
+                }))),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete turn");
+        assert!(
+            deliveries.is_empty(),
+            "a destination with no user-facing request rows gets no chat reply"
+        );
+        let request = get(conn, schema_row).await.unwrap().expect("schema row");
+        assert_eq!(request.answer.as_deref(), Some(r#"{"a":"one"}"#));
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_answers_a_note_turn_to_the_owner() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let note_row = insert_message(
+            NewMessage::new(assistant.id.clone(), SYSTEM, "a note")
+                .request(false)
+                .workspace(crate::users::personal_workspace_name(admin))
+                .account(admin),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the note answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(
+            deliveries[0].destination,
+            Destination::UserChat {
+                user: admin.to_string()
+            }
+        );
+        assert_eq!(deliveries[0].text, "the note answer");
+        assert_eq!(deliveries[0].parent, Some(note_row));
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_delivers_a_managers_answer_to_the_admin_conversation() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let manager = create_conversation(
+            Kind::Manager,
+            admin,
+            &format!("manager_ws_{}", crate::generate_id()),
+        )
+        .await;
+        let request_row = insert_message(
+            NewMessage::new(manager.id.clone(), SYSTEM, "notice")
+                .request(true)
+                .workspace("ws")
+                .account(admin),
+        )
+        .await;
+        drain(&manager.id).await.expect("drain");
+        let deliveries = complete_turn(&manager.id, TurnResult::answered("the manager answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1);
+        let admin_conv =
+            conversations::find_named(conn, &NewConversation::new(Kind::Assistant).account(admin))
+                .await
+                .expect("find admin conversation")
+                .expect("admin conversation exists");
+        assert_eq!(
+            deliveries[0].destination,
+            Destination::Conversation(admin_conv.id.clone())
+        );
+        let notes = rows_for(conn, &admin_conv.id).await.expect("admin rows");
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].text, "the manager answer");
+        assert_eq!(notes[0].parent, Some(request_row));
+        remove_conversation(&manager.id).await;
+        remove_conversation(&admin_conv.id).await;
     }
 
     #[tokio::test]
