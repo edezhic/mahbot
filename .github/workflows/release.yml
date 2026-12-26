@@ -39,25 +39,30 @@
 #   version.txt: the version and a newline, so the product learns the newest
 #                version from {base}/releases/latest/download/version.txt and never
 #                calls a hosting-service API
-#   changelog.txt: the body's list of changes, when there is one, so the product's
-#                updater can take it down beside the archive — and a start that
-#                brought none can read it — to tell the owner's assistant what the
-#                installed version brought; a release with nothing to list has no
+#   changelog.txt: the release's own text — hand-written notes for this version
+#                when `.github/release-notes/<version>.md` exists and is not
+#                empty, then the list of changes — so the product's updater can
+#                take it down beside the archive — and a start that brought none
+#                can read it — to tell the owner's assistant what the installed
+#                version brought; a release with neither notes nor changes has no
 #                such file
 #   licences:    LICENSE-MIT and LICENSE-APACHE, beside every release
 #
-# Every release also carries a body: a `### Changelog` heading, then a `Features:`
-# section and a `Fixes:` section over the titles of the commits made since the last
-# ordinary release, oldest first and one bullet per commit inside its section, with
-# the machine's own version bumps and the maintenance (`[maint] `) commits left out.
-# A bullet is the title as written, with the pipeline's leading `[feat] `/`[fix] `
-# marker dropped; an entry carrying no marker is not a claimed feature and is listed
-# under `Fixes:`, so no entry is dropped. A section with nothing in it is left out,
-# and a release with no title to list has an empty body, heading and all. That same
-# text is published as `changelog.txt` when it is not empty, and an empty asset is
-# never uploaded: GitHub refuses one, and the product reads an absent file exactly
-# like an empty list. Everything the updater needs is therefore reachable by URL
-# alone.
+# Every release also carries a body. Hand-written notes for the version, when
+# `.github/release-notes/<version>.md` exists and is not empty after trimming,
+# come first; then, when there are commit titles to list, a `### Changelog`
+# heading, a `Features:` section and a `Fixes:` section over the titles of the
+# commits made since the last ordinary release, oldest first and one bullet per
+# commit inside its section, with the machine's own version bumps and the
+# maintenance (`[maint] `) commits left out. A bullet is the title as written,
+# with the pipeline's leading `[feat] `/`[fix] ` marker dropped; an entry carrying
+# no marker is not a claimed feature and is listed under `Fixes:`, so no entry is
+# dropped. A section with nothing in it is left out, and a release with no title
+# to list has no heading at all; with neither notes nor titles its body is empty.
+# That same text is published as `changelog.txt` when it is not empty, and an
+# empty asset is never uploaded: GitHub refuses one, and the product reads an
+# absent file exactly like an empty text. Everything the updater needs is
+# therefore reachable by URL alone.
 #
 # Nothing becomes visible before all six files have arrived, and then all of it
 # does at once: the files go onto a draft first and the draft is flipped visible in
@@ -390,13 +395,35 @@ jobs:
                   }
                 }' > "$RUNNER_TEMP/changelog.txt"
 
+      # Hand-written notes for this version, when there are any: the optional
+      # `.github/release-notes/<version>.md` is trimmed and placed before the
+      # changelog, separated by a blank line, or stands alone when there are no
+      # changelog entries. A missing or whitespace-only file leaves the text
+      # byte-for-byte what the changelog step built.
+      - name: Prepend the release notes
+        run: |
+          set -euo pipefail
+
+          notes_file=".github/release-notes/${VERSION}.md"
+          [ -f "$notes_file" ] || exit 0
+          notes="$(cat "$notes_file")"
+          notes="${notes#"${notes%%[![:space:]]*}"}"
+          notes="${notes%"${notes##*[![:space:]]}"}"
+          [ -n "$notes" ] || exit 0
+          if [ -s "$RUNNER_TEMP/changelog.txt" ]; then
+            { printf '%s\n\n' "$notes"; cat "$RUNNER_TEMP/changelog.txt"; } > "$RUNNER_TEMP/release-text.txt"
+          else
+            printf '%s\n' "$notes" > "$RUNNER_TEMP/release-text.txt"
+          fi
+          mv "$RUNNER_TEMP/release-text.txt" "$RUNNER_TEMP/changelog.txt"
+
       - name: Prepare the draft
         run: |
           printf '%s\n' "$VERSION" > "$RUNNER_TEMP/release/version.txt"
 
-          # The list travels with the release as a file the updater can take down
-          # by URL. An empty file is left out — GitHub refuses a zero-byte asset,
-          # and the product reads an absent file exactly like an empty list — so
+          # The release text travels with the release as a file the updater can take
+          # down by URL. An empty file is left out — GitHub refuses a zero-byte asset,
+          # and the product reads an absent file exactly like an empty text — so
           # the same text becomes the release body whether or not it has entries.
           assets=(
             "$RUNNER_TEMP/release"/mahbot-*.tar.gz

@@ -11,16 +11,18 @@
 //! `self_replace`; under the installer's systemd unit the update execs the new binary in place
 //! instead, keeping the PID so the unit and its cgroup survive ([`exec_in_place`]).
 //!
-//! A downloaded update takes the release's change list down with itself
-//! ([`capture_update_announcement`]), and the new version's first start hands it to the admin's
-//! assistant as one tagged message ([`announce_update_to_assistant`]); the list is kept until a
-//! notice has actually been handed over, so a start that does not announce still announces it
-//! later, while a first install and a restart with nothing owed say nothing.
+//! A downloaded update takes the release's text — hand-written release notes, when there are any,
+//! then the changelog — down with itself ([`capture_update_announcement`]), and the new version's
+//! first start hands it to the admin's assistant as one tagged message
+//! ([`announce_update_to_assistant`]); the text is kept until a notice has actually been handed
+//! over, so a start that does not announce still announces it later, while a first install and a
+//! restart with nothing owed say nothing.
 //!
 //! Release contract, mirrored by the workflow and the install scripts:
 //! `{base}/releases/latest/download/version.txt` holds `<version>\n`, and a version's archive is
 //! `{base}/releases/download/v{version}/mahbot-<version>-<os>-<arch>.<ext>` (`tar.gz` on
-//! macOS/Linux, `zip` on Windows, one file at its root) with `changelog.txt` beside it.
+//! macOS/Linux, `zip` on Windows, one file at its root) with `changelog.txt` beside it — the
+//! release's own text.
 //! [`RELEASE_BASE_URL_ENV`] and [`UPDATE_TO_VERSION_ENV`] drive a whole update with no window from
 //! another release host, for tests only.
 //!
@@ -913,14 +915,14 @@ fn pending_changelog_from_str(raw: &str, version: &str) -> Option<PendingChangel
     let pending: PendingChangelog = match serde_json::from_str(raw) {
         Ok(pending) => pending,
         Err(e) => {
-            warn!(error = %e, "The captured update change list could not be read");
+            warn!(error = %e, "The captured update text could not be read");
             return None;
         }
     };
     (pending.version == version).then_some(pending)
 }
 
-/// The change list captured for `version`, when the record belongs to it; one of another version is
+/// The release text captured for `version`, when the record belongs to it; one of another version is
 /// left for a release that may still start.
 async fn pending_changelog(
     store: &crate::config_db::ConfigStore,
@@ -932,8 +934,8 @@ async fn pending_changelog(
     Ok(pending_changelog_from_str(&raw, version))
 }
 
-/// The notice itself: one self-contained, tagged block carrying the version and the change list, or
-/// — with no list — the statement that it is unavailable and the release page.
+/// The notice itself: one self-contained, tagged block carrying the version and the release text,
+/// or — with no text — the statement that it is unavailable and the release page.
 fn update_notice_text(version: &str, changes: Option<&str>, release_page: &str) -> String {
     match changes {
         Some(changes) => crate::prompt::substitute(
@@ -947,8 +949,8 @@ fn update_notice_text(version: &str, changes: Option<&str>, release_page: &str) 
     }
 }
 
-/// Tell the admin's assistant once that the product was updated, carrying that release's change
-/// list; called after the pipeline is up.
+/// Tell the admin's assistant once that the product was updated, carrying that release's text;
+/// called after the pipeline is up.
 pub async fn announce_update_to_assistant() {
     settle_update_notice(
         crate::config_db::store(),
@@ -1021,7 +1023,7 @@ async fn settle_update_notice(
         Err(e) => {
             warn!(
                 error = %e,
-                "Could not read the captured update change list — no notice is produced"
+                "Could not read the captured update text — no notice is produced"
             );
             return;
         }
@@ -1047,7 +1049,7 @@ async fn settle_update_notice(
                 warn!(
                     version,
                     release_page,
-                    "The release's change list could not be obtained — the notice points at the release page"
+                    "The release's text could not be obtained — the notice points at the release page"
                 );
             }
             if !deliver(update_notice_text(
@@ -1064,55 +1066,55 @@ async fn settle_update_notice(
     }
 }
 
-/// The release's change list, read while the notice is composed: a fetch that failed before the
-/// restart does not decide what it says.
+/// The release's text, read while the notice is composed: a fetch that failed before the restart
+/// does not decide what it says.
 async fn changelog_at_notice_time(version: &str) -> Option<String> {
     // The client's own deadline is the update transport's generous one; what bounds this read is
     // [`CHANGELOG_TIMEOUT`] inside the fetch.
     let client = match crate::util::http::build_download_client(DOWNLOAD_TIMEOUT) {
         Ok(client) => client,
         Err(e) => {
-            warn!(error = %e, "Could not build the client that reads the release's change list");
+            warn!(error = %e, "Could not build the client that reads the release's text");
             return None;
         }
     };
     fetch_release_changelog(&client, version).await
 }
 
-/// The URL of a release's change list — the release body's own text, published as an asset so an
-/// update can take it down before the restart and a start without one can still read it.
+/// The URL of a release's text — the release body's own text, published as an asset so an update
+/// can take it down before the restart and a start without one can still read it.
 fn changelog_url(base: &str, version: &str) -> String {
     format!("{base}/releases/download/v{version}/changelog.txt")
 }
 
-/// The release page of `version` — what the notice names when it cannot carry the list.
+/// The release page of `version` — what the notice names when it cannot carry the text.
 fn release_page_url(base: &str, version: &str) -> String {
     format!("{base}/releases/tag/v{version}")
 }
 
-/// How long the change list may take before the update or the notice goes on without it.
+/// How long the release text may take before the update or the notice goes on without it.
 const CHANGELOG_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Read a release's change list, if it carries one. A missing asset and an empty one are both
-/// `None`, and nothing but `None` is remembered.
+/// Read a release's text, if it carries one. A missing asset and an empty one are both `None`, and
+/// nothing but `None` is remembered.
 async fn fetch_release_changelog(client: &reqwest::Client, version: &str) -> Option<String> {
     let url = changelog_url(&release_base_url(), version);
     let fetch = async {
         let response = match client.get(&url).send().await {
             Ok(response) => response,
             Err(e) => {
-                info!(url = %url, error = %e, "The release's change list could not be fetched");
+                info!(url = %url, error = %e, "The release's text could not be fetched");
                 return None;
             }
         };
         if !response.status().is_success() {
-            info!(url = %url, status = %response.status(), "The release carries no change list");
+            info!(url = %url, status = %response.status(), "The release carries no text");
             return None;
         }
         let body = match response.text().await {
             Ok(body) => body,
             Err(e) => {
-                info!(url = %url, error = %e, "The release's change list could not be read");
+                info!(url = %url, error = %e, "The release's text could not be read");
                 return None;
             }
         };
@@ -1122,12 +1124,12 @@ async fn fetch_release_changelog(client: &reqwest::Client, version: &str) -> Opt
     if let Ok(changes) = tokio::time::timeout(CHANGELOG_TIMEOUT, fetch).await {
         changes
     } else {
-        info!(url = %url, "The release's change list took too long to fetch");
+        info!(url = %url, "The release's text took too long to fetch");
         None
     }
 }
 
-/// Record the release's change list for the first start of `version`, while the update still runs:
+/// Record the release's text for the first start of `version`, while the update still runs:
 /// that start may be offline.
 async fn capture_update_announcement(
     store: &crate::config_db::ConfigStore,
@@ -1138,12 +1140,12 @@ async fn capture_update_announcement(
     // written over: a list that came down must not be lost to a later empty fetch.
     match pending_changelog(store, version).await {
         Ok(Some(pending)) if pending.changes.is_some() => {
-            debug!(version, "The release's change list is already captured");
+            debug!(version, "The release's text is already captured");
             return;
         }
         Ok(_) => {}
         Err(e) => {
-            warn!(error = %e, "Could not read the captured update change list — it is left alone");
+            warn!(error = %e, "Could not read the captured update text — it is left alone");
             return;
         }
     }
@@ -1154,12 +1156,12 @@ async fn capture_update_announcement(
     let value = match serde_json::to_string(&pending) {
         Ok(value) => value,
         Err(e) => {
-            warn!(error = %e, "Could not encode the update change list");
+            warn!(error = %e, "Could not encode the update text");
             return;
         }
     };
     if let Err(e) = store.set_kv(UPDATE_PENDING_CHANGELOG_KV_KEY, &value).await {
-        warn!(error = %e, "Could not record the update change list");
+        warn!(error = %e, "Could not record the update text");
     }
 }
 
@@ -1384,7 +1386,7 @@ async fn execute_downloaded_update(pinned: Option<&semver::Version>) -> Result<(
     let client = crate::util::http::build_download_client(DOWNLOAD_TIMEOUT)
         .context("Failed to build the download client for self-update")?;
     let archive = temp_dir.path().join(&name);
-    // The change list comes down with the archive so the start after the restart, which may be
+    // The release text comes down with the archive so the start after the restart, which may be
     // offline, still has it.
     let (downloaded, changes) = tokio::join!(
         crate::util::http::download_verified(
@@ -2330,7 +2332,7 @@ mod tests {
         floors_are_spelled_the_same(&sh, &ps1, &workflow);
         assert!(
             workflow.contains("assets+=(\"$RUNNER_TEMP/release/changelog.txt\")"),
-            "release.yml must attach the change list the updater takes down"
+            "release.yml must attach the release text the updater takes down"
         );
 
         // The refusal words are one fact too: both scripts begin with this file's own opening and
