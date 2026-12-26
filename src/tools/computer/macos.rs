@@ -850,12 +850,6 @@ fn window_by_key(
     }
 }
 
-/// Drop every window `agent` holds: its session ended, and so did the ids it resolves.
-pub(crate) fn forget_agent_windows(agent: &str) {
-    let mut held = HELD_WINDOWS.lock().unwrap_poison();
-    held.retain(|_, entry| entry.owner != agent);
-}
-
 fn refuse_minimized(window: &AXUIElement) -> Result<(), anyhow::Error> {
     if !is_minimized(window) {
         return Ok(());

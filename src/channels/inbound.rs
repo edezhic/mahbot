@@ -102,6 +102,16 @@ pub(crate) async fn remove(id: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Drop the acceptance record inside the caller's transaction.
+pub(crate) async fn remove_tx(tx: &crate::db::TxGuard<'_>, id: &str) -> anyhow::Result<()> {
+    tx.execute(
+        "DELETE FROM inbound_messages WHERE id = ?1",
+        db::params![id],
+    )
+    .await?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,7 +119,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_accepted_message_round_trips_until_removed() {
-        crate::util::test::init_management_test_stores().await;
+        crate::util::test::init_test_stores().await;
         let mut msg = ChannelMessage::new("admin", "gui", "hello");
         msg.reply_target = "admin".to_string();
         msg.reply_reference = Some(ReplyReference::new("author", "snippet"));

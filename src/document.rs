@@ -1267,6 +1267,7 @@ pub(crate) mod test_fixtures {
         file
     }
 
+    #[expect(clippy::cast_possible_truncation)]
     fn write_entry(buf: &mut [u8], name: &str, kind: u8, child: u32, start: u32, size: u32) {
         for (i, unit) in name.encode_utf16().enumerate() {
             buf[i * 2..i * 2 + 2].copy_from_slice(&unit.to_le_bytes());
@@ -1301,6 +1302,7 @@ pub(crate) mod test_fixtures {
 
     /// A CLX whose Pcdt holds one Unicode piece per `(fc, char_count)` in order, the CP ranges
     /// running consecutively from 0.
+    #[expect(clippy::cast_possible_truncation)]
     fn doc_clx(pieces: &[(u32, u32)]) -> Vec<u8> {
         let mut cps = Vec::new();
         let mut pcds = Vec::new();
@@ -1640,8 +1642,7 @@ mod tests {
             )
             .into_bytes()
         };
-        let paragraph =
-            r#"<p:sp><p:txBody><a:p><a:r><a:t>Hidden</a:t></a:r></a:p></p:txBody></p:sp>"#;
+        let paragraph = "<p:sp><p:txBody><a:p><a:r><a:t>Hidden</a:t></a:r></a:p></p:txBody></p:sp>";
         let bytes = zip_fixture(&[
             (
                 "ppt/presentation.xml",

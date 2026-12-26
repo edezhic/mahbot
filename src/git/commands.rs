@@ -17,13 +17,6 @@ pub struct CommitInfo {
     pub lines_removed: i64,
 }
 
-impl CommitInfo {
-    #[must_use]
-    pub fn short_hash(&self) -> &str {
-        self.hash.get(..7).unwrap_or(&self.hash)
-    }
-}
-
 /// Maximum size (1 MiB) for reading an untracked file into line counts; larger ones are skipped.
 const MAX_UNTRACKED_SIZE: u64 = 1024 * 1024;
 

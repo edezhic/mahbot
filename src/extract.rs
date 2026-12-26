@@ -1,12 +1,13 @@
-//! The `extract` schema of `agents` `dispatch`: the answer comes back as JSON matching it.
+//! The `extract` schema of `agents` `send`: the answer comes back as JSON matching it.
 //!
 //! A separate model call ([`transform`]) turns the finished answer into JSON matching the caller's
 //! schema, so the step's own request keeps its prompt-prefix cache. Only shape is enforced, over a
 //! closed subset (`type`, `properties`, `required`, `items`, `enum`, `const` and a boolean
 //! `additionalProperties`) nested to [`MAX_DEPTH`]; anything this product would otherwise
-//! mis-enforce is refused whole ([`Extract::parse`]). The schema travels with the step, so a
-//! resumed step runs the transformation again, fail-open. `mahbot ask` is the one caller told it
-//! did not get JSON.
+//! mis-enforce is refused whole ([`Extract::parse`]). The schema travels with the row's `work`, so
+//! a resumed step runs the transformation again; a failed transformation (or an empty answer)
+//! fails that row with `parse_failed` / `no_response`. `mahbot ask` is the one caller told it did
+//! not get JSON.
 
 use std::time::Duration;
 
@@ -16,15 +17,17 @@ use serde_json::{Map, Value};
 
 use crate::work_unit::WorkUnit;
 
-/// `agents` `dispatch`'s argument carrying the schema, declared by the Assistant and its CLI twin.
+/// The `agents` `send` `extract` argument carrying the schema, declared by the Assistant and its
+/// CLI twin.
 pub(crate) const ARG: &str = "extract";
 
 /// The longest schema text accepted, in characters: as supplied, or the canonical text of an
 /// object.
 pub(crate) const MAX_TEXT_CHARS: usize = 64 * 1024;
 
-/// Hard byte guard for the serialized schema stored in `launches.extract`: UTF-8 takes at most four
-/// bytes per character, so a schema within [`MAX_TEXT_CHARS`] always fits.
+/// Hard byte guard for the serialized schema stored in the row's `work` JSON (`work.schema`):
+/// UTF-8 takes at most four bytes per character, so a schema within [`MAX_TEXT_CHARS`] always
+/// fits.
 const MAX_STORED_BYTES: usize = MAX_TEXT_CHARS * 4;
 
 /// The deepest a schema may nest: the root plus one per `properties`/`items` level.
@@ -133,6 +136,7 @@ impl Extract {
 
     /// Read a schema back from a stored column, validated like any other — one this build would
     /// refuse is an error, never silently delivered as a looser answer.
+    #[cfg(test)]
     pub(crate) fn from_stored(raw: Option<String>) -> anyhow::Result<Option<Self>> {
         let Some(raw) = raw else {
             return Ok(None);
@@ -236,28 +240,15 @@ pub(crate) async fn transform(
     serde_json::to_string(&value).context("the extracted answer could not be written as JSON")
 }
 
-/// The answer to deliver: the schema's JSON when it came back as one, else the whole answer
-/// unchanged, so a step's work is never lost. An empty answer spends no call.
-pub(crate) async fn answer_as_json(
-    extract: Option<&Extract>,
-    step: &StepContext<'_>,
-    answer: &str,
-) -> String {
-    let Some(extract) = extract.filter(|_| !answer.trim().is_empty()) else {
-        return answer.to_string();
-    };
-    match transform(extract, step, answer).await {
-        Ok(json) => json,
-        Err(e) => {
-            tracing::warn!(
-                purpose = PURPOSE,
-                workspace = step.workspace,
-                error = %e,
-                "the answer could not be turned into JSON matching its schema — forwarding it whole",
-            );
-            answer.to_string()
-        }
-    }
+/// Whether a transform error is provider-class — the extraction call could not be served, so a
+/// later attempt may clear it — as opposed to an answer that did not match the schema or a
+/// terminal rejection (a bad request, a content refusal, a guardrail, a spent deadline, a
+/// shutdown), which re-sending cannot clear.
+#[must_use]
+pub(crate) fn is_provider_failure(err: &anyhow::Error) -> bool {
+    err.chain()
+        .filter_map(|cause| cause.downcast_ref::<crate::retry::RetryExhausted>())
+        .any(|exhausted| exhausted.final_class.is_transient())
 }
 
 /// Whether a node's keyword set is one this product can enforce.
@@ -551,13 +542,11 @@ mod tests {
 
     #[test]
     fn the_nesting_bound_counts_the_root() {
-        // Eight levels: the root plus seven nested `items`.
         let mut node = json!({ "type": "string" });
         for _ in 0..(MAX_DEPTH - 1) {
             node = json!({ "type": "array", "items": node });
         }
         let _ = schema(node.clone());
-        // One more level is refused.
         let deeper = json!({ "type": "array", "items": node });
         assert!(refused(deeper).contains("nests at most"));
     }
@@ -568,7 +557,6 @@ mod tests {
             "type": "string",
             "description": "😀".repeat(MAX_TEXT_CHARS),
         });
-        // The text form, the object form and an envelope value obey one cap.
         let refused = Extract::from_text(&oversized.to_string())
             .expect_err("over the character cap")
             .to_string();
@@ -579,34 +567,97 @@ mod tests {
         assert!(Extract::from_arg(&oversized).is_err());
         assert!(serde_json::from_value::<Extract>(oversized).is_err());
 
-        // A multibyte schema within the character budget fits, though its bytes run past it.
         let fits = format!(
             r#"{{"type":"string","description":"{}"}}"#,
             "😀".repeat(MAX_TEXT_CHARS - 40)
         );
         assert!(fits.chars().count() <= MAX_TEXT_CHARS);
-        assert!(
-            fits.len() > MAX_TEXT_CHARS,
-            "the multibyte fixture exercises the character bound, not a byte one"
-        );
+        assert!(fits.len() > MAX_TEXT_CHARS);
         assert!(Extract::from_text(&fits).is_ok());
 
         assert!(Extract::from_text("  ").is_err(), "empty is refused");
         assert!(Extract::from_text("not json").is_err());
     }
 
-    /// The transformation asks in ONE user turn, since some model families refuse a conversation
-    /// whose first non-system message is not `user`.
+    #[test]
+    fn the_schema_parser_refuses_what_it_cannot_enforce() {
+        let accepted = schema(json!({
+            "type": ["object", "null"],
+            "properties": {
+                "name": { "type": "string", "description": "ignored annotation" },
+                "state": { "enum": ["open", "closed"] },
+                "kind": { "const": "task" },
+            },
+            "required": ["name"],
+            "additionalProperties": false,
+        }));
+        assert!(accepted.canonical().contains("additionalProperties"));
+
+        for (value, needle) in [
+            (json!({ "type": "object", "allOf": [] }), "`allOf`"),
+            (json!({ "type": "object", "$ref": "#/x" }), "reference-like"),
+            (json!({ "type": "string", "enum": [] }), "at least one"),
+            (
+                json!({ "type": "object", "properties": {}, "required": ["x"] }),
+                "no `properties` entry",
+            ),
+            (
+                json!({ "type": "array", "items": [{ "type": "string" }] }),
+                "array-form `items`",
+            ),
+            (
+                json!({ "type": "object", "additionalProperties": { "type": "string" } }),
+                "`true` or `false`",
+            ),
+            (json!({}), "constrains nothing"),
+            (json!({ "properties": { "x": true } }), "boolean subschema"),
+            (
+                json!({
+                    "type": "object",
+                    "properties": { "x": { "type": "object", "additionalProperties": true } },
+                }),
+                "constrains nothing",
+            ),
+            (
+                json!({ "type": "object", "properties": "x" }),
+                "`properties` is an object",
+            ),
+            (
+                json!({ "type": "object", "required": "x" }),
+                "`required` is a list",
+            ),
+            (json!({ "type": "nope" }), "not one of"),
+            (
+                json!({ "type": "string", "properties": {} }),
+                "must accept `object`",
+            ),
+            (
+                json!({ "type": "string", "items": { "type": "string" } }),
+                "must accept `array`",
+            ),
+        ] {
+            let refusal = refused(value);
+            assert!(
+                refusal.contains(needle),
+                "expected refusal mentioning {needle:?}, got: {refusal}"
+            );
+        }
+    }
+
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn the_transformation_asks_in_one_user_turn() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let schema =
-            schema(json!({ "type": "object", "properties": { "a": { "type": "string" } } }));
+        let schema = schema(json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "required": ["a"],
+            "additionalProperties": false,
+        }));
         let step = StepContext {
             role: crate::Role::Worker,
             usage_role: None,
@@ -615,13 +666,13 @@ mod tests {
             conversation: None,
             parent: None,
         };
-        assert_eq!(
-            answer_as_json(Some(&schema), &step, "the whole answer").await,
-            r#"{"a":"one"}"#.to_string()
-        );
-        // `request_messages` holds each request's messages as `Debug`, joined with NUL: one turn
-        // has no NUL in it.
+        let out = transform(&schema, &step, "the whole answer")
+            .await
+            .expect("the transformation returns JSON");
+        assert_eq!(out, r#"{"a":"one"}"#);
+
         let messages = fake.request_messages.lock().unwrap();
+        assert_eq!(messages.len(), 1);
         let sent = &messages[0];
         assert!(
             !sent.contains('\u{0}'),
@@ -632,30 +683,30 @@ mod tests {
             "the turn is the user's: {sent}"
         );
         assert!(sent.contains("the whole answer"), "{sent}");
-        let canonical = format!("{:?}", schema.canonical());
+        let canonical = schema.canonical();
+        let escaped = canonical.replace('"', "\\\"");
         assert!(
-            sent.contains(canonical.trim_matches('"')),
+            sent.contains(&escaped),
             "the schema is rendered into the same turn: {sent}"
         );
     }
 
-    /// The handover's transformation is fail-open: an answer that is not JSON is forwarded
-    /// unchanged.
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
-    async fn a_failed_transformation_forwards_the_whole_answer() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
+    async fn a_failed_transformation_reports_that_it_did_not_converge() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let mut fake = crate::util::test::FakeProvider::new();
         for _ in 0..3 {
             fake = fake.ok("not json");
         }
-        let _provider_guard = crate::util::test::install_fake_provider(std::sync::Arc::new(fake));
+        let fake = std::sync::Arc::new(fake);
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
         let schema = schema(json!({
             "type": "object",
             "properties": { "a": { "type": "string" } },
-            "required": ["a"]
+            "required": ["a"],
         }));
         let step = StepContext {
             role: crate::Role::Worker,
@@ -665,75 +716,29 @@ mod tests {
             conversation: None,
             parent: None,
         };
-        assert_eq!(
-            answer_as_json(Some(&schema), &step, "the whole answer").await,
-            "the whole answer"
+        let err = transform(&schema, &step, "the whole answer")
+            .await
+            .expect_err("a non-JSON reply cannot converge");
+        assert!(
+            err.to_string().contains("did not converge"),
+            "the error names the failed extraction: {err}"
         );
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 3);
     }
 
-    /// The transformation runs on the step's recorded model and provider; a conversation with
-    /// nothing recorded falls back to the role's model.
-    #[tokio::test]
-    #[serial_test::serial(config_persist, provider, drain)]
-    async fn the_transformation_runs_on_the_steps_recorded_model_and_provider() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
-        let _policy_guard =
-            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
-        let fake = std::sync::Arc::new(
-            crate::util::test::FakeProvider::new()
-                .ok(r#"{"a":"one"}"#)
-                .ok(r#"{"a":"two"}"#),
-        );
-        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let conversation =
-            crate::address::AgentAddress::worker_branch("schema_model".to_owned()).id();
-        let mut launch = crate::util::test::launch(crate::Role::Worker, &conversation);
-        launch.identifier = Some("schema_model".to_string());
-        crate::util::test::save_test_launch_on_branch(&mut launch, &conversation).await;
-        let model = "extract/step-model";
-        let stored = crate::providers::selection::StoredProvider {
-            model: model.to_string(),
-            provider: "step-provider".to_string(),
-        };
-        assert!(
-            crate::session::store()
-                .set_provider(&conversation, Some(&stored))
-                .await
-                .expect("the provider is recorded")
-        );
-        let schema =
-            schema(json!({ "type": "object", "properties": { "a": { "type": "string" } } }));
-        let step = StepContext {
-            role: crate::Role::Worker,
-            usage_role: None,
-            usage_user: None,
-            workspace: "ws",
-            conversation: Some(&conversation),
-            parent: None,
-        };
-        let order = crate::config::test_slot_routing_order(
-            crate::config::ModelSlot::Worker,
-            model,
-            "step-provider, fallback",
-        );
-        assert_eq!(
-            answer_as_json(Some(&schema), &step, "the answer").await,
-            r#"{"a":"one"}"#.to_string()
-        );
-        drop(order);
-        // A slot list that no longer names the stored provider falls back to the slot's list.
-        let _order = crate::config::test_slot_routing_order(
-            crate::config::ModelSlot::Worker,
-            model,
-            "fallback",
-        );
-        assert_eq!(
-            answer_as_json(Some(&schema), &step, "the answer").await,
-            r#"{"a":"two"}"#.to_string()
-        );
-        let sent = fake.sent.lock().unwrap();
-        assert_eq!(sent[0].model, model);
-        assert_eq!(sent[0].provider.as_deref(), Some("step-provider"));
-        assert_eq!(sent[1].provider.as_deref(), Some("fallback"));
+    #[test]
+    fn only_a_retryable_provider_failure_is_transient() {
+        use crate::retry::{FailureClass, RetryExhausted};
+        let failure = |class| anyhow::Error::new(RetryExhausted::new(Vec::new(), class));
+        assert!(is_provider_failure(&failure(FailureClass::Transport)));
+        assert!(is_provider_failure(&failure(FailureClass::Unavailable)));
+        assert!(!is_provider_failure(&failure(FailureClass::InvalidRequest)));
+        assert!(!is_provider_failure(&failure(
+            FailureClass::ContentRejection
+        )));
+        assert!(!is_provider_failure(&failure(FailureClass::Guardrail)));
+        assert!(!is_provider_failure(&failure(FailureClass::Deadline)));
+        assert!(!is_provider_failure(&failure(FailureClass::Shutdown)));
+        assert!(!is_provider_failure(&failure(FailureClass::SchemaMismatch)));
     }
 }

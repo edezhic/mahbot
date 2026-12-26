@@ -150,14 +150,6 @@ pub(crate) fn remove_engine(workspace_name: &str) {
     }
 }
 
-/// Release a path-named workspace's engine (an absolute path, never a managed name or a `dir-…`
-/// key): it is keyed by the folder, so a sibling working there re-creates it; managed engines stay.
-pub(crate) fn release_path_named_engine(workspace_name: &str) {
-    if registry_initialized() && std::path::Path::new(workspace_name).is_absolute() {
-        remove_engine(workspace_name);
-    }
-}
-
 /// Eager scan of all managed workspaces after bootstrap; one workspace's error does not stop the
 /// others.
 pub async fn init_all_engines() {

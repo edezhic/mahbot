@@ -11,7 +11,7 @@ Every comment is attributed to the Manager role, whichever agent calls the tool.
 
 ## Delivery to a running agent
 
-A running agent receives a comment as a soft deferred message at the start of its next tool round; it never cancels or aborts the agent. A later dispatch — including a resumed engineer or sanitation round — surfaces comments the agent has not yet seen.
+A running agent receives a comment as a soft deferred message at the start of its next tool round; it never cancels or aborts the agent. A later send or resumed round — including an engineer or sanitation round — surfaces comments the agent has not yet seen.
 
 ## Result
 

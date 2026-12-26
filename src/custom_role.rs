@@ -95,6 +95,13 @@ pub(crate) async fn get(name: &str) -> Result<Option<CustomRole>> {
     rows.first().map(custom_role_from_row).transpose()
 }
 
+/// Read one custom role inside the caller's transaction.
+pub(crate) async fn get_tx(tx: &crate::db::TxGuard<'_>, name: &str) -> Result<Option<CustomRole>> {
+    let sql = format!("SELECT {CUSTOM_ROLE_COLUMNS} FROM custom_roles WHERE name = ?1");
+    let rows = tx.query(&sql, db::params![name]).await?;
+    rows.first().map(custom_role_from_row).transpose()
+}
+
 /// Create a custom role. The name must be free (an existing role is never replaced).
 pub(crate) async fn create(
     name: &str,
@@ -149,76 +156,93 @@ pub(crate) async fn update(
     Ok(())
 }
 
-/// Delete a custom role: drop the record, remove its automations, stop every branch, then tell the
-/// owner through his Assistant; `stage_notice` names the stages that staffed it. The record goes
-/// FIRST — everything after it is best-effort, so a failure never leaves the role half-removed.
+/// Delete a custom role: drop the record, delete its conversations (with their sessions and
+/// unfinished rows — `role`, `role-branch`, `role-run`, a run of this role, a stage-slot staffed
+/// by it) and mark its automations removed in one transaction, then signal the live turns of every
+/// conversation whose rows were stopped and tell the owner through the admin Assistant.
+/// `stage_notice` names the stages that staffed it.
 pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
     // Check existence FIRST: a nonexistent role must never mutate its automations.
     anyhow::ensure!(get(name).await?.is_some(), "no custom role named '{name}'");
-    let deleted = store()
-        .conn
-        .execute(
-            "DELETE FROM custom_roles WHERE name = ?1",
-            db::params![name],
-        )
-        .await?;
-    // Guards the race where another delete won between the check above and this DELETE.
-    anyhow::ensure!(deleted > 0, "no custom role named '{name}'");
-    // Past the record: nothing below aborts, so the owner is always told.
-    let removed = match crate::automations::delete_automations_for_role(name).await {
-        Ok(removed) => removed,
-        Err(e) => {
-            tracing::warn!(
-                role = %name,
-                error = %e,
-                "Failed to remove a deleted custom role's automations — they are dropped when they fire"
-            );
-            0
-        }
-    };
-    // A deleted role's branches are never resumed — they have no prompt or tool set left — so stop
-    // each one now, found through the launch records so a branch whose first turn never completed
-    // is stopped too; a failed stop must not skip the owner notice.
-    let branches =
-        match crate::launch_record::branches_of_role(&crate::session::store().conn, name).await {
-            Ok(branches) => branches,
-            Err(e) => {
-                tracing::warn!(
-                    role = %name,
-                    error = %e,
-                    "Failed to list a deleted custom role's branches — continuing without stops"
+    let conn = &crate::session::store().conn;
+    let role_name = name.to_string();
+    let (removed, deleted_ids, stopped) = crate::db::write_tx(conn, move |tx| {
+        let role_name = role_name.clone();
+        Box::pin(async move {
+            let deleted = tx
+                .execute(
+                    "DELETE FROM custom_roles WHERE name = ?1",
+                    db::params![role_name.as_str()],
+                )
+                .await?;
+            // Guards the race where another delete won between the check and this DELETE.
+            anyhow::ensure!(deleted > 0, "no custom role named '{role_name}'");
+            let ids: Vec<String> = tx
+                .query_map_strict(
+                    "SELECT id FROM conversations WHERE role = ?1",
+                    db::params![role_name.as_str()],
+                    |row| row.get::<String>(0),
+                )
+                .await?;
+            let mut stopped = Vec::new();
+            for conv_id in &ids {
+                crate::agent_messages::extend_distinct(
+                    &mut stopped,
+                    crate::conversations::delete_tx(tx, conv_id).await?,
                 );
-                Vec::new()
             }
-        };
-    for agent_id in &branches {
-        if let Err(e) = crate::launch::stop(agent_id).await {
-            tracing::warn!(
-                role = %name,
-                agent_id = %agent_id,
-                error = %e,
-                "Failed to stop a branch of the deleted custom role — continuing"
-            );
-        }
+            let removed = tx
+                .execute(
+                    "UPDATE automations SET status = 'removed' \
+                     WHERE role = ?1 AND status = 'active'",
+                    db::params![role_name.as_str()],
+                )
+                .await?;
+            Ok::<(u64, Vec<String>, Vec<String>), anyhow::Error>((removed, ids, stopped))
+        })
+    })
+    .await?;
+    for conv_id in &deleted_ids {
+        crate::conversations::after_delete(conv_id);
     }
+    crate::agent_messages::signal_stopped(&stopped);
+    crate::agent_messages::settle_cleanups().await;
     let content = crate::prompt::substitute(
         &crate::prompt::load_prompt("custom_role_deleted.md"),
         &[("{{role}}", name), ("{{stages}}", stage_notice)],
     );
-    if let Err(e) = crate::agent::message_router::deliver_assistant_notice(
-        &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id(),
-        crate::users::ADMIN_USER_NAME,
-        content,
-    )
-    .await
-    {
+    if let Err(e) = deliver_admin_note(content).await {
         tracing::warn!(
             role = %name,
             error = %e,
             "Failed to persist the custom role deletion notice — nothing was routed"
         );
     }
-    tracing::debug!(role = %name, removed, branches = branches.len(), "custom role deleted");
+    tracing::debug!(
+        role = %name,
+        removed,
+        conversations = deleted_ids.len(),
+        "custom role deleted"
+    );
+    Ok(())
+}
+
+/// Deliver a note (`sender = system`, `is_request = false`) into the admin Assistant's conversation.
+async fn deliver_admin_note(content: String) -> Result<()> {
+    let conv = crate::conversations::ensure_named(
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+            .account(crate::users::ADMIN_USER_NAME),
+    )
+    .await?;
+    let message = crate::agent_messages::NewMessage::new(
+        conv.id.clone(),
+        crate::agent_messages::SYSTEM,
+        content,
+    )
+    .request(false)
+    .workspace(conv.folder())
+    .account(crate::users::ADMIN_USER_NAME);
+    crate::agent_messages::send(message).await?;
     Ok(())
 }
 
@@ -232,12 +256,9 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     );
     anyhow::ensure!(
         !crate::session::custom_role_name_is_reserved(name),
-        "a custom role name must not collide with a built-in agent namespace ({}) — choose a \
-         name outside that set",
-        crate::session::reserved_custom_role_prefixes()
-            .map(|prefix| prefix.trim_end_matches('_'))
-            .collect::<Vec<_>>()
-            .join(", ")
+        "a custom role name must not collide with a built-in agent namespace or role name ({}) — \
+         choose a name outside that set",
+        reserved_names()
     );
     anyhow::ensure!(
         !PROFILE_TOKENS.contains(&name),
@@ -248,82 +269,24 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The reserved names a custom role may not take, for the refusal message: the reserved prefixes
+/// and the builtin role names.
+fn reserved_names() -> String {
+    crate::session::reserved_custom_role_prefixes()
+        .map(|prefix| prefix.trim_end_matches('_'))
+        .chain(
+            crate::session::reserved_builtin_role_names()
+                .iter()
+                .copied(),
+        )
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// Validate a branch identifier — a worker branch's or a custom role's: ASCII alphanumerics, `_`
 /// and `-`, within the branch length. `what` names the caller's own kind of name in the refusal.
 pub(crate) fn validate_branch(value: &str, what: &str) -> Result<()> {
     validate_segment(value, MAX_ROLE_IDENTIFIER_CHARS, what)
-}
-
-/// The adjectives a generated branch name is built from.
-const BRANCH_ADJECTIVES: [&str; 12] = [
-    "amber", "brisk", "clever", "dusty", "eager", "fleet", "gentle", "hollow", "ivory", "keen",
-    "lunar", "mellow",
-];
-
-/// The nouns a generated branch name is built from — [`BRANCH_ADJECTIVES`] × these is the whole
-/// name space a generation walks before numbering.
-const BRANCH_NOUNS: [&str; 12] = [
-    "badger", "comet", "delta", "ember", "falcon", "grove", "harbor", "island", "jetty", "kite",
-    "lantern", "meadow",
-];
-
-/// How many numbered names a generation tries once every word pair is taken.
-const NUMBERED_ATTEMPTS: u16 = 64;
-
-/// The `n`-th generated name, as two words joined by a hyphen: `amber-fox`. Deterministic, so a
-/// caller can walk the whole space — and a test can fill it.
-#[must_use]
-fn word_pair(n: usize) -> String {
-    let adjective = BRANCH_ADJECTIVES[n % BRANCH_ADJECTIVES.len()];
-    let noun = BRANCH_NOUNS[(n / BRANCH_ADJECTIVES.len()) % BRANCH_NOUNS.len()];
-    format!("{adjective}-{noun}")
-}
-
-/// A branch name no stored conversation holds: two human-readable words joined by a hyphen, walked
-/// from a random start until a free one is found, then numbered once every pair is taken.
-///
-/// The claim is the guarantee: a name is reserved in the session store as it is chosen — one
-/// transactional step, so neither a concurrent dispatch nor a custom role's branch of the same
-/// spelling can take it in between.
-pub(crate) async fn generated_branch_name() -> Result<String> {
-    let space = BRANCH_ADJECTIVES.len() * BRANCH_NOUNS.len();
-    let start = (rand::random::<u32>() as usize) % space;
-    for offset in 0..space {
-        let candidate = word_pair((start + offset) % space);
-        if crate::session::store()
-            .claim_worker_branch(&candidate)
-            .await?
-        {
-            return Ok(candidate);
-        }
-    }
-    // Every pair is taken — a store full of branches. A numbered name is still a name, and it is
-    // still claimed against the store.
-    for n in 2..=NUMBERED_ATTEMPTS {
-        let candidate = format!("{}-{n}", word_pair(start));
-        if crate::session::store()
-            .claim_worker_branch(&candidate)
-            .await?
-        {
-            return Ok(candidate);
-        }
-    }
-    anyhow::bail!(
-        "every generated branch name is taken — name the branch explicitly with an `_`/`-` \
-         identifier of at most {MAX_ROLE_IDENTIFIER_CHARS} characters"
-    )
-}
-
-/// The name a branch dispatch runs on: the explicit one, validated, or a generated one no
-/// conversation holds. `None` and a blank name are the same thing — a caller that named no branch.
-pub(crate) async fn resolve_branch_name(explicit: Option<&str>) -> Result<String> {
-    match explicit.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => {
-            validate_branch(name, "a branch name")?;
-            Ok(name.to_string())
-        }
-        None => generated_branch_name().await,
-    }
 }
 
 /// Shared charset/length check for a name or an identifier.
@@ -389,271 +352,115 @@ async fn validate_tools(tools: &[String], held: &[String]) -> Result<()> {
 mod tests {
     use super::*;
 
-    fn custom_launch(
-        id: &str,
-        name: &str,
-        identifier: Option<&str>,
-        agent_id: &str,
-    ) -> crate::Launch {
-        crate::Launch {
-            id: Some(id.to_string()),
-            name: name.to_string(),
-            identifier: identifier.map(str::to_string),
-            workspace_name: "test_ws".to_string(),
-            user_name: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "gui".to_string(),
-            ..crate::util::test::launch(crate::Role::Custom, agent_id)
+    #[test]
+    fn validate_name_reserves_builtin_role_names_case_insensitively() {
+        for name in [
+            "engineer",
+            "analyst",
+            "worker",
+            "qa",
+            "reviewer",
+            "sanitation",
+            "assistant",
+            "custom",
+        ] {
+            assert!(validate_name(name).is_err(), "{name}");
+            assert!(validate_name(&name.to_ascii_uppercase()).is_err(), "{name}");
+            let mixed = format!("{}{}", name[..1].to_ascii_uppercase(), &name[1..]);
+            assert!(validate_name(&mixed).is_err(), "{mixed}");
         }
     }
 
     #[test]
-    fn validate_name_accepts_a_good_name_and_rejects_the_rest() {
-        assert!(validate_name("briefer").is_ok());
-        assert!(validate_name("a_b-1").is_ok());
+    fn validate_name_reserves_bases_prefixes_and_tokens() {
+        for base in [
+            "manager",
+            "maintainer",
+            "discovery",
+            "ticket",
+            "analyze",
+            "research",
+            "cleanup",
+            "role",
+            "rolerun",
+        ] {
+            assert!(validate_name(base).is_err(), "{base}");
+            assert!(validate_name(&format!("{base}_x")).is_err(), "{base}_x");
+            assert!(validate_name(&format!("{base}-x")).is_err(), "{base}-x");
+        }
+        for token in ["builtin", "none", "BUILTIN", "None"] {
+            assert!(validate_name(token).is_err(), "{token}");
+        }
+    }
 
-        assert!(validate_name("1abc").is_err());
+    #[test]
+    fn validate_name_accepts_a_plain_name_and_refuses_bad_shapes() {
+        assert!(validate_name("writer").is_ok());
+        assert!(validate_name("Writer-1").is_ok());
+        assert!(validate_name("writer_2").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("1writer").is_err());
+        assert!(validate_name("bad name").is_err());
+        assert!(validate_name("writer!").is_err());
         assert!(validate_name(&"a".repeat(MAX_ROLE_NAME_CHARS + 1)).is_err());
-        assert!(validate_name("a:b").is_err());
-        assert!(validate_name("rolex").is_ok());
-        assert!(validate_name("roleplay").is_ok());
-        for reserved in ["ticket", "maintainer", "role"] {
-            assert!(
-                validate_name(reserved).is_err(),
-                "'{reserved}' must collide with a built-in namespace"
-            );
-        }
-        for token in PROFILE_TOKENS {
-            assert!(
-                validate_name(token).is_err(),
-                "'{token}' must not name a custom role"
-            );
-        }
     }
 
-    /// A generated branch name never lands on a branch that already exists — the claim is the
-    /// worker family's guarantee, the read is the custom-role family's check — and it always fits
-    /// the branch grammar. Every word pair but one is taken, half as a worker branch and half as a
-    /// named role branch, so the only name a generation may return is the free one.
-    #[tokio::test]
-    #[serial_test::serial(transient_purge, handover_records)]
-    async fn a_generated_branch_name_never_lands_on_an_existing_branch() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
-        let space = BRANCH_ADJECTIVES.len() * BRANCH_NOUNS.len();
-        let free = word_pair(space - 1);
-        for n in 0..space - 1 {
-            let pair = word_pair(n);
-            if n % 2 == 0 {
-                let agent_id = crate::address::AgentAddress::worker_branch(pair).id();
-                conn.execute(
-                    "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
-                     VALUES (?1, ?2, 0) ON CONFLICT(agent_id) DO NOTHING",
-                    crate::db::params![agent_id, crate::db::now()],
-                )
-                .await
-                .expect("seed a taken worker branch name");
-            } else {
-                let agent_id = crate::address::AgentAddress::custom_role("namer", Some(&pair)).id();
-                let launch = custom_launch(
-                    &format!("namer_launch_{n}"),
-                    "namer",
-                    Some(&pair),
-                    &agent_id,
-                );
-                let tx = conn.begin_tx().await.expect("begin a branch launch seed");
-                crate::launch_record::save_tx(&tx, &launch)
-                    .await
-                    .expect("seed the branch's launch record");
-                crate::launch_record::set_session_launch_tx(
-                    &tx,
-                    &agent_id,
-                    launch.id.as_deref().expect("launch id"),
-                )
-                .await
-                .expect("point the branch session at its launch");
-                tx.commit().await.expect("commit a branch launch seed");
-            }
-        }
+    #[test]
+    fn validate_branch_checks_charset_and_length() {
+        assert!(validate_branch("branch_1", "a branch").is_ok());
+        assert!(validate_branch("Branch-2", "a branch").is_ok());
+        assert!(validate_branch("", "a branch").is_err());
+        assert!(validate_branch("two words", "a branch").is_err());
+        assert!(validate_branch("bad/name", "a branch").is_err());
+        assert!(validate_branch(&"b".repeat(MAX_ROLE_IDENTIFIER_CHARS + 1), "a branch").is_err());
+    }
 
-        let generated = generated_branch_name()
-            .await
-            .expect("one pair is free, so a generation lands on it");
+    #[test]
+    fn behavior_parses_round_trips_and_displays() {
         assert_eq!(
-            generated, free,
-            "a generation must skip every taken name, whichever family holds it"
+            CustomRoleBehavior::parse("continuous").unwrap(),
+            CustomRoleBehavior::Continuous
         );
-        validate_branch(&generated, "a branch name")
-            .expect("a generated name fits the branch grammar");
-    }
-
-    /// An explicit name is validated with the same grammar and used as it is; no name at all — or a
-    /// blank one — is a generated one.
-    #[tokio::test]
-    #[serial_test::serial(transient_purge, handover_records)]
-    async fn an_explicit_branch_name_is_validated_and_a_missing_one_generated() {
-        crate::util::test::init_test_stores().await;
         assert_eq!(
-            resolve_branch_name(Some("  night-shift ")).await.unwrap(),
-            "night-shift",
-            "an explicit name is trimmed and kept"
+            CustomRoleBehavior::parse("one_off").unwrap(),
+            CustomRoleBehavior::OneOff
         );
-        assert!(
-            resolve_branch_name(Some("no good")).await.is_err(),
-            "an explicit name the grammar refuses is refused"
+        assert_eq!(CustomRoleBehavior::Continuous.as_str(), "continuous");
+        assert_eq!(CustomRoleBehavior::OneOff.as_str(), "one_off");
+        assert!(CustomRoleBehavior::parse("sometimes").is_err());
+        assert_eq!(
+            CustomRoleBehavior::Continuous.to_string(),
+            "Keep one branch"
         );
-        for unnamed in [None, Some(""), Some("   ")] {
-            let generated = resolve_branch_name(unnamed).await.unwrap();
-            validate_branch(&generated, "a branch name")
-                .expect("an unnamed branch gets a generated name");
-        }
+        assert_eq!(CustomRoleBehavior::OneOff.to_string(), "One-off run");
     }
 
-    /// The recovery paths read the stop: the persisted mark and no deferred envelopes.
     #[tokio::test]
-    #[serial_test::serial(transient_purge, handover_records)]
-    async fn stop_marks_the_branch_and_drops_its_deferred_envelopes() {
-        crate::util::test::init_test_stores().await;
-        let conn = &crate::session::store().conn;
-        let suffix = crate::generate_suffix();
-        let branch = crate::address::AgentAddress::custom_role("stopper", Some(&suffix)).id();
-        conn.execute(
-            "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
-             VALUES (?1, ?2, 0) ON CONFLICT(agent_id) DO NOTHING",
-            crate::db::params![branch.as_str(), crate::db::now()],
-        )
-        .await
-        .unwrap();
-        let job = crate::agent::message_router::AgentJob::new(
-            "a late result",
-            crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME),
-            crate::users::ADMIN_USER_NAME,
-            "gui",
-            crate::agent::message_router::MessageKind::AnalyzeToolResult,
-            crate::Role::Custom,
-        );
-        let pending_id = format!("stop_marker_pending_{suffix}");
-        conn.execute(
-            "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at, launch_id) \
-             VALUES (?1, ?2, ?3, ?4, NULL)",
-            crate::db::params![
-                pending_id.as_str(),
-                branch.as_str(),
-                serde_json::to_string(&job).unwrap(),
-                crate::db::now()
-            ],
-        )
-        .await
-        .unwrap();
-
-        crate::launch::stop(&branch).await.unwrap();
-
-        assert!(crate::session::store().get_launch_stopped(&branch).await);
-        let left = crate::jobs::list_pending_jobs(conn).await.unwrap();
-        assert!(
-            !left.iter().any(|row| row.id == pending_id),
-            "a stopped launch's deferred envelopes are dropped"
-        );
+    async fn delete_missing_role_is_refused() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let err = delete("no_such_role_probe", "development")
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no custom role named"), "{err}");
     }
 
-    /// Deleting a role stops every branch its launch records name — including one whose first turn
-    /// never completed and so has no session conversation yet.
     #[tokio::test]
-    #[serial_test::serial(handover_records)]
-    async fn deleting_a_role_stops_branches_found_through_launch_records() {
-        crate::util::test::init_management_test_stores().await;
-        let conn = &crate::session::store().conn;
-        let suffix = crate::generate_suffix();
-        let name = format!("gone{suffix}");
-        create(&name, "prompt", &[], CustomRoleBehavior::Continuous)
+    async fn create_and_get_round_trip() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let name = format!("crole_{}", crate::generate_id().replace('-', "_"));
+        create(&name, "do things", &[], CustomRoleBehavior::OneOff)
             .await
             .unwrap();
-        let branch = crate::address::AgentAddress::custom_role(&name, Some("night")).id();
-        let launch = custom_launch(
-            &format!("gone_launch_a_{suffix}"),
-            &name,
-            Some("night"),
-            &branch,
-        );
-        crate::util::test::save_launch_on_branch(&launch, &branch).await;
-        let pending_branch = crate::address::AgentAddress::custom_role(&name, Some("dawn")).id();
-        let pending_launch = custom_launch(
-            &format!("gone_launch_b_{suffix}"),
-            &name,
-            Some("dawn"),
-            &pending_branch,
-        );
-        let pending_job = crate::agent::message_router::AgentJob::new(
-            "work",
-            "test_ws",
-            crate::users::ADMIN_USER_NAME,
-            "gui",
-            crate::agent::message_router::MessageKind::UserMessage,
-            crate::Role::Custom,
-        );
-        let mut pending_rx = crate::agent::message_router::register_agent(&pending_branch);
-        crate::agent::message_router::hand_over_with_launch(
-            pending_launch,
-            pending_job,
-            &pending_branch,
-            "test launch",
-        )
-        .await
-        .unwrap();
-        let pending_id = pending_rx
-            .try_recv()
-            .expect("the pending job is routed")
-            .pending_job_id
-            .expect("the pending job names its envelope");
-        assert!(
-            !crate::session::store()
-                .session_exists(&pending_branch)
-                .await
-                .unwrap(),
-            "a pending-only branch launch creates no empty session row"
-        );
-        let assistant_id =
-            crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
-        let mut rx = crate::agent::message_router::register_agent(&assistant_id);
-
-        delete(&name, "").await.unwrap();
-
-        assert!(
-            crate::session::store().get_launch_stopped(&branch).await,
-            "the role's launched conversation is stopped"
-        );
-        assert!(
-            !crate::session::store()
-                .session_exists(&pending_branch)
-                .await
-                .unwrap(),
-            "stopping a pending-only branch leaves no empty session row"
-        );
-        let left = conn
-            .query(
-                "SELECT id FROM pending_jobs WHERE id = ?1",
-                crate::db::params![pending_id.as_str()],
+        let role = get(&name).await.unwrap().expect("the created role");
+        assert_eq!(role.prompt, "do things");
+        assert_eq!(role.behavior, CustomRoleBehavior::OneOff);
+        store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                db::params![name.as_str()],
             )
-            .await
-            .unwrap();
-        assert!(
-            left.is_empty(),
-            "the stopped pending branch's envelope is dropped"
-        );
-        if let Ok(notice) = rx.try_recv()
-            && let Some(id) = notice.pending_job_id
-        {
-            conn.execute(
-                "DELETE FROM pending_jobs WHERE id = ?1",
-                crate::db::params![id.as_str()],
-            )
-            .await
-            .unwrap();
-        }
-        crate::agent::message_router::unregister_agent(&assistant_id);
-        crate::agent::message_router::unregister_agent(&pending_branch);
-        crate::session::store().delete(&branch).await.unwrap();
-        crate::session::store()
-            .delete(&pending_branch)
             .await
             .unwrap();
     }

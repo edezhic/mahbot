@@ -5,15 +5,12 @@ use crate::Role;
 use crate::Workspace;
 use crate::WorkspaceStatus;
 use crate::agent::role::DIAGNOSTICS_ROLE;
-use crate::agent::run_default_agent;
 use crate::config_db::ConfigStore;
 use crate::db::{self, Value};
-use crate::outcome::Outcome;
 use crate::util::UnwrapPoison;
 use crate::workspace_profile::{ProfileRead, ProfileState};
 use anyhow::{Context, Result};
 use chrono::{DateTime, Timelike, Utc};
-use futures_util::future::join_all;
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::LazyLock;
@@ -81,416 +78,448 @@ async fn read_generation(
         })
 }
 
-/// Check the generation counter for `column`: `Ok(true)` while the calling task is still the latest
-/// (OK to proceed), `Ok(false)` when a newer run bumped it (stale — do not proceed), `Err` when the
-/// counter could not be read.
-async fn check_generation(
-    storage: &WorkspaceStore,
-    workspace_name: &str,
-    generation: i64,
-    column: GenerationColumn,
+/// Place one discovery row inside `tx` (`sender = system`, `is_request = false`) into the
+/// workspace's named discovery conversation and return the conversation id. `generation` guards the
+/// answer's write against the row's own column; `pass` is the discovery generation of the pass the
+/// row belongs to (absent for a standalone diagnostics refresh, which never moves the status).
+async fn place_discovery_row_tx(
+    tx: &crate::db::TxGuard<'_>,
+    workspace: &str,
     label: &str,
-) -> Result<bool> {
-    let current_gen = read_generation(storage, workspace_name, column).await?;
-    if current_gen != generation {
+    prompt: &str,
+    generation: i64,
+    pass: Option<i64>,
+) -> Result<String> {
+    let conversation = crate::conversations::ensure_named_tx(
+        tx,
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::Discovery)
+            .scope(workspace)
+            .name(label)
+            .workspace(workspace)
+            .account(crate::users::ADMIN_USER_NAME),
+    )
+    .await?;
+    let mut work = serde_json::json!({ "generation": generation });
+    if let Some(pass) = pass {
+        work["pass"] = serde_json::json!(pass);
+    }
+    if label == DIAGNOSTICS_ROLE {
+        // The diagnostics answer is transformed into the commands JSON by the row's schema.
+        work["schema"] = diagnostics_schema();
+    }
+    let message = crate::agent_messages::NewMessage::new(
+        conversation.id.clone(),
+        crate::agent_messages::SYSTEM,
+        prompt.to_string(),
+    )
+    .request(false)
+    .workspace(workspace)
+    .work(Some(work));
+    crate::agent_messages::insert_tx(tx, &message).await?;
+    Ok(conversation.id)
+}
+
+/// The `work.schema` of a diagnostics discovery row: the answer is transformed into the
+/// [`crate::DiagnosticsCommands`] JSON before the row settles.
+fn diagnostics_schema() -> serde_json::Value {
+    let command = serde_json::json!({ "type": ["string", "null"] });
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "format": command,
+            "format_check": command,
+            "lint": command,
+            "lint_fix": command,
+            "type_check": command,
+            "build": command,
+            "unit_test": command,
+        },
+        "required": [
+            "format", "format_check", "lint", "lint_fix", "type_check", "build", "unit_test"
+        ],
+        "additionalProperties": false,
+    })
+}
+
+/// Persist one discovery conversation's answer after its turn committed. A pass row's answer is
+/// stored by [`settle_discovery_pass`] — it writes every done row of the pass once the pass is
+/// terminal — so only a standalone row (no `pass`, a diagnostics refresh) is written here.
+/// `work` is the settled row's own work (its generation and, for a pass row, the pass it belongs
+/// to); a row whose generation no longer matches the workspace's current generation is stale and
+/// writes nothing. A DB error propagates — the workspace stays `analyzing` and the minute sweep
+/// retries the pass; an answer that cannot be stored fails its row (a genuine failure of the
+/// pass).
+pub(crate) async fn persist_discovery_answer(
+    conv: &crate::conversations::Conversation,
+    row_id: i64,
+    answer: Option<&str>,
+    work: Option<&serde_json::Value>,
+) -> Result<()> {
+    let workspace = if conv.scope.is_empty() {
+        conv.workspace.as_str()
+    } else {
+        conv.scope.as_str()
+    };
+    if workspace.is_empty() {
+        return Ok(());
+    }
+    let label = conv.name.as_str();
+    let storage = WORKSPACES
+        .get()
+        .context("WORKSPACES not initialized")?
+        .clone();
+    let Some(ws) = storage.get_by_name(workspace).await? else {
+        return Ok(());
+    };
+    let generation = work
+        .and_then(|work| work.get("generation"))
+        .and_then(serde_json::Value::as_i64);
+    let Some(generation) = generation else {
         tracing::warn!(
-            workspace_name,
+            workspace_name = workspace,
+            label = %label,
+            "Discovery row carries no generation — skipping stale write"
+        );
+        return Ok(());
+    };
+    let column = if label == DIAGNOSTICS_ROLE {
+        GenerationColumn::DIAGNOSTICS
+    } else {
+        GenerationColumn::DISCOVERY
+    };
+    let current = read_generation(&storage, workspace, column).await?;
+    if current != generation {
+        tracing::warn!(
+            workspace_name = workspace,
             captured_gen = generation,
-            current_gen,
+            current_gen = current,
             label = %label,
             "{} generation mismatch — skipping stale write",
             column.log_label
         );
-        return Ok(false);
+        return Ok(());
     }
-    Ok(true)
+    let pass = work
+        .and_then(|work| work.get("pass"))
+        .and_then(serde_json::Value::as_i64);
+    if let Some(pass) = pass {
+        return settle_discovery_pass(&storage, workspace, &ws.path, pass).await;
+    }
+    if let AnswerWrite::Rejected(reason) =
+        write_discovery_answer(&storage, workspace, label, answer).await?
+    {
+        fail_discovery_row(row_id, &reason).await?;
+    }
+    Ok(())
 }
 
-/// Run workspace discovery for one role. `discovery_generation` is the counter captured at spawn
-/// time: a mismatch before writing means a newer [`WorkspaceStore::rediscover`] made it stale.
-async fn run_workspace_discovery(
-    ws: &Workspace,
-    role: Role,
-    discovery_generation: i64,
-) -> Result<(), DiscoveryRunError> {
-    run_discovery_task(
-        ws,
-        role.discovery_prompt(),
-        discovery_generation,
-        Some(role.as_str()),
-    )
-    .await
+/// What storing one discovery answer produced.
+enum AnswerWrite {
+    Stored,
+    /// The answer could not be read as the workspace data it stands for: a genuine failure of the
+    /// row.
+    Rejected(String),
 }
 
-async fn run_general_discovery(
-    ws: &Workspace,
-    discovery_generation: i64,
-) -> Result<(), DiscoveryRunError> {
-    run_discovery_task(
-        ws,
-        crate::prompt::load_prompt("discovery/general.md"),
-        discovery_generation,
-        None,
-    )
-    .await
-}
-
-/// Shared discovery execution: run the Discovery agent on `prompt`, guard against stale writes,
-/// then persist. `role` is `None` for the general context, `Some(name)` for a role-keyed one.
-async fn run_discovery_task(
-    ws: &Workspace,
-    prompt: String,
-    discovery_generation: i64,
-    role: Option<&str>,
-) -> Result<(), DiscoveryRunError> {
-    let label = role.unwrap_or("general");
-    let storage = WORKSPACES
-        .get()
-        .context("WORKSPACES not initialized")?
-        .clone();
-
-    tracing::info!(workspace_name = ws.name, role = %label, "Starting workspace discovery");
-
-    let agent_id = crate::address::AgentAddress::discovery(&ws.name, label).id();
-    let (agent, response) = run_default_agent(
-        &agent_id,
-        Role::Discovery,
-        ws,
-        &prompt,
-        false,
-        None,
-        crate::work_unit::WorkUnit::Turn,
-    )
-    .await;
-    let Some(response) = response else {
-        return Err(discovery_no_response_error(&agent, "Discovery"));
+/// Store one discovery conversation's answer into the workspace's context (or diagnostics). A DB
+/// error propagates; an answer that cannot be read is [`AnswerWrite::Rejected`].
+async fn write_discovery_answer(
+    storage: &WorkspaceStore,
+    workspace: &str,
+    label: &str,
+    answer: Option<&str>,
+) -> Result<AnswerWrite> {
+    let Some(text) = answer else {
+        return Ok(AnswerWrite::Stored);
     };
-
-    let content = response.trim().to_string();
-    if content.is_empty() {
-        return Err(DiscoveryRunError::fatal(anyhow::anyhow!(
-            "Empty response for '{label}'"
-        )));
+    let text = text.trim();
+    if label == "general" {
+        storage.set_general_context(workspace, text).await?;
+    } else if label == DIAGNOSTICS_ROLE {
+        let Ok(cmds) = crate::util::json::parse_fenced_json::<crate::DiagnosticsCommands>(text)
+        else {
+            return Ok(AnswerWrite::Rejected(
+                "diagnostics discovery did not return the expected JSON".to_string(),
+            ));
+        };
+        storage.set_diagnostics(workspace, &cmds).await?;
+    } else {
+        storage.set_context(workspace, label, text).await?;
     }
+    Ok(AnswerWrite::Stored)
+}
 
-    if !check_generation(
-        &storage,
-        &ws.name,
-        discovery_generation,
-        GenerationColumn::DISCOVERY,
-        "context",
-    )
-    .await?
+/// Fail a settled discovery row whose answer could not be stored, so its pass sees a genuine
+/// failure instead of a `done` row.
+async fn fail_discovery_row(row_id: i64, reason: &str) -> Result<()> {
+    let conn = &crate::session::store().conn;
+    let reason = reason.to_string();
+    crate::db::write_tx(conn, move |tx| {
+        let reason = reason.clone();
+        Box::pin(async move {
+            crate::agent_messages::fail_done_row_tx(tx, row_id, &reason).await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+}
+
+/// The aggregate outcome of one discovery pass, once every row of it is terminal.
+enum DiscoveryPassOutcome {
+    Done,
+    /// Every failure was provider-class: the workspace returns to `pending` and the pickup retries
+    /// after the cooldown.
+    Deferred,
+    /// At least one genuine failure: the workspace goes `failed`, terminal.
+    Failed,
+}
+
+/// One discovery conversation's latest row, as the pass aggregation sees it.
+struct DiscoveryRow {
+    id: i64,
+    label: String,
+    status: String,
+    answer: Option<String>,
+    transient: bool,
+}
+
+/// Settle one discovery pass from the latest row of every discovery conversation of the workspace:
+/// nothing moves while a row of the pass is unfinished. Every `done` row's answer is stored into
+/// the workspace (idempotent; a DB error propagates so the minute sweep retries), an answer that
+/// cannot be stored fails its row, and the pass outcome then moves an `analyzing` workspace:
+/// `done` → `ready` with the analysed commit, a provider-class failure → `pending` with the pickup
+/// cooldown armed, a genuine failure → `failed`.
+async fn settle_discovery_pass(
+    storage: &WorkspaceStore,
+    ws_name: &str,
+    ws_path: &str,
+    pass: i64,
+) -> Result<()> {
+    let current = read_generation(storage, ws_name, GenerationColumn::DISCOVERY).await?;
+    if current != pass {
+        return Ok(());
+    }
+    let mut rows = pass_rows(ws_name, pass).await?;
+    if rows
+        .iter()
+        .any(|row| row.status == "queued" || row.status == "running")
     {
         return Ok(());
     }
-
-    let result = match role {
-        Some(r) => storage.set_context(&ws.name, r, &content).await,
-        None => storage.set_general_context(&ws.name, &content).await,
-    };
-    if let Err(e) = result {
-        tracing::error!(workspace_name = ws.name, role = %label, error = %e, "Failed to store context");
-        return Err(DiscoveryRunError::fatal(e));
+    for row in &mut rows {
+        if row.status != "done" {
+            continue;
+        }
+        if let AnswerWrite::Rejected(reason) =
+            write_discovery_answer(storage, ws_name, &row.label, row.answer.as_deref()).await?
+        {
+            fail_discovery_row(row.id, &reason).await?;
+            row.status = "failed".to_string();
+            row.transient = false;
+        }
     }
-
-    tracing::info!(workspace_name = ws.name, role = %label, "Workspace discovery for {label} completed");
+    if let Some(outcome) = discovery_pass_outcome(&rows) {
+        apply_discovery_outcome(storage, ws_name, ws_path, outcome).await?;
+    }
     Ok(())
+}
+
+/// The latest row of every discovery conversation of `ws_name` that belongs to `pass`. A row of
+/// another pass (or a standalone diagnostics refresh with no pass) never shadows the pass's own
+/// row.
+async fn pass_rows(ws_name: &str, pass: i64) -> Result<Vec<DiscoveryRow>> {
+    let rows = crate::session::store()
+        .conn
+        .query(
+            "SELECT m.id, m.addressee, c.name, m.status, m.answer, m.work FROM agent_messages m \
+             JOIN conversations c ON c.id = m.addressee \
+             WHERE c.kind = 'discovery' AND c.scope = ?1 ORDER BY m.id",
+            db::params![ws_name],
+        )
+        .await?;
+    let mut latest: HashMap<String, DiscoveryRow> = HashMap::new();
+    for row in &rows {
+        let work = row
+            .get::<Option<String>>(5)
+            .ok()
+            .flatten()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok());
+        let row_pass = work
+            .as_ref()
+            .and_then(|work| work.get("pass"))
+            .and_then(serde_json::Value::as_i64);
+        if row_pass != Some(pass) {
+            continue;
+        }
+        let transient = work
+            .as_ref()
+            .and_then(|work| work.get("transient"))
+            .and_then(serde_json::Value::as_bool)
+            == Some(true);
+        latest.insert(
+            row.get(1)?,
+            DiscoveryRow {
+                id: row.get(0)?,
+                label: row.get(2)?,
+                status: row.get(3)?,
+                answer: row.get(4).ok().flatten(),
+                transient,
+            },
+        );
+    }
+    Ok(latest.into_values().collect())
+}
+
+/// Move an `analyzing` workspace to the state `outcome` names.
+async fn apply_discovery_outcome(
+    storage: &WorkspaceStore,
+    ws_name: &str,
+    ws_path: &str,
+    outcome: DiscoveryPassOutcome,
+) -> Result<()> {
+    let Some(ws) = storage.get_by_name(ws_name).await? else {
+        return Ok(());
+    };
+    if ws.status != WorkspaceStatus::Analyzing {
+        return Ok(());
+    }
+    match outcome {
+        DiscoveryPassOutcome::Done => {
+            let commit_hash = crate::git::commands::run_git_head(Path::new(ws_path))
+                .await
+                .ok();
+            let changed = storage
+                .conn
+                .execute(
+                    "UPDATE workspaces SET status = ?, last_analyzed_commit = ?, updated_at = ? \
+                     WHERE name = ? AND status = ?",
+                    db::params![
+                        WorkspaceStatus::Ready.to_string(),
+                        commit_hash.as_deref(),
+                        db::now(),
+                        ws_name,
+                        WorkspaceStatus::Analyzing.to_string()
+                    ],
+                )
+                .await?;
+            if changed > 0 {
+                clear_pending_pickup_cooldown(ws_name);
+                tracing::info!(
+                    workspace_name = ws_name,
+                    "Workspace analysis complete — ready"
+                );
+            }
+        }
+        DiscoveryPassOutcome::Deferred => {
+            if set_analyzing_status(storage, ws_name, &WorkspaceStatus::Pending).await? {
+                record_pending_pickup_cooldown(ws_name);
+            }
+        }
+        DiscoveryPassOutcome::Failed => {
+            if set_analyzing_status(storage, ws_name, &WorkspaceStatus::Failed).await? {
+                clear_pending_pickup_cooldown(ws_name);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The aggregate outcome of a pass's rows: `None` while any is unfinished (or no row belongs to
+/// the pass), `Failed` on any genuine (non-provider-class) failure, `Deferred` on provider-class
+/// failures only, else `Done`.
+fn discovery_pass_outcome(pass_rows: &[DiscoveryRow]) -> Option<DiscoveryPassOutcome> {
+    if pass_rows.is_empty()
+        || pass_rows
+            .iter()
+            .any(|row| row.status == "queued" || row.status == "running")
+    {
+        return None;
+    }
+    if pass_rows
+        .iter()
+        .any(|row| row.status != "done" && !(row.status == "failed" && row.transient))
+    {
+        return Some(DiscoveryPassOutcome::Failed);
+    }
+    if pass_rows.iter().any(|row| row.status != "done") {
+        return Some(DiscoveryPassOutcome::Deferred);
+    }
+    Some(DiscoveryPassOutcome::Done)
+}
+
+/// The minute sweep's safety net: every `analyzing` workspace whose current discovery pass is
+/// fully terminal is settled here, retrying a finalization that failed on a transient DB error.
+pub(crate) async fn finalize_pending_discovery_passes() {
+    let Some(storage) = WORKSPACES.get() else {
+        return;
+    };
+    let Ok(workspaces) = storage.list().await else {
+        return;
+    };
+    for ws in workspaces {
+        if ws.status != WorkspaceStatus::Analyzing {
+            continue;
+        }
+        let Ok(pass) = read_generation(storage, &ws.name, GenerationColumn::DISCOVERY).await else {
+            continue;
+        };
+        if let Err(e) = settle_discovery_pass(storage, &ws.name, &ws.path, pass).await {
+            tracing::warn!(
+                workspace = %ws.name,
+                error = %e,
+                "Failed to settle a discovery pass"
+            );
+        }
+    }
+}
+
+/// Move an `analyzing` workspace to `status`; a workspace that already left `analyzing` is left
+/// alone (a concurrent completion or a manual rediscover wins). Returns whether it moved.
+async fn set_analyzing_status(
+    storage: &WorkspaceStore,
+    ws_name: &str,
+    status: &WorkspaceStatus,
+) -> Result<bool> {
+    let changed = storage
+        .conn
+        .execute(
+            "UPDATE workspaces SET status = ?, updated_at = ? WHERE name = ? AND status = ?",
+            db::params![
+                status.to_string(),
+                db::now(),
+                ws_name,
+                WorkspaceStatus::Analyzing.to_string()
+            ],
+        )
+        .await?;
+    Ok(changed > 0)
 }
 
 /// Run diagnostics discovery: a Discovery agent scans build files for the format, lint, type-check,
 /// build and test commands. `diagnostics_generation` guards stale writes; a failure leaves the
-/// existing data untouched.
-async fn run_workspace_diagnostics(
-    ws: &Workspace,
-    diagnostics_generation: i64,
-) -> Result<(), DiscoveryRunError> {
-    let storage = WORKSPACES
-        .get()
-        .context("WORKSPACES not initialized")?
-        .clone();
-
+/// existing data untouched and no pass status moves.
+async fn run_workspace_diagnostics(ws: &Workspace, diagnostics_generation: i64) -> Result<()> {
     tracing::info!(workspace_name = ws.name, "Starting diagnostics discovery");
-
-    let agent_id = crate::address::AgentAddress::discovery(&ws.name, DIAGNOSTICS_ROLE).id();
-
     let prompt = crate::prompt::load_prompt("discovery/diagnostics.md");
-
-    let (mut agent, response) = run_default_agent(
-        &agent_id,
-        Role::Discovery,
-        ws,
-        &prompt,
-        false,
-        None,
-        crate::work_unit::WorkUnit::Turn,
-    )
-    .await;
-    if response.is_none() {
-        return Err(discovery_no_response_error(&agent, "Diagnostics discovery"));
-    }
-
-    let extraction_prompt = crate::prompt::load_prompt("extraction/diagnostics.md");
-
-    // Prefix-cache preservation: `extract_verdict` uses the agent's own parameters with no
-    // response_format override, so the request shares the Discovery loop's prefix.
-    let cmds: crate::DiagnosticsCommands = agent
-        .extract_verdict(&extraction_prompt, None, None)
-        .await
-        .map_err(|e| DiscoveryRunError::classified(&agent, anyhow::Error::from(e)))?;
-
-    if !check_generation(
-        &storage,
-        &ws.name,
-        diagnostics_generation,
-        GenerationColumn::DIAGNOSTICS,
-        DIAGNOSTICS_ROLE,
-    )
-    .await?
-    {
-        return Ok(());
-    }
-
-    storage.set_diagnostics(&ws.name, &cmds).await?;
-
-    tracing::info!(
-        workspace_name = ws.name,
-        format = ?cmds.format,
-        lint = ?cmds.lint,
-        build = ?cmds.build,
-        unit_test = ?cmds.unit_test,
-        "Diagnostics discovery completed"
-    );
+    let workspace = ws.name.clone();
+    let conversation = crate::db::write_tx(&crate::session::store().conn, move |tx| {
+        let workspace = workspace.clone();
+        let prompt = prompt.clone();
+        Box::pin(async move {
+            place_discovery_row_tx(
+                tx,
+                &workspace,
+                DIAGNOSTICS_ROLE,
+                &prompt,
+                diagnostics_generation,
+                None,
+            )
+            .await
+        })
+    })
+    .await?;
+    crate::agent_messages::wake(&conversation);
     Ok(())
-}
-
-/// Apply the final status once all role discoveries and diagnostics have finished. Separate so
-/// tests can check the status invariants without running real agents.
-///
-/// `Done` sets `ready`; `Failed` sets `failed` (terminal); `Deferred` sets `pending` and arms the
-/// pickup cooldown. None touches `paused`: that column means the owner (or a stage death) stopped
-/// the workspace, so a freeze that landed while discovery ran stays in force. Every write is
-/// skipped when a newer [`WorkspaceStore::rediscover`] bumped the generation or when the generation
-/// cannot be read.
-async fn finalize_discovery(
-    storage: &WorkspaceStore,
-    ws_name: &str,
-    ws_path: &str,
-    discovery_generation: i64,
-    outcome: Outcome,
-    errors: &[String],
-) {
-    match check_generation(
-        storage,
-        ws_name,
-        discovery_generation,
-        GenerationColumn::DISCOVERY,
-        "final status",
-    )
-    .await
-    {
-        Ok(true) => {}
-        Ok(false) => return,
-        Err(e) => {
-            tracing::warn!(
-                workspace = ws_name,
-                error = %e,
-                "Failed to verify discovery generation — skipping final status update"
-            );
-            return;
-        }
-    }
-
-    match outcome {
-        Outcome::Done => {
-            // Success — any prior provider-failure cooldown is obsolete.
-            clear_pending_pickup_cooldown(ws_name);
-
-            // Capture the current git HEAD for nightly re-analysis detection; a failing git command
-            // (no repo, no commits) stores NULL, not an error.
-            let commit_hash = crate::git::commands::run_git_head(std::path::Path::new(ws_path))
-                .await
-                .ok();
-
-            if let Err(e) = storage
-                .exec_update_with_updated_at(
-                    "status = ?, last_analyzed_commit = ?",
-                    vec![
-                        Value::from(WorkspaceStatus::Ready.to_string()),
-                        Value::from(commit_hash.as_deref()),
-                    ],
-                    ws_name,
-                )
-                .await
-            {
-                tracing::warn!(
-                    workspace = ws_name,
-                    error = %e,
-                    "Failed to update workspace status after discovery",
-                );
-            }
-
-            tracing::info!(
-                workspace_name = ws_name,
-                "Workspace analysis complete — all roles ready"
-            );
-        }
-        Outcome::Failed => {
-            let msg = errors.join("; ");
-            clear_pending_pickup_cooldown(ws_name);
-            if let Err(e) = storage.set_status(ws_name, &WorkspaceStatus::Failed).await {
-                // A failed write strands it in `analyzing` until boot recovery — log, not silent.
-                tracing::warn!(
-                    workspace = ws_name,
-                    error = %e,
-                    "Failed to mark workspace Failed after fatal discovery failure"
-                );
-            }
-            tracing::warn!(workspace_name = ws_name, error = %msg, "Workspace analysis failed");
-        }
-        Outcome::Deferred => {
-            // Every failure was provider-class: back to pending, retried after the cooldown. The
-            // cooldown is armed BEFORE the status write, so no poll sees `pending` unarmed and
-            // spawns a duplicate run.
-            record_pending_pickup_cooldown(ws_name);
-            if let Err(e) = storage.set_status(ws_name, &WorkspaceStatus::Pending).await {
-                // A failed write strands it in `analyzing`, cooldown armed, until boot recovery.
-                tracing::warn!(
-                    workspace = ws_name,
-                    error = %e,
-                    "Failed to return workspace to Pending after provider-class failure"
-                );
-            }
-            tracing::warn!(
-                workspace_name = ws_name,
-                error = %errors.join("; "),
-                "Workspace analysis stalled on provider failure — pending pickup retry after cooldown"
-            );
-        }
-        Outcome::Running | Outcome::Empty | Outcome::Stopped | Outcome::Superseded => {}
-    }
-}
-
-/// Two-bucket classification of a discovery failure. `Transient` is provider-class (auth 401/403,
-/// quota, transport/5xx, shutdown/cancel): the workspace returns to Pending and the pickup retries
-/// after an in-memory cooldown. `Fatal` is genuine: the workspace goes Failed, terminal. Panics
-/// never reach here.
-#[derive(Debug, Clone, Copy, PartialEq)]
-enum DiscoveryFailureKind {
-    Transient,
-    Fatal,
-}
-
-/// A discovery failure carrying its two-bucket classification, so the parallel discovery tasks can
-/// aggregate mixed outcomes with "any fatal → Failed" without string matching.
-#[derive(Debug)]
-struct DiscoveryRunError {
-    kind: DiscoveryFailureKind,
-    error: anyhow::Error,
-}
-
-impl DiscoveryRunError {
-    fn fatal(error: anyhow::Error) -> Self {
-        Self {
-            kind: DiscoveryFailureKind::Fatal,
-            error,
-        }
-    }
-
-    fn classified(agent: &crate::Agent, error: anyhow::Error) -> Self {
-        match classify_discovery_failure(agent, Some(&error)) {
-            DiscoveryFailureKind::Transient => Self {
-                kind: DiscoveryFailureKind::Transient,
-                error,
-            },
-            DiscoveryFailureKind::Fatal => Self::fatal(error),
-        }
-    }
-}
-
-impl std::fmt::Display for DiscoveryRunError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{}", self.error)
-    }
-}
-
-/// Default `?` conversion: an unclassified plain error (DB failure, missing global) is genuine.
-/// Agent-run failures go through [`DiscoveryRunError::classified`], the only path yielding
-/// `Transient`.
-impl From<anyhow::Error> for DiscoveryRunError {
-    fn from(error: anyhow::Error) -> Self {
-        Self::fatal(error)
-    }
-}
-
-/// Classify a failed discovery run into the two-bucket scheme, mirroring
-/// [`crate::agent::failure_classification`]'s ordering: drain/shutdown/cancellation are transient
-/// (a cancelled discovery returns to Pending, not terminal Failed); a typed
-/// [`crate::retry::RetryExhausted`] class decides provider-vs-genuine; everything else is fatal.
-/// `InvalidRequest`/`ContentRejection`/`Guardrail` are transient — config-fixable or clearable by a
-/// repaired request — while `Parse`/validation is fatal: the provider answered, so the defect is
-/// ours.
-fn classify_discovery_failure(
-    agent: &crate::Agent,
-    error: Option<&anyhow::Error>,
-) -> DiscoveryFailureKind {
-    if agent.cut_short() {
-        return DiscoveryFailureKind::Transient;
-    }
-    let class = agent
-        .failure_class
-        .or_else(|| error.and_then(crate::agent::failure_class_from_error));
-    let Some(class) = class else {
-        return DiscoveryFailureKind::Fatal;
-    };
-    match class {
-        crate::retry::FailureClass::Transport
-        | crate::retry::FailureClass::Unavailable
-        | crate::retry::FailureClass::TruncatedEnvelope
-        | crate::retry::FailureClass::NoResponse
-        | crate::retry::FailureClass::TruncatedOutput
-        | crate::retry::FailureClass::InvalidRequest
-        | crate::retry::FailureClass::ContentRejection
-        | crate::retry::FailureClass::Guardrail
-        | crate::retry::FailureClass::Deadline
-        | crate::retry::FailureClass::Shutdown => DiscoveryFailureKind::Transient,
-        crate::retry::FailureClass::Parse
-        | crate::retry::FailureClass::OutOfRangeScore
-        | crate::retry::FailureClass::SchemaMismatch
-        | crate::retry::FailureClass::Membership
-        | crate::retry::FailureClass::Completeness
-        | crate::retry::FailureClass::ContradictionAgents
-        | crate::retry::FailureClass::ValidationOther => DiscoveryFailureKind::Fatal,
-    }
-}
-
-/// Fold one discovery sub-run result into the aggregate [`Outcome`] shared by the role, general and
-/// diagnostics sites: any error degrades `Done`, any fatal forces `Failed`, and the error string is
-/// recorded (with `prefix`).
-fn fold_discovery_result(
-    outcome: &mut Outcome,
-    errors: &mut Vec<String>,
-    result: Result<(), DiscoveryRunError>,
-    prefix: &str,
-) {
-    if let Err(e) = result {
-        errors.push(format!("{prefix}{e}"));
-        if e.kind == DiscoveryFailureKind::Fatal {
-            *outcome = Outcome::Failed;
-        } else if *outcome == Outcome::Done {
-            *outcome = Outcome::Deferred;
-        }
-    }
-}
-
-fn discovery_no_response_error(agent: &crate::Agent, task_label: &str) -> DiscoveryRunError {
-    DiscoveryRunError::classified(
-        agent,
-        anyhow::anyhow!(
-            "{task_label} agent returned no response: {}",
-            agent.failure_reason("unknown error")
-        ),
-    )
 }
 
 /// Base cooldown for the first provider-class discovery failure (15 min).
@@ -519,8 +548,7 @@ static PENDING_PICKUP_COOLDOWNS: LazyLock<std::sync::Mutex<HashMap<String, Picku
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Arm the escalating cooldown for a provider-class failure, so the pickup waits before claiming
-/// `ws_name` again. Success, manual rediscover, delete and re-add reset it; a stale entry left by a
-/// concurrent delete is harmless.
+/// `ws_name` again. Success, manual rediscover, delete and re-add reset it.
 fn record_pending_pickup_cooldown(ws_name: &str) {
     let mut map = PENDING_PICKUP_COOLDOWNS.lock().unwrap_poison();
     let attempts = map.get(ws_name).map_or(0, |c| c.attempts) + 1;
@@ -544,10 +572,12 @@ pub(crate) fn pending_pickup_cooldown_active(ws_name: &str) -> bool {
         .is_some_and(|c| Instant::now() < c.deadline)
 }
 
-/// Spawn a background task running per-role and general context discovery, and diagnostics
-/// discovery unless `discover_diagnostics` is `false`. `discovery_generation` is captured at spawn
-/// time and guards stale writes. A panic is caught and logged: it leaves the row in `analyzing`,
-/// which `reclassify_analyzing_to_pending` recovers at the next startup.
+/// Spawn a background task placing one discovery pass — per-role and general context discovery,
+/// and diagnostics discovery unless `discover_diagnostics` is `false` — all rows in one
+/// transaction so the pass's aggregation cannot see a partial pass, then waking each conversation.
+/// `discovery_generation` is the pass's own generation and guards stale writes. A panic is caught
+/// and logged: it leaves the workspace in `analyzing`, which `reclassify_analyzing_to_pending`
+/// recovers at the next startup.
 pub fn spawn_workspace_discovery(
     ws: &Workspace,
     discovery_generation: i64,
@@ -556,68 +586,85 @@ pub fn spawn_workspace_discovery(
     let ws = ws.clone();
     let label = format!("Workspace discovery ({})", ws.name);
     tokio::spawn(async move {
-        // Boxed so `caught_round`'s future stays below clippy::large_futures' limit.
-        let pass = Box::pin(async {
-            let role_futures: Vec<_> = Role::iter()
-                .filter(|r| crate::agent::role::role_info(r).has_discovery)
-                .map(|role| {
-                    let ws = ws.clone();
-                    async move { run_workspace_discovery(&ws, role, discovery_generation).await }
-                })
-                .collect();
-
-            let (role_results, general_result, diagnostics_result) = tokio::join!(
-                join_all(role_futures),
-                run_general_discovery(&ws, discovery_generation),
-                async {
-                    if !discover_diagnostics {
-                        return Ok(());
-                    }
-                    // The diagnostics generation for the guard, independent of
-                    // `discovery_generation`: `set_diagnostics`/`rediscover_diagnostics` bump one,
-                    // `rediscover` the other.
-                    let diag_gen = read_generation(
-                        WORKSPACES.get().context("WORKSPACES not initialized")?,
-                        &ws.name,
-                        GenerationColumn::DIAGNOSTICS,
-                    )
-                    .await?;
-                    run_workspace_diagnostics(&ws, diag_gen).await
-                },
-            );
-
-            let mut outcome = Outcome::Done;
-            let mut errors: Vec<String> = Vec::new();
-
-            for result in role_results {
-                fold_discovery_result(&mut outcome, &mut errors, result, "");
+        let _ = crate::tools::caught_round(&label, async {
+            if let Err(e) =
+                place_discovery_pass(&ws, discovery_generation, discover_diagnostics).await
+            {
+                tracing::warn!(
+                    workspace_name = %ws.name,
+                    error = %e,
+                    "Failed to place the discovery pass rows"
+                );
             }
-
-            fold_discovery_result(&mut outcome, &mut errors, general_result, "");
-            fold_discovery_result(
-                &mut outcome,
-                &mut errors,
-                diagnostics_result,
-                "Diagnostics discovery failed: ",
-            );
-
-            let Some(storage) = WORKSPACES.get() else {
-                tracing::error!("WORKSPACES not initialized during final status update");
-                return;
-            };
-
-            finalize_discovery(
-                storage,
-                &ws.name,
-                &ws.path,
-                discovery_generation,
-                outcome,
-                &errors,
-            )
-            .await;
-        });
-        let _ = crate::tools::caught_round(&label, pass).await;
+        })
+        .await;
     });
+}
+
+/// Place every row of one discovery pass in one transaction and wake the conversations after it
+/// commits.
+async fn place_discovery_pass(
+    ws: &Workspace,
+    discovery_generation: i64,
+    discover_diagnostics: bool,
+) -> Result<()> {
+    // The diagnostics generation guards the diagnostics write, independent of
+    // `discovery_generation`: `set_diagnostics`/`rediscover_diagnostics` bump one, `rediscover` the
+    // other.
+    let diag_generation = if discover_diagnostics {
+        let storage = WORKSPACES.get().context("WORKSPACES not initialized")?;
+        Some(read_generation(storage, &ws.name, GenerationColumn::DIAGNOSTICS).await?)
+    } else {
+        None
+    };
+    let mut rows: Vec<(&'static str, String, i64)> = Role::iter()
+        .filter(|r| crate::agent::role::role_info(r).has_discovery)
+        .map(|role| (role.as_str(), role.discovery_prompt(), discovery_generation))
+        .collect();
+    rows.push((
+        "general",
+        crate::prompt::load_prompt("discovery/general.md"),
+        discovery_generation,
+    ));
+    if let Some(diag_generation) = diag_generation {
+        rows.push((
+            DIAGNOSTICS_ROLE,
+            crate::prompt::load_prompt("discovery/diagnostics.md"),
+            diag_generation,
+        ));
+    }
+    tracing::info!(
+        workspace_name = %ws.name,
+        rows = rows.len(),
+        "Starting workspace discovery"
+    );
+    let workspace = ws.name.clone();
+    let conversations = crate::db::write_tx(&crate::session::store().conn, move |tx| {
+        let workspace = workspace.clone();
+        let rows = rows.clone();
+        Box::pin(async move {
+            let mut ids = Vec::with_capacity(rows.len());
+            for (label, prompt, generation) in &rows {
+                ids.push(
+                    place_discovery_row_tx(
+                        tx,
+                        &workspace,
+                        label,
+                        prompt,
+                        *generation,
+                        Some(discovery_generation),
+                    )
+                    .await?,
+                );
+            }
+            Ok::<Vec<String>, anyhow::Error>(ids)
+        })
+    })
+    .await?;
+    for id in conversations {
+        crate::agent_messages::wake(&id);
+    }
+    Ok(())
 }
 
 /// Spawn a background task running diagnostics discovery only — no per-role context discovery. Used
@@ -795,15 +842,65 @@ pub(crate) fn pipeline_gate(read: &ProfileRead) -> Option<&'static str> {
     }
 }
 
-/// What a paused workspace does to the work in it: one clause, so a launch, a chain step and a run
-/// the freeze stopped all say the same thing. Reading outside a ticket (a discovery pass, research
-/// analysts) runs in a paused workspace.
-pub(crate) const PAUSED_REFUSAL: &str =
-    "is paused — ticket rounds, launches and chain steps wait here until it is resumed";
-
 /// The one wording for a workspace name with no row behind it.
 fn no_workspace(name: &str) -> anyhow::Error {
     anyhow::anyhow!("No managed workspace exists under the name '{name}'.")
+}
+
+/// Retries the pause transaction on the engine's stale-snapshot conflict (`BusySnapshot`), matching
+/// `db::write_tx`: the checkpoint is quick, so a short bounded backoff absorbs the race.
+const PAUSE_TX_RETRIES: usize = 4;
+const PAUSE_TX_RETRY_DELAY: Duration = Duration::from_millis(100);
+
+/// What a pause record decided inside the pause transaction.
+pub(crate) struct PauseRecordOutcome {
+    /// Whether the pause applies: `false` rolls the transaction back.
+    pub apply: bool,
+    /// Conversations whose live turns were stopped: signalled after commit.
+    pub stopped: Vec<String>,
+}
+
+impl PauseRecordOutcome {
+    /// Apply the pause with no conversations stopped.
+    #[must_use]
+    pub(crate) fn apply() -> Self {
+        Self {
+            apply: true,
+            stopped: Vec::new(),
+        }
+    }
+}
+
+/// The record [`WorkspaceStore::pause_with_record`] runs inside the pause transaction: a boxed
+/// future so the pause future stays `Send`.
+pub(crate) trait PauseRecord:
+    for<'a, 'b> FnMut(
+    &'a db::TxGuard<'b>,
+) -> std::pin::Pin<
+    Box<dyn std::future::Future<Output = Result<PauseRecordOutcome>> + Send + 'a>,
+>
+{
+}
+impl<T> PauseRecord for T where
+    T: for<'a, 'b> FnMut(
+        &'a db::TxGuard<'b>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<PauseRecordOutcome>> + Send + 'a>,
+    >
+{
+}
+
+/// What [`WorkspaceStore::pause_with_record`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PauseOutcome {
+    /// No workspace row exists under that name.
+    Missing,
+    /// The workspace was already paused; the record ran without re-pausing.
+    AlreadyPaused,
+    /// The workspace was paused and the record committed.
+    Paused,
+    /// The record declined to apply the pause: no pause was applied.
+    Declined,
 }
 
 impl WorkspaceStore {
@@ -842,7 +939,7 @@ impl WorkspaceStore {
 
     /// Insert a new workspace with status `pending`; the discovery spawn is deferred to the poll's
     /// pickup step. The row starts unpaused; `pending` keeps the pipeline out until discovery, and
-    /// `finalize_discovery` never touches `paused`, so a pause set meanwhile stays in force. Its
+    /// discovery persistence never touches `paused`, so a pause set meanwhile stays in force. Its
     /// shared plans folder is reset to empty.
     pub async fn add(&self, name: &str, path: &str) -> Result<Workspace> {
         validate_name(name)?;
@@ -942,56 +1039,57 @@ impl WorkspaceStore {
     }
 
     /// Delete a workspace by name. The shared plans folder is removed first (fail-closed: a failed
-    /// removal aborts the deletion), then context rows are cascaded, the Manager's session and its
-    /// plans-changes baseline are deleted. The research runs are cancelled and swept first, and the
-    /// job rows and undelivered stop notices are deleted in the workspace-row transaction.
+    /// removal aborts the deletion), then unfinished rows are stopped one at a time (each code row
+    /// stops its whole work tree), the manager conversation and its sessions are deleted, and the
+    /// workspace row goes in the same transaction.
     pub async fn delete(&self, name: &str) -> Result<()> {
-        // Fail-closed: boot SKIPS jobs whose workspace is unresolvable, so a failed abandon
-        // followed by a deleted row would orphan them permanently. The deletion aborts instead.
-        let swept = crate::jobs::abandon_workspace_research_runs(name).await?;
         // Fail-closed: a plans folder that cannot be removed aborts the deletion before the row is
         // gone.
         crate::plans::remove(name).await?;
-        let manager_id = crate::address::AgentAddress::manager(name).id();
-        // Evict a live Manager conversation so it cannot append stale rows after the deletion.
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_agent_id(&manager_id);
-        crate::agent::message_router::unregister_agent(&manager_id);
-        crate::agent::registry::AGENT_REGISTRY.forget(&manager_id);
-        let tx = self.conn.begin_tx().await?;
-        tx.execute("DELETE FROM workspaces WHERE name = ?1", db::params![name])
-            .await?;
-        tx.execute(
-            "DELETE FROM sessions WHERE agent_id = ?1",
-            db::params![manager_id.as_str()],
+        let manager = crate::conversations::find_named(
+            &self.conn,
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Manager)
+                .scope(name)
+                .workspace(name)
+                .account(crate::users::ADMIN_USER_NAME),
         )
         .await?;
-        tx.execute(
-            "DELETE FROM session_metadata WHERE agent_id = ?1",
-            db::params![manager_id.as_str()],
-        )
-        .await?;
-        // Remaining job rows go with the workspace row in ONE atomic commit; CASCADE removes their
-        // rosters.
-        let remaining = tx
-            .execute(
-                "DELETE FROM jobs WHERE workspace_name = ?1",
-                db::params![name],
-            )
-            .await?;
-        tx.execute(
-            "DELETE FROM pause_notices WHERE workspace_name = ?1",
-            db::params![name],
-        )
-        .await?;
-        tx.commit().await?;
-        if swept > 0 || remaining > 0 {
-            tracing::info!(
-                workspace_name = name,
-                swept_runs = swept,
-                remaining_jobs = remaining,
-                "abandoned workspace jobs"
-            );
+        if let Some(manager) = &manager {
+            crate::agent::registry::AGENT_REGISTRY.forget(&manager.id);
         }
+        let name_owned = name.to_string();
+        let manager_id = manager.as_ref().map(|manager| manager.id.clone());
+        let notify_id = manager_id.clone();
+        let stopped = crate::db::write_tx(&self.conn, move |tx| {
+            let name = name_owned.clone();
+            let manager_id = manager_id.clone();
+            Box::pin(async move {
+                let mut stopped = crate::agent_messages::stop_workspace_rows_tx(
+                    tx,
+                    &name,
+                    Some("the workspace was deleted"),
+                )
+                .await?;
+                tx.execute(
+                    "DELETE FROM workspaces WHERE name = ?1",
+                    db::params![name.as_str()],
+                )
+                .await?;
+                if let Some(manager_id) = manager_id.as_deref() {
+                    crate::agent_messages::extend_distinct(
+                        &mut stopped,
+                        crate::conversations::delete_tx(tx, manager_id).await?,
+                    );
+                }
+                Ok::<Vec<String>, anyhow::Error>(stopped)
+            })
+        })
+        .await?;
+        if let Some(conv_id) = notify_id.as_deref() {
+            crate::conversations::after_delete(conv_id);
+        }
+        crate::agent_messages::signal_stopped(&stopped);
+        crate::agent_messages::settle_cleanups().await;
         crate::workspace_index::remove_engine(name);
         clear_pending_pickup_cooldown(name);
         Ok(())
@@ -1023,13 +1121,20 @@ impl WorkspaceStore {
             .await
     }
 
-    /// Boot recovery: discovery leaves no job rows, so a workspace still `analyzing` at startup
-    /// means a crashed run. Reclassify it to `pending`. Returns the number reclassified.
+    /// Boot recovery: a workspace still `analyzing` with no unfinished discovery row of its pass
+    /// means the pass never placed its rows or died between its last row and the final status
+    /// write. Reclassify it to `pending` so the pickup starts a fresh pass; a workspace whose rows
+    /// are still queued or running resumes through the sweep instead. Returns the number
+    /// reclassified.
     pub async fn reclassify_analyzing_to_pending(&self) -> Result<u64> {
         let affected = self
             .conn
             .execute(
-                "UPDATE workspaces SET status = ?, updated_at = ? WHERE status = ?",
+                "UPDATE workspaces SET status = ?, updated_at = ? \
+                 WHERE status = ? AND NOT EXISTS ( \
+                   SELECT 1 FROM agent_messages m JOIN conversations c ON c.id = m.addressee \
+                   WHERE c.kind = 'discovery' AND c.scope = workspaces.name \
+                     AND m.status IN ('queued', 'running'))",
                 db::params![
                     WorkspaceStatus::Pending.to_string(),
                     db::now(),
@@ -1090,8 +1195,12 @@ impl WorkspaceStore {
     /// resuming is the plain update, followed by the two re-drives a resume owes.
     pub async fn set_paused(&self, name: &str, paused: bool) -> Result<()> {
         if paused {
-            let stopped = self.pause_with_record(name, async |_, _| Ok(())).await?;
-            anyhow::ensure!(stopped.is_some(), no_workspace(name));
+            let (outcome, _) = self
+                .pause_with_record(name, |_| {
+                    Box::pin(async { Ok(PauseRecordOutcome::apply()) })
+                })
+                .await?;
+            anyhow::ensure!(outcome != PauseOutcome::Missing, no_workspace(name));
             return Ok(());
         }
         self.exec_update_existing("paused = ?", vec![Value::from(0)], name)
@@ -1101,70 +1210,47 @@ impl WorkspaceStore {
             .await?
             .ok_or_else(|| no_workspace(name))?;
         // Clear the cooperative pause-stop flags so a resumed workspace does not freeze them.
-        crate::agent::registry::AGENT_REGISTRY
-            .clear_workspace_pause(&ws)
-            .await;
-        // The turns a pause kept are envelopes, not rounds: deliver them here.
-        match crate::jobs::replay_pending_for_workspace(name).await {
-            Ok(0) => {}
-            Ok(delivered) => tracing::info!(
-                workspace = name,
-                delivered,
-                "Delivered the turns a pause kept",
-            ),
-            Err(e) => tracing::warn!(
-                workspace = name,
-                error = %e,
-                "Failed to deliver the turns a pause kept",
-            ),
-        }
-        // The freeze stopped rounds mid-flight; resuming re-drives exactly those.
-        match crate::jobs::resumable_for_workspace(name).await {
-            Ok(jobs) => crate::pipeline::resume_jobs(jobs).await,
-            Err(e) => tracing::warn!(
-                workspace = name,
-                error = %e,
-                "Failed to re-drive the rounds a resume should pick up",
-            ),
-        }
+        crate::agent::registry::AGENT_REGISTRY.clear_workspace_pause(&ws);
+        // Unpause wakes every conversation of the workspace with queued or running rows; a running
+        // row without a live turn goes back to queued without growing its counter.
+        crate::agent::conversation_loop::wake_workspace(name).await;
         tracing::info!(workspace = name, "Workspace pipeline resumed");
         Ok(())
     }
 
     /// The one pause write: pause the workspace and run `record` in the SAME transaction, so a
     /// pause is never committed without the write that explains it — a stage death's notice.
-    /// Returns whether this call performed the pause, or `None` when no such workspace exists. A
-    /// workspace already paused is not paused again, but the cooperative freeze is signalled for it
-    /// too.
+    /// `record` runs first and a declining outcome must not write: no pause is applied and
+    /// [`PauseOutcome::Declined`] is returned (no cooperative freeze, no log). The pause and its
+    /// record commit together, retried on the engine's stale-snapshot conflict (`BusySnapshot`) so a
+    /// checkpoint race does not fail the stage-death pause. A workspace already paused is not paused
+    /// again, but the cooperative freeze is signalled for it too. Returns the outcome and the
+    /// conversations the record stopped (for the caller to signal after commit).
     pub(crate) async fn pause_with_record(
         &self,
         name: &str,
-        record: impl AsyncFnOnce(&db::TxGuard<'_>, bool) -> Result<()>,
-    ) -> Result<Option<bool>> {
-        let tx = self.conn.begin_tx().await?;
-        let row = tx
-            .query_map_strict(
-                "SELECT paused, path FROM workspaces WHERE name = ?1",
-                db::params![name.to_string()],
-                |row| Ok::<_, anyhow::Error>((row.get::<i64>(0)?, row.get::<String>(1)?)),
-            )
-            .await?
-            .into_iter()
-            .next();
-        let Some((paused, path)) = row else {
-            tx.rollback().await?;
-            return Ok(None);
+        mut record: impl PauseRecord,
+    ) -> Result<(PauseOutcome, Vec<String>)> {
+        // `record` is a boxed future (not an `impl AsyncFn`), so the pause future stays `Send`.
+        let mut remaining = PAUSE_TX_RETRIES;
+        let (outcome, path, stopped) = loop {
+            match self.pause_tx(name, &mut record).await {
+                Ok(value) => break value,
+                Err(e) if db::is_busy_snapshot(&e) && remaining > 0 => {
+                    remaining -= 1;
+                    tracing::debug!(
+                        attempt = PAUSE_TX_RETRIES - remaining,
+                        error = %format!("{e:#}"),
+                        "Transaction hit BusySnapshot — rolled back, retrying"
+                    );
+                    tokio::time::sleep(PAUSE_TX_RETRY_DELAY).await;
+                }
+                Err(e) => return Err(e),
+            }
         };
-        let stopped = paused == 0;
-        if stopped {
-            tx.execute(
-                "UPDATE workspaces SET paused = 1, updated_at = ?1 WHERE name = ?2",
-                db::params![db::now(), name.to_string()],
-            )
-            .await?;
-        }
-        record(&tx, stopped).await?;
-        tx.commit().await?;
+        let Some(path) = path else {
+            return Ok((outcome, stopped));
+        };
         let workspace = crate::Workspace {
             name: name.to_string(),
             path,
@@ -1173,10 +1259,76 @@ impl WorkspaceStore {
         crate::agent::registry::AGENT_REGISTRY
             .cancel_by_workspace_pause(&workspace)
             .await;
-        if stopped {
+        if outcome == PauseOutcome::Paused {
             tracing::info!(workspace = name, "Workspace pipeline paused");
         }
-        Ok(Some(stopped))
+        Ok((outcome, stopped))
+    }
+
+    /// One attempt of [`Self::pause_with_record`]'s transaction: read the row, run the record, then
+    /// pause when the workspace was not already paused.
+    async fn pause_tx(
+        &self,
+        name: &str,
+        record: &mut impl PauseRecord,
+    ) -> Result<(PauseOutcome, Option<String>, Vec<String>)> {
+        let tx = self.conn.begin_tx().await?;
+        let result: Result<(PauseOutcome, Option<String>, Vec<String>)> = async {
+            let row = tx
+                .query_map_strict(
+                    "SELECT paused, path FROM workspaces WHERE name = ?1",
+                    db::params![name.to_string()],
+                    |row| Ok::<_, anyhow::Error>((row.get::<i64>(0)?, row.get::<String>(1)?)),
+                )
+                .await?
+                .into_iter()
+                .next();
+            let Some((paused, path)) = row else {
+                return Ok((PauseOutcome::Missing, None, Vec::new()));
+            };
+            let record = record(&tx).await?;
+            if !record.apply {
+                return Ok((PauseOutcome::Declined, None, Vec::new()));
+            }
+            let stopped = paused == 0;
+            if stopped {
+                tx.execute(
+                    "UPDATE workspaces SET paused = 1, updated_at = ?1 WHERE name = ?2",
+                    db::params![db::now(), name.to_string()],
+                )
+                .await?;
+            }
+            Ok((
+                if stopped {
+                    PauseOutcome::Paused
+                } else {
+                    PauseOutcome::AlreadyPaused
+                },
+                Some(path),
+                record.stopped,
+            ))
+        }
+        .await;
+        match result {
+            // Nothing to keep when the workspace is gone or the record declined: roll back so a
+            // partial record write never commits.
+            Ok((outcome @ (PauseOutcome::Missing | PauseOutcome::Declined), path, stopped)) => {
+                tx.rollback().await?;
+                Ok((outcome, path, stopped))
+            }
+            Ok(value) => {
+                tx.commit().await?;
+                Ok(value)
+            }
+            Err(e) => {
+                if let Err(rollback_err) = tx.rollback().await {
+                    return Err(
+                        e.context(format!("transaction rollback also failed: {rollback_err}"))
+                    );
+                }
+                Err(e)
+            }
+        }
     }
 
     /// Pause every managed workspace — the `mahbot paused` startup mode. Every row not already
@@ -1618,509 +1770,543 @@ pub fn test_ws_named(path: &str, name: &str) -> Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use tempfile::TempDir;
 
-    async fn test_store() -> (WorkspaceStore, TempDir) {
-        crate::open_test_store!(WorkspaceStore, "workspace")
-    }
-
-    async fn insert_direct(
-        store: &WorkspaceStore,
-        name: &str,
-        path: &str,
-        paused: bool,
-        maintenance_enabled: bool,
-        discovery_generation: i64,
-        diagnostics_generation: i64,
-    ) {
-        let now = crate::db::now();
-        let paused_int: i64 = i64::from(paused);
-        let maint_int: i64 = i64::from(maintenance_enabled);
-        store
-            .conn
-            .execute(
-                "INSERT INTO workspaces (name, path, created_at, updated_at, paused, maintenance, discovery_generation, diagnostics_generation, profile_confirmed) \
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 1)",
-                crate::db::params![name, path, now.clone(), now.clone(), paused_int, maint_int, discovery_generation, diagnostics_generation],
-            )
-            .await
-            .expect("insert workspace");
-    }
-
-    #[tokio::test]
-    async fn pause_all_pauses_every_managed_workspace() {
-        let (store, _tmp) = test_store().await;
-        insert_direct(&store, "all_ready", "/tmp/all_ready", false, false, 0, 0).await;
-        insert_direct(&store, "all_paused", "/tmp/all_paused", true, false, 0, 0).await;
-
-        assert_eq!(store.pause_all().await.unwrap(), 2);
-        for name in ["all_ready", "all_paused"] {
-            let ws = store.get_by_name(name).await.unwrap().expect("exists");
-            assert!(ws.paused, "{name} must be paused");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_finished_discovery_leaves_a_pause_in_force() {
-        for (suffix, generation) in [("gen0", 0), ("gen1", 1)] {
-            let (store, _tmp) = test_store().await;
-            insert_direct(
-                &store,
-                suffix,
-                &format!("/tmp/{suffix}"),
-                true,
-                false,
-                generation,
-                generation,
-            )
-            .await;
-            finalize_discovery(
-                &store,
-                suffix,
-                &format!("/tmp/{suffix}"),
-                generation,
-                Outcome::Done,
-                &[],
-            )
-            .await;
-
-            let ws = store
-                .get_by_name(suffix)
-                .await
-                .expect("fetch")
-                .expect("exists");
-            assert!(
-                ws.paused,
-                "a pause set before the round finished must survive it (gen {generation})"
-            );
-            assert_eq!(
-                ws.status,
-                WorkspaceStatus::Ready,
-                "Status should be 'ready'"
-            );
-        }
-    }
-
-    #[tokio::test]
-    async fn finalize_discovery_stale_generation_skips_writes() {
-        let (store, _tmp) = test_store().await;
-        insert_direct(&store, "stale", "/tmp/stale", true, false, 0, 0).await;
-
-        store
-            .exec_update_with_updated_at("discovery_generation = 1", vec![], "stale")
-            .await
-            .expect("bump generation");
-
-        finalize_discovery(&store, "stale", "/tmp/stale", 0, Outcome::Done, &[]).await;
-
-        let ws = store
-            .get_by_name("stale")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert!(
-            ws.paused,
-            "Should stay paused — writes skipped by generation guard"
-        );
-        assert_eq!(
-            ws.status,
-            WorkspaceStatus::Pending,
-            "Status should remain unchanged — writes skipped"
-        );
-    }
-
-    #[tokio::test]
-    async fn check_generation_surfaces_read_errors() {
-        let (store, _tmp) = test_store().await;
-        store
-            .conn
-            .execute("DROP TABLE workspaces", ())
-            .await
-            .expect("drop workspaces table");
-
-        let err = check_generation(&store, "gone", 0, GenerationColumn::DISCOVERY, "test")
-            .await
-            .expect_err("a read failure must surface, not read as a stale generation");
-        assert!(
-            err.to_string()
-                .contains("discovery_generation for workspace 'gone'"),
-            "error should name the column and workspace: {err}"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(config_persist)] // swaps the process-global CONFIG
-    async fn add_persists_and_returns_the_workspace_row() {
-        let (store, _tmp) = test_store().await;
-        let dir = TempDir::new().expect("temp dir for workspace path");
-
-        crate::workspace_index::init_global();
-        let _ = crate::config::CONFIG.try_set_storage_root(crate::util::test::test_root().clone());
-        crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
-
-        let ws = store
-            .add("add_test", dir.path().to_str().unwrap())
-            .await
-            .expect("add workspace");
-
-        assert!(
-            !ws.paused,
-            "add() must return an unpaused Workspace: its status, not a pause, keeps the \
-             pipeline out until discovery completes"
-        );
-        assert_eq!(
-            ws.status,
-            WorkspaceStatus::Pending,
-            "add() must return a Workspace with status = pending — \
-             discovery is deferred to the pickup step until the provider is configured"
-        );
-        assert!(
-            !ws.maintenance_enabled,
-            "add() must return a Workspace with maintenance_enabled = false"
-        );
-
-        assert_eq!(
-            std::fs::canonicalize(&ws.path).expect("the platform must resolve the stored root"),
-            std::fs::canonicalize(dir.path()).expect("canonicalize the managed dir"),
-            "the stored root must resolve to the managed directory"
-        );
-        assert!(
-            !ws.path.contains(r"\\?\"),
-            "no consumer may receive the platform's verbatim form: {:?}",
-            ws.path
-        );
-        assert!(
-            ws.path.ends_with(std::path::MAIN_SEPARATOR),
-            "a managed root keeps the trailing separator it has always been \
-             shown with: {:?}",
-            ws.path
-        );
-
-        let fetched = store
-            .get_by_name("add_test")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert!(
-            !fetched.paused,
-            "Persisted workspace must not be born paused"
-        );
-        assert_eq!(
-            fetched.status,
-            WorkspaceStatus::Pending,
-            "Persisted workspace must have status = pending"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(config_persist)] // swaps the process-global CONFIG
-    async fn add_refuses_a_folder_or_name_that_is_already_managed() {
-        let (store, _tmp) = test_store().await;
-        let first = TempDir::new().expect("temp dir for the managed folder");
-        let second = TempDir::new().expect("temp dir for the second folder");
-        crate::workspace_index::init_global();
-        let _ = crate::config::CONFIG.try_set_storage_root(crate::util::test::test_root().clone());
-        crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
-
-        store
-            .add("dup_test", first.path().to_str().unwrap())
-            .await
-            .expect("the first add lands");
-
-        let same_folder = store
-            .add("dup_other", first.path().to_str().unwrap())
-            .await
-            .expect_err("the folder is already managed");
-        assert!(
-            same_folder
-                .to_string()
-                .contains("already managed as workspace 'dup_test'"),
-            "got: {same_folder}"
-        );
-        let same_name = store
-            .add("dup_test", second.path().to_str().unwrap())
-            .await
-            .expect_err("the name is already taken");
-        assert!(
-            same_name
-                .to_string()
-                .contains("a workspace named 'dup_test' already exists"),
-            "got: {same_name}"
-        );
-        assert_eq!(
-            store.list().await.expect("list").len(),
-            1,
-            "a refused add leaves no row behind"
-        );
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(config_persist)] // swaps the process-global CONFIG
-    async fn add_initialises_a_repository_only_when_the_folder_has_none() {
-        let (store, _tmp) = test_store().await;
-        crate::workspace_index::init_global();
-        let _ = crate::config::CONFIG.try_set_storage_root(crate::util::test::test_root().clone());
-        crate::config::CONFIG.swap(crate::config::ConfigData::STRUCT_FIELDS_DEFAULT);
-
-        let fresh = TempDir::new().expect("temp dir for workspace path");
-        store
-            .add("add_git_fresh", fresh.path().to_str().unwrap())
-            .await
-            .expect("add workspace");
-        let entries: Vec<_> = std::fs::read_dir(fresh.path())
-            .expect("read the added folder")
-            .map(|entry| entry.expect("entry").file_name())
-            .collect();
-        assert_eq!(
-            entries,
-            [std::ffi::OsString::from(".git")],
-            "`git init` must be all the add creates in the folder"
-        );
-        assert!(
-            crate::git::commands::run_git_command(fresh.path(), &["rev-parse", "HEAD"])
-                .await
-                .is_err(),
-            "the initialised repository must have no commit"
-        );
-
-        let (_repo, repo_path) = crate::util::test::init_temp_repo();
-        let head_before = crate::git::commands::run_git_command(&repo_path, &["rev-parse", "HEAD"])
-            .await
-            .expect("read HEAD before the add");
-        store
-            .add("add_git_existing", repo_path.to_str().unwrap())
-            .await
-            .expect("add existing repository");
-        let head_after = crate::git::commands::run_git_command(&repo_path, &["rev-parse", "HEAD"])
-            .await
-            .expect("read HEAD after the add");
-        assert_eq!(
-            head_before, head_after,
-            "an existing repository must be left exactly as it was"
-        );
-    }
-
-    #[tokio::test]
-    async fn claim_pending_for_discovery_is_atomic_and_returns_live_generation() {
-        let (store, _tmp) = test_store().await;
-        insert_direct(&store, "pickup", "/tmp/pickup", false, false, 3, 0).await;
-
-        let generation = store
-            .claim_pending_for_discovery("pickup")
-            .await
-            .expect("claim")
-            .expect("pending row should be claimable");
-        assert_eq!(generation, 3, "must return the live discovery_generation");
-
-        let ws = store
-            .get_by_name("pickup")
-            .await
-            .expect("fetch")
-            .expect("exists");
-        assert_eq!(
-            ws.status,
-            WorkspaceStatus::Analyzing,
-            "claim must transition pending → analyzing"
-        );
-        assert!(
-            !ws.paused,
-            "the claim does not pause: the analyzing status is what keeps the pipeline out"
-        );
-
-        let second = store
-            .claim_pending_for_discovery("pickup")
-            .await
-            .expect("claim");
-        assert!(
-            second.is_none(),
-            "a non-pending row must not be claimable twice"
-        );
-    }
-
-    #[tokio::test]
-    async fn delete_removes_the_workspace_row() {
-        crate::util::test::init_test_stores().await;
-        let (store, _tmp) = test_store().await;
-        crate::workspace_index::init_global();
-        for name in ["doomed_ws", "survivor_ws"] {
-            insert_direct(&store, name, &format!("/tmp/{name}"), false, false, 0, 0).await;
-        }
-
-        store.delete("doomed_ws").await.expect("delete workspace");
-
-        assert!(
-            store.get_by_name("doomed_ws").await.unwrap().is_none(),
-            "the workspace row must be deleted"
-        );
-        assert!(
-            store.get_by_name("survivor_ws").await.unwrap().is_some(),
-            "another workspace row must survive"
-        );
+    #[test]
+    fn validate_name_accepts_letters_and_underscores_only() {
+        assert!(validate_name("good_name").is_ok());
+        assert!(validate_name("GoodName").is_ok());
+        assert!(validate_name("").is_err());
+        assert!(validate_name("1bad").is_err());
+        assert!(validate_name("bad-name").is_err());
+        assert!(validate_name("has space").is_err());
+        assert!(validate_name(&"a".repeat(MAX_NAME_LEN + 1)).is_err());
     }
 
     #[test]
-    fn an_invalid_confirmed_profile_is_reported_to_the_owner_but_never_gates_the_pipeline() {
-        let ws = Workspace {
-            profile: Some("not json".to_string()),
-            profile_confirmed: true,
-            ..test_ws_named("/tmp/ws_invalid_profile", "ws_invalid_profile")
-        };
-        let reported = status_reason(&crate::workspace_profile::read(&ws))
-            .expect("the owner is told the profile is invalid");
-        assert!(
-            reported.contains("confirmed profile is invalid") && reported.contains("default"),
-            "got: {reported}"
+    fn ensure_trailing_separator_adds_only_when_missing() {
+        let sep = std::path::MAIN_SEPARATOR;
+        assert_eq!(
+            ensure_trailing_separator("/tmp/x".to_string()),
+            format!("/tmp/x{sep}")
         );
-        assert!(
-            pipeline_gate(&crate::workspace_profile::read(&ws)).is_none(),
-            "an invalid profile never stops the workspace"
-        );
+        let already = format!("/tmp/x{sep}");
+        assert_eq!(ensure_trailing_separator(already.clone()), already);
     }
-    #[tokio::test]
-    async fn add_creates_plans_folder_and_delete_removes_it_with_manager_state() {
-        crate::util::test::init_test_stores().await;
-        let (store, _tmp) = test_store().await;
-        crate::workspace_index::init_global();
-        let name = "plans_lifecycle_ws";
-        let first = TempDir::new().unwrap();
-        store
-            .add(name, first.path().to_str().unwrap())
-            .await
-            .expect("add workspace");
-        let plans = crate::plans::folder_path(name).expect("safe workspace name");
-        assert!(plans.is_dir(), "add creates the plans folder");
-        std::fs::write(plans.join("draft.md"), "draft").unwrap();
-        crate::workspace_index::get_or_init_engine(&crate::plans::engine_name(name), &plans)
-            .expect("plans engine");
 
-        let manager_id = crate::address::AgentAddress::manager(name).id();
-        let now = crate::db::now();
-        let conn = &store.conn;
-        conn.execute(
-            "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
-             VALUES (?1, ?2, 0)",
-            crate::db::params![manager_id.as_str(), now.clone()],
-        )
-        .await
-        .unwrap();
-        conn.execute(
-            "INSERT INTO sessions (agent_id, role, content, created_at) \
-             VALUES (?1, 'user', 'hi', ?2)",
-            crate::db::params![manager_id.as_str(), now],
-        )
-        .await
-        .unwrap();
-        conn.execute(
-            "INSERT INTO session_personal_changes (agent_id, baseline) VALUES (?1, '{}')",
-            crate::db::params![manager_id.as_str()],
-        )
-        .await
-        .unwrap();
+    #[test]
+    fn synthesize_from_path_accepts_existing_absolute_directories_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let existing = synthesize_from_path(dir.path().to_str().unwrap());
+        assert!(existing.is_some());
+        let missing = dir.path().join("missing");
+        assert!(synthesize_from_path(missing.to_str().unwrap()).is_none());
+        assert!(synthesize_from_path("relative/path").is_none());
+        let file = dir.path().join("file.txt");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(synthesize_from_path(file.to_str().unwrap()).is_none());
+    }
 
-        store.delete(name).await.expect("delete workspace");
-        assert!(!plans.exists(), "delete removes the plans folder");
-        let session = conn
-            .query_optional(
-                "SELECT agent_id FROM sessions WHERE agent_id = ?1",
-                crate::db::params![manager_id.as_str()],
-                |row| row.get::<String>(0),
-            )
-            .await
-            .unwrap();
-        assert!(session.is_none(), "the Manager's session rows are gone");
-        let meta = conn
-            .query_optional(
-                "SELECT agent_id FROM session_metadata WHERE agent_id = ?1",
-                crate::db::params![manager_id.as_str()],
-                |row| row.get::<String>(0),
-            )
-            .await
-            .unwrap();
-        assert!(meta.is_none(), "the Manager's session metadata is gone");
-        let baseline = conn
-            .query_optional(
-                "SELECT agent_id FROM session_personal_changes WHERE agent_id = ?1",
-                crate::db::params![manager_id.as_str()],
-                |row| row.get::<String>(0),
-            )
-            .await
-            .unwrap();
-        assert!(baseline.is_none(), "the plans-changes baseline is gone");
-        assert!(
-            crate::workspace_index::get_engine_by_name(&crate::plans::engine_name(name)).is_none(),
-            "the plans engine is released"
+    #[test]
+    fn canonicalize_workspace_path_and_personal_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let canonical = canonicalize_workspace_path(dir.path().to_str().unwrap()).unwrap();
+        assert!(canonical.ends_with(std::path::MAIN_SEPARATOR));
+        assert!(std::path::Path::new(&canonical).is_dir());
+        assert_eq!(
+            crate::users::personal_workspace_name("alice"),
+            "personal:alice"
         );
-
-        let second = TempDir::new().unwrap();
-        store
-            .add(name, second.path().to_str().unwrap())
-            .await
-            .expect("re-add workspace");
-        assert!(
-            plans.is_dir(),
-            "a re-added workspace gets its plans folder back"
-        );
-        assert!(
-            std::fs::read_dir(&plans).unwrap().next().is_none(),
-            "a re-added workspace starts with an empty plans folder"
-        );
+        let err = canonicalize_workspace_path("definitely/not/here").unwrap_err();
+        assert!(err.contains("does not exist"), "{err}");
     }
 
     #[tokio::test]
-    async fn add_refuses_a_path_overlapping_plans_and_case_insensitive_duplicate_names() {
-        crate::util::test::init_test_stores().await;
-        let (store, _tmp) = test_store().await;
-        crate::workspace_index::init_global();
-
-        let enclosing = crate::plans::plans_root()
-            .parent()
-            .expect("plans root has a parent")
-            .to_path_buf();
-        let err = store
-            .add("overlap_ws", enclosing.to_str().unwrap())
-            .await
-            .expect_err("a folder enclosing the plans root is refused");
-        assert!(
-            err.to_string()
-                .contains("overlaps the product's plans folder"),
-            "got: {err}"
-        );
-
-        let first = TempDir::new().unwrap();
-        let second = TempDir::new().unwrap();
-        let name = "case_ws";
-        store
-            .add(name, first.path().to_str().unwrap())
-            .await
-            .expect("add workspace");
-        let err = store
-            .add(&name.to_ascii_uppercase(), second.path().to_str().unwrap())
-            .await
-            .expect_err("a case-only duplicate name is refused");
-        assert!(err.to_string().contains("already exists"), "got: {err}");
-        store.delete(name).await.expect("delete workspace");
-    }
-
-    #[tokio::test]
-    async fn add_refuses_a_reserved_device_name() {
-        crate::util::test::init_test_stores().await;
-        let (store, _tmp) = test_store().await;
-        crate::workspace_index::init_global();
-        let dir = TempDir::new().unwrap();
-        for name in ["con", "PRN", "aux", "nul"] {
-            let err = store
-                .add(name, dir.path().to_str().unwrap())
+    async fn pause_and_unpause_toggle_paused_now() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_pause_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let store = store();
+        assert!(!paused_now(&name).await.unwrap());
+        store.set_paused(&name, true).await.unwrap();
+        assert!(paused_now(&name).await.unwrap());
+        assert_eq!(
+            store
+                .pause_with_record(&name, |_| {
+                    Box::pin(async { Ok(PauseRecordOutcome::apply()) })
+                })
                 .await
-                .expect_err("a reserved device name is refused");
-            assert!(
-                err.to_string().contains("reserves for a device"),
-                "got: {err}"
-            );
-            assert_eq!(
-                crate::plans::folder_path(name),
-                None,
-                "{name:?} must not name a plans folder"
-            );
+                .unwrap()
+                .0,
+            PauseOutcome::AlreadyPaused,
+            "an already paused workspace is not paused again"
+        );
+        assert!(paused_now(&name).await.unwrap());
+        store.set_paused(&name, false).await.unwrap();
+        assert!(!paused_now(&name).await.unwrap());
+        store
+            .conn
+            .execute(
+                "DELETE FROM workspaces WHERE name = ?1",
+                db::params![name.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn delete_stops_workspace_rows_and_removes_the_row() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_delete_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let now = db::now();
+        crate::session::store()
+            .conn
+            .execute(
+                "INSERT INTO agent_messages \
+                 (addressee, sender, text, workspace, status, created_at, updated_at) \
+                 VALUES ('conv-probe', 'user:admin', 'work', ?1, 'queued', ?2, ?2)",
+                db::params![name.as_str(), now.as_str()],
+            )
+            .await
+            .unwrap();
+        store().delete(&name).await.unwrap();
+        assert!(store().get_by_name(&name).await.unwrap().is_none());
+        let rows = crate::session::store()
+            .conn
+            .query(
+                "SELECT status FROM agent_messages WHERE workspace = ?1 AND text = 'work'",
+                db::params![name.as_str()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<String>(0).unwrap(), "stopped");
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM agent_messages WHERE text = 'work' AND workspace = ?1",
+                db::params![name.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    async fn seed_discovery_conversation(
+        workspace: &str,
+        label: &str,
+    ) -> crate::conversations::Conversation {
+        crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Discovery)
+                .scope(workspace)
+                .name(label)
+                .workspace(workspace)
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .expect("discovery conversation")
+    }
+
+    async fn seed_discovery_row(
+        conv_id: &str,
+        workspace: &str,
+        generation: i64,
+        pass: Option<i64>,
+    ) -> (i64, serde_json::Value) {
+        let mut work = serde_json::json!({ "generation": generation });
+        if let Some(pass) = pass {
+            work["pass"] = serde_json::json!(pass);
         }
+        let msg = crate::agent_messages::NewMessage::new(
+            conv_id,
+            crate::agent_messages::SYSTEM,
+            "discover",
+        )
+        .request(false)
+        .workspace(workspace)
+        .work(Some(work.clone()));
+        let id = crate::db::write_tx(&crate::session::store().conn, move |tx| {
+            let msg = msg.clone();
+            Box::pin(async move { crate::agent_messages::insert_tx(tx, &msg).await })
+        })
+        .await
+        .expect("insert discovery row")
+        .expect("row id");
+        (id, work)
+    }
+
+    async fn set_row_status(id: i64, status: &str, answer: Option<&str>) {
+        crate::session::store()
+            .conn
+            .execute(
+                "UPDATE agent_messages SET status = ?1, answer = ?2, finished_at = ?3 \
+                 WHERE id = ?4",
+                db::params![status, answer, db::now().as_str(), id],
+            )
+            .await
+            .expect("set discovery row status");
+    }
+
+    async fn cleanup_discovery(workspace: &str, conv_ids: &[String]) {
+        let conn = &crate::session::store().conn;
+        for id in conv_ids {
+            let tx = conn.begin_tx().await.expect("begin cleanup tx");
+            crate::conversations::delete_tx(&tx, id)
+                .await
+                .expect("delete conversation");
+            tx.commit().await.expect("commit cleanup");
+            conn.execute(
+                "DELETE FROM agent_messages WHERE addressee = ?1",
+                db::params![id.as_str()],
+            )
+            .await
+            .expect("delete rows");
+        }
+        conn.execute(
+            "DELETE FROM workspaces WHERE name = ?1",
+            db::params![workspace],
+        )
+        .await
+        .expect("delete workspace");
+        clear_pending_pickup_cooldown(workspace);
+    }
+
+    #[tokio::test]
+    async fn discovery_pass_finalizes_ready_only_when_every_row_is_done() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 5 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let qa = seed_discovery_conversation(&name, "qa").await;
+        let (general_row, general_work) = seed_discovery_row(&general.id, &name, 5, Some(5)).await;
+        let (qa_row, qa_work) = seed_discovery_row(&qa.id, &name, 5, Some(5)).await;
+
+        set_row_status(general_row, "done", Some("general context")).await;
+        persist_discovery_answer(
+            &general,
+            general_row,
+            Some("general context"),
+            Some(&general_work),
+        )
+        .await
+        .expect("persist general");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Analyzing,
+            "one done row does not finish the pass while another row is queued"
+        );
+        assert!(
+            store().get_general_context(&name).await.unwrap().is_none(),
+            "a pass row's answer is stored when the pass settles, not per row"
+        );
+
+        set_row_status(qa_row, "done", Some("qa context")).await;
+        persist_discovery_answer(&qa, qa_row, Some("qa context"), Some(&qa_work))
+            .await
+            .expect("persist qa");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Ready,
+            "the last done row finalizes the pass"
+        );
+        assert_eq!(
+            store().get_general_context(&name).await.unwrap().as_deref(),
+            Some("general context")
+        );
+        assert_eq!(
+            store().get_context(&name, "qa").await.unwrap().as_deref(),
+            Some("qa context")
+        );
+        cleanup_discovery(&name, &[general.id, qa.id]).await;
+    }
+
+    #[tokio::test]
+    async fn a_provider_class_discovery_failure_returns_the_workspace_to_pending() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_t_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 7 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let qa = seed_discovery_conversation(&name, "qa").await;
+        let (general_row, general_work) = seed_discovery_row(&general.id, &name, 7, Some(7)).await;
+        let (qa_row, qa_work) = seed_discovery_row(&qa.id, &name, 7, Some(7)).await;
+        set_row_status(qa_row, "failed", None).await;
+        conn.execute(
+            "UPDATE agent_messages SET work = ?1 WHERE id = ?2",
+            db::params![
+                serde_json::json!({ "generation": 7, "pass": 7, "transient": true }).to_string(),
+                qa_row
+            ],
+        )
+        .await
+        .expect("mark the failure transient");
+
+        persist_discovery_answer(&qa, qa_row, None, Some(&qa_work))
+            .await
+            .expect("persist failed qa");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Analyzing,
+            "the pass is not complete while the general row is still unfinished"
+        );
+        set_row_status(general_row, "done", Some("general context")).await;
+        persist_discovery_answer(
+            &general,
+            general_row,
+            Some("general context"),
+            Some(&general_work),
+        )
+        .await
+        .expect("persist general");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Pending,
+            "only provider-class failures return the workspace to pending"
+        );
+        assert!(
+            pending_pickup_cooldown_active(&name),
+            "the pickup cooldown is armed"
+        );
+        cleanup_discovery(&name, &[general.id, qa.id]).await;
+    }
+
+    #[tokio::test]
+    async fn a_fatal_discovery_failure_fails_the_workspace_and_a_diagnostics_refresh_moves_nothing()
+    {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_f_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 3 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let (general_row, general_work) = seed_discovery_row(&general.id, &name, 3, Some(3)).await;
+        set_row_status(general_row, "failed", None).await;
+        persist_discovery_answer(&general, general_row, None, Some(&general_work))
+            .await
+            .expect("persist fatal failure");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Failed,
+            "a genuine failure fails the workspace"
+        );
+
+        // A diagnostics refresh of a ready workspace (no pass) never moves its status, even when
+        // the diagnostics turn fails.
+        conn.execute(
+            "UPDATE workspaces SET status = 'ready', diagnostics_generation = 2 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("ready workspace");
+        let diagnostics = seed_discovery_conversation(&name, DIAGNOSTICS_ROLE).await;
+        let (diag_row, diag_work) = seed_discovery_row(&diagnostics.id, &name, 2, None).await;
+        set_row_status(diag_row, "failed", None).await;
+        persist_discovery_answer(&diagnostics, diag_row, None, Some(&diag_work))
+            .await
+            .expect("persist diagnostics failure");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Ready,
+            "a diagnostics refresh leaves the workspace ready"
+        );
+        cleanup_discovery(&name, &[general.id, diagnostics.id]).await;
+    }
+
+    #[tokio::test]
+    async fn a_discovery_answer_that_cannot_be_stored_still_finalizes_the_pass() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_bad_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 4, \
+             diagnostics_generation = 2 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let diagnostics = seed_discovery_conversation(&name, DIAGNOSTICS_ROLE).await;
+        let (diag_row, diag_work) = seed_discovery_row(&diagnostics.id, &name, 2, Some(4)).await;
+        set_row_status(diag_row, "done", Some("not the commands JSON")).await;
+        // Not the commands JSON: the row fails, and the pass still finalizes — otherwise the
+        // workspace stays `analyzing` forever.
+        persist_discovery_answer(
+            &diagnostics,
+            diag_row,
+            Some("not the commands JSON"),
+            Some(&diag_work),
+        )
+        .await
+        .expect("persist the unstorable answer");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Failed,
+            "an unstorable discovery answer fails the pass"
+        );
+        let row = crate::agent_messages::get(&crate::session::store().conn, diag_row)
+            .await
+            .expect("read the discovery row")
+            .expect("row exists");
+        assert_eq!(row.status, crate::agent_messages::Status::Failed);
+        cleanup_discovery(&name, &[diagnostics.id]).await;
+    }
+
+    #[tokio::test]
+    async fn the_sweep_settles_a_pass_whose_finalization_was_missed() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_sweep_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 9 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let qa = seed_discovery_conversation(&name, "qa").await;
+        let (general_row, _) = seed_discovery_row(&general.id, &name, 9, Some(9)).await;
+        let (qa_row, _) = seed_discovery_row(&qa.id, &name, 9, Some(9)).await;
+        set_row_status(general_row, "done", Some("general context")).await;
+        set_row_status(qa_row, "done", Some("qa context")).await;
+        // The turn that settled the last row never finalized the pass.
+        finalize_pending_discovery_passes().await;
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Ready,
+            "the sweep settles a pass whose rows are all terminal"
+        );
+        assert_eq!(
+            store().get_context(&name, "qa").await.unwrap().as_deref(),
+            Some("qa context"),
+            "the answers are stored on the retry too"
+        );
+
+        // A pass with an unfinished row is left alone.
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 10 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing again");
+        let (unfinished, _) = seed_discovery_row(&qa.id, &name, 9, Some(10)).await;
+        set_row_status(unfinished, "running", None).await;
+        finalize_pending_discovery_passes().await;
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Analyzing,
+            "an unfinished row holds the pass"
+        );
+        cleanup_discovery(&name, &[general.id, qa.id]).await;
+    }
+
+    #[tokio::test]
+    async fn a_standalone_diagnostics_row_does_not_shadow_the_pass_row() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_shadow_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 5, \
+             diagnostics_generation = 2 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let diagnostics = seed_discovery_conversation(&name, DIAGNOSTICS_ROLE).await;
+        let (general_row, _) = seed_discovery_row(&general.id, &name, 5, Some(5)).await;
+        let (diag_row, _) = seed_discovery_row(&diagnostics.id, &name, 2, Some(5)).await;
+        set_row_status(general_row, "done", Some("general context")).await;
+        set_row_status(diag_row, "queued", None).await;
+        // A standalone diagnostics refresh row (no pass) arrives later and is done.
+        let (standalone, _) = seed_discovery_row(&diagnostics.id, &name, 2, None).await;
+        let commands = serde_json::json!({
+            "format": null,
+            "format_check": null,
+            "lint": null,
+            "lint_fix": null,
+            "type_check": null,
+            "build": null,
+            "unit_test": null,
+        })
+        .to_string();
+        set_row_status(standalone, "done", Some(&commands)).await;
+        finalize_pending_discovery_passes().await;
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Analyzing,
+            "the pass's own unfinished diagnostics row holds the pass"
+        );
+        cleanup_discovery(&name, &[general.id, diagnostics.id]).await;
+    }
+
+    #[tokio::test]
+    async fn set_analyzing_status_reports_whether_the_workspace_moved() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_cas_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let storage = store();
+        assert!(
+            !set_analyzing_status(&storage, &name, &WorkspaceStatus::Failed)
+                .await
+                .unwrap(),
+            "a workspace that is not analyzing is left alone"
+        );
+        assert_eq!(
+            storage.get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Pending
+        );
+        storage
+            .conn
+            .execute(
+                "UPDATE workspaces SET status = 'analyzing' WHERE name = ?1",
+                db::params![name.as_str()],
+            )
+            .await
+            .expect("analyzing workspace");
+        assert!(
+            set_analyzing_status(&storage, &name, &WorkspaceStatus::Failed)
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            storage.get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Failed
+        );
+        storage
+            .conn
+            .execute(
+                "DELETE FROM workspaces WHERE name = ?1",
+                db::params![name.as_str()],
+            )
+            .await
+            .unwrap();
     }
 }

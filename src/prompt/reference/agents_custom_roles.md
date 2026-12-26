@@ -12,13 +12,13 @@ sees nor can call these four actions. On the command line the action word is das
 - `prompt` — the role's whole definition, everything the role is told. `create_custom_role` needs a
   non-empty prompt; `update_custom_role` may replace it, but never with an empty one.
 - `tools` — the role's tool subset, an array of entries. An entry is a catalogue tool name,
-  optionally `name:kind1,kind2` for a tool with kinds, or `custom:<script>` for one script in the
-  owner's `shared` folder — one entry per script, so several scripts sit in the same list. A role
-  holds the `custom` dispatcher exactly when its list names at least one script, and a plain
-  `custom` entry is inert (means nothing). An empty array clears the list, leaving the role with no
-  tools at all. `config` and `users` can never be in a custom role's tools, nor can computer use,
-  the spoken reply (`say`) or raising a tab (`show_tab`). An MCP connection is granted to a role
-  through the `users` tool (`grant_mcp`), not here.
+  optionally `name:kind1,kind2` for a tool with kinds (`agents:send:branch`, `agents:research:quick`),
+  or `custom:<script>` for one script in the owner's `shared` folder — one entry per script, so
+  several scripts sit in the same list. A role holds the `custom` dispatcher exactly when its list
+  names at least one script, and a plain `custom` entry is inert (means nothing). An empty array
+  clears the list, leaving the role with no tools at all. `config` and `users` can never be in a
+  custom role's tools, nor can computer use, the spoken reply (`say`) or raising a tab (`show_tab`).
+  An MCP connection is granted to a role through the `users` tool (`grant_mcp`), not here.
 - `behavior` — `continuous` (one conversation branch kept and continued across launches; the
   default on create) or `one_off` (a fresh agent per launch).
 
@@ -30,5 +30,6 @@ The four actions:
 - `update_custom_role` (`name`, `prompt`, `tools`, `behavior`) — change one or more fields; at least
   one of `prompt`, `tools` or `behavior` must be given, and omitted fields stay as they are.
 - `list_custom_roles` — every role with its name, behaviour, tools and prompt.
-- `delete_custom_role` (`name`) — remove the role, stop every branch of it, remove automations
-  addressed to it (they can no longer wake anyone), and notify the owner through the Assistant.
+- `delete_custom_role` (`name`) — remove the role, stop its unfinished work, signal its live turns,
+  delete its conversations with their sessions, mark its automations removed, and notify the owner
+  through the Assistant. An ordinary branch is untouched.

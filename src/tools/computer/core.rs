@@ -2298,6 +2298,7 @@ pub(crate) fn cleanup_turn(key: &str) {
 /// End everything a session minted: its ids, the last observed surface and every remembered look.
 /// The tool's `end_session` is the single caller, reached only where the session store deletes the
 /// conversation.
+#[cfg(test)]
 pub(crate) fn end_session(key: &str) {
     TARGETS.lock().unwrap_poison().remove(key);
     LAST_SURFACE.lock().unwrap_poison().remove(key);

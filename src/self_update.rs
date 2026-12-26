@@ -68,7 +68,7 @@ const HANDOFF_POLL_INTERVAL: Duration = Duration::from_millis(100);
 /// How long a takeover launch waits for the old instance to release the lock: the product's own
 /// drain cap plus the closing allowance, so the wait outlasts any graceful shutdown and still ends.
 pub(crate) const TAKEOVER_LOCK_WAIT: Duration =
-    Duration::from_secs(crate::jobs::DRAIN_CAP_SECS + crate::jobs::CLOSING_ALLOWANCE_SECS);
+    Duration::from_secs(crate::agent::DRAIN_CAP_SECS + crate::agent::CLOSING_ALLOWANCE_SECS);
 
 /// Acquire the whole-file lock on `mahbot.lock` in `storage_root`, refusing if another instance
 /// holds it; the guard lives in `INSTANCE_LOCK` for the process lifetime (`util::lock` owns that).
@@ -957,24 +957,31 @@ pub async fn announce_update_to_assistant() {
         crate::config::CONFIG.onboarding_stage() == crate::config::OnboardingState::Finished,
         changelog_at_notice_time,
         |content| async move {
-            let agent_id =
-                crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
             let store = crate::config_db::store();
-            match crate::agent::message_router::commit_assistant_notice(
-                &store.conn,
-                &agent_id,
-                crate::users::ADMIN_USER_NAME,
-                content,
-                async |tx| {
-                    crate::config_db::set_kv_in_tx(tx, UPDATE_LAST_RUN_VERSION_KV_KEY, VERSION)
-                        .await?;
-                    crate::config_db::delete_kv_in_tx(tx, UPDATE_PENDING_CHANGELOG_KV_KEY).await
-                },
-            )
-            .await
-            {
-                Ok(job) => {
-                    crate::agent::message_router::route_persisted_notice(&agent_id, job);
+            let tx = match store.conn.begin_tx().await {
+                Ok(tx) => tx,
+                Err(e) => {
+                    warn!(error = %e, "Could not record the update notice — the next start repeats it");
+                    return false;
+                }
+            };
+            let result = async {
+                let (conv_id, _) = crate::agent_messages::insert_notice_tx(
+                    &tx,
+                    crate::users::ADMIN_USER_NAME,
+                    content,
+                )
+                .await?;
+                crate::config_db::set_kv_in_tx(&tx, UPDATE_LAST_RUN_VERSION_KV_KEY, VERSION)
+                    .await?;
+                crate::config_db::delete_kv_in_tx(&tx, UPDATE_PENDING_CHANGELOG_KV_KEY).await?;
+                tx.commit().await?;
+                Ok::<_, anyhow::Error>(conv_id)
+            }
+            .await;
+            match result {
+                Ok(conv_id) => {
+                    crate::agent_messages::wake(&conv_id);
                     true
                 }
                 Err(e) => {

@@ -1,0 +1,1 @@
+Failed after {{max}} bounces — ticket bounced back too many times (circuit breaker, max: {{max}}). Ticket failed — Manager will triage.

@@ -662,8 +662,8 @@ pub struct Dashboard {
     pending_stop: Option<running::StopTarget>,
     /// Expanded cards, keyed by (agent_id, generation) so a recycled id inherits no stale entry.
     running_expanded: HashSet<(String, u64)>,
-    /// The active jobs the running-agents page polls for its durable chain rows.
-    running_jobs: Vec<crate::jobs::ActiveJob>,
+    /// The active rows the running-agents page polls.
+    running_rows: Vec<running::ActiveRow>,
     logs_state: logs::LogsState,
     board_state: board::BoardState,
     sessions_state: sessions::SessionsState,
@@ -699,7 +699,7 @@ impl Dashboard {
             provider_picker: None,
             pending_stop: None,
             running_expanded: HashSet::new(),
-            running_jobs: Vec::new(),
+            running_rows: Vec::new(),
             logs_state: logs::LogsState::new(),
             board_state: board::BoardState::new(),
             sessions_state: sessions::SessionsState::new(),
@@ -865,7 +865,7 @@ impl Dashboard {
         self.page = page;
         match page {
             // These two need no refresh on entry: Logs keeps its own state, and Running Agents
-            // reads the registries live and re-reads its chain records on its own clock.
+            // reads the registries live and re-reads its active rows on its own clock.
             Page::Logs | Page::RunningAgents => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
@@ -1042,7 +1042,6 @@ impl Dashboard {
     }
 
     /// The Running Agents manual-stop flow: button → confirmation → async stop → toast.
-    #[expect(clippy::too_many_lines)] // the page's whole message dispatch
     fn process_running_message(&mut self, msg: running::RunningMessage) -> Task<Message> {
         match msg {
             running::RunningMessage::StopRequest(target) => {
@@ -1054,90 +1053,29 @@ impl Dashboard {
                 let Some(target) = self.pending_stop.take() else {
                     return Task::none();
                 };
-                match target {
-                    // Fire the run's signal and stop its agents, silently: only the GUI gets a
-                    // toast. What the sweep actually did is what the toast says.
-                    running::StopTarget::AnalyzeRound(run_key) => Task::perform(
-                        async move {
-                            Ok(match crate::cancel::cancel_quick_run(&run_key).await {
-                                Err(e) => {
-                                    tracing::warn!(
-                                        job = %run_key,
-                                        error = %e,
-                                        "Analysis round cancel failed"
-                                    );
-                                    "Analysis round cancelled — its rows could not be \
-                                     swept and stay for the boot resume."
-                                }
-                                Ok(_) => {
-                                    "Analysis round cancelled — agents stopped; its result \
-                                     is dropped."
-                                }
+                // Fire the run's signal and stop its row, silently: only the GUI gets a toast.
+                let key = target.key;
+                Task::perform(
+                    async move {
+                        match crate::cancel::cancel_research_run(&key).await {
+                            Ok(crate::cancel::CancelOutcome::Signalled) => Ok(
+                                "Stopped — agents signalled; the work is cancelled.".to_string(),
+                            ),
+                            Ok(crate::cancel::CancelOutcome::Swept) => {
+                                Ok("Stopped — the row is stopped.".to_string())
                             }
-                            .to_string())
-                        },
-                        |result| {
-                            Message::RunningAgents(running::RunningMessage::StopFinished(result))
-                        },
-                    ),
-                    running::StopTarget::Research(run_key) => Task::perform(
-                        async move {
-                            Ok(match crate::cancel::cancel_research_run(&run_key).await {
-                                Err(e) => {
-                                    tracing::warn!(
-                                        job = %run_key,
-                                        error = %e,
-                                        "Research run cancel failed"
-                                    );
-                                    "Research run cancelled — its rows could not be swept and \
-                                     stay for the boot resume."
-                                }
-                                Ok(_) => {
-                                    "Research run cancelled — agents stopped; the run's \
-                                     temporary traces are being removed."
-                                }
+                            Err(e) => {
+                                tracing::warn!(
+                                    key = %key,
+                                    error = %e,
+                                    "Run cancel failed"
+                                );
+                                Err(format!("could not stop the work: {e}"))
                             }
-                            .to_string())
-                        },
-                        |result| {
-                            Message::RunningAgents(running::RunningMessage::StopFinished(result))
-                        },
-                    ),
-                    // Stopping a chain: cancel the running step, drop the chain's rows, deliver
-                    // nothing further.
-                    running::StopTarget::Chain(chain_id) => Task::perform(
-                        async move {
-                            match crate::tools::chain::stop(&chain_id).await {
-                                Ok(()) => Ok(
-                                    "Chain stopped — its remaining steps were dropped and nothing \
-                                     further will be delivered."
-                                        .to_string(),
-                                ),
-                                Err(e) => Err(format!("could not stop the chain: {e}")),
-                            }
-                        },
-                        |result| {
-                            Message::RunningAgents(running::RunningMessage::StopFinished(result))
-                        },
-                    ),
-                    // Stopping a launch: cancel its agent, mark the branch stopped, drop its
-                    // pending messages.
-                    running::StopTarget::Launch(agent_id) => Task::perform(
-                        async move {
-                            match crate::launch::stop(&agent_id).await {
-                                Ok(()) => {
-                                    Ok("Launch stopped — its branch is marked stopped and its \
-                                     pending messages were dropped."
-                                        .to_string())
-                                }
-                                Err(e) => Err(format!("could not stop the launch: {e}")),
-                            }
-                        },
-                        |result| {
-                            Message::RunningAgents(running::RunningMessage::StopFinished(result))
-                        },
-                    ),
-                }
+                        }
+                    },
+                    |result| Message::RunningAgents(running::RunningMessage::StopFinished(result)),
+                )
             }
             running::RunningMessage::StopDismissed => {
                 self.pending_stop = None;
@@ -1147,13 +1085,13 @@ impl Dashboard {
                 Ok(text) => self.push_toast_msg(&ToastMessage::SuccessMsg(text)),
                 Err(text) => self.push_toast_msg(&ToastMessage::Error(text)),
             },
-            // The list `agents` `list` reads, polled for its durable chain rows: a waiting chain
-            // is not in a live registry, so it cannot arrive by broadcast.
-            running::RunningMessage::Tick => Task::perform(crate::jobs::active_jobs(), |jobs| {
-                Message::RunningAgents(running::RunningMessage::Jobs(jobs.unwrap_or_default()))
+            // The active rows are durable, not live registry entries: the page re-reads them on
+            // the same clock.
+            running::RunningMessage::Tick => Task::perform(running::active_rows(), |rows| {
+                Message::RunningAgents(running::RunningMessage::Rows(rows.unwrap_or_default()))
             }),
-            running::RunningMessage::Jobs(jobs) => {
-                self.running_jobs = jobs;
+            running::RunningMessage::Rows(rows) => {
+                self.running_rows = rows;
                 Task::none()
             }
             running::RunningMessage::ToggleAgentExpanded {
@@ -1726,7 +1664,7 @@ impl Dashboard {
                 &self.workspaces,
                 self.pending_stop.as_ref(),
                 &self.running_expanded,
-                &self.running_jobs,
+                &self.running_rows,
             ),
         };
 
@@ -2007,7 +1945,7 @@ impl Dashboard {
             self.home_state.subscription().map(Message::Home),
             // The Settings custom-tools area re-reads while shown.
             match self.page {
-                // The chain records are durable, not live registry entries: the page re-reads
+                // Active rows are durable, not live registry entries: the page re-reads
                 // them on the same clock.
                 Page::RunningAgents => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
                     .map(|_| Message::RunningAgents(running::RunningMessage::Tick)),

@@ -76,7 +76,7 @@ mod tests {
 
     #[test]
     fn flag_value_takes_the_inline_value_without_consuming_the_next_token() {
-        let tokens = vec!["next".to_string()];
+        let tokens = ["next".to_string()];
         let mut rest = tokens.iter();
         assert_eq!(
             flag_value("name", Some("inline"), &mut rest).unwrap(),
@@ -87,7 +87,7 @@ mod tests {
 
     #[test]
     fn flag_value_reads_the_next_token_when_there_is_no_inline_value() {
-        let tokens = vec!["value".to_string()];
+        let tokens = ["value".to_string()];
         let mut rest = tokens.iter();
         assert_eq!(flag_value("name", None, &mut rest).unwrap(), "value");
         assert_eq!(

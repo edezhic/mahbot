@@ -29,20 +29,15 @@ Bracketed fields are the ones the action reads.
   `aux`, `nul`, any casing), and must be unique regardless of case; `path` must be an existing
   directory (absolute, relative or `~`, resolved where the call runs) that does not overlap the
   product's plans folder.
-- `delete` (`workspace`) — remove a workspace, its jobs, its research runs, its plans folder and
-  the Manager's plans state and session; the project folder and the tickets stay on disk.
-- `pause` / `resume` (`workspace`) — freeze or unfreeze a pipeline: no stage advances, and every
-  round on a ticket stops at its next round boundary — the analysis and verification stages
-  included, whether or not it edits the tree; a resume lets work in flight continue from where it
-  stopped, answers the messages the freeze kept, and re-drives the rounds a freeze actually
-  stopped — one still running is left to finish. Reading outside a ticket is outside the freeze: a
-  discovery pass and a research run's analysts run on, and an analysis round a frozen stage already
-  dispatched finishes too — its result is delivered when the workspace resumes, so a pause never
-  refuses a re-analysis. A pause is written for any status — a workspace whose first discovery has
-  not run is held out of the pipeline by its `pending` status until it has. With no `workspace`, all
-  of them, and the answer reports workspace by workspace: paused, resumed, or already in that state.
-  That is a fleet-wide write — use it only when the owner asked for all of them, and then pass
-  nothing else.
+- `delete` (`workspace`) — remove a workspace: it stops the workspace's unfinished work and removes
+  its plans folder and the Manager conversation; the project folder and the tickets stay on disk.
+- `pause` / `resume` (`workspace`) — freeze or unfreeze a pipeline. A pause is cooperative:
+  running work stops at its next round boundary and continues after unpause, while the Manager,
+  discovery, run-agents and analyze rounds continue. A pause is written for any status — a
+  workspace whose first discovery has not run is held out of the pipeline by its `pending` status
+  until it has. With no `workspace`, all of them, and the answer reports workspace by workspace:
+  paused, resumed, or already in that state. That is a fleet-wide write — use it only when the
+  owner asked for all of them, and then pass nothing else.
 - `maintenance` (`workspace`, `maintenance`) — turn the background maintainer on or off.
 - `rediscover` (`workspace`) — re-analyse a project: its per-role contexts are cleared and discovery
   starts again; the answer says so. Nothing refuses it, and a pause does not stop it: a paused

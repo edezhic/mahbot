@@ -393,6 +393,7 @@ mod tests {
 
     /// `--page` draws a document's page into the destination, the way the tool answers one.
     #[tokio::test]
+    #[expect(clippy::case_sensitive_file_extension_comparisons)]
     async fn execute_draws_a_page_of_a_document_into_the_destination() {
         crate::util::test::init_test_stores().await;
         crate::cli::mark_ready();

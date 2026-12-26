@@ -2081,10 +2081,9 @@ impl ShellTool {
 
     /// Return the command's own output instead of the profile's formatted reading: both streams as
     /// captured (still bounded by the pipe caps), with no filter, line cap or spill, for a caller
-    /// that decides what part to keep. The one addition is the residual-leftover note, since
-    /// nothing else would report a process that outlived the stop. Not for an agent-facing toolset:
-    /// it reaches the capture caps (~288 KB).
+    /// that decides what part to keep.
     #[must_use]
+    #[cfg(test)]
     pub(crate) const fn unfiltered(mut self) -> Self {
         self.unfiltered = true;
         self

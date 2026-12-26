@@ -220,15 +220,23 @@ pub(crate) async fn rebind_for_admin(value: &str) -> Result<TelegramRebind> {
             changed: false,
         });
     }
-    let tx = store()?.conn.begin_tx().await?;
-    tx.execute(
-        "DELETE FROM user_channels \
-         WHERE user_name = ?1 AND channel = 'telegram' AND identifier = ?2",
-        db::params![ADMIN_USER_NAME, existing.identifier],
-    )
+    let conn = &store()?.conn;
+    let old_identifier = existing.identifier.clone();
+    let new_identifier = identifier.clone();
+    crate::db::write_tx(conn, move |tx| {
+        let old_identifier = old_identifier.clone();
+        let new_identifier = new_identifier.clone();
+        Box::pin(async move {
+            tx.execute(
+                "DELETE FROM user_channels \
+                 WHERE user_name = ?1 AND channel = 'telegram' AND identifier = ?2",
+                db::params![ADMIN_USER_NAME, old_identifier.as_str()],
+            )
+            .await?;
+            attach_in(tx, ADMIN_USER_NAME, &new_identifier).await
+        })
+    })
     .await?;
-    attach_in(&tx, ADMIN_USER_NAME, &identifier).await?;
-    tx.commit().await?;
     Ok(TelegramRebind {
         identifier,
         changed: true,
@@ -249,10 +257,15 @@ pub(crate) async fn unbind(user_name: &str) -> Result<bool> {
 /// Telegram still forbids a bot to open the conversation until that person writes. A nickname has
 /// no address yet, so nothing is recorded for it.
 pub(crate) async fn attach(user_name: &str, identifier: &str) -> Result<()> {
-    let tx = store()?.conn.begin_tx().await?;
-    attach_in(&tx, user_name, identifier).await?;
-    tx.commit().await?;
-    Ok(())
+    let conn = &store()?.conn;
+    let user_name = user_name.to_string();
+    let identifier = identifier.to_string();
+    crate::db::write_tx(conn, move |tx| {
+        let user_name = user_name.clone();
+        let identifier = identifier.clone();
+        Box::pin(async move { attach_in(tx, &user_name, &identifier).await })
+    })
+    .await
 }
 
 pub(crate) async fn binding(user_name: &str) -> Result<Option<String>> {

@@ -9,7 +9,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 use anyhow::Result;
-use chrono::{Duration as ChronoDuration, Utc};
 use futures_util::FutureExt;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -21,8 +20,6 @@ use std::borrow::Cow;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use mahbot::agent::message_router;
-use mahbot::channels::broadcast_and_persist_incoming_message;
 use mahbot::channels::{Channel, ChannelMessage, broadcast_and_persist_notice};
 use mahbot::cli::EntryPoint;
 use mahbot::gui::{Dashboard, JETBRAINS_MONO, Message as DashboardMessage};
@@ -156,9 +153,9 @@ async fn bootstrap_mahbot(
         );
     }
 
-    // A record a previous process left `launched` is replayed by the recovery, or settled here
-    // before it.
-    mahbot::jobs::settle_interrupted_records().await;
+    // Boot recovery: the message sweep lifts dead running rows, starts queued code kinds and
+    // requeues running rows whose turn is not live.
+    mahbot::agent::boot_recovery().await;
 
     spawn_background_tasks(log_store.clone());
 
@@ -261,32 +258,8 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
     spawn_cancellable(
         &mut tasks,
         &shutdown_token,
-        "session-cleanup",
-        run_cleanup_loop(
-            "Session cleanup",
-            mahbot::jobs::PURGE_CUTOFF_HOURS,
-            |cutoff| async move {
-                // Stale-job purge FIRST: protected sessions become eligible for the session TTL
-                // only after their job rows go.
-                let purged = mahbot::jobs::purge_stale_jobs(&cutoff)
-                    .await
-                    .map_err(|e| e.context("purge stale jobs"))?;
-                let cleaned = mahbot::session::cleanup_old_transient_sessions()
-                    .await
-                    .map_err(|e| e.context("clean up old transient sessions"))?;
-                // A named branch is user-facing: it expires on its own week-long clock, and only
-                // once no live agent, launched job or deferred envelope still holds it.
-                let branches = mahbot::session::cleanup_stale_branches()
-                    .await
-                    .map_err(|e| e.context("clean up stale branches"))?;
-                // Media keep-detection, after the purge so the jobs state is final. Research run
-                // folders are NOT swept here.
-                let media = mahbot::media_sweep::sweep_media()
-                    .await
-                    .map_err(|e| e.context("sweep media"))?;
-                Ok(purged + cleaned + branches + media)
-            },
-        ),
+        "media-sweep",
+        mahbot::agent::run_media_sweep_loop(),
     );
 
     spawn_cancellable(
@@ -301,17 +274,6 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         &shutdown_token,
         "trace-delivery",
         mahbot::trace::delivery::run_delivery_loop(log_store.clone()),
-    );
-
-    spawn_cancellable(
-        &mut tasks,
-        &shutdown_token,
-        "handover-record-cleanup",
-        run_cleanup_loop(
-            "Handover record cleanup",
-            mahbot::jobs::RECORD_RETENTION_HOURS,
-            mahbot::jobs::purge_expired_records,
-        ),
     );
 
     spawn_cancellable(
@@ -352,8 +314,8 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
     spawn_cancellable(
         &mut tasks,
         &shutdown_token,
-        "dead-session-recovery",
-        mahbot::session::dead_session::run_dead_session_recovery_loop(),
+        "message-sweep",
+        mahbot::agent::run_message_sweep_loop(),
     );
 
     spawn_cancellable(
@@ -522,23 +484,13 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         mahbot::pipeline::run_management(),
     );
 
-    // The workspace-stop notices a stage's technical death records: rendered per attempt, retried
-    // until a Manager turn completes with them. Runs alongside the pipeline.
-    spawn_cancellable(
-        &mut tasks,
-        &shutdown_token,
-        "workspace-stop-notices",
-        mahbot::pipeline::notice::run_delivery_loop(),
-    );
-
-    // While the drain flag is set, poll the agent and non-agent call registries: drain-cut jobs
-    // stay status='launched' for the boot puller, so a jobs-table count cannot do it. Force-cancel
-    // stragglers at the 10-minute cap.
+    // While the drain flag is set, wait for the agent registry, the code bodies and the non-agent
+    // calls to go empty; force-cancel stragglers at the cap.
     spawn_cancellable(
         &mut tasks,
         &shutdown_token,
         "drain-watch",
-        mahbot::jobs::run_drain_watch(),
+        mahbot::agent::run_drain_watch(),
     );
 
     // Periodic WAL checkpoint as hygiene: compacts committed frames and bounds WAL growth and
@@ -1255,26 +1207,6 @@ fn dashboard_window_settings(
     }
 }
 
-/// Background cleanup loop adapter — every 10 minutes until cancelled or the graceful drain begins
-/// (stale purge must not race it).
-async fn run_cleanup_loop<F, Fut>(label: &'static str, cutoff_hours: i64, cleanup: F)
-where
-    F: Fn(String) -> Fut + Send + 'static,
-    Fut: Future<Output = Result<u64>> + Send,
-{
-    loop {
-        if !mahbot::shutdown::sleep_or_shutdown_or_drain(Duration::from_mins(10)).await {
-            break;
-        }
-        let cutoff = (Utc::now() - ChronoDuration::hours(cutoff_hours)).to_rfc3339();
-        match cleanup(cutoff).await {
-            Ok(n) if n > 0 => tracing::debug!(deleted = n, "{label}: deleted old entries"),
-            Ok(_) => tracing::debug!("{label}: nothing to delete"),
-            Err(e) => warn!(error = %format!("{e:#}"), "{label} failed: {e}"),
-        }
-    }
-}
-
 async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMessage>) {
     let shutdown_token = mahbot::shutdown::shutdown_token();
 
@@ -1302,9 +1234,9 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
     }
 }
 
-/// The deterministic durable envelope identity a message stands for: its `inbound_id` when the
-/// channel kept one, otherwise one derived from its intake ledger entries, otherwise `None`.
-fn pending_envelope_id(
+/// The inbound identity of an inbound message: the channel's own `inbound_id`, otherwise the
+/// Telegram composite `inbound:<channel>:<account>:<sorted ids joined by _>`.
+fn inbound_identity(
     channel: &str,
     intake_account: Option<&str>,
     intake_ids: &[i64],
@@ -1350,35 +1282,10 @@ fn log_originals(parts: &[ChannelMessage]) -> Vec<String> {
     originals
 }
 
-/// Whether this message was already accepted before a stop: if so, settle the acceptance records
-/// it stood for and report it, so the caller skips the duplicate broadcast and routing.
-async fn skip_already_accepted(
-    user_name: &str,
-    channel: &str,
-    workspace_name: &str,
-    pending_id: Option<&str>,
-    intake_account: Option<&str>,
-    intake: &[i64],
-    inbound_id: Option<&str>,
-) -> bool {
-    let Some(id) = pending_id else {
-        return false;
-    };
-    let agent_id =
-        message_router::user_message_agent_id(user_name, mahbot::Role::Assistant, workspace_name);
-    if !message_router::envelope_known(&agent_id, id).await {
-        return false;
-    }
-    tracing::info!(
-        channel = %channel,
-        id,
-        "An already-accepted message was offered again — settling it without a duplicate"
-    );
-    mahbot::channels::settle_inbound(channel, intake_account, intake, inbound_id).await;
-    true
-}
+/// The single channel reply for an unknown sender: no row is created, the ledger settles at once.
+const UNKNOWN_SENDER_REPLY: &str =
+    "This account is not registered with MahBot. Ask the owner to add you before sending messages.";
 
-#[expect(clippy::too_many_lines)] // one message's broadcast, enrichment and durable routing
 async fn process_channel_message(msg: ChannelMessage) {
     // A burst is one message whose `parts` are in send order; a lone message is the one-part case.
     let user_name = msg.user_name.clone();
@@ -1392,44 +1299,24 @@ async fn process_channel_message(msg: ChannelMessage) {
     } else {
         msg.parts
     };
-
     // Every account routes to the single Assistant role, which always works in the user's personal
     // workspace — resolved before enrichment, so uploads, broadcast, persist and chat_history
     // agree.
     let ws = mahbot::users::resolve_workspace_for_user_name(&user_name);
-
-    let pending_id = pending_envelope_id(
+    let identity = inbound_identity(
         &channel,
         intake_account.as_deref(),
         &intake,
         inbound_id.as_deref(),
     );
-    if skip_already_accepted(
-        &user_name,
-        &channel,
-        &ws.name,
-        pending_id.as_deref(),
-        intake_account.as_deref(),
-        &intake,
-        inbound_id.as_deref(),
-    )
-    .await
-    {
-        return;
-    }
-
     // On every part, so downstream broadcasts and chat_history writes carry the effective one.
     for part in &mut parts {
         part.workspace.clone_from(&ws.name);
     }
-
     // The raw typed text, so chat_history stores what the user wrote, not the enriched form.
     let originals = log_originals(&parts);
-
-    // Before broadcast, so the GUI receives the enriched form instead of raw `[AUDIO:path]`
-    // markers. Images become native data-URI parts, videos a workspace copy plus the clip's
-    // timeline, a recording a workspace copy plus its transcript. Each part's notices tell the
-    // user in the chat it came from that a recording could not be transcribed.
+    // Enrichment happens before acceptance: images become native data-URI parts, videos a
+    // workspace copy plus the clip's timeline, a recording a workspace copy plus its transcript.
     let notices = futures_util::future::join_all(
         parts
             .iter_mut()
@@ -1440,15 +1327,16 @@ async fn process_channel_message(msg: ChannelMessage) {
     // Each part in send order, so the user's own messages keep their exact appearance while the
     // assistant receives the whole burst as one request.
     let mut links = mahbot::channels::LinkBudget::per_message();
+    let mut incoming_parts = Vec::with_capacity(parts.len());
+    let mut pending_notices: Vec<(ChannelMessage, String)> = Vec::new();
     for ((part, original_content), part_notices) in parts.iter_mut().zip(&originals).zip(notices) {
-        // Broadcast/mirror. The owner's bubble shows the display form — a clip's timeline without
-        // the frames the model reads as pictures. `persist_content` picks what reaches chat
-        // history.
-        let display = part.display_content.as_deref().unwrap_or(&part.content);
-        let content_for_history = mahbot::channels::persist_content(original_content, display);
-        broadcast_and_persist_incoming_message(part, display, &content_for_history).await;
+        let display = part
+            .display_content
+            .clone()
+            .unwrap_or_else(|| part.content.clone());
+        let content_for_history = mahbot::channels::persist_content(original_content, &display);
         for notice in part_notices {
-            broadcast_and_persist_notice(part, &notice).await;
+            pending_notices.push((part.clone(), notice));
         }
 
         // After broadcast, so AI summaries don't appear in the user's own bubble.
@@ -1462,39 +1350,41 @@ async fn process_channel_message(msg: ChannelMessage) {
             part.content = s;
         }
 
-        // Prepend AFTER link enrichment (so URL summaries never see it) and BEFORE routing.
+        // Prepend AFTER link enrichment (so URL summaries never see it) and BEFORE acceptance.
         if let Some(reply) = part.reply_reference.clone() {
             part.content = mahbot::channels::apply_reply_marker(&part.content, &reply);
         }
+        incoming_parts.push(mahbot::channels::IncomingPart {
+            msg: part.clone(),
+            broadcast_content: display,
+            content_for_history,
+        });
     }
 
     let content = mahbot::channels::compose_group_content(parts);
-
-    // Every account routes to the single Assistant, so there is no role to resolve; each message
-    // resolves to a deterministic agent ID and its own consumer loop.
-    let retry = PendingRouteRetry {
-        content: content.clone(),
-        ws_name: ws.name.clone(),
-        user_name: user_name.clone(),
-        channel: channel.clone(),
-        reply_target: Some(reply_target.clone()),
-        pending_id: pending_id.clone(),
-        intake_account: intake_account.clone(),
-        intake: intake.clone(),
-        inbound_id: inbound_id.clone(),
-    };
-    match message_router::route_user_message_with_id(
+    match mahbot::channels::accept_user_message(
+        &user_name,
+        &ws.name,
+        &channel,
         content,
-        ws.name,
-        user_name,
-        channel.clone(),
-        mahbot::Role::Assistant,
-        Some(reply_target),
-        pending_id,
+        identity,
+        intake_account.as_deref(),
+        &intake,
+        incoming_parts,
     )
     .await
     {
-        Ok(()) => {
+        Ok(true) => {
+            for (part, notice) in pending_notices {
+                broadcast_and_persist_notice(&part, &notice).await;
+            }
+        }
+        Ok(false) => {
+            if let Err(e) =
+                mahbot::channels::send_text(&channel, &reply_target, UNKNOWN_SENDER_REPLY).await
+            {
+                tracing::warn!(channel = %channel, error = %e, "Failed to reply to an unknown sender");
+            }
             mahbot::channels::settle_inbound(
                 &channel,
                 intake_account.as_deref(),
@@ -1504,83 +1394,7 @@ async fn process_channel_message(msg: ChannelMessage) {
             .await;
         }
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                "Failed to route a user message — retrying while its acceptance stays recorded"
-            );
-            retry_route_user_message(retry);
+            tracing::error!(channel = %channel, error = %format!("{e:#}"), "Failed to accept a user message");
         }
     }
-}
-
-/// The accepted message a failed durable route retries with backoff.
-struct PendingRouteRetry {
-    content: String,
-    ws_name: String,
-    user_name: String,
-    channel: String,
-    reply_target: Option<String>,
-    pending_id: Option<String>,
-    intake_account: Option<String>,
-    intake: Vec<i64>,
-    inbound_id: Option<String>,
-}
-
-/// Retry a message whose durable routing failed a few times with backoff, then leave its accepted
-/// row for boot replay. The deterministic envelope id keeps a retry from duplicating a routed turn.
-fn retry_route_user_message(retry: PendingRouteRetry) {
-    tokio::spawn(async move {
-        let agent_id = message_router::user_message_agent_id(
-            &retry.user_name,
-            mahbot::Role::Assistant,
-            &retry.ws_name,
-        );
-        for attempt in 1..=5u64 {
-            let shutdown = mahbot::shutdown::shutdown_token();
-            tokio::select! {
-                () = shutdown.cancelled() => return,
-                () = tokio::time::sleep(std::time::Duration::from_secs(attempt * 10)) => {}
-            }
-            match message_router::route_user_message_with_id(
-                retry.content.clone(),
-                retry.ws_name.clone(),
-                retry.user_name.clone(),
-                retry.channel.clone(),
-                mahbot::Role::Assistant,
-                retry.reply_target.clone(),
-                retry.pending_id.clone(),
-            )
-            .await
-            {
-                Ok(()) => {
-                    settle_accepted_route(&retry).await;
-                    return;
-                }
-                Err(e) => {
-                    if let Some(id) = retry.pending_id.as_deref()
-                        && message_router::envelope_known(&agent_id, id).await
-                    {
-                        settle_accepted_route(&retry).await;
-                        return;
-                    }
-                    tracing::warn!(
-                        error = %e,
-                        attempt,
-                        "Failed to route a user message — its acceptance stays recorded"
-                    );
-                }
-            }
-        }
-    });
-}
-
-/// Settle the acceptance records a retried message finally routed.
-async fn settle_accepted_route(retry: &PendingRouteRetry) {
-    mahbot::channels::settle_inbound(
-        &retry.channel,
-        retry.intake_account.as_deref(),
-        &retry.intake,
-        retry.inbound_id.as_deref(),
-    )
-    .await;
 }

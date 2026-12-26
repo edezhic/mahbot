@@ -211,13 +211,6 @@ impl Role {
     pub fn summary_prompt(&self) -> String {
         crate::prompt::load_prompt(&format!("summarize/{}.md", self.as_str()))
     }
-
-    /// The roles holding a long-lived, owner-facing session — the Assistant, a project's Manager,
-    /// a custom role. They are the `sleep` roles, whose over-limit sessions compact after a reply.
-    #[must_use]
-    pub(crate) const fn is_long_lived_chat(self) -> bool {
-        matches!(self, Role::Assistant | Role::Manager | Role::Custom)
-    }
 }
 
 use crate::Tool;
@@ -1007,47 +1000,48 @@ mod tests {
             };
         let deep = granted(&["agents:research:deep"]);
         let research = props(&deep, "agents");
-        assert!(
-            research.get("depth").is_none(),
-            "a one-depth research round declares no choice: {research:?}"
+        assert_eq!(
+            research["analysis"]["enum"],
+            serde_json::json!(["deep"]),
+            "a one-depth holder declares the depth it holds: {research:?}"
         );
         assert!(
-            research.get("place").is_none(),
+            research.get("workspace").is_none(),
             "the deep depth takes no folder: {research:?}"
+        );
+        assert!(
+            research.get("addressee").is_none(),
+            "a research-only holder addresses no conversation: {research:?}"
         );
         let both = granted(&["agents:research:quick,research:deep"]);
         assert_eq!(
-            props(&both, "agents")["depth"]["enum"],
+            props(&both, "agents")["analysis"]["enum"],
             serde_json::json!(["quick", "deep"])
         );
-        let workers = granted(&["agents:dispatch:worker,dispatch:worker_branch"]);
-        let agents = props(&workers, "agents");
+        let branches = granted(&["agents:send:branch,send:role"]);
+        let agents = props(&branches, "agents");
         assert_eq!(
             agents["addressee"]["enum"],
-            serde_json::json!(["worker", "worker_branch"]),
+            serde_json::json!(["branch", "role"]),
             "only the granted addressees are offered: {agents:?}"
         );
         assert!(
-            !agents.contains_key("name"),
-            "no `role` kind, no `name`: {agents:?}"
+            agents.contains_key("branch"),
+            "a branch or role send takes a branch name: {agents:?}"
         );
         assert!(
-            agents.contains_key("branch"),
-            "`worker_branch` takes a branch name: {agents:?}"
-        );
-        let branch_only = granted(&["agents:dispatch:worker_branch"]);
-        let agents = props(&branch_only, "agents");
-        assert_eq!(
-            agents["addressee"]["enum"],
-            serde_json::json!(["worker_branch"]),
-            "a worker_branch-only holder declares the choice it holds: {agents:?}"
+            agents.contains_key("name"),
+            "a role send takes its role name: {agents:?}"
         );
         assert!(
-            agents.contains_key("branch"),
-            "a worker_branch holder takes its branch — the continuing kind does \
-             not imply the single run: {agents:?}"
+            agents.contains_key("workspace"),
+            "a branch or role send takes a folder: {agents:?}"
         );
-        let manager = granted(&["agents:dispatch:manager"]);
+        assert!(
+            agents.get("analysis").is_none(),
+            "no research grant, no analysis argument: {agents:?}"
+        );
+        let manager = granted(&["agents:send:manager"]);
         let agents = props(&manager, "agents");
         assert_eq!(
             agents["addressee"]["enum"],
@@ -1055,13 +1049,17 @@ mod tests {
             "a manager-only holder declares the choice it holds: {agents:?}"
         );
         assert!(
-            agents.get("place").is_some(),
-            "a manager-only dispatch requires its project: {agents:?}"
+            agents.contains_key("workspace"),
+            "a manager-only send names its workspace: {agents:?}"
+        );
+        assert!(
+            agents.get("branch").is_none() && agents.get("name").is_none(),
+            "no branch or role kind, no `branch`/`name`: {agents:?}"
         );
         let bare = granted(&["agents"]);
         assert_eq!(
             props(&bare, "agents")["action"]["enum"],
-            serde_json::json!(["research", "list"]),
+            serde_json::json!(["send", "list"]),
             "a bare entry is the narrowest kind, and every holder may list"
         );
         let legacy = granted(&["agents:list"]);
@@ -1111,22 +1109,22 @@ mod tests {
             !admin.iter().any(|t| t.name() == "files"),
             "the admin's Assistant must not advertise `files` — its shell already moves files"
         );
-        // The `place` argument is the admin's alone: the admin's `agents` advertises it, the
-        // guest's does not.
-        let advertises_place = |tools: &[Box<dyn Tool>], name: &str| {
+        // The `for` and `extract` arguments are the admin's alone: the admin's `agents`
+        // advertises them, the guest's does not.
+        let advertises = |tools: &[Box<dyn Tool>], name: &str, key: &str| {
             tools.iter().find(|t| t.name() == name).is_some_and(|t| {
                 t.parameters_schema()["properties"]
                     .as_object()
-                    .is_some_and(|props| props.contains_key("place"))
+                    .is_some_and(|props| props.contains_key(key))
             })
         };
         assert!(
-            advertises_place(&admin, "agents"),
-            "the admin's Assistant must advertise `place` on `agents`"
+            advertises(&admin, "agents", "for") && advertises(&admin, "agents", "extract"),
+            "the admin's Assistant must advertise `for` and `extract` on `agents`"
         );
         assert!(
-            !advertises_place(&guest, "agents"),
-            "a guest's Assistant must not advertise `place`"
+            !advertises(&guest, "agents", "for") && !advertises(&guest, "agents", "extract"),
+            "a guest's Assistant must not advertise `for` or `extract`"
         );
     }
 
@@ -1231,6 +1229,71 @@ mod tests {
                     role.as_str()
                 );
             }
+        }
+    }
+
+    /// The roles that hold `agents` build the schema their grant kind gives them: the new
+    /// `send`/`research`/`list` surface, with only the addressees and depths each role holds.
+    #[test]
+    fn role_tool_sets_build_the_agents_schema_their_kind_holds() {
+        let ws = crate::workspace::test_ws("agents_schema");
+        let sessions = test_sessions();
+        let props = |role: crate::Role, account: &AccountTools| -> serde_json::Value {
+            role.tools(&ws, account, std::sync::Arc::clone(&sessions))
+                .into_iter()
+                .find(|tool| tool.name() == "agents")
+                .unwrap_or_else(|| panic!("{} holds agents", role.as_str()))
+                .parameters_schema()["properties"]
+                .clone()
+        };
+
+        let admin = props(crate::Role::Assistant, &AccountTools::admin());
+        assert_eq!(
+            admin["addressee"]["enum"],
+            serde_json::json!(["assistant", "branch", "manager", "role"])
+        );
+        assert_eq!(
+            admin["analysis"]["enum"],
+            serde_json::json!(["quick", "deep"])
+        );
+        assert!(admin.get("for").is_some());
+        assert!(admin.get("extract").is_some());
+
+        let manager = props(crate::Role::Manager, &AccountTools::default());
+        // A manager conversation does not address a manager.
+        assert_eq!(
+            manager["addressee"]["enum"],
+            serde_json::json!(["branch", "role"])
+        );
+        assert!(manager.get("analysis").is_some());
+
+        let engineer = props(crate::Role::Engineer, &AccountTools::default());
+        assert_eq!(engineer["addressee"]["enum"], serde_json::json!(["branch"]));
+        assert!(engineer.get("analysis").is_some());
+
+        let maintainer = props(crate::Role::Maintainer, &AccountTools::default());
+        assert!(maintainer.get("addressee").is_none());
+        assert!(maintainer.get("analysis").is_some());
+
+        for role in [
+            crate::Role::Worker,
+            crate::Role::Qa,
+            crate::Role::Reviewer,
+            crate::Role::Analyst,
+            crate::Role::Discovery,
+            crate::Role::Sanitation,
+        ] {
+            assert!(
+                role.tools(
+                    &ws,
+                    &AccountTools::default(),
+                    std::sync::Arc::clone(&sessions)
+                )
+                .iter()
+                .all(|tool| tool.name() != "agents"),
+                "{} does not hold agents",
+                role.as_str()
+            );
         }
     }
 

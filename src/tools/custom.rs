@@ -605,14 +605,20 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
     if crate::users::is_admin_name(user_name) {
         return;
     }
-    let agent_id = crate::address::AgentAddress::routed(
-        user_name,
-        crate::Role::Assistant.as_str(),
-        &crate::users::personal_workspace_name(user_name),
+    let conv = match crate::conversations::ensure_named(
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+            .account(user_name),
     )
-    .id();
+    .await
+    {
+        Ok(conv) => conv,
+        Err(e) => {
+            tracing::warn!(user = %user_name, error = %e, "Failed to resolve the assistant conversation");
+            return;
+        }
+    };
     // An emptied session behaves like a first one: its next turn rebuilds the whole system prompt.
-    if !crate::session::store().has_content(&agent_id).await {
+    if !crate::session::store().has_content(&conv.id).await {
         return;
     }
     let content = if granted {
@@ -634,9 +640,15 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
     } else {
         substitute(&load_prompt("tools_revoked.md"), &[("{{tools}}", tool)])
     };
-    if let Err(e) =
-        crate::agent::message_router::deliver_assistant_notice(&agent_id, user_name, content).await
-    {
+    let message = crate::agent_messages::NewMessage::new(
+        conv.id.clone(),
+        crate::agent_messages::SYSTEM,
+        content,
+    )
+    .request(false)
+    .workspace(conv.folder())
+    .account(user_name);
+    if let Err(e) = crate::agent_messages::send(message).await {
         tracing::warn!(
             user = %user_name,
             error = %e,
@@ -1268,7 +1280,7 @@ mod tests {
 
     #[tokio::test]
     async fn role_block_lists_only_its_own_scripts_and_says_so_when_none_is_usable() {
-        crate::util::test::init_management_test_stores().await;
+        crate::util::test::init_test_stores().await;
         let dir = shared_dir();
         std::fs::create_dir_all(&dir).expect("create the shared folder");
         let mine = ProbeFile(dir.join("role_block_probe.ts"));
@@ -1292,7 +1304,7 @@ mod tests {
     /// grants are checked before the catalogue is read, and only plain file names are accepted.
     #[tokio::test]
     async fn call_gate_and_argument_contract() {
-        crate::util::test::init_management_test_stores().await;
+        crate::util::test::init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/custom_tool_gate");
         let tool = CustomTool::for_account();
         let call = |args: Value| tool.execute(&ws, args);
@@ -1351,7 +1363,7 @@ mod tests {
     /// A custom role's dispatcher holds exactly its own scripts; the rest is refused.
     #[tokio::test]
     async fn a_held_dispatcher_refuses_anything_its_list_does_not_name() {
-        crate::util::test::init_management_test_stores().await;
+        crate::util::test::init_test_stores().await;
         let ws = crate::workspace::test_ws("/tmp/custom_tool_held");
         let dir = shared_dir();
         std::fs::create_dir_all(&dir).expect("create the shared folder");

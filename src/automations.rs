@@ -354,6 +354,10 @@ async fn validate_automation_target(
         .filter(|id| !id.is_empty());
     if let Some(id) = &identifier {
         crate::custom_role::validate_branch(id, "a custom role branch")?;
+        anyhow::ensure!(
+            !crate::targets::branch_name_conflict(id, &target.role).await?,
+            "the branch name '{id}' is already taken by another conversation"
+        );
     }
     let workspace = match target
         .workspace
@@ -362,14 +366,17 @@ async fn validate_automation_target(
     {
         None => None,
         Some(raw) => {
-            let resolved = crate::launch::launch_workspace(Some(raw.as_str())).await?;
-            if let Some(managed) = crate::launch::managed_name_of(&resolved).await? {
-                return Err(crate::launch::ManagedWorkspaceEntry {
-                    workspace: managed,
-                    subject: "a role-addressed automation",
-                }
-                .into());
-            }
+            let resolved = crate::users::resolve_workspace(&raw)
+                .await?
+                .ok_or_else(|| anyhow::anyhow!("no workspace or folder named '{raw}'"))?;
+            anyhow::ensure!(
+                crate::workspace::get_by_name(&resolved.name)
+                    .await?
+                    .is_none(),
+                "usage: a role-addressed automation cannot run in managed workspace '{}' — a \
+                 managed workspace is entered only through its Manager",
+                resolved.name
+            );
             Some(resolved.name)
         }
     };
@@ -385,38 +392,21 @@ async fn validate_automation_target(
     Ok((Some(target.role), identifier, workspace))
 }
 
-/// The session an automation call acts on: a custom-role caller's automations live on the owner's
-/// Assistant session, the caller's own id otherwise — a role's own branch would hold an automation
-/// it could never see or cancel.
-#[must_use]
-pub(crate) fn owner_automation_session(agent_id: &str, user_name: &str) -> String {
-    if crate::address::AgentAddress::parse(agent_id).is_some_and(|address| address.is_custom_role())
-    {
-        crate::address::AgentAddress::assistant(user_name.to_owned()).id()
-    } else {
-        agent_id.to_string()
-    }
-}
-
-/// Create a new automation for a session.
+/// Create a new automation for an owner conversation.
 ///
-/// At most [`MAX_ACTIVE_AUTOMATIONS`] may be active per session.
+/// At most [`MAX_ACTIVE_AUTOMATIONS`] may be active per session. The owner conversation (the
+/// account's Assistant, or the addressed custom role) is created immediately.
 ///
 /// `target` addresses the automation to a custom role: administrator only, and its text IS the
 /// role's launch message.
+#[expect(clippy::too_many_lines)]
 pub(crate) async fn add_automation(
-    session_id: &str,
     user_name: &str,
     text: &str,
     schedule: Schedule,
     trigger: Option<Trigger>,
     target: Option<AutomationTarget>,
 ) -> Result<Automation> {
-    // A role-addressed automation the owner's own Assistant never sees belongs on the assistant's
-    // session: a custom role may hold the automation tools, but a plain automation it arms is still
-    // an owner automation.
-    let session_id = owner_automation_session(session_id, user_name);
-
     // Validate the target before touching the DB: a broken target must never be armed.
     let (role, identifier, workspace) =
         validate_automation_target(user_name, text, target, trigger.is_some()).await?;
@@ -466,44 +456,108 @@ pub(crate) async fn add_automation(
         }
     };
 
-    let rows = store()
-        .conn
-        .query(
-            "SELECT COUNT(*) FROM automations WHERE session_id = ?1 AND status = 'active'",
-            db::params![session_id.as_str()],
-        )
-        .await?;
-    let count: i64 = rows.first().map(|r| r.get(0)).transpose()?.unwrap_or(0);
-    anyhow::ensure!(
-        count < MAX_ACTIVE_AUTOMATIONS,
-        "Automation limit reached (maximum {MAX_ACTIVE_AUTOMATIONS} active automations): remove one with the `automations` tool's `remove` action before adding another"
-    );
-
     let id = crate::generate_id();
     let created_at = db::now();
-    store()
-        .conn
-        .execute(
-            "INSERT INTO automations \
-             (id, session_id, user_name, kind, text, interval_seconds, daily_time, next_fire_at, status, created_at, trigger, role, identifier, workspace) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11, ?12, ?13)",
-            db::params![
-                id.clone(),
-                session_id.as_str(),
-                user_name,
-                kind,
-                text,
-                interval_secs,
-                daily_time.clone(),
-                next_fire_at.clone(),
-                created_at.clone(),
-                encoded_trigger.clone(),
-                role.clone(),
-                identifier.clone(),
-                workspace.clone(),
-            ],
-        )
-        .await?;
+    let user_owned = user_name.to_string();
+    let text_owned = text.to_string();
+    let role_owned = role.clone();
+    let workspace_owned = workspace.clone();
+    let id_owned = id.clone();
+    let created_owned = created_at.clone();
+    let next_fire_owned = next_fire_at.clone();
+    let daily_owned = daily_time.clone();
+    let trigger_owned = encoded_trigger.clone();
+    let identifier_owned = identifier.clone();
+    // The owner conversation appears immediately, in the same transaction as the automation row:
+    // a Continuous role's role conversation IS the firing target; a OneOff role resolves every
+    // firing into a fresh `role-run`, so the owner is the account's Assistant.
+    let session_id = crate::db::write_tx(&store().conn, move |tx| {
+        let user_owned = user_owned.clone();
+        let text_owned = text_owned.clone();
+        let role_owned = role_owned.clone();
+        let workspace_owned = workspace_owned.clone();
+        let id_owned = id_owned.clone();
+        let created_owned = created_owned.clone();
+        let next_fire_owned = next_fire_owned.clone();
+        let daily_owned = daily_owned.clone();
+        let trigger_owned = trigger_owned.clone();
+        let identifier_owned = identifier_owned.clone();
+        Box::pin(async move {
+            let owner = if let Some(role_name) = role_owned.as_deref() {
+                let one_off = crate::custom_role::get_tx(tx, role_name)
+                    .await?
+                    .is_some_and(|role| {
+                        role.behavior == crate::custom_role::CustomRoleBehavior::OneOff
+                    });
+                if one_off {
+                    crate::conversations::ensure_named_tx(
+                        tx,
+                        &crate::conversations::NewConversation::new(
+                            crate::conversations::Kind::Assistant,
+                        )
+                        .account(user_owned.as_str()),
+                    )
+                    .await?
+                } else {
+                    crate::conversations::ensure_named_tx(
+                        tx,
+                        &crate::conversations::NewConversation::new(
+                            crate::conversations::Kind::Role,
+                        )
+                        .role(role_name)
+                        .workspace(workspace_owned.clone().unwrap_or_else(|| {
+                            crate::users::personal_workspace_name(&user_owned)
+                        }))
+                        .account(user_owned.as_str()),
+                    )
+                    .await?
+                }
+            } else {
+                crate::conversations::ensure_named_tx(
+                    tx,
+                    &crate::conversations::NewConversation::new(
+                        crate::conversations::Kind::Assistant,
+                    )
+                    .account(user_owned.as_str()),
+                )
+                .await?
+            };
+            let rows = tx
+                .query(
+                    "SELECT COUNT(*) FROM automations WHERE session_id = ?1 AND status = 'active'",
+                    db::params![owner.id.as_str()],
+                )
+                .await?;
+            let count: i64 = rows.first().map(|r| r.get(0)).transpose()?.unwrap_or(0);
+            anyhow::ensure!(
+                count < MAX_ACTIVE_AUTOMATIONS,
+                "Automation limit reached (maximum {MAX_ACTIVE_AUTOMATIONS} active automations): remove one with the `automations` tool's `remove` action before adding another"
+            );
+            tx.execute(
+                "INSERT INTO automations \
+                 (id, session_id, user_name, kind, text, interval_seconds, daily_time, next_fire_at, status, created_at, trigger, role, identifier, workspace) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'active', ?9, ?10, ?11, ?12, ?13)",
+                db::params![
+                    id_owned.as_str(),
+                    owner.id.as_str(),
+                    user_owned.as_str(),
+                    kind,
+                    text_owned.as_str(),
+                    interval_secs,
+                    daily_owned.as_deref(),
+                    next_fire_owned.as_str(),
+                    created_owned.as_str(),
+                    trigger_owned.as_deref(),
+                    role_owned.as_deref(),
+                    identifier_owned.as_deref(),
+                    workspace_owned.as_deref(),
+                ],
+            )
+            .await?;
+            Ok::<String, anyhow::Error>(owner.id)
+        })
+    })
+    .await?;
 
     Ok(Automation {
         id,
@@ -522,14 +576,6 @@ pub(crate) async fn add_automation(
     })
 }
 
-pub(crate) async fn list_automations(session_id: &str) -> Result<Vec<Automation>> {
-    select_automations(
-        "WHERE session_id = ?1 AND status = 'active' ORDER BY next_fire_at ASC",
-        db::params![session_id],
-    )
-    .await
-}
-
 /// List the active automations for a user across all their sessions, ordered by next fire time —
 /// the user-wide view backing the Assistant's system-prompt automation snapshot.
 pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automation>> {
@@ -540,10 +586,15 @@ pub(crate) async fn list_user_automations(user_name: &str) -> Result<Vec<Automat
     .await
 }
 
-pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Option<Automation>> {
+/// Remove one active automation belonging to `owner_account`, whatever conversation owns it (an
+/// Assistant or a custom role's own conversation).
+pub(crate) async fn remove_user_automation(
+    owner_account: &str,
+    id: &str,
+) -> Result<Option<Automation>> {
     let Some(automation) = select_automations(
-        "WHERE id = ?1 AND session_id = ?2 AND status = 'active'",
-        db::params![id, session_id],
+        "WHERE id = ?1 AND user_name = ?2 AND status = 'active'",
+        db::params![id, owner_account],
     )
     .await?
     .pop() else {
@@ -556,28 +607,15 @@ pub(crate) async fn remove_automation(session_id: &str, id: &str) -> Result<Opti
     Ok(Some(automation))
 }
 
-#[expect(clippy::cast_possible_truncation)] // u64 row count fits usize on all supported targets
-pub(crate) async fn delete_automations_for_role(role_name: &str) -> Result<usize> {
-    let changed = store()
-        .conn
-        .execute(
-            "UPDATE automations SET status = 'removed' WHERE role = ?1 AND status = 'active'",
-            db::params![role_name],
-        )
-        .await?;
-    Ok(changed as usize)
-}
-
 /// Soft-delete an automation regardless of status (idempotent).
 async fn mark_automation_removed(automation: &Automation) -> Result<()> {
-    store()
-        .conn
-        .execute(
-            "UPDATE automations SET status = 'removed' WHERE id = ?1 AND session_id = ?2",
-            db::params![automation.id.as_str(), automation.session_id.as_str()],
-        )
-        .await?;
-    Ok(())
+    let conn = &store().conn;
+    let automation = automation.clone();
+    crate::db::write_tx(conn, move |tx| {
+        let automation = automation.clone();
+        Box::pin(async move { mark_automation_removed_tx(tx, &automation).await })
+    })
+    .await
 }
 
 /// The due automations at `now`, ordered by next fire time: every due occurrence whose retry
@@ -614,180 +652,237 @@ async fn fire_automation(automation: &Automation) -> Result<()> {
     }
 }
 
-/// Wake the custom role an automation is addressed to, with its text as the launch message.
-#[expect(clippy::too_many_lines)] // every launch-failure class has its own state advance and notice
-async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
-    const ARMED_OUTCOME: &str = "The automation stays armed and will fire again at its next \
-                                  scheduled time.";
-    const FIRED_OUTCOME: &str = "The automation was marked fired and will not fire again.";
-    const REMOVED_OUTCOME: &str = "The automation was removed.";
-    let role = automation.role.as_deref().unwrap_or_default();
-    let (reason, removed, outcome) = if crate::custom_role::get(role).await?.is_none() {
-        (
-            "the custom role no longer exists".to_string(),
-            true,
-            REMOVED_OUTCOME,
-        )
-    } else {
-        // The launch runs in the folder the automation was armed for; one that no longer resolves
-        // is a launch failure like any other.
-        let launched = match crate::launch::launch_workspace(automation.workspace.as_deref()).await
-        {
-            Ok(workspace) => {
-                crate::launch::custom_role(
-                    role,
-                    &automation.text,
-                    automation.identifier.as_deref(),
-                    &workspace,
-                    None,
-                    None,
-                    None,
-                    None,
-                    None,
-                    // An automation always delivers: only the command line can ask for none.
-                    false,
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-        match launched {
-            Ok(_) => {
-                // The launch is already persisted durably before it is routed (see
-                // `launch::custom_role`), so the state advance runs after, as on the plain path.
-                advance_automation_state(automation, &db::now()).await?;
-                return Ok(());
-            }
-            // A role-addressed automation pointed at a managed workspace from outside its pipeline
-            // is refused and kept, never deleted: a periodic one stays armed for its next period,
-            // a one-shot is marked fired, and its record survives either way.
-            Err(e)
-                if e.downcast_ref::<crate::launch::ManagedWorkspaceEntry>()
-                    .is_some() =>
-            {
-                tracing::warn!(
-                    automation = %automation.id,
-                    role = %role,
-                    error = %e,
-                    "Automation refused: a managed workspace is entered only through its Manager"
-                );
-                advance_automation_state(automation, &db::now()).await?;
-                let outcome = if automation.kind == "one-shot" {
-                    FIRED_OUTCOME
-                } else {
-                    ARMED_OUTCOME
-                };
-                (e.to_string(), false, outcome)
-            }
-            Err(e) if crate::launch::is_paused(&e) => {
-                // A freeze: no caller to refuse, so the fire waits and the next sweep retries — a
-                // one-shot automation stays armed.
-                tracing::debug!(
-                    automation = %automation.id,
-                    role = %role,
-                    "Automation's workspace is paused — waiting for the next sweep"
-                );
-                return Ok(());
-            }
-            Err(e) if crate::db::is_store_error(&e) => {
-                // A store failure says nothing about the role: leave the automation armed and let
-                // the next sweep retry, instead of disarming a working one on a transient error.
-                tracing::warn!(
-                    automation = %automation.id,
-                    role = %role,
-                    error = %e,
-                    "Store failure launching a custom-role automation — automation left armed"
-                );
-                return Err(e);
-            }
-            Err(e) => {
-                tracing::warn!(
-                    automation = %automation.id,
-                    role = %role,
-                    error = %e,
-                    "Failed to launch a custom role automation"
-                );
-                if automation.kind == "one-shot" {
-                    (e.to_string(), true, REMOVED_OUTCOME)
-                } else {
-                    // A periodic automation must survive a transient launch failure: advance its
-                    // state like a completed fire so it retries at its next scheduled time instead
-                    // of every sweep tick.
-                    advance_automation_state(automation, &db::now()).await?;
-                    (e.to_string(), false, ARMED_OUTCOME)
-                }
-            }
-        }
-    };
-    if removed {
-        mark_automation_removed(automation).await?;
-    }
+/// The workspace an automation's owner conversation runs in.
+fn owner_workspace(automation: &Automation) -> String {
+    automation
+        .workspace
+        .clone()
+        .unwrap_or_else(|| crate::users::personal_workspace_name(&automation.user_name))
+}
+
+/// The owner conversation a notification row is addressed to, inside `tx`: every role-addressed
+/// automation routes through [`fire_custom_role_automation`] instead.
+async fn notification_target_tx(
+    tx: &crate::db::TxGuard<'_>,
+    automation: &Automation,
+) -> Result<crate::conversations::Conversation> {
+    crate::agent_messages::assistant_conversation_tx(tx, &automation.user_name).await
+}
+
+/// Insert an automation notice into its owner's conversation inside `tx`; returns the conversation
+/// id to wake after commit.
+async fn insert_notification_tx(
+    tx: &crate::db::TxGuard<'_>,
+    automation: &Automation,
+    content: String,
+) -> Result<String> {
+    let workspace = owner_workspace(automation);
+    let target = notification_target_tx(tx, automation).await?;
+    let message = crate::agent_messages::NewMessage::new(
+        target.id.clone(),
+        crate::agent_messages::user_sender(&automation.user_name),
+        content,
+    )
+    .request(true)
+    .workspace(workspace)
+    .account(&automation.user_name);
+    crate::agent_messages::insert_tx(tx, &message).await?;
+    Ok(target.id)
+}
+
+/// Insert a role-automation refusal notice (`is_request = false`) into the owner's Assistant inside
+/// `tx`; returns the conversation id to wake after commit.
+async fn insert_role_notice_tx(
+    tx: &crate::db::TxGuard<'_>,
+    automation: &Automation,
+    role: &str,
+    reason: &str,
+    outcome: &str,
+) -> Result<String> {
     let workspace_line = match &automation.workspace {
         Some(workspace) => format!(" in {workspace}"),
         None => String::new(),
     };
     let content = crate::prompt::substitute(
-        &crate::prompt::load_prompt("automation_role_notification.md"),
+        &crate::prompt::load_prompt("automation_role_notice.md"),
         &[
             ("{{text}}", &automation.text),
             ("{{role}}", role),
             ("{{workspace_line}}", &workspace_line),
-            ("{{reason}}", &reason),
+            ("{{reason}}", reason),
             ("{{outcome}}", outcome),
         ],
     );
-    deliver_automation_notification(automation, content).await;
+    let (conv_id, _) =
+        crate::agent_messages::insert_notice_tx(tx, &automation.user_name, content).await?;
+    Ok(conv_id)
+}
+
+/// The outcome line a role-automation refusal notice names.
+const ARMED_OUTCOME: &str =
+    "The automation stays armed and will fire again at its next scheduled time.";
+const FIRED_OUTCOME: &str = "The automation was marked fired and will not fire again.";
+const REMOVED_OUTCOME: &str = "The automation was removed.";
+
+/// Refuse one role-automation firing: a notice to the owner's Assistant naming `reason`, and the
+/// automation removed (`remove`) or advanced to its next scheduled firing. Returns the conversation
+/// id to wake after commit.
+async fn refuse_role_automation_tx(
+    tx: &crate::db::TxGuard<'_>,
+    automation: &Automation,
+    role: &str,
+    reason: &str,
+    remove: bool,
+) -> Result<String> {
+    let outcome = if remove {
+        REMOVED_OUTCOME
+    } else if automation.kind == "one-shot" {
+        FIRED_OUTCOME
+    } else {
+        ARMED_OUTCOME
+    };
+    let wake = insert_role_notice_tx(tx, automation, role, reason, outcome).await?;
+    if remove {
+        mark_automation_removed_tx(tx, automation).await?;
+    } else {
+        advance_automation_state_tx(tx, automation, &db::now()).await?;
+    }
+    Ok(wake)
+}
+
+/// Wake the custom role an automation is addressed to, with its text as the launch message.
+async fn fire_custom_role_automation(automation: &Automation) -> Result<()> {
+    let role = automation.role.as_deref().unwrap_or_default().to_string();
+    let conn = &crate::session::store().conn;
+    let automation = automation.clone();
+    let wake = crate::db::write_tx(conn, move |tx| {
+        let automation = automation.clone();
+        let role = role.clone();
+        Box::pin(async move {
+            let role_exists = crate::custom_role::get_tx(tx, &role).await?.is_some();
+            if !role_exists {
+                return refuse_role_automation_tx(
+                    tx,
+                    &automation,
+                    &role,
+                    "the custom role no longer exists",
+                    true,
+                )
+                .await;
+            }
+            let managed_workspace = match automation.workspace.as_deref() {
+                Some(workspace) => !tx
+                    .query(
+                        "SELECT 1 FROM workspaces WHERE name = ?1 LIMIT 1",
+                        db::params![workspace],
+                    )
+                    .await?
+                    .is_empty(),
+                None => false,
+            };
+            if managed_workspace {
+                let workspace_name = automation.workspace.as_deref().unwrap_or_default();
+                let reason = format!(
+                    "a role-addressed automation cannot run in managed workspace \
+                     '{workspace_name}' — a managed workspace is entered only through its Manager"
+                );
+                return refuse_role_automation_tx(tx, &automation, &role, &reason, false).await;
+            }
+            let workspace = owner_workspace(&automation);
+            let target = match crate::targets::resolve_tx(
+                tx,
+                &crate::targets::Target::Role {
+                    role: role.clone(),
+                    branch: automation.identifier.clone(),
+                    workspace: workspace.clone(),
+                    account: automation.user_name.clone(),
+                },
+            )
+            .await
+            {
+                Ok(target) => target,
+                // The branch name was claimed by another conversation: a permanent refusal, not a
+                // retry on every sweep tick — the owner is told and the automation removed.
+                Err(e) if crate::targets::is_name_taken(&e) => {
+                    let reason = format!(
+                        "the branch name '{}' is already taken by another conversation",
+                        automation.identifier.as_deref().unwrap_or_default()
+                    );
+                    return refuse_role_automation_tx(tx, &automation, &role, &reason, true).await;
+                }
+                Err(e) => return Err(e),
+            };
+            let missed = is_missed_firing(&db::now(), &automation.next_fire_at);
+            let text = if missed {
+                automation_line(&automation, &Timing::Missed)
+            } else {
+                automation.text.clone()
+            };
+            let message = crate::agent_messages::NewMessage::new(
+                target.id.clone(),
+                crate::agent_messages::user_sender(&automation.user_name),
+                text,
+            )
+            .request(true)
+            .workspace(workspace)
+            .account(&automation.user_name);
+            crate::agent_messages::insert_tx(tx, &message).await?;
+            advance_automation_state_tx(tx, &automation, &db::now()).await?;
+            Ok(target.id)
+        })
+    })
+    .await?;
+    crate::agent_messages::wake(&wake);
     Ok(())
 }
 
-/// Deliver a plain notice and advance its state. The durable envelope is persisted before the
-/// advance (see [`deliver_automation_notification`]): a crash between the two replays the notice at
-/// boot and leaves the automation due, so it is never lost.
+/// Deliver a plain notice and advance its state in one transaction.
 async fn fire_plain_automation(automation: &Automation, missed: bool) -> Result<()> {
     let now = db::now();
-    let content = crate::prompt::substitute(
-        &crate::prompt::load_prompt("automation_notification.md"),
-        &[(
-            "{{automation_line}}",
-            &automation_line(automation, &trigger_timing(automation, missed, false)),
-        )],
-    );
-    deliver_automation_notification(automation, content).await;
-    advance_automation_state(automation, &now).await?;
+    let content = automation_line(automation, &trigger_timing(automation, missed, false));
+    let conn = &crate::session::store().conn;
+    let automation = automation.clone();
+    let wake = crate::db::write_tx(conn, move |tx| {
+        let automation = automation.clone();
+        let content = content.clone();
+        let now = now.clone();
+        Box::pin(async move {
+            let target = insert_notification_tx(tx, &automation, content).await?;
+            advance_automation_state_tx(tx, &automation, &now).await?;
+            Ok(target)
+        })
+    })
+    .await?;
+    crate::agent_messages::wake(&wake);
     Ok(())
 }
 
-/// Deliver an automation's notice into the calling assistant's session, logging a lost durable copy
-/// against the automation it came from.
-async fn deliver_automation_notification(automation: &Automation, content: String) {
-    if let Err(e) = crate::agent::message_router::deliver_assistant_notice(
-        &automation.session_id,
-        &automation.user_name,
-        content,
+/// Mark an automation removed inside the caller's transaction.
+async fn mark_automation_removed_tx(
+    tx: &crate::db::TxGuard<'_>,
+    automation: &Automation,
+) -> Result<()> {
+    tx.execute(
+        "UPDATE automations SET status = 'removed' WHERE id = ?1 AND session_id = ?2",
+        db::params![automation.id.as_str(), automation.session_id.as_str()],
     )
-    .await
-    {
-        tracing::warn!(
-            automation = %automation.id,
-            error = %e,
-            "Failed to persist automation delivery — nothing was routed"
-        );
-    }
+    .await?;
+    Ok(())
 }
 
-/// Advance an automation's stored state past `now`: one-shot → `status='fired'`; periodic →
-/// `next_fire_at` past every missed whole period, so a schedule that waited out retries resumes on
-/// its own grid; daily → the next future local occurrence.
-async fn advance_automation_state(automation: &Automation, now: &str) -> Result<()> {
+/// Advance an automation's stored state inside the caller's transaction.
+async fn advance_automation_state_tx(
+    tx: &crate::db::TxGuard<'_>,
+    automation: &Automation,
+    now: &str,
+) -> Result<()> {
     if automation.kind == "one-shot" {
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET status = 'fired', retry_at = NULL, unfinished_attempts = 0 \
-                 WHERE id = ?1 AND status = 'active'",
-                db::params![automation.id.as_str()],
-            )
-            .await?;
+        tx.execute(
+            "UPDATE automations SET status = 'fired', retry_at = NULL, unfinished_attempts = 0 \
+             WHERE id = ?1 AND status = 'active'",
+            db::params![automation.id.as_str()],
+        )
+        .await?;
         return Ok(());
     }
     let next = match automation.kind.as_str() {
@@ -803,14 +898,12 @@ async fn advance_automation_state(automation: &Automation, now: &str) -> Result<
             periodic_interval(automation)?,
         )?,
     };
-    store()
-        .conn
-        .execute(
-            "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
-             WHERE id = ?2 AND status = 'active'",
-            db::params![next, automation.id.as_str()],
-        )
-        .await?;
+    tx.execute(
+        "UPDATE automations SET next_fire_at = ?1, retry_at = NULL, unfinished_attempts = 0 \
+         WHERE id = ?2 AND status = 'active'",
+        db::params![next, automation.id.as_str()],
+    )
+    .await?;
     Ok(())
 }
 
@@ -1149,25 +1242,68 @@ async fn settle_trigger_attempt(
     outcome: TriggerOutcome,
     missed: bool,
 ) -> Result<()> {
-    let deletion = match &outcome {
-        TriggerOutcome::Unfinished => return defer_trigger_attempt(automation, trigger).await,
-        TriggerOutcome::Silent
-        | TriggerOutcome::Answered(_)
-        | TriggerOutcome::Ran(ProgramOutcome { success: true, .. }) => None,
-        TriggerOutcome::Ran(_) | TriggerOutcome::Broken(_) => {
-            Some(mark_automation_removed(automation).await)
-        }
-    };
-    // Delivered before the state advance, so a crash in between replays the report rather than
-    // losing it. The advance runs even when removal failed, so a failed or broken check moves on
-    // rather than re-notifying every sweep.
-    if let Some(content) =
-        trigger_notification(automation, trigger, &outcome, deletion.as_ref(), missed)
-    {
-        deliver_automation_notification(automation, content).await;
+    if matches!(&outcome, TriggerOutcome::Unfinished) {
+        return defer_trigger_attempt(automation, trigger).await;
     }
-    if !matches!(deletion, Some(Ok(()))) {
-        advance_automation_state(automation, &db::now()).await?;
+    let remove = matches!(&outcome, TriggerOutcome::Ran(run) if !run.success)
+        || matches!(&outcome, TriggerOutcome::Broken(_));
+    let content_none = if remove {
+        None
+    } else {
+        trigger_notification(automation, trigger, &outcome, None, missed)
+    };
+    let content_removed = if remove {
+        trigger_notification(automation, trigger, &outcome, Some(&Ok(())), missed)
+    } else {
+        None
+    };
+    let content_failed = if remove {
+        trigger_notification(
+            automation,
+            trigger,
+            &outcome,
+            Some(&Err(anyhow::anyhow!("the automation removal failed"))),
+            missed,
+        )
+    } else {
+        None
+    };
+    let now = db::now();
+    let conn = &crate::session::store().conn;
+    let automation = automation.clone();
+    let wake_target = crate::db::write_tx(conn, move |tx| {
+        let automation = automation.clone();
+        let content_none = content_none.clone();
+        let content_removed = content_removed.clone();
+        let content_failed = content_failed.clone();
+        let now = now.clone();
+        Box::pin(async move {
+            let deletion = if remove {
+                Some(mark_automation_removed_tx(tx, &automation).await)
+            } else {
+                None
+            };
+            // The notification and the state advance commit together: a crash can neither replay
+            // the report nor lose it. The advance runs even when removal failed, so a failed or
+            // broken check moves on rather than re-notifying every sweep.
+            let content = match &deletion {
+                Some(Ok(())) => content_removed,
+                Some(Err(_)) => content_failed,
+                None => content_none,
+            };
+            let mut wake_target = None;
+            if let Some(content) = content {
+                wake_target = Some(insert_notification_tx(tx, &automation, content).await?);
+            }
+            if !matches!(deletion, Some(Ok(()))) {
+                advance_automation_state_tx(tx, &automation, &now).await?;
+            }
+            Ok(wake_target)
+        })
+    })
+    .await?;
+    if let Some(target) = wake_target {
+        crate::agent_messages::wake(&target);
     }
     Ok(())
 }
@@ -1181,41 +1317,56 @@ async fn defer_trigger_attempt(automation: &Automation, trigger: &StoredTrigger)
     let retry_at = (db::parse_utc_timestamp(&db::now())?
         + ChronoDuration::seconds(RETRY_COOLDOWN_SECS))
     .to_rfc3339();
-    let changed = store()
-        .conn
-        .execute(
-            "UPDATE automations SET retry_at = ?1, unfinished_attempts = ?2 \
-             WHERE id = ?3 AND session_id = ?4 AND status = 'active' AND next_fire_at = ?5",
-            db::params![
-                retry_at,
-                attempt,
-                automation.id.as_str(),
-                automation.session_id.as_str(),
-                automation.next_fire_at.as_str(),
-            ],
-        )
-        .await?;
-    if changed == 0 {
-        return Ok(());
-    }
-    // The counter is what makes the notice one-time, so it is written before the notice goes out: a
-    // crash in the gap loses one notice rather than repeating it.
-    if attempt == UNFINISHED_NOTICE_ATTEMPTS {
-        let content = crate::prompt::substitute(
-            &crate::prompt::load_prompt("automation_trigger_unfinished.md"),
-            &[
-                ("{{text}}", &automation.text),
-                ("{{trigger}}", &trigger.render()),
-            ],
-        );
-        deliver_automation_notification(automation, content).await;
+    let conn = &crate::session::store().conn;
+    let automation = automation.clone();
+    let trigger = trigger.clone();
+    let wake_target = crate::db::write_tx(conn, move |tx| {
+        let automation = automation.clone();
+        let trigger = trigger.clone();
+        let retry_at = retry_at.clone();
+        Box::pin(async move {
+            let changed = tx
+                .execute(
+                    "UPDATE automations SET retry_at = ?1, unfinished_attempts = ?2 \
+                     WHERE id = ?3 AND session_id = ?4 AND status = 'active' AND next_fire_at = ?5",
+                    db::params![
+                        retry_at,
+                        attempt,
+                        automation.id.as_str(),
+                        automation.session_id.as_str(),
+                        automation.next_fire_at.as_str(),
+                    ],
+                )
+                .await?;
+            if changed == 0 {
+                return Ok(None);
+            }
+            // The counter is what makes the notice one-time, so it is written before the notice
+            // goes out: a crash in the gap loses one notice rather than repeating it.
+            let mut wake_target = None;
+            if attempt == UNFINISHED_NOTICE_ATTEMPTS {
+                let content = crate::prompt::substitute(
+                    &crate::prompt::load_prompt("automation_trigger_unfinished.md"),
+                    &[
+                        ("{{text}}", &automation.text),
+                        ("{{trigger}}", &trigger.render()),
+                    ],
+                );
+                wake_target = Some(insert_notification_tx(tx, &automation, content).await?);
+            }
+            Ok(wake_target)
+        })
+    })
+    .await?;
+    if let Some(target) = wake_target {
+        crate::agent_messages::wake(&target);
     }
     Ok(())
 }
 
 /// Decide the delivery for a finished evaluation: `None` stays silent; `Some` is the rendered
 /// `<automation-notification>` with the text, the trigger, the status line, the deletion note and
-/// the check's output. `deletion` carries the result of [`mark_automation_removed`], `None` when
+/// the check's output. `deletion` carries the result of [`mark_automation_removed_tx`], `None` when
 /// none was attempted; `missed` is the firing's lateness.
 fn trigger_notification(
     automation: &Automation,
@@ -1245,7 +1396,7 @@ fn trigger_notification(
             } else {
                 "(no output)".to_string()
             };
-            (status, format!("\n\n{shown}"))
+            (status, format!("\n{shown}"))
         }
         TriggerOutcome::Broken(reason) => {
             (format!("The check could not run: {reason}."), String::new())
@@ -1255,7 +1406,7 @@ fn trigger_notification(
         TriggerOutcome::Answered(answer) => (
             "The check reported:".to_string(),
             format!(
-                "\n\n{}",
+                "\n{}",
                 crate::util::truncate_sandwich(
                     answer,
                     crate::util::TOOL_OUTPUT_BUDGET_CHARS,
@@ -1462,1261 +1613,847 @@ pub async fn run_automation_sweep_loop() {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use chrono::{FixedOffset, NaiveDate};
 
-    #[test]
-    fn missed_firing_needs_a_firing_far_past_its_scheduled_time() {
-        let scheduled = "2026-09-04T12:00:00+00:00";
-        assert!(!is_missed_firing("2026-09-04T12:00:00+00:00", scheduled));
-        assert!(!is_missed_firing("2026-09-04T12:00:05+00:00", scheduled));
-        assert!(!is_missed_firing("2026-09-04T12:00:30+00:00", scheduled));
-        assert!(
-            is_missed_firing("2026-09-04T12:01:00+00:00", scheduled),
-            "a firing a minute late is past the tolerance"
-        );
-        assert!(
-            is_missed_firing("2026-09-04T23:00:00+00:00", scheduled),
-            "an overnight gap must be reported as missed"
-        );
-        assert!(!is_missed_firing("2026-09-04T12:00:00+00:00", "not-a-time"));
-        assert!(!is_missed_firing("2026-09-04T11:00:00+00:00", scheduled));
-    }
-
-    #[test]
-    fn next_periodic_fire_advances_in_one_step_and_saturates_absurd_interval() {
-        let out = next_periodic_fire("2026-08-28T00:00:25Z", "2026-08-28T00:00:00Z", 10).unwrap();
-        assert_eq!(out, "2026-08-28T00:00:30+00:00");
-
-        let out =
-            next_periodic_fire("2026-08-28T00:00:00Z", "2026-08-28T00:00:00Z", i64::MAX).unwrap();
-        let parsed = db::parse_utc_timestamp(&out).unwrap();
-        assert!(
-            parsed > db::parse_utc_timestamp("2026-08-28T00:00:00Z").unwrap(),
-            "advance must move past now, got {out}"
-        );
-    }
-
-    #[tokio::test]
-    async fn add_automation_enforces_active_cap() {
-        crate::util::test::init_test_stores().await;
-        let session = "cap-session";
-        for i in 0..MAX_ACTIVE_AUTOMATIONS {
-            let fire = format!("2099-01-01T00:00:{i:02}Z");
-            add_automation(
-                session,
-                "alice",
-                &format!("automation {i}"),
-                Schedule::OneShot(fire.clone()),
-                None,
-                None,
-            )
-            .await
-            .unwrap();
-        }
-        let err = add_automation(
-            session,
-            "alice",
-            "one too many",
-            Schedule::OneShot("2099-01-01T00:01:00Z".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap_err();
-        assert!(
-            err.to_string()
-                .contains(&format!("maximum {MAX_ACTIVE_AUTOMATIONS}")),
-            "got: {err}"
-        );
-    }
-
-    fn weather_trigger() -> Trigger {
-        let mut args = serde_json::Map::new();
-        args.insert("city".to_string(), serde_json::json!("Minsk"));
-        Trigger {
-            tool: "weather".to_string(),
-            args,
-            builtin: false,
-            entitled_by_role: None,
-        }
-    }
-
-    fn trigger_automation() -> Automation {
+    fn sample_automation() -> Automation {
         Automation {
-            id: "automation-trigger".to_string(),
-            session_id: "assistant:alice".to_string(),
-            user_name: "alice".to_string(),
-            kind: "periodic".to_string(),
-            text: "check the thing".to_string(),
-            trigger: Some(StoredTrigger::Tool(weather_trigger())),
+            id: "a1".into(),
+            session_id: "s1".into(),
+            user_name: "admin".into(),
+            kind: "daily".into(),
+            text: "say hello".into(),
+            trigger: None,
             role: None,
             identifier: None,
             workspace: None,
-            interval_seconds: Some(60),
-            daily_time: None,
-            next_fire_at: "2026-09-04T12:00:00+00:00".to_string(),
+            interval_seconds: None,
+            daily_time: Some("09:00".into()),
+            next_fire_at: "2026-01-02T09:00:00Z".into(),
             unfinished_attempts: 0,
         }
     }
 
     #[test]
-    fn list_line_puts_the_trigger_before_the_role_target() {
-        let mut automation = trigger_automation();
-        automation.role = Some("weather_watcher".to_string());
-        automation.identifier = Some("main".to_string());
-        automation.workspace = Some("personal:alice".to_string());
-        let line = automation.list_line();
-        let trigger_at = line.find(", trigger: weather ").expect("trigger");
-        let target_at = line
-            .find(
-                ", addressed to custom role \"weather_watcher\" (branch \"main\") in personal:alice",
-            )
-            .expect("target");
-        assert!(trigger_at < target_at, "got: {line}");
-
-        automation.next_fire_at = "not-a-timestamp".to_string();
-        assert!(
-            automation
-                .list_line()
-                .contains("next fire: not-a-timestamp"),
-            "a malformed fire time falls back to the raw value"
-        );
-    }
-
-    fn ran(success: bool, detail: &str, output: &str, has_output: bool) -> ProgramOutcome {
-        ProgramOutcome {
-            success,
-            detail: detail.to_string(),
-            output: output.to_string(),
-            has_output,
-            stop: None,
-        }
-    }
-
-    /// The retry rule is applied where the verdict is formed: a built-in reporting its own failure
-    /// and a run the machine stopped are both *not* verdicts about the check, so the automation
-    /// survives.
-    #[tokio::test]
-    async fn a_check_that_failed_to_run_is_retried_rather_than_deleted() {
-        crate::util::test::init_management_test_stores().await;
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-
+    fn trigger_encoding_and_decoding_round_trips() {
+        let mut args = serde_json::Map::new();
+        args.insert("cmd".to_string(), serde_json::json!("echo hi"));
         let trigger = Trigger {
+            tool: "shell".to_string(),
+            args,
+            builtin: true,
+            entitled_by_role: Some("qa".to_string()),
+        };
+        let encoded = trigger.encode();
+        let decoded = StoredTrigger::decode(&encoded);
+        assert_eq!(decoded.render(), trigger.render());
+        assert!(decoded.render().contains("shell"));
+        assert!(decoded.render().contains("echo hi"));
+        let empty = Trigger {
             tool: "read".to_string(),
-            args: serde_json::Map::from_iter([(
-                "path".to_string(),
-                serde_json::json!("definitely-not-here.txt"),
-            )]),
+            args: serde_json::Map::new(),
             builtin: true,
             entitled_by_role: None,
         };
-        assert!(
-            matches!(
-                run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await,
-                TriggerOutcome::Unfinished
-            ),
-            "a built-in's own failure must not delete the automation"
+        assert_eq!(empty.render(), "read");
+        assert_eq!(
+            StoredTrigger::decode("not json").render(),
+            "(unreadable stored check)"
         );
-
-        for stop in [
-            crate::tools::shell::Stop::Timeout,
-            crate::tools::shell::Stop::Spawn,
-            crate::tools::shell::Stop::Memory,
-        ] {
-            let stopped = ProgramOutcome {
-                stop: Some(stop),
-                ..ran(false, "stopped", "", false)
-            };
-            assert!(
-                matches!(
-                    TriggerOutcome::from_run("check", stopped),
-                    TriggerOutcome::Unfinished
-                ),
-                "{stop:?} is not a verdict about the check"
-            );
-        }
-
-        assert!(matches!(
-            TriggerOutcome::from_run("check", ran(false, "exit status 2", "boom", true)),
-            TriggerOutcome::Ran(_)
-        ));
     }
 
-    #[tokio::test]
-    async fn a_registry_tool_runs_as_a_trigger_and_answers_in_words() {
-        crate::util::test::init_management_test_stores().await;
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-        let trigger = Trigger {
-            tool: "sleep".to_string(),
+    #[test]
+    fn daily_time_parsing_accepts_only_hh_mm() {
+        assert_eq!(
+            parse_daily_time("09:30").unwrap(),
+            NaiveTime::from_hms_opt(9, 30, 0).unwrap()
+        );
+        for bad in ["9:30", "24:00", "12:60", "noon", "09:3"] {
+            assert!(parse_daily_time(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn next_daily_fire_is_strictly_after_now() {
+        let now = "2026-01-01T00:00:00Z";
+        let next = next_daily_fire(now, "12:00").unwrap();
+        let next_dt = db::parse_utc_timestamp(&next).unwrap();
+        let now_dt = db::parse_utc_timestamp(now).unwrap();
+        assert!(next_dt > now_dt);
+        assert!(next_dt <= now_dt + ChronoDuration::hours(25));
+        assert_eq!(
+            next_dt
+                .with_timezone(&chrono::Local)
+                .format("%H:%M")
+                .to_string(),
+            "12:00"
+        );
+    }
+
+    #[test]
+    fn format_fire_time_reports_local_and_utc() {
+        let text = format_fire_time("2026-01-01T12:34:56Z").unwrap();
+        assert!(text.contains("2026-01-01 12:34:56"), "{text}");
+        assert!(text.contains("UTC"), "{text}");
+        assert!(format_fire_time("not a time").is_err());
+    }
+
+    #[test]
+    fn automation_list_line_includes_schedule_trigger_and_role_target() {
+        let mut automation = sample_automation();
+        automation.trigger = Some(StoredTrigger::Tool(Trigger {
+            tool: "read".to_string(),
             args: serde_json::Map::new(),
             builtin: true,
             entitled_by_role: None,
-        };
+        }));
+        automation.role = Some("qa".to_string());
+        automation.identifier = Some("branch".to_string());
+        automation.workspace = Some("personal:admin".to_string());
+        let line = automation.list_line();
+        assert!(
+            line.starts_with("- a1, daily at 09:00 local, say hello, next fire: "),
+            "{line}"
+        );
+        assert!(line.contains(", trigger: read"), "{line}");
+        assert!(
+            line.contains("addressed to custom role \"qa\" (branch \"branch\") in personal:admin"),
+            "{line}"
+        );
+        automation.daily_time = None;
+        automation.interval_seconds = Some(60);
+        assert_eq!(automation.schedule_label(), "daily (every 60 seconds)");
+    }
 
-        let outcome = run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await;
-        let TriggerOutcome::Answered(answer) = &outcome else {
-            panic!("a built-in tool must answer rather than report a run");
-        };
-        assert!(answer.contains("Zzz"), "got: {answer}");
-
-        let content = trigger_notification(
-            &trigger_automation(),
-            &StoredTrigger::Tool(trigger),
-            &outcome,
+    #[tokio::test]
+    async fn schedules_refuse_bad_intervals_and_past_times() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let err = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "t",
+            Schedule::Periodic(1),
             None,
-            false,
-        )
-        .expect("an answer must be delivered");
-        assert!(content.contains("The check reported:"), "got: {content}");
-        assert!(content.contains("Zzz"), "got: {content}");
-        assert!(!content.contains("exit status"), "got: {content}");
-    }
-
-    #[tokio::test]
-    async fn a_builtin_the_owner_does_not_hold_is_refused_at_fire_time() {
-        crate::util::test::init_management_test_stores().await;
-        seed_owner("automation_builtin_guest").await;
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-
-        let trigger = Trigger {
-            tool: "say".to_string(),
-            args: serde_json::Map::new(),
-            builtin: true,
-            entitled_by_role: None,
-        };
-        match run_trigger(&ws, "automation_builtin_guest", &trigger).await {
-            TriggerOutcome::Broken(reason) => assert!(
-                reason.contains("no longer available to you"),
-                "got: {reason}"
-            ),
-            _ => panic!("a tool the owner does not hold must not run"),
-        }
-    }
-
-    /// The recorded bit keeps the two namespaces apart: a check armed as a script stays a script,
-    /// so one that has gone reports itself broken instead of firing the built-in of the same name.
-    #[tokio::test]
-    async fn a_gone_script_check_does_not_become_the_builtin_of_the_same_name() {
-        crate::util::test::init_management_test_stores().await;
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
-        let dir = crate::tools::custom::shared_dir();
-        std::fs::create_dir_all(&dir).expect("create the shared folder");
-        let script = |tool: &str| Trigger {
-            tool: tool.to_string(),
-            args: serde_json::Map::new(),
-            builtin: false,
-            entitled_by_role: None,
-        };
-
-        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &script("image_gen")).await {
-            TriggerOutcome::Broken(reason) => {
-                assert!(reason.contains("no longer usable"), "got: {reason}");
-            }
-            _ => panic!("a deleted script must report itself broken, not fire the built-in"),
-        }
-    }
-
-    #[tokio::test]
-    async fn a_custom_roles_check_is_resolved_against_the_roles_own_grants() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "firing_role",
-            "Watch the machine.",
-            &["read".to_string()],
-            crate::custom_role::CustomRoleBehavior::OneOff,
+            None,
         )
         .await
-        .expect("create the role");
-        let tmp = tempfile::TempDir::new().expect("tempdir");
-        let ws = crate::workspace::test_ws(tmp.path());
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("at least 5"), "{err}");
+        let err = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "t",
+            Schedule::OneShot("2000-01-01T00:00:00Z".to_string()),
+            None,
+            None,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("past"), "{err}");
+    }
 
-        let trigger = Trigger {
-            tool: "say".to_string(),
-            args: serde_json::Map::from_iter([(
-                "text".to_string(),
-                serde_json::json!("still here"),
-            )]),
-            builtin: true,
-            entitled_by_role: Some("firing_role".to_string()),
-        };
-        match run_trigger(&ws, crate::users::ADMIN_USER_NAME, &trigger).await {
-            TriggerOutcome::Broken(reason) => {
-                assert!(
-                    reason.contains("no longer available to you"),
-                    "got: {reason}"
-                );
-            }
-            _ => panic!("a tool the arming role does not hold must not run"),
-        }
-
-        let account = crate::automations::Entitlement::of(crate::users::ADMIN_USER_NAME, None)
+    #[tokio::test]
+    async fn plain_automation_is_listed_and_removed_by_its_account() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let automation = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "ping",
+            Schedule::Periodic(60),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+        let listed = list_user_automations(crate::users::ADMIN_USER_NAME)
             .await
-            .expect("the account's entitlement can be read")
-            .expect("an account always has a set")
-            .tools();
+            .unwrap();
+        assert!(listed.iter().any(|a| a.id == automation.id));
         assert!(
-            account.iter().any(|tool| tool.name() == "say"),
-            "the owner's own Assistant holds the voice"
+            remove_user_automation("someone_else", &automation.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "another account cannot remove it"
         );
-    }
-
-    #[test]
-    fn wake_decision_reads_only_whether_the_run_reported_anything() {
-        let silent = |outcome| matches!(outcome, TriggerOutcome::Silent);
         assert!(
-            silent(TriggerOutcome::from_run(
-                "check",
-                ran(true, "exit status 0", "", false)
-            )),
-            "a clean run that said nothing must not wake"
+            remove_user_automation(crate::users::ADMIN_USER_NAME, &automation.id)
+                .await
+                .unwrap()
+                .is_some()
         );
-        assert!(!silent(TriggerOutcome::from_run(
-            "check",
-            ran(true, "exit status 0", "key: sk-live-1234", true)
-        )));
-        assert!(!silent(TriggerOutcome::from_run(
-            "check",
-            ran(true, "exit status 0", "", true)
-        )));
-        assert!(!silent(TriggerOutcome::from_run(
-            "check",
-            ran(false, "exit status 2", "", false)
-        )));
-    }
-
-    #[test]
-    fn a_broken_check_after_retries_is_not_late_and_names_its_scheduled_time() {
-        let automation = Automation {
-            unfinished_attempts: 3,
-            ..trigger_automation()
-        };
-        let trigger = StoredTrigger::Tool(weather_trigger());
-        for outcome in [
-            TriggerOutcome::Ran(ran(false, "exit status 2", "boom", true)),
-            TriggerOutcome::Broken("the tool \"weather\" is no longer usable".to_string()),
-        ] {
-            let content =
-                trigger_notification(&automation, &trigger, &outcome, Some(&Ok(())), true)
-                    .expect("a broken check always notifies");
-            assert!(!content.contains("LATE"), "got: {content}");
-            assert!(
-                content.contains("was MISSED — it was scheduled for 2026-09-04T12:00:00+00:00"),
-                "the occurrence's own scheduled time must be named: {content}"
-            );
-        }
-    }
-
-    async fn automation_status(id: &str) -> String {
+        let listed = list_user_automations(crate::users::ADMIN_USER_NAME)
+            .await
+            .unwrap();
+        assert!(!listed.iter().any(|a| a.id == automation.id));
         store()
+            .conn
+            .execute(
+                "DELETE FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn role_automation_is_listed_and_removed_by_its_account() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let role_name = format!("prole_{}", crate::generate_id().replace('-', "_"));
+        crate::custom_role::create(
+            &role_name,
+            "p",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+        let automation = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "launch",
+            Schedule::Periodic(60),
+            None,
+            Some(AutomationTarget {
+                role: role_name.clone(),
+                identifier: None,
+                workspace: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let owner =
+            crate::conversations::get(&crate::session::store().conn, &automation.session_id)
+                .await
+                .unwrap()
+                .expect("the role conversation exists");
+        assert_eq!(owner.kind, crate::conversations::Kind::Role);
+        assert_eq!(owner.role, role_name);
+        let listed = list_user_automations(crate::users::ADMIN_USER_NAME)
+            .await
+            .unwrap();
+        assert!(listed.iter().any(|a| a.id == automation.id));
+        let removed = remove_user_automation(crate::users::ADMIN_USER_NAME, &automation.id)
+            .await
+            .unwrap();
+        assert!(removed.is_some());
+        let listed = list_user_automations(crate::users::ADMIN_USER_NAME)
+            .await
+            .unwrap();
+        assert!(!listed.iter().any(|a| a.id == automation.id));
+        store()
+            .conn
+            .execute(
+                "DELETE FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                db::params![role_name.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                db::params![automation.session_id.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    /// An armed trigger automation owned by the admin Assistant.
+    async fn trigger_automation(text: &str) -> (Automation, StoredTrigger) {
+        let trigger = Trigger {
+            tool: "read".to_string(),
+            args: serde_json::Map::new(),
+            builtin: true,
+            entitled_by_role: None,
+        };
+        let automation = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            text,
+            Schedule::Periodic(60),
+            Some(trigger),
+            None,
+        )
+        .await
+        .expect("arm a trigger automation");
+        let stored = automation.trigger.clone().expect("stored trigger");
+        (automation, stored)
+    }
+
+    async fn reload_automation(id: &str) -> Automation {
+        select_automations("WHERE id = ?1", db::params![id])
+            .await
+            .expect("read automation")
+            .pop()
+            .expect("the automation row exists")
+    }
+
+    async fn notice_rows(automation: &Automation) -> Vec<crate::agent_messages::AgentMessage> {
+        crate::agent_messages::rows_for(&crate::session::store().conn, &automation.session_id)
+            .await
+            .expect("read the owner's rows")
+    }
+
+    async fn cleanup_automation(automation: &Automation) {
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "DELETE FROM agent_messages WHERE addressee = ?1",
+            db::params![automation.session_id.as_str()],
+        )
+        .await
+        .expect("delete owner rows");
+        conn.execute(
+            "DELETE FROM automations WHERE id = ?1",
+            db::params![automation.id.as_str()],
+        )
+        .await
+        .expect("delete automation");
+        conn.execute(
+            "DELETE FROM conversations WHERE id = ?1",
+            db::params![automation.session_id.as_str()],
+        )
+        .await
+        .expect("delete owner conversation");
+    }
+
+    #[tokio::test]
+    async fn a_failed_check_notifies_and_soft_deletes_the_automation() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (automation, trigger) = trigger_automation("watch the build").await;
+        let outcome = TriggerOutcome::Ran(ProgramOutcome {
+            success: false,
+            detail: "exit status 2".to_string(),
+            output: "boom".to_string(),
+            has_output: true,
+            stop: None,
+        });
+        settle_trigger_attempt(&automation, &trigger, outcome, false)
+            .await
+            .expect("settle the failed check");
+        let rows = notice_rows(&automation).await;
+        let notice = rows.last().expect("a notice row");
+        assert!(
+            notice.text.contains("The check FAILED (exit status 2)."),
+            "{}",
+            notice.text
+        );
+        assert!(notice.text.contains("boom"), "{}", notice.text);
+        assert!(
+            notice.text.contains("The automation was DELETED"),
+            "{}",
+            notice.text
+        );
+        let status: String = store()
             .conn
             .query(
                 "SELECT status FROM automations WHERE id = ?1",
-                db::params![id],
+                db::params![automation.id.as_str()],
             )
             .await
-            .unwrap()
+            .expect("read status")
             .first()
-            .map(|r| r.get(0))
-            .transpose()
-            .unwrap()
-            .expect("automation row must exist")
+            .and_then(|row| row.get::<String>(0).ok())
+            .unwrap_or_default();
+        assert_eq!(
+            status, "removed",
+            "a failed check soft-deletes the automation"
+        );
+        cleanup_automation(&automation).await;
     }
 
-    async fn automation_retry_at(id: &str) -> Option<String> {
-        store()
+    #[tokio::test]
+    async fn a_broken_check_notifies_and_soft_deletes_the_automation() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (automation, trigger) = trigger_automation("watch the build").await;
+        let outcome =
+            TriggerOutcome::Broken("the tool \"gone\" is no longer available".to_string());
+        settle_trigger_attempt(&automation, &trigger, outcome, false)
+            .await
+            .expect("settle the broken check");
+        let rows = notice_rows(&automation).await;
+        let notice = rows.last().expect("a notice row");
+        assert!(
+            notice.text.contains("The check could not run:"),
+            "{}",
+            notice.text
+        );
+        assert!(
+            notice.text.contains("The automation was DELETED"),
+            "{}",
+            notice.text
+        );
+        let status: String = store()
             .conn
             .query(
-                "SELECT retry_at FROM automations WHERE id = ?1",
-                db::params![id],
+                "SELECT status FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
             )
             .await
-            .unwrap()
+            .expect("read status")
             .first()
-            .map(|row| row.get::<Option<String>>(0))
-            .transpose()
-            .unwrap()
-            .flatten()
+            .and_then(|row| row.get::<String>(0).ok())
+            .unwrap_or_default();
+        assert_eq!(
+            status, "removed",
+            "a broken check soft-deletes the automation"
+        );
+        cleanup_automation(&automation).await;
     }
 
-    async fn active_automation(session_id: &str, id: &str) -> Automation {
-        list_automations(session_id)
+    #[tokio::test]
+    async fn an_unfinished_check_retries_and_warns_once_after_three_attempts() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (automation, trigger) = trigger_automation("watch the build").await;
+        let mut current = automation.clone();
+        for attempt in 1..=UNFINISHED_NOTICE_ATTEMPTS {
+            settle_trigger_attempt(&current, &trigger, TriggerOutcome::Unfinished, false)
+                .await
+                .expect("defer the unfinished check");
+            current = reload_automation(&automation.id).await;
+            assert_eq!(current.unfinished_attempts, attempt);
+            let notices = notice_rows(&automation).await;
+            if attempt < UNFINISHED_NOTICE_ATTEMPTS {
+                assert!(notices.is_empty(), "no notice before the third attempt");
+            } else {
+                assert_eq!(notices.len(), 1, "the third attempt warns once");
+                assert!(
+                    notices[0].text.contains("three attempts in a row"),
+                    "{}",
+                    notices[0].text
+                );
+            }
+        }
+        let status: String = store()
+            .conn
+            .query(
+                "SELECT status FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+            )
+            .await
+            .expect("read status")
+            .first()
+            .and_then(|row| row.get::<String>(0).ok())
+            .unwrap_or_default();
+        assert_eq!(status, "active", "an unfinished check stays armed");
+        cleanup_automation(&automation).await;
+    }
+
+    #[tokio::test]
+    async fn a_late_report_says_the_firing_was_missed() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (automation, trigger) = trigger_automation("watch the build").await;
+        settle_trigger_attempt(&automation, &trigger, TriggerOutcome::Unfinished, false)
+            .await
+            .expect("defer once");
+        let current = reload_automation(&automation.id).await;
+        settle_trigger_attempt(
+            &current,
+            &trigger,
+            TriggerOutcome::Answered("all clear".to_string()),
+            false,
+        )
+        .await
+        .expect("settle the late report");
+        let rows = notice_rows(&automation).await;
+        let notice = rows.last().expect("a notice row");
+        assert!(notice.text.contains("is LATE"), "{}", notice.text);
+        assert!(notice.text.contains("all clear"), "{}", notice.text);
+        let after = reload_automation(&automation.id).await;
+        assert_eq!(
+            after.unfinished_attempts, 0,
+            "the report clears the retries"
+        );
+        cleanup_automation(&automation).await;
+    }
+
+    #[test]
+    fn an_answered_check_notice_has_one_blank_line_before_the_answer() {
+        let (automation, trigger) = (
+            sample_automation(),
+            StoredTrigger::Tool(Trigger {
+                tool: "read".to_string(),
+                args: serde_json::Map::new(),
+                builtin: true,
+                entitled_by_role: None,
+            }),
+        );
+        let notice = trigger_notification(
+            &automation,
+            &trigger,
+            &TriggerOutcome::Answered("trigger-ok".to_string()),
+            None,
+            false,
+        )
+        .expect("a notice");
+        assert!(
+            notice.contains("The check reported:\n\ntrigger-ok"),
+            "{notice}"
+        );
+        assert!(!notice.contains("The check reported:\n\n\n"), "{notice}");
+    }
+
+    #[test]
+    fn a_silent_check_and_a_stopped_run_deliver_nothing() {
+        let (automation, trigger) = (
+            sample_automation(),
+            StoredTrigger::Tool(Trigger {
+                tool: "read".to_string(),
+                args: serde_json::Map::new(),
+                builtin: true,
+                entitled_by_role: None,
+            }),
+        );
+        assert!(
+            trigger_notification(&automation, &trigger, &TriggerOutcome::Silent, None, false)
+                .is_none()
+        );
+        let stopped = ProgramOutcome {
+            success: false,
+            detail: "timed out after 600s".to_string(),
+            output: String::new(),
+            has_output: false,
+            stop: Some(crate::tools::shell::Stop::Timeout),
+        };
+        assert!(
+            matches!(
+                TriggerOutcome::from_run("shell", stopped),
+                TriggerOutcome::Unfinished
+            ),
+            "a stopped run is retried, never treated as a failed check"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_role_automation_that_finds_its_folder_managed_refuses_and_notifies_the_owner() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let suffix = crate::generate_id().replace('-', "_");
+        let role_name = format!("mrole_{suffix}");
+        crate::custom_role::create(
+            &role_name,
+            "p",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let raw = dir.path().to_str().unwrap().to_string();
+        // Armed while the folder is an unmanaged directory; it becomes a managed workspace later.
+        let automation = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "launch",
+            Schedule::Periodic(60),
+            None,
+            Some(AutomationTarget {
+                role: role_name.clone(),
+                identifier: None,
+                workspace: Some(raw.clone()),
+            }),
+        )
+        .await
+        .unwrap();
+        let ws_name = automation
+            .workspace
+            .clone()
+            .expect("the resolved folder name");
+        crate::util::test::create_test_workspace(&ws_name, &ws_name).await;
+        fire_custom_role_automation(&automation).await.unwrap();
+        let admin = crate::conversations::find_named(
+            &crate::session::store().conn,
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap()
+        .expect("the admin assistant conversation");
+        let notices = crate::agent_messages::rows_for(&crate::session::store().conn, &admin.id)
+            .await
+            .unwrap();
+        assert!(
+            notices
+                .iter()
+                .any(|row| row.text.contains("managed workspace")),
+            "the owner is told the folder is managed"
+        );
+        let status: String = store()
+            .conn
+            .query(
+                "SELECT status FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(status, "active", "a periodic automation stays armed");
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM agent_messages WHERE addressee = ?1",
+                db::params![admin.id.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM workspaces WHERE name = ?1",
+                db::params![ws_name.as_str()],
+            )
+            .await
+            .unwrap();
+        store()
+            .conn
+            .execute(
+                "DELETE FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                db::params![role_name.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                db::params![automation.session_id.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_one_off_role_automation_fires_into_a_fresh_role_run() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let suffix = crate::generate_id().replace('-', "_");
+        let role_name = format!("orole_{suffix}");
+        crate::custom_role::create(
+            &role_name,
+            "p",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .unwrap();
+        let automation = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "go",
+            Schedule::Periodic(60),
+            None,
+            Some(AutomationTarget {
+                role: role_name.clone(),
+                identifier: None,
+                workspace: None,
+            }),
+        )
+        .await
+        .unwrap();
+        let owner =
+            crate::conversations::get(&crate::session::store().conn, &automation.session_id)
+                .await
+                .unwrap()
+                .expect("the owner conversation exists");
+        assert_eq!(
+            owner.kind,
+            crate::conversations::Kind::Assistant,
+            "a one-off role's automation owner is the account's assistant"
+        );
+        fire_custom_role_automation(&automation).await.unwrap();
+        let rows = crate::session::store()
+            .conn
+            .query(
+                "SELECT m.id, c.id FROM agent_messages m \
+                 JOIN conversations c ON c.id = m.addressee \
+                 WHERE c.kind = 'role-run' AND c.role = ?1",
+                db::params![role_name.as_str()],
+            )
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1, "the firing started one role run");
+        let run_id: String = rows[0].get(1).unwrap();
+        let run_rows = crate::agent_messages::rows_for(&crate::session::store().conn, &run_id)
+            .await
+            .unwrap();
+        assert_eq!(run_rows.len(), 1);
+        assert_eq!(run_rows[0].text, "go");
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM agent_messages WHERE addressee = ?1",
+                db::params![run_id.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                db::params![run_id.as_str()],
+            )
+            .await
+            .unwrap();
+        store()
+            .conn
+            .execute(
+                "DELETE FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                db::params![role_name.as_str()],
+            )
+            .await
+            .unwrap();
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM conversations WHERE id = ?1",
+                db::params![automation.session_id.as_str()],
+            )
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_role_automation_with_a_taken_branch_name_is_refused_and_removed() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let suffix = crate::generate_id().replace('-', "_");
+        let role_name = format!("trole_{suffix}");
+        crate::custom_role::create(
+            &role_name,
+            "p",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+        let taken = format!("taken_{suffix}");
+        crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
+                .name(&taken)
+                .account(crate::users::ADMIN_USER_NAME)
+                .workspace("ws"),
+        )
+        .await
+        .unwrap();
+        // Arming time: the shared branch namespace already holds the name.
+        let err = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "go",
+            Schedule::Periodic(60),
+            None,
+            Some(AutomationTarget {
+                role: role_name.clone(),
+                identifier: Some(taken.clone()),
+                workspace: None,
+            }),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("already taken"), "{err}");
+
+        // Fire time: a name claimed after arming is a permanent refusal — the owner is told and
+        // the automation removed instead of retrying on every sweep tick.
+        let automation = add_automation(
+            crate::users::ADMIN_USER_NAME,
+            "go",
+            Schedule::Periodic(60),
+            None,
+            Some(AutomationTarget {
+                role: role_name.clone(),
+                identifier: Some(format!("later_{suffix}")),
+                workspace: None,
+            }),
+        )
+        .await
+        .unwrap();
+        crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
+                .name(&format!("later_{suffix}"))
+                .account(crate::users::ADMIN_USER_NAME)
+                .workspace("ws"),
+        )
+        .await
+        .unwrap();
+        fire_custom_role_automation(&automation).await.unwrap();
+        let status: String = store()
+            .conn
+            .query_map_strict(
+                "SELECT status FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
+                |row| row.get::<String>(0),
+            )
             .await
             .unwrap()
             .into_iter()
-            .find(|automation| automation.id == id)
-            .expect("an active automation row")
-    }
-
-    async fn is_due(id: &str) -> bool {
-        due_automations(&db::now())
-            .await
-            .unwrap()
-            .iter()
-            .any(|automation| automation.id == id)
-    }
-
-    fn seconds_from_now(timestamp: &str) -> i64 {
-        db::parse_utc_timestamp(timestamp)
-            .unwrap()
-            .signed_duration_since(db::parse_utc_timestamp(&db::now()).unwrap())
-            .num_seconds()
-    }
-
-    async fn make_overdue(id: &str) {
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
-                db::params!["2020-01-01T00:00:00Z", id],
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn one_attempt_at_a_time_and_a_waiting_automation_waits_only_for_itself() {
-        let session = "assistant:automation-one-attempt-it";
-        let (waiting, _rx) = arm_trigger_automation(
-            session,
-            "automation-waiting",
-            "no_such_automation_tool",
-            serde_json::Map::new(),
-        )
-        .await;
-        let neighbour = add_automation(
-            session,
-            "automation-neighbour",
-            "the other check",
-            Schedule::Periodic(3600),
-            Some(weather_trigger()),
-            None,
+            .next()
+            .unwrap_or_default();
+        assert_eq!(status, "removed", "the collided automation is removed");
+        let assistant = crate::conversations::find_named(
+            &crate::session::store().conn,
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(crate::users::ADMIN_USER_NAME),
         )
         .await
-        .expect("arm a second triggered automation");
-        make_overdue(&waiting.id).await;
-        make_overdue(&neighbour.id).await;
-        assert!(
-            is_due(&waiting.id).await && is_due(&neighbour.id).await,
-            "both occurrences are due"
-        );
-
-        let slot =
-            claim_attempt_slot(&waiting.id).expect("the attempt takes the automation's slot");
-        assert!(
-            claim_attempt_slot(&waiting.id).is_none(),
-            "a second attempt of the same automation must not start"
-        );
-        drop(slot);
-
-        let due = active_automation(session, &waiting.id).await;
-        settle_trigger_attempt(
-            &due,
-            &StoredTrigger::Tool(weather_trigger()),
-            TriggerOutcome::Unfinished,
-            false,
-        )
-        .await
-        .unwrap();
-        let deferred = active_automation(session, &waiting.id).await;
-        let retry_at = automation_retry_at(&waiting.id)
-            .await
-            .expect("a wait is recorded");
-        let retry_in = seconds_from_now(&retry_at);
-        assert!(
-            (50..=70).contains(&retry_in),
-            "the retry must be about a minute out, got {retry_in}s"
-        );
-        assert_eq!(
-            deferred.next_fire_at, due.next_fire_at,
-            "the wait never moves the occurrence's own due moment"
-        );
-        assert!(
-            !is_due(&waiting.id).await,
-            "a waiting automation is not due before its retry"
-        );
-        assert!(
-            is_due(&neighbour.id).await,
-            "a waiting automation must not hold back the others"
-        );
-
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET retry_at = ?1 WHERE id = ?2",
-                db::params!["2020-01-01T00:00:00+00:00", waiting.id.as_str()],
-            )
+        .unwrap()
+        .expect("the admin assistant conversation");
+        let notices = crate::agent_messages::rows_for(&crate::session::store().conn, &assistant.id)
             .await
             .unwrap();
         assert!(
-            is_due(&waiting.id).await,
-            "the retry becomes due when its cool-down passes"
+            notices.iter().any(|row| row.text.contains("already taken")),
+            "the owner is told about the refusal"
         );
-        crate::agent::message_router::unregister_agent(session);
-    }
-
-    #[tokio::test]
-    async fn a_failed_check_removes_the_automation_and_never_refires() {
-        let session = "assistant:automation-failed-it";
-        let (automation, mut rx) = arm_trigger_automation(
-            session,
-            "automation-failed",
-            "no_such_automation_tool",
-            serde_json::Map::new(),
-        )
-        .await;
-        make_overdue(&automation.id).await;
-        let due = active_automation(session, &automation.id).await;
-
-        settle_trigger_attempt(
-            &due,
-            &StoredTrigger::Tool(weather_trigger()),
-            TriggerOutcome::Ran(ran(false, "exit status 2", "boom", true)),
-            false,
-        )
-        .await
-        .unwrap();
-
-        let job = rx.try_recv().expect("a broken check must notify");
-        assert!(
-            job.content.contains("FAILED (exit status 2)"),
-            "got: {}",
-            job.content
-        );
-        assert!(job.content.contains("DELETED"), "got: {}", job.content);
-        assert_eq!(automation_status(&automation.id).await, "removed");
-        assert!(
-            !is_due(&automation.id).await,
-            "a broken check must never re-fire"
-        );
-        crate::agent::message_router::unregister_agent(session);
-    }
-
-    #[tokio::test]
-    async fn an_answered_check_delivers_its_answer_and_keeps_the_automation() {
-        let session = "assistant:automation-answered-it";
-        let mut automation =
-            arm_periodic_trigger_automation(session, "automation-answered", 3600).await;
-        let mut rx = crate::agent::message_router::register_agent(session);
-        let trigger = StoredTrigger::Tool(Trigger {
-            tool: "sleep".to_string(),
-            args: serde_json::Map::new(),
-            builtin: true,
-            entitled_by_role: None,
-        });
-        make_overdue(&automation.id).await;
-        automation = active_automation(session, &automation.id).await;
-
-        settle_trigger_attempt(
-            &automation,
-            &trigger,
-            TriggerOutcome::Answered("all quiet".to_string()),
-            false,
-        )
-        .await
-        .unwrap();
-
-        let job = rx.try_recv().expect("an answer must be delivered");
-        assert!(
-            job.content.contains("The check reported:"),
-            "got: {}",
-            job.content
-        );
-        assert!(job.content.contains("all quiet"), "got: {}", job.content);
-        assert!(
-            !job.content.contains("DELETED"),
-            "an answer is not a broken check: {}",
-            job.content
-        );
-        assert_eq!(automation_status(&automation.id).await, "active");
-        crate::agent::message_router::unregister_agent(session);
-    }
-
-    #[tokio::test]
-    async fn a_completed_check_resumes_the_periodic_schedule() {
-        let session = "assistant:automation-resume-it";
-        let automation = arm_periodic_trigger_automation(session, "automation-resume", 60).await;
-        let mut rx = crate::agent::message_router::register_agent(session);
-        let trigger = StoredTrigger::Tool(weather_trigger());
-        make_overdue(&automation.id).await;
-        let due = active_automation(session, &automation.id).await;
-        let due_at = due.next_fire_at.clone();
-
-        settle_trigger_attempt(&due, &trigger, TriggerOutcome::Unfinished, false)
-            .await
-            .unwrap();
-        let retry = active_automation(session, &automation.id).await;
-        assert!(
-            automation_retry_at(&automation.id).await.is_some(),
-            "a waiting automation records the retry it owes"
-        );
-        settle_trigger_attempt(&retry, &trigger, TriggerOutcome::Silent, false)
-            .await
-            .unwrap();
-
-        let resumed = active_automation(session, &automation.id).await;
-        assert!(automation_retry_at(&automation.id).await.is_none());
-        assert_eq!(resumed.unfinished_attempts, 0);
-        let next_in = seconds_from_now(&resumed.next_fire_at);
-        assert!(
-            (0..=60).contains(&next_in),
-            "the next occurrence is one period out at most, got {next_in}s"
-        );
-        let due = db::parse_utc_timestamp(&due_at).unwrap();
-        let next = db::parse_utc_timestamp(&resumed.next_fire_at).unwrap();
-        assert_eq!(
-            next.signed_duration_since(due).num_seconds() % 60,
-            0,
-            "the schedule resumes on its own grid: {} from {due_at}",
-            resumed.next_fire_at
-        );
-        assert!(
-            rx.try_recv().is_err(),
-            "a silent check must not wake the assistant"
-        );
-        crate::agent::message_router::unregister_agent(session);
-    }
-
-    async fn arm_periodic_trigger_automation(
-        session_id: &str,
-        owner: &str,
-        period_secs: u64,
-    ) -> Automation {
-        seed_owner(owner).await;
-        add_automation(
-            session_id,
-            owner,
-            "poll the thing",
-            Schedule::Periodic(period_secs),
-            Some(weather_trigger()),
-            None,
-        )
-        .await
-        .expect("arm a periodic trigger automation")
-    }
-
-    async fn arm_trigger_automation(
-        session_id: &str,
-        owner: &str,
-        tool: &str,
-        args: serde_json::Map<String, serde_json::Value>,
-    ) -> (
-        Automation,
-        tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
-    ) {
-        seed_owner(owner).await;
-        let rx = crate::agent::message_router::register_agent(session_id);
-        let automation = add_automation(
-            session_id,
-            owner,
-            "poll the thing",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            Some(Trigger {
-                tool: tool.to_string(),
-                args,
-                builtin: false,
-                entitled_by_role: None,
-            }),
-            None,
-        )
-        .await
-        .expect("arm the trigger automation");
-        (automation, rx)
-    }
-
-    async fn seed_owner(name: &str) -> &'static crate::users::UserStore {
-        crate::util::test::init_management_test_stores().await;
-        let store = crate::users::USER_STORE
-            .get()
-            .expect("user store initialized");
-        store.add_user(name).await.unwrap();
-        store
-    }
-
-    /// The next job routed into `rx`, bounded: a route that never arrives must fail the test
-    /// instead of parking a harness worker for the rest of the run.
-    async fn next_notice(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>,
-    ) -> crate::agent::message_router::AgentJob {
-        tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
-            .await
-            .expect("the notice must route in time")
-            .expect("the notice must route")
-    }
-
-    #[tokio::test]
-    async fn fire_plain_automation_delivers_its_text_and_terminalizes_the_one_shot() {
-        crate::util::test::init_management_test_stores().await;
-        let mut rx = crate::agent::message_router::register_agent("assistant:automation-plain-it");
-        let automation = add_automation(
-            "assistant:automation-plain-it",
-            "automation-plain",
-            "check the deploy",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        fire_automation(&automation).await.unwrap();
-
-        let job = next_notice(&mut rx).await;
-        assert!(job.content.contains("<automation-notification>"));
-        assert!(job.content.contains("check the deploy"));
-        assert!(
-            !job.content.contains("MISSED"),
-            "a firing on time must not claim it was missed: {}",
-            job.content
-        );
-        crate::agent::message_router::unregister_agent("assistant:automation-plain-it");
-
-        assert_eq!(
-            automation_status(&automation.id).await,
-            "fired",
-            "one-shot must be terminalized"
-        );
-    }
-
-    #[tokio::test]
-    async fn fire_late_automation_says_the_firing_was_missed() {
-        crate::util::test::init_management_test_stores().await;
-        let session = "assistant:automation-late-it";
-        let mut rx = crate::agent::message_router::register_agent(session);
-        let automation = add_automation(
-            session,
-            "automation-late",
-            "check the deploy",
-            Schedule::Periodic(3600),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        make_overdue(&automation.id).await;
-        let due = due_automations(&db::now()).await.unwrap();
-        let stored = due
-            .iter()
-            .find(|candidate| candidate.id == automation.id)
-            .expect("the automation must be due");
-
-        fire_automation(stored).await.unwrap();
-
-        let job = next_notice(&mut rx).await;
-        crate::agent::message_router::unregister_agent(session);
-        assert!(
-            job.content
-                .contains("scheduled for 2020-01-01T00:00:00Z, which had already passed"),
-            "the occurrence that was missed must be the one named: {}",
-            job.content
-        );
-        assert_eq!(
-            automation_status(&automation.id).await,
-            "active",
-            "a periodic automation survives its firing"
-        );
-    }
-
-    fn role_target(role: &str) -> AutomationTarget {
-        AutomationTarget {
-            role: role.to_string(),
-            identifier: None,
-            workspace: None,
-        }
-    }
-
-    #[tokio::test]
-    async fn fire_role_automation_launches_the_role_and_terminalizes_the_automation() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "automation_runner",
-            "do the thing",
-            &[],
-            crate::custom_role::CustomRoleBehavior::Continuous,
-        )
-        .await
-        .unwrap();
-        let automation = add_automation(
-            &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id(),
-            crate::users::ADMIN_USER_NAME,
-            "run the runner",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            None,
-            Some(role_target("automation_runner")),
-        )
-        .await
-        .unwrap();
-
-        let branch = crate::address::AgentAddress::custom_role("automation_runner", None).id();
-        let mut rx = crate::agent::message_router::register_agent(&branch);
-        fire_automation(&automation).await.unwrap();
-        let job = rx
-            .recv()
-            .await
-            .expect("the role's branch must receive the launch message");
-        crate::agent::message_router::unregister_agent(&branch);
-        assert_eq!(job.content, "run the runner");
-        assert_eq!(
-            automation_status(&automation.id).await,
-            "fired",
-            "one-shot must be terminalized"
-        );
-    }
-
-    async fn point_at_workspace(automation: &mut Automation, workspace: &str) {
-        automation.workspace = Some(workspace.to_string());
-        store()
-            .conn
-            .execute(
-                "UPDATE automations SET workspace = ?1 WHERE id = ?2",
-                db::params![workspace, automation.id.as_str()],
-            )
-            .await
-            .unwrap();
-    }
-
-    #[tokio::test]
-    async fn a_role_automation_refused_for_a_managed_workspace_reports_its_real_state() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "managed_refused_runner",
-            "do the thing",
-            &[],
-            crate::custom_role::CustomRoleBehavior::Continuous,
-        )
-        .await
-        .unwrap();
-        let managed = crate::util::test::managed_workspace(
-            "automation-managed-refused",
-            "automation_managed_ws",
-        )
-        .await;
-        let session = "assistant:automation-managed-refused";
-        let nested =
-            crate::stored_workspace_path(std::path::Path::new(&managed.path)).join("inner");
-        std::fs::create_dir_all(&nested).unwrap();
-        let err = add_automation(
-            session,
-            crate::users::ADMIN_USER_NAME,
-            "run inside",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            None,
-            Some(AutomationTarget {
-                role: "managed_refused_runner".to_string(),
-                identifier: None,
-                workspace: Some(nested.to_string_lossy().into_owned()),
-            }),
-        )
-        .await
-        .expect_err("a directory inside a managed workspace is refused at arm time");
-        assert!(
-            err.downcast_ref::<crate::launch::ManagedWorkspaceEntry>()
-                .is_some(),
-            "{err}"
-        );
-        let mut rx = crate::agent::message_router::register_agent(session);
-        let target = || AutomationTarget {
-            role: "managed_refused_runner".to_string(),
-            identifier: None,
-            workspace: None,
-        };
-
-        let mut one_shot = add_automation(
-            session,
-            crate::users::ADMIN_USER_NAME,
-            "run once",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            None,
-            Some(target()),
-        )
-        .await
-        .unwrap();
-        point_at_workspace(&mut one_shot, &managed.name).await;
-        fire_automation(&one_shot).await.unwrap();
-        let notice = next_notice(&mut rx).await;
-        assert!(
-            notice.content.contains("marked fired") && !notice.content.contains("stays armed"),
-            "a refused one-shot is fired, not left armed: {}",
-            notice.content
-        );
-        assert_eq!(
-            automation_status(&one_shot.id).await,
-            "fired",
-            "the one-shot is marked fired and its record survives"
-        );
-
-        let mut periodic = add_automation(
-            session,
-            crate::users::ADMIN_USER_NAME,
-            "run often",
-            Schedule::Periodic(3600),
-            None,
-            Some(target()),
-        )
-        .await
-        .unwrap();
-        point_at_workspace(&mut periodic, &managed.name).await;
-        fire_automation(&periodic).await.unwrap();
-        let notice = next_notice(&mut rx).await;
-        assert!(
-            notice.content.contains("stays armed") && !notice.content.contains("marked fired"),
-            "a refused periodic automation stays armed for its next period: {}",
-            notice.content
-        );
-        assert_eq!(
-            automation_status(&periodic.id).await,
-            "active",
-            "the periodic automation survives its refusal"
-        );
-        crate::agent::message_router::unregister_agent(session);
-    }
-
-    #[tokio::test]
-    async fn delete_automations_for_role_soft_deletes_only_its_active_automations() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "automation_cleanup",
-            "done",
-            &[],
-            crate::custom_role::CustomRoleBehavior::Continuous,
-        )
-        .await
-        .unwrap();
-        let automation = add_automation(
-            &crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME.to_owned()).id(),
-            crate::users::ADMIN_USER_NAME,
-            "one",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            None,
-            Some(role_target("automation_cleanup")),
-        )
-        .await
-        .unwrap();
-        let plain = add_automation(
-            "assistant:automation-cleanup-it",
-            "automation-cleanup-user",
-            "two",
-            Schedule::OneShot("2099-01-01T00:00:00Z".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-
-        assert_eq!(
-            delete_automations_for_role("automation_cleanup")
+        // The admin assistant conversation is shared with other tests: remove the notice rows this
+        // test placed in it.
+        for row in &notices {
+            crate::session::store()
+                .conn
+                .execute(
+                    "DELETE FROM agent_messages WHERE id = ?1",
+                    db::params![row.id],
+                )
                 .await
-                .unwrap(),
-            1
-        );
-        assert_eq!(automation_status(&automation.id).await, "removed");
-        assert_eq!(automation_status(&plain.id).await, "active");
-        assert_eq!(
-            delete_automations_for_role("automation_cleanup")
-                .await
-                .unwrap(),
-            0
-        );
-    }
-
-    #[test]
-    fn parse_daily_time_accepts_strict_hh_mm_only() {
-        for valid in ["00:00", "09:00", "23:59"] {
-            assert!(parse_daily_time(valid).is_ok(), "{valid}");
+                .unwrap();
         }
-        for invalid in ["9:00", "25:00", "09:60", "0900", "09:00:00"] {
-            let err = parse_daily_time(invalid).unwrap_err().to_string();
-            assert!(err.contains("Invalid daily time"), "{invalid}: got {err}");
-        }
-    }
-
-    #[derive(Clone)]
-    struct TestZone {
-        before: FixedOffset,
-        after: FixedOffset,
-        transition: DateTime<Utc>,
-    }
-
-    impl TestZone {
-        fn offset_at(&self, utc: DateTime<Utc>) -> FixedOffset {
-            if utc < self.transition {
-                self.before
-            } else {
-                self.after
-            }
-        }
-
-        fn valid_offsets(&self, local: &NaiveDateTime) -> Vec<(DateTime<Utc>, FixedOffset)> {
-            let mut valid = Vec::new();
-            for offset in [self.before, self.after] {
-                let Some(candidate) = offset.from_local_datetime(local).single() else {
-                    continue;
-                };
-                let utc = candidate.with_timezone(&Utc);
-                if self.offset_at(utc) == offset {
-                    valid.push((utc, offset));
-                }
-            }
-            valid.sort_by_key(|(utc, _)| *utc);
-            valid.dedup_by_key(|(utc, _)| *utc);
-            valid
-        }
-    }
-
-    impl TimeZone for TestZone {
-        type Offset = FixedOffset;
-
-        fn from_offset(offset: &Self::Offset) -> Self {
-            Self {
-                before: *offset,
-                after: *offset,
-                transition: DateTime::<Utc>::UNIX_EPOCH,
-            }
-        }
-
-        fn offset_from_local_date(&self, local: &NaiveDate) -> LocalResult<Self::Offset> {
-            self.offset_from_local_datetime(&local.and_time(NaiveTime::MIN))
-        }
-
-        fn offset_from_local_datetime(&self, local: &NaiveDateTime) -> LocalResult<Self::Offset> {
-            let valid = self.valid_offsets(local);
-            match valid.as_slice() {
-                [] => LocalResult::None,
-                [(_, offset)] => LocalResult::Single(*offset),
-                [(_, earliest), .., (_, latest)] => LocalResult::Ambiguous(*earliest, *latest),
-            }
-        }
-
-        fn offset_from_utc_date(&self, utc: &NaiveDate) -> Self::Offset {
-            self.offset_from_utc_datetime(&utc.and_time(NaiveTime::MIN))
-        }
-
-        fn offset_from_utc_datetime(&self, utc: &NaiveDateTime) -> Self::Offset {
-            self.offset_at(utc.and_utc())
-        }
-    }
-
-    fn test_zone(before_hours: i32, after_hours: i32, transition: DateTime<Utc>) -> TestZone {
-        TestZone {
-            before: FixedOffset::east_opt(before_hours * 3600).unwrap(),
-            after: FixedOffset::east_opt(after_hours * 3600).unwrap(),
-            transition,
-        }
-    }
-
-    fn utc_at(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> DateTime<Utc> {
-        Utc.with_ymd_and_hms(year, month, day, hour, minute, 0)
-            .unwrap()
-    }
-
-    #[test]
-    fn daily_time_in_a_spring_forward_gap_fires_at_the_first_valid_instant() {
-        // 2026-03-08 02:00 EST (UTC-5) jumps to 03:00 EDT (UTC-4).
-        let zone = test_zone(-5, -4, utc_at(2026, 3, 8, 7, 0));
-        let time = NaiveTime::from_hms_opt(2, 30, 0).unwrap();
-        let now = utc_at(2026, 3, 8, 6, 0);
-        let first = next_daily_occurrence(&zone, now, time);
-        assert_eq!(
-            first,
-            utc_at(2026, 3, 8, 7, 0),
-            "a nonexistent 02:30 fires at the first valid instant after the gap"
-        );
-        let next = next_daily_occurrence(&zone, first, time);
-        assert_eq!(next, utc_at(2026, 3, 9, 6, 30), "then advances to tomorrow");
-    }
-
-    #[test]
-    fn daily_time_in_a_fall_back_fold_fires_once_at_its_first_occurrence() {
-        // 2026-11-01 02:00 EDT (UTC-4) falls back to 01:00 EST (UTC-5).
-        let zone = test_zone(-4, -5, utc_at(2026, 11, 1, 6, 0));
-        let time = NaiveTime::from_hms_opt(1, 30, 0).unwrap();
-        let now = utc_at(2026, 11, 1, 4, 0);
-        let first = next_daily_occurrence(&zone, now, time);
-        assert_eq!(
-            first,
-            utc_at(2026, 11, 1, 5, 30),
-            "an ambiguous 01:30 fires at its first occurrence"
-        );
-        let next = next_daily_occurrence(&zone, first, time);
-        assert_eq!(
-            next,
-            utc_at(2026, 11, 2, 6, 30),
-            "then advances to tomorrow"
-        );
-        let during_second_occurrence = utc_at(2026, 11, 1, 6, 15);
-        assert_eq!(
-            next_daily_occurrence(&zone, during_second_occurrence, time),
-            next,
-            "the second occurrence must not fire again"
-        );
-    }
-
-    #[test]
-    fn next_daily_fire_is_future_and_parseable() {
-        let now = db::now();
-        let next = next_daily_fire(&now, "09:00").unwrap();
-        let now = db::parse_utc_timestamp(&now).unwrap();
-        let next = db::parse_utc_timestamp(&next).unwrap();
-        let delta = next.signed_duration_since(now);
-        assert!(delta > ChronoDuration::zero(), "must be in the future");
-        assert!(
-            delta <= ChronoDuration::hours(25),
-            "must be within a day, got {delta}"
-        );
-    }
-
-    #[tokio::test]
-    async fn daily_automation_arms_and_lists_with_local_time() {
-        crate::util::test::init_test_stores().await;
-        let session = "daily-arm-session";
-        let automation = add_automation(
-            session,
-            "alice",
-            "morning check",
-            Schedule::Daily("09:00".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        assert_eq!(automation.kind, "daily");
-        assert_eq!(automation.daily_time.as_deref(), Some("09:00"));
-        assert_eq!(automation.schedule_label(), "daily at 09:00 local");
-        let next = db::parse_utc_timestamp(&automation.next_fire_at).unwrap();
-        assert!(next > db::parse_utc_timestamp(&db::now()).unwrap());
-        assert_eq!(
-            next.with_timezone(&chrono::Local)
-                .format("%H:%M")
-                .to_string(),
-            "09:00"
-        );
-        let listed = list_automations(session).await.unwrap();
-        assert_eq!(listed.len(), 1);
-        assert_eq!(listed[0].schedule_label(), "daily at 09:00 local");
-    }
-
-    #[tokio::test]
-    async fn missed_daily_automation_fires_once_and_advances_past_missed_days() {
-        crate::util::test::init_management_test_stores().await;
-        let session = "assistant:automation-daily-missed-it";
-        let mut rx = crate::agent::message_router::register_agent(session);
-        let automation = add_automation(
-            session,
-            "automation-daily-missed",
-            "daily check",
-            Schedule::Daily("09:00".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        make_overdue(&automation.id).await;
-        let due = due_automations(&db::now()).await.unwrap();
-        let stored = due
-            .iter()
-            .find(|candidate| candidate.id == automation.id)
-            .expect("the daily automation must be due");
-
-        fire_automation(stored).await.unwrap();
-
-        let job = next_notice(&mut rx).await;
-        crate::agent::message_router::unregister_agent(session);
-        assert!(job.content.contains("MISSED"), "{}", job.content);
-        let stored = active_automation(session, &automation.id).await;
-        assert_eq!(stored.daily_time.as_deref(), Some("09:00"));
-        let next = db::parse_utc_timestamp(&stored.next_fire_at).unwrap();
-        assert!(next > db::parse_utc_timestamp(&db::now()).unwrap());
-        assert!(
-            !is_due(&automation.id).await,
-            "missed days are not replayed"
-        );
-    }
-
-    #[tokio::test]
-    async fn advancing_a_daily_automation_clears_retry_state() {
-        crate::util::test::init_test_stores().await;
-        let session = "daily-advance-session";
-        let automation = add_automation(
-            session,
-            "alice",
-            "daily",
-            Schedule::Daily("09:00".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
         store()
             .conn
             .execute(
-                "UPDATE automations SET retry_at = ?1, unfinished_attempts = 2 WHERE id = ?2",
-                db::params!["2099-01-01T00:00:00+00:00", automation.id.as_str()],
+                "DELETE FROM automations WHERE id = ?1",
+                db::params![automation.id.as_str()],
             )
             .await
             .unwrap();
-        let stored = active_automation(session, &automation.id).await;
-        let now = db::now();
-        advance_automation_state(&stored, &now).await.unwrap();
-        let advanced = active_automation(session, &automation.id).await;
-        assert!(automation_retry_at(&automation.id).await.is_none());
-        assert_eq!(advanced.unfinished_attempts, 0);
-        assert_eq!(
-            advanced.next_fire_at,
-            next_daily_fire(&now, "09:00").unwrap()
-        );
-        let missing_time = Automation {
-            daily_time: None,
-            ..stored
-        };
-        let err = advance_automation_state(&missing_time, &now)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("has no valid daily_time"),
-            "got: {err}"
-        );
-        let no_interval = Automation {
-            kind: "periodic".to_string(),
-            interval_seconds: None,
-            ..missing_time
-        };
-        let err = advance_automation_state(&no_interval, &now)
-            .await
-            .unwrap_err();
-        assert!(
-            err.to_string().contains("has no valid interval"),
-            "got: {err}"
-        );
-    }
-
-    #[tokio::test]
-    async fn reanchor_restores_a_daily_automations_local_time() {
-        crate::util::test::init_test_stores().await;
-        let session = "daily-reanchor-session";
-        let automation = add_automation(
-            session,
-            "alice",
-            "daily",
-            Schedule::Daily("09:00".to_string()),
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        store()
+        crate::session::store()
             .conn
             .execute(
-                "UPDATE automations SET next_fire_at = ?1 WHERE id = ?2",
-                db::params!["2099-01-01T00:00:00+00:00", automation.id.as_str()],
+                "DELETE FROM conversations WHERE name IN (?1, ?2)",
+                db::params![taken.as_str(), format!("later_{suffix}").as_str()],
             )
             .await
             .unwrap();
-        let now = db::now();
-        reanchor_daily_automations(&now).await.unwrap();
-        let stored = active_automation(session, &automation.id).await;
-        assert_eq!(stored.next_fire_at, next_daily_fire(&now, "09:00").unwrap());
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                db::params![role_name.as_str()],
+            )
+            .await
+            .unwrap();
     }
 }

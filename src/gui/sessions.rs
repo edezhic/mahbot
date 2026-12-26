@@ -171,12 +171,96 @@ fn custom_role_title(name: &str, identifier: Option<&str>) -> String {
     format!("{}{suffix}", crate::util::truncate(name, room))
 }
 
-/// The named branch an agent id spells — a worker branch's name, or a custom role's branch
-/// identifier — read through the one addressing type for a live handle, whose registry fields do
-/// not carry the branch.
-fn branch_identifier_of(agent_id: &str) -> Option<String> {
-    crate::address::AgentAddress::parse(agent_id)
-        .and_then(|address| address.branch_identifier().map(str::to_string))
+/// The display labels a conversation's columns give a session row.
+struct SessionLabels {
+    role: Option<crate::Role>,
+    title: String,
+    workspace_name: Option<String>,
+    custom_role: Option<String>,
+    custom_identifier: Option<String>,
+}
+
+/// How a conversation's columns become the session list's display labels.
+fn session_labels(session: &SessionMetadata) -> SessionLabels {
+    use crate::conversations::Kind;
+    let kind = Kind::parse(&session.kind);
+    let role = kind
+        .and_then(|kind| kind.derived_role(&session.role))
+        .or_else(|| session.role.parse::<crate::Role>().ok());
+    let workspace_name = if kind == Some(Kind::Assistant) {
+        if session.account.is_empty() {
+            None
+        } else {
+            Some(format!("personal:{}", session.account))
+        }
+    } else {
+        Some(session.workspace.clone()).filter(|name| !name.is_empty())
+    };
+    let custom_role = if matches!(kind, Some(Kind::Role | Kind::RoleBranch | Kind::RoleRun))
+        && !session.role.is_empty()
+    {
+        Some(session.role.clone())
+    } else {
+        None
+    };
+    let custom_identifier =
+        if matches!(kind, Some(Kind::Branch | Kind::RoleBranch)) && !session.name.is_empty() {
+            Some(session.name.clone())
+        } else {
+            None
+        };
+    let title = match kind {
+        Some(Kind::Assistant) => {
+            if session.account.is_empty() {
+                "Assistant".to_string()
+            } else {
+                session.account.clone()
+            }
+        }
+        Some(Kind::Manager | Kind::Maintainer) => {
+            if session.workspace.is_empty() {
+                "Manager".to_string()
+            } else {
+                session.workspace.clone()
+            }
+        }
+        Some(Kind::Branch) => session.name.clone(),
+        Some(Kind::Role | Kind::RoleBranch) => {
+            if session.role.is_empty() {
+                session.name.clone()
+            } else {
+                session.role.clone()
+            }
+        }
+        Some(Kind::Stage) => {
+            if session.ticket.is_empty() {
+                "Stage".to_string()
+            } else {
+                session.ticket.clone()
+            }
+        }
+        Some(Kind::Chain) => "Chain".to_string(),
+        Some(Kind::Cleanup) => "Cleanup".to_string(),
+        Some(Kind::Discovery) => "Discovery".to_string(),
+        _ => [
+            session.name.as_str(),
+            session.role.as_str(),
+            session.workspace.as_str(),
+            session.account.as_str(),
+            session.kind.as_str(),
+        ]
+        .into_iter()
+        .find(|value| !value.is_empty())
+        .unwrap_or_default()
+        .to_string(),
+    };
+    SessionLabels {
+        role,
+        title,
+        workspace_name,
+        custom_role,
+        custom_identifier,
+    }
 }
 
 /// The session list's rows, in display order: working agents pinned into a leading block, both
@@ -195,22 +279,14 @@ fn session_rows(
     for session in sessions {
         let handle = live.remove(session.agent_id.as_str());
         let activity = session_activity(handle);
-        let name = session
-            .user_name
-            .as_deref()
-            .filter(|n| !n.is_empty())
-            .or_else(|| session.workspace_name.as_deref().filter(|n| !n.is_empty()))
-            .unwrap_or("");
+        let labels = session_labels(session);
         rows.push(CachedSessionItem {
             agent_id: session.agent_id.clone(),
-            role: session
-                .role
-                .as_deref()
-                .and_then(|r| r.parse::<crate::Role>().ok()),
-            title: crate::util::truncate(name, CARD_TITLE_MAX_CHARS),
-            workspace_name: session.workspace_name.clone().filter(|n| !n.is_empty()),
-            custom_role: session.custom_role.clone(),
-            custom_identifier: session.custom_identifier.clone(),
+            role: labels.role,
+            title: crate::util::truncate(&labels.title, CARD_TITLE_MAX_CHARS),
+            workspace_name: labels.workspace_name,
+            custom_role: labels.custom_role,
+            custom_identifier: labels.custom_identifier,
             msg_count_label: Some(format!("{} msgs", session.message_count)),
             token_label: session.token_length.map(theme::format_compact_tokens),
             last_activity: session.last_activity,
@@ -230,10 +306,8 @@ fn session_rows(
             role: handle.role.parse::<crate::Role>().ok(),
             title: crate::util::truncate(title, CARD_TITLE_MAX_CHARS),
             workspace_name,
-            // A running branch is named by the role it runs as and the branch it continues, which
-            // the id spells: the registry's own fields say nothing about the branch.
             custom_role: handle.role_name.clone(),
-            custom_identifier: branch_identifier_of(&handle.agent_id),
+            custom_identifier: None,
             msg_count_label: None,
             token_label: None,
             last_activity: handle.started_at,
@@ -612,8 +686,15 @@ impl SessionsState {
                     .iter()
                     .find(|session| session.agent_id == key)
             })
-            .and_then(|session| session.workspace_name.as_deref())
-            .and_then(|name| workspace_root_for(name, workspaces))
+            .map(|session| {
+                if session.kind == crate::conversations::Kind::Assistant.as_str() {
+                    format!("personal:{}", session.account)
+                } else {
+                    session.workspace.clone()
+                }
+            })
+            .filter(|folder| !folder.is_empty())
+            .and_then(|folder| workspace_root_for(&folder, workspaces))
     }
 
     fn adopt_workspace_root(&mut self, workspaces: &HashMap<String, Workspace>) -> bool {
@@ -1373,12 +1454,12 @@ mod tests {
             last_activity: chrono::Utc::now(),
             message_count,
             token_length: None,
-            role: None,
-            user_name: None,
-            workspace_name: None,
-            custom_role: None,
-            custom_identifier: None,
-            launch_stopped: false,
+            kind: "assistant".to_string(),
+            role: String::new(),
+            name: String::new(),
+            workspace: String::new(),
+            account: "assistant".to_string(),
+            ticket: String::new(),
         }
     }
 
@@ -1439,5 +1520,103 @@ mod tests {
             state.cached_session_items[0].msg_count_label.as_deref(),
             Some("1 msgs")
         );
+    }
+
+    fn label_meta(
+        kind: &str,
+        role: &str,
+        name: &str,
+        workspace: &str,
+        account: &str,
+        ticket: &str,
+    ) -> SessionMetadata {
+        SessionMetadata {
+            agent_id: "agent-label".to_string(),
+            last_activity: chrono::Utc::now(),
+            message_count: 1,
+            token_length: None,
+            kind: kind.to_string(),
+            role: role.to_string(),
+            name: name.to_string(),
+            workspace: workspace.to_string(),
+            account: account.to_string(),
+            ticket: ticket.to_string(),
+        }
+    }
+
+    #[test]
+    fn session_labels_come_from_the_conversation_columns() {
+        let assistant = session_labels(&label_meta("assistant", "", "", "", "alice", ""));
+        assert_eq!(assistant.role, Some(crate::Role::Assistant));
+        assert_eq!(assistant.title, "alice");
+        assert_eq!(assistant.workspace_name.as_deref(), Some("personal:alice"));
+        assert!(assistant.custom_role.is_none());
+        assert!(assistant.custom_identifier.is_none());
+
+        let nameless_assistant = session_labels(&label_meta("assistant", "", "", "", "", ""));
+        assert_eq!(nameless_assistant.title, "Assistant");
+        assert!(nameless_assistant.workspace_name.is_none());
+
+        let manager = session_labels(&label_meta("manager", "", "", "project", "admin", ""));
+        assert_eq!(manager.role, Some(crate::Role::Manager));
+        assert_eq!(manager.title, "project");
+        assert_eq!(manager.workspace_name.as_deref(), Some("project"));
+
+        let empty_manager = session_labels(&label_meta("manager", "", "", "", "admin", ""));
+        assert_eq!(empty_manager.title, "Manager");
+        assert!(empty_manager.workspace_name.is_none());
+
+        let branch = session_labels(&label_meta("branch", "", "fix_bug", "project", "admin", ""));
+        assert_eq!(branch.role, Some(crate::Role::Worker));
+        assert_eq!(branch.title, "fix_bug");
+        assert_eq!(branch.custom_identifier.as_deref(), Some("fix_bug"));
+
+        let role_branch = session_labels(&label_meta(
+            "role-branch",
+            "writer",
+            "draft",
+            "project",
+            "admin",
+            "",
+        ));
+        assert_eq!(role_branch.role, Some(crate::Role::Custom));
+        assert_eq!(role_branch.title, "writer");
+        assert_eq!(role_branch.custom_role.as_deref(), Some("writer"));
+        assert_eq!(role_branch.custom_identifier.as_deref(), Some("draft"));
+
+        let role = session_labels(&label_meta(
+            "role", "writer", "record", "project", "admin", "",
+        ));
+        assert_eq!(role.title, "writer");
+        assert_eq!(role.custom_role.as_deref(), Some("writer"));
+        assert!(role.custom_identifier.is_none());
+
+        let stage = session_labels(&label_meta(
+            "stage", "engineer", "", "project", "admin", "t-7",
+        ));
+        assert_eq!(stage.role, Some(crate::Role::Engineer));
+        assert_eq!(stage.title, "t-7");
+
+        let chain = session_labels(&label_meta("chain", "", "", "project", "admin", ""));
+        assert_eq!(chain.role, None);
+        assert_eq!(chain.title, "Chain");
+
+        let cleanup = session_labels(&label_meta("cleanup", "", "", "project", "admin", ""));
+        assert_eq!(cleanup.role, Some(crate::Role::Sanitation));
+        assert_eq!(cleanup.title, "Cleanup");
+
+        let discovery = session_labels(&label_meta("discovery", "", "", "project", "admin", ""));
+        assert_eq!(discovery.role, Some(crate::Role::Discovery));
+        assert_eq!(discovery.title, "Discovery");
+
+        let run = session_labels(&label_meta(
+            "run", "analyst", "question", "project", "admin", "",
+        ));
+        assert_eq!(run.role, Some(crate::Role::Analyst));
+        assert_eq!(run.title, "question");
+        assert_eq!(run.workspace_name.as_deref(), Some("project"));
+
+        let unknown = session_labels(&label_meta("future-kind", "", "", "", "", ""));
+        assert_eq!(unknown.title, "future-kind");
     }
 }

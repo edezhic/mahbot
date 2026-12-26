@@ -2,7 +2,8 @@
 //! persistence layer and the GUI. [`contract`] is the interface, [`product`] the answer to it,
 //! [`lifecycle`] builds and retires the configured transport, [`composition`] names it, and
 //! [`registry`] holds what is live; the Bot API server is a product service because it outlives
-//! every listener. Not the message routing into an agent (`crate::agent::message_router`).
+//! every listener. Inbound acceptance is [`accept_user_message`], the single write path into
+//! `agent_messages`.
 
 pub(crate) mod chat_draft;
 pub(crate) mod chat_history;
@@ -752,6 +753,191 @@ pub async fn broadcast_and_persist_incoming_message(
             mirror_to_user_channels(&mirror_msg).await;
         },
     );
+}
+
+/// One incoming user bubble prepared for the acceptance transaction: the `chat_history` row is
+/// inserted in the same transaction as the message row; the GUI broadcast and channel mirror happen
+/// after commit.
+pub(crate) struct IncomingBubble {
+    pub message_id: String,
+    pub timestamp: String,
+    pub msg: ChannelMessage,
+    pub broadcast_content: String,
+    pub content_for_history: String,
+}
+
+/// Prepare an incoming bubble: generate its ids and write its `chat_history` row inside `tx`.
+pub(crate) async fn insert_incoming_bubble_tx(
+    tx: &crate::db::TxGuard<'_>,
+    msg: &ChannelMessage,
+    broadcast_content: &str,
+    content_for_history: &str,
+) -> anyhow::Result<IncomingBubble> {
+    let message_id = crate::generate_id();
+    let timestamp = db::now();
+    crate::channels::chat_history::insert_tx(
+        tx,
+        &ChatHistoryInsert {
+            message_id: message_id.clone(),
+            user_name: msg.user_name.clone(),
+            direction: "user".to_string(),
+            content: content_for_history.to_string(),
+            agent_role: None,
+            workspace: msg.workspace.clone(),
+            timestamp: Some(timestamp.clone()),
+            reply_reference: msg.reply_reference.clone(),
+        },
+    )
+    .await?;
+    Ok(IncomingBubble {
+        message_id,
+        timestamp,
+        msg: msg.clone(),
+        broadcast_content: broadcast_content.to_string(),
+        content_for_history: content_for_history.to_string(),
+    })
+}
+
+/// Broadcast and mirror one incoming bubble after the acceptance transaction committed.
+pub(crate) async fn broadcast_incoming_bubble(bubble: IncomingBubble) {
+    broadcast_chat_event(
+        &bubble.message_id,
+        &bubble.msg.user_name,
+        &bubble.broadcast_content,
+        ChatDirection::User,
+        &bubble.msg.channel,
+        None,
+        &bubble.msg.workspace,
+        bubble.msg.optimistic_id.clone(),
+        bubble.msg.reply_reference.clone(),
+        &bubble.timestamp,
+    );
+    let mut mirror_msg = bubble.msg;
+    mirror_msg.content = bubble.content_for_history;
+    mirror_to_user_channels(&mirror_msg).await;
+}
+
+/// One enriched incoming part, ready for the acceptance transaction.
+#[derive(Clone)]
+pub struct IncomingPart {
+    pub msg: ChannelMessage,
+    pub broadcast_content: String,
+    pub content_for_history: String,
+}
+
+/// Accept one user message into the Assistant's conversation: the single acceptance point.
+///
+/// In ONE transaction it inserts the `agent_messages` row (with `inbound_id`, so a repeat is a
+/// silent "already accepted"), writes each part's `chat_history` bubble, settles the intake ledger
+/// and removes the `inbound_messages` row. Broadcast and channel mirror happen after commit. Returns
+/// `Ok(false)` when the sender has no account (the caller replies on the channel without a row).
+#[expect(clippy::too_many_arguments)]
+pub async fn accept_user_message(
+    user_name: &str,
+    workspace: &str,
+    channel: &str,
+    content: String,
+    inbound_id: Option<String>,
+    intake_account: Option<&str>,
+    intake: &[i64],
+    parts: Vec<IncomingPart>,
+) -> anyhow::Result<bool> {
+    if !crate::users::account_exists(user_name).await {
+        return Ok(false);
+    }
+    let conn = &crate::session::store().conn;
+    let user_name = user_name.to_string();
+    let workspace = workspace.to_string();
+    let channel = channel.to_string();
+    let intake_account = intake_account.map(str::to_string);
+    let intake = intake.to_vec();
+    let accepted = crate::db::write_tx(conn, move |tx| {
+        let user_name = user_name.clone();
+        let workspace = workspace.clone();
+        let channel = channel.clone();
+        let content = content.clone();
+        let inbound_id = inbound_id.clone();
+        let intake_account = intake_account.clone();
+        let intake = intake.clone();
+        let parts = parts.clone();
+        Box::pin(async move {
+            let conversation =
+                crate::agent_messages::assistant_conversation_tx(tx, &user_name).await?;
+            let message = crate::agent_messages::NewMessage::new(
+                conversation.id.clone(),
+                crate::agent_messages::user_sender(&user_name),
+                content,
+            )
+            .request(true)
+            .workspace(workspace)
+            .account(user_name)
+            .channel(channel)
+            .inbound_id(inbound_id.clone());
+            let row_id = crate::agent_messages::insert_tx(tx, &message).await?;
+            if row_id.is_none() {
+                // Already accepted: settle the ledger in the same transaction without duplicating
+                // anything.
+                settle_ledger_tx(
+                    tx,
+                    intake_account.as_deref(),
+                    &intake,
+                    inbound_id.as_deref(),
+                )
+                .await?;
+                return Ok(None);
+            }
+            let mut bubbles = Vec::with_capacity(parts.len());
+            for part in &parts {
+                bubbles.push(
+                    insert_incoming_bubble_tx(
+                        tx,
+                        &part.msg,
+                        &part.broadcast_content,
+                        &part.content_for_history,
+                    )
+                    .await?,
+                );
+            }
+            settle_ledger_tx(
+                tx,
+                intake_account.as_deref(),
+                &intake,
+                inbound_id.as_deref(),
+            )
+            .await?;
+            Ok::<Option<(String, Vec<IncomingBubble>)>, anyhow::Error>(Some((
+                conversation.id,
+                bubbles,
+            )))
+        })
+    })
+    .await?;
+    let Some((conv_id, bubbles)) = accepted else {
+        return Ok(true);
+    };
+    for bubble in bubbles {
+        broadcast_incoming_bubble(bubble).await;
+    }
+    crate::agent_messages::wake(&conv_id);
+    Ok(true)
+}
+
+/// Settle the ledger rows and the inbound acceptance row inside the caller's transaction.
+async fn settle_ledger_tx(
+    tx: &crate::db::TxGuard<'_>,
+    intake_account: Option<&str>,
+    intake: &[i64],
+    inbound_id: Option<&str>,
+) -> anyhow::Result<()> {
+    if let Some(account) = intake_account
+        && !intake.is_empty()
+    {
+        crate::intake_ledger::settle_events_tx(tx, account, intake).await?;
+    }
+    if let Some(id) = inbound_id {
+        crate::channels::inbound::remove_tx(tx, id).await?;
+    }
+    Ok(())
 }
 
 #[must_use]

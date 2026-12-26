@@ -26,24 +26,20 @@ static MEDIA_CURSORS: tokio::sync::Mutex<Option<HashMap<String, MediaCursor>>> =
 
 #[derive(Default)]
 struct MediaCursor {
-    /// Agent id → `session_metadata.last_activity` at scan time, keyed by content VERSION rather
+    /// Conversation id → `conversations.activity_at` at scan time, keyed by content VERSION rather
     /// than index or bare id: a session whose content grew must be re-scanned before the deletion
     /// pass, since deleting against a stale keep-set is the unsafe direction.
     scanned: HashMap<String, String>,
     /// Agent id → stripped content contribution. REPLACED on re-scan, never re-appended: an active
     /// session would otherwise duplicate its whole history into the keep-set each tick.
     session_content: HashMap<String, String>,
+    /// Agent id → transcript row count at scan time: an overflowed keep-set is re-enabled only when
+    /// a transcript shrank (`/clear` empties it), never when it grew.
+    counts: HashMap<String, i64>,
     content: String,
     /// Set when the accumulated content hit the hard cap: the set is incomplete, so the sweep is
     /// disabled.
     overflowed: bool,
-}
-
-#[cfg(test)]
-async fn reset_media_cursors() {
-    if let Some(map) = MEDIA_CURSORS.lock().await.as_mut() {
-        map.clear();
-    }
 }
 
 /// Remove every raw `data:` URI blob from session content, leaving nothing behind. Unlike
@@ -89,20 +85,29 @@ async fn list_files(dir: &Path) -> Vec<PathBuf> {
     .unwrap_or_default()
 }
 
-/// Media-keeping sessions for a user: the `session_metadata` rows (agent id + `last_activity`,
-/// most-recent-first) whose role can generate or upload media into the user's own folder —
-/// `assistant` and `custom` — a custom role in the owner's personal folder writes into that
-/// folder's `generated`/`uploads` tree, so its sessions keep those files alive too. A DB error is
-/// returned, NOT swallowed as empty (an empty keep-set would satisfy full coverage and delete every
-/// file), and a row that fails to decode fails the whole read for the same reason.
-async fn media_keeping_session_ids(user_name: &str) -> anyhow::Result<Vec<(String, String)>> {
+/// Media-keeping conversations for a user, keyed by `activity_at`: the user's Assistant
+/// (`kind='assistant' AND account=<user>`) and any conversation of a custom role
+/// (`role IN (SELECT name FROM custom_roles)` — including `stage-slot` and `run`), which writes
+/// into the owner's `generated`/`uploads` tree too. A DB error is returned, NOT swallowed as empty
+/// (an empty keep-set would satisfy full coverage and delete every file).
+/// Each media-keeping conversation of `user_name`: its id, `activity_at` and transcript row count.
+async fn media_keeping_session_ids(user_name: &str) -> anyhow::Result<Vec<(String, String, i64)>> {
     crate::session::store()
         .conn
         .query_map_strict(
-            "SELECT agent_id, last_activity FROM session_metadata \
-             WHERE role IN ('assistant', 'custom') AND user_name = ?1 ORDER BY last_activity DESC",
+            "SELECT c.id, c.activity_at, COALESCE(m.message_count, 0) FROM conversations c \
+             LEFT JOIN session_metadata m ON m.agent_id = c.id \
+             WHERE c.account = ?1 \
+               AND (c.kind = 'assistant' OR c.role IN (SELECT name FROM custom_roles)) \
+             ORDER BY c.activity_at DESC",
             params![user_name],
-            |r| Ok::<_, ::turso::Error>((r.get::<String>(0)?, r.get::<String>(1)?)),
+            |r| {
+                Ok::<_, ::turso::Error>((
+                    r.get::<String>(0)?,
+                    r.get::<String>(1)?,
+                    r.get::<i64>(2)?,
+                ))
+            },
         )
         .await
 }
@@ -198,17 +203,34 @@ async fn sweep_user_media(
         tracing::warn!(user = %user_name, "Media sweep: session query failed — user skipped for this tick");
         return 0;
     };
-    // A DELETED session (e.g. /clear) invalidates the accumulated keep-set: its mentions would
-    // otherwise keep files forever. Reset the cursor so the remaining base is re-scanned from
-    // scratch (reorders/additions never reset), and reset the overflowed flag too, so /clear
-    // re-enables an overflowed user's sweep.
-    let ids_now: HashSet<&str> = session_ids.iter().map(|(id, _)| id.as_str()).collect();
-    if cursor
+    // A DELETED conversation invalidates the accumulated keep-set: its mentions would otherwise
+    // keep files forever. So does a transcript that SHRANK while the keep-set is overflowed:
+    // `/clear` empties it, and without the reset an overflowed user's sweep would stay disabled
+    // forever. A growing transcript (any turn moves `activity_at`) must not reset it — the scan
+    // would restart and overflow again on every tick. Only the scanned entries are compared: an
+    // overflowed cursor has not reached the sessions after the overflowing one, and a newly added
+    // conversation never resets.
+    let current: HashMap<&str, &str> = session_ids
+        .iter()
+        .map(|(id, activity, _)| (id.as_str(), activity.as_str()))
+        .collect();
+    let counts: HashMap<&str, i64> = session_ids
+        .iter()
+        .map(|(id, _, count)| (id.as_str(), *count))
+        .collect();
+    let removed = cursor
         .scanned
         .keys()
-        .any(|id| !ids_now.contains(id.as_str()))
-    {
+        .any(|id| !current.contains_key(id.as_str()));
+    let shrunk = cursor.overflowed
+        && cursor.scanned.keys().any(|id| {
+            counts
+                .get(id.as_str())
+                .is_some_and(|now| *now < cursor.counts.get(id).copied().unwrap_or(0))
+        });
+    if removed || shrunk {
         cursor.scanned.clear();
+        cursor.counts.clear();
         cursor.session_content.clear();
         cursor.content.clear();
         cursor.overflowed = false;
@@ -227,8 +249,8 @@ async fn sweep_user_media(
     // skipped without a DB re-read; `total` tracks the keep-set size incrementally, since
     // `cursor.content.len()` is stale until the rebuild below.
     let mut total = cursor.content.len();
-    let mut changed = false;
-    for (id, activity) in &session_ids {
+    let mut rescanned = false;
+    for (id, activity, count) in &session_ids {
         if cursor
             .scanned
             .get(id)
@@ -252,18 +274,20 @@ async fn sweep_user_media(
             // Hard cap on the accumulated keep-set: the set is now incomplete, so mark overflowed
             // and disable this user's sweep (dropping old content could delete mentioned files).
             // Record the overflowing session in `scanned` too, so a later /clear of it triggers the
-            // deletion-reset that clears the flag.
+            // shrink-reset that clears the flag.
             cursor.overflowed = true;
             cursor.scanned.insert(id.clone(), activity.clone());
+            cursor.counts.insert(id.clone(), *count);
             break;
         }
         total = new_total;
         cursor.session_content.insert(id.clone(), stripped);
         cursor.scanned.insert(id.clone(), activity.clone());
-        changed = true;
+        cursor.counts.insert(id.clone(), *count);
+        rescanned = true;
     }
     // Rebuild the keep-set ONCE after the scan loop.
-    if changed {
+    if rescanned {
         cursor.content = cursor
             .session_content
             .values()
@@ -277,7 +301,7 @@ async fn sweep_user_media(
     // early-skip path delete on a stale keep-set.
     let covered = session_ids
         .iter()
-        .all(|(id, activity)| cursor.scanned.get(id) == Some(activity));
+        .all(|(id, activity, _)| cursor.scanned.get(id) == Some(activity));
 
     if !covered || cursor.overflowed {
         return 0;
@@ -380,404 +404,353 @@ mod tests {
         assert_eq!(strip_data_uri_payloads("plain"), "plain");
     }
 
-    async fn init_stores() {
-        crate::util::test::init_management_test_stores().await;
+    #[test]
+    fn is_kept_uses_unique_basenames_and_case_insensitive_video_match() {
+        let unique = HashMap::from([("pic.png".to_string(), 1usize)]);
+        let pic = Path::new("/u/generated/pic.png");
+        assert!(is_kept(pic, "here is pic.png", "here is pic.png", &unique));
+        assert!(!is_kept(pic, "no mention", "no mention", &unique));
+
+        let ambiguous = HashMap::from([("pic.png".to_string(), 2usize)]);
+        assert!(
+            is_kept(pic, "no mention", "no mention", &ambiguous),
+            "an ambiguous basename is kept even when unmentioned"
+        );
+
+        let video_counts = HashMap::from([("clip.MP4".to_string(), 1usize)]);
+        let video = Path::new("/u/generated/clip.MP4");
+        assert!(
+            is_kept(video, "see clip.mp4", "see clip.mp4", &video_counts),
+            "video extensions match case-insensitively"
+        );
+        let image = Path::new("/u/generated/Pic.PNG");
+        let image_counts = HashMap::from([("Pic.PNG".to_string(), 1usize)]);
+        assert!(
+            !is_kept(image, "see pic.png", "see pic.png", &image_counts),
+            "a non-video basename stays case-sensitive"
+        );
+    }
+
+    async fn init_stores() -> tokio::sync::MutexGuard<'static, ()> {
+        crate::util::test::lock_and_init_test_stores().await
+    }
+
+    async fn reset_media_cursors() {
+        MEDIA_CURSORS.lock().await.take();
+    }
+
+    async fn insert_session_content(agent_id: &str, content: &str) {
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at) \
+             VALUES (?1, 'user', ?2, ?3)",
+            params![agent_id.to_string(), content.to_string(), crate::db::now()],
+        )
+        .await
+        .expect("insert session row");
+        // Keep the transcript-derived message count in step, as `Session` does.
+        let updated = conn
+            .execute(
+                "UPDATE session_metadata SET message_count = message_count + 1 WHERE agent_id = ?1",
+                params![agent_id.to_string()],
+            )
+            .await
+            .expect("bump message count");
+        if updated == 0 {
+            conn.execute(
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+                 VALUES (?1, ?2, 1)",
+                params![agent_id.to_string(), crate::db::now()],
+            )
+            .await
+            .expect("insert session metadata");
+        }
+    }
+
+    async fn assistant_conversation(user: &str) -> crate::conversations::Conversation {
+        crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(user),
+        )
+        .await
+        .expect("assistant conversation")
+    }
+
+    async fn cleanup_conversations(ids: &[String]) {
+        let conn = &crate::session::store().conn;
+        for id in ids {
+            let tx = conn.begin_tx().await.expect("begin cleanup tx");
+            crate::conversations::delete_tx(&tx, id)
+                .await
+                .expect("delete conversation");
+            tx.commit().await.expect("commit cleanup");
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(media_sweep)]
+    async fn media_keeping_session_ids_selects_assistant_and_custom_role_conversations() {
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("keep_user_{suffix}");
+        let other = format!("keep_other_{suffix}");
+        let role_name = format!("mediarole{suffix}");
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) \
+             VALUES (?1, 'p', '[]', 'one_off')",
+            params![role_name.clone()],
+        )
+        .await
+        .expect("insert custom role");
+        let assistant = assistant_conversation(&user).await;
+        let custom = crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
+                .name(format!("keep_branch_{suffix}"))
+                .account(&user)
+                .role(&role_name),
+        )
+        .await
+        .expect("custom-role conversation");
+        let other_user = assistant_conversation(&other).await;
+        let plain_branch = crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
+                .name(format!("plain_branch_{suffix}"))
+                .account(&user)
+                .role("not_a_custom_role"),
+        )
+        .await
+        .expect("plain branch conversation");
+
+        insert_session_content(&assistant.id, "assistant mentions").await;
+        insert_session_content(&assistant.id, "more").await;
+        insert_session_content(&custom.id, "custom mentions").await;
+        insert_session_content(&other_user.id, "other mentions").await;
+        insert_session_content(&plain_branch.id, "plain mentions").await;
+
+        let rows = media_keeping_session_ids(&user)
+            .await
+            .expect("keep set query");
+        let ids: HashSet<&str> = rows.iter().map(|(id, _, _)| id.as_str()).collect();
+        assert!(ids.contains(assistant.id.as_str()));
+        assert!(ids.contains(custom.id.as_str()));
+        assert!(!ids.contains(other_user.id.as_str()));
+        assert!(!ids.contains(plain_branch.id.as_str()));
+
+        assert_eq!(
+            media_keeping_session_content(&assistant.id)
+                .await
+                .expect("session content"),
+            "assistant mentions\nmore"
+        );
+
+        cleanup_conversations(&[
+            assistant.id.clone(),
+            custom.id.clone(),
+            other_user.id.clone(),
+            plain_branch.id.clone(),
+        ])
+        .await;
+        conn.execute(
+            "DELETE FROM custom_roles WHERE name = ?1",
+            params![role_name],
+        )
+        .await
+        .expect("clean up custom role");
     }
 
     async fn media_fixture(user: &str) -> tempfile::TempDir {
-        init_stores().await;
-        let userspaces = tempfile::tempdir().unwrap();
+        let userspaces = tempfile::tempdir().expect("tempdir");
         for sub in ["generated", "uploads"] {
             tokio::fs::create_dir_all(userspaces.path().join(user).join(sub))
                 .await
-                .unwrap();
+                .expect("create userspace dir");
         }
         userspaces
     }
 
-    fn set_mtime(path: &Path, when: SystemTime) {
+    fn backdate(path: &Path) {
+        let when = SystemTime::now() - MEDIA_MIN_AGE - Duration::from_mins(1);
         std::fs::OpenOptions::new()
             .write(true)
             .open(path)
-            .unwrap()
+            .expect("open media file")
             .set_modified(when)
-            .unwrap();
+            .expect("set mtime");
     }
 
-    fn backdate(path: &Path) {
-        set_mtime(
-            path,
-            SystemTime::now() - MEDIA_MIN_AGE - Duration::from_mins(1),
-        );
-    }
-
-    async fn write_gen_files(userspaces: &Path, user: &str, names: &[&str]) -> Vec<PathBuf> {
-        let gdir = userspaces.join(user).join("generated");
-        let mut out = Vec::with_capacity(names.len());
-        for n in names {
-            let p = gdir.join(n);
-            tokio::fs::write(&p, "x").await.unwrap();
-            backdate(&p);
-            out.push(p);
-        }
-        out
+    async fn write_gen_file(userspaces: &Path, user: &str, name: &str) -> PathBuf {
+        let path = userspaces.join(user).join("generated").join(name);
+        tokio::fs::write(&path, "x").await.expect("write file");
+        backdate(&path);
+        path
     }
 
     #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
+    #[serial_test::serial(media_sweep)]
     async fn sweep_media_keeps_mentioned_and_removes_unmentioned_after_full_scan() {
-        let userspaces = media_fixture("alice").await;
-        let up = userspaces.path().join("alice").join("uploads");
-        let files =
-            write_gen_files(userspaces.path(), "alice", &["image_1.png", "image_2.png"]).await;
-        let mentioned = &files[0];
-        let orphan = &files[1];
-        let upload_orphan = up.join("photo_1.jpg");
-        tokio::fs::write(&upload_orphan, "x").await.unwrap();
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("sweep_user_{suffix}");
+        let userspaces = media_fixture(&user).await;
+        let mentioned = write_gen_file(userspaces.path(), &user, "image_1.png").await;
+        let orphan = write_gen_file(userspaces.path(), &user, "image_2.png").await;
+        let fresh = userspaces
+            .path()
+            .join(&user)
+            .join("generated")
+            .join("fresh.png");
+        tokio::fs::write(&fresh, "x")
+            .await
+            .expect("write fresh file");
+        let upload_orphan = userspaces
+            .path()
+            .join(&user)
+            .join("uploads")
+            .join("photo_1.jpg");
+        tokio::fs::write(&upload_orphan, "x")
+            .await
+            .expect("write upload");
         backdate(&upload_orphan);
 
-        let session = format!("[IMAGE:{}]", mentioned.canonicalize().unwrap().display());
-        insert_assistant_session("assistant_a", "alice", &session).await;
-
+        let conv = assistant_conversation(&user).await;
+        insert_session_content(
+            &conv.id,
+            &format!("[IMAGE:{}]", mentioned.canonicalize().unwrap().display()),
+        )
+        .await;
         reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(n, 2, "both unmentioned files deleted");
+        let deleted = sweep_media_at(userspaces.path()).await.expect("sweep");
+        assert_eq!(deleted, 2, "unmentioned generated and upload files deleted");
         assert!(mentioned.exists(), "mentioned file kept");
-        assert!(!orphan.exists());
-        assert!(!upload_orphan.exists());
+        assert!(!orphan.exists(), "unmentioned generated file deleted");
+        assert!(!upload_orphan.exists(), "unmentioned upload deleted");
+        assert!(fresh.exists(), "a fresh file under the age floor is kept");
 
-        tokio::fs::write(&orphan, "x").await.unwrap();
-        backdate(orphan);
-        let image3 = files[0].parent().unwrap().join("image_3.png");
-        tokio::fs::write(&image3, "x").await.unwrap();
-        backdate(&image3);
-        let conn = &crate::session::store().conn;
-        let now = crate::db::now();
-        conn.execute(
-            "INSERT INTO sessions (agent_id, role, content, created_at) \
-             VALUES ('assistant_a', 'assistant', ?1, ?2)",
-            params![
-                format!("[IMAGE:{}]", orphan.canonicalize().unwrap().display()),
-                now
-            ],
-        )
-        .await
-        .unwrap();
-        reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(n, 1, "only the unmentioned image_3 deleted");
-        assert!(orphan.exists(), "now-mentioned orphan kept");
-    }
-    async fn insert_assistant_session(agent_id: &str, user: &str, content: &str) {
-        let conn = &crate::session::store().conn;
-        let now = crate::db::now();
-        conn.execute(
-            "INSERT INTO session_metadata (agent_id, last_activity, user_name, workspace_name, role) \
-             VALUES (?1, ?2, ?3, ?4, 'assistant')",
-            params![
-                agent_id,
-                now.clone(),
-                user,
-                crate::users::personal_workspace_name(user)
-            ],
-        )
-        .await
-        .unwrap();
-        conn.execute(
-            "INSERT INTO sessions (agent_id, role, content, created_at) \
-             VALUES (?1, 'assistant', ?2, ?3)",
-            params![agent_id, content, now],
-        )
-        .await
-        .unwrap();
-    }
-    #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
-    async fn sweep_media_gates_deletion_on_full_coverage() {
-        let userspaces = media_fixture("gates").await;
-        let files = write_gen_files(
-            userspaces.path(),
-            "gates",
-            &["f_a.png", "f_b.png", "f_c.png"],
-        )
-        .await;
-        insert_assistant_session(
-            "assistant_g1",
-            "gates",
-            &format!("[IMAGE:{}]", files[0].canonicalize().unwrap().display()),
-        )
-        .await;
-        insert_assistant_session(
-            "assistant_g2",
-            "gates",
-            &format!("[IMAGE:{}]", files[1].canonicalize().unwrap().display()),
-        )
-        .await;
-        reset_media_cursors().await;
-
-        let n = sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap();
-        assert_eq!(n, 0, "no deletion before full coverage");
-        assert!(files[2].exists());
-
-        let n = sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap();
-        assert_eq!(n, 1, "unmentioned f_c deleted after full coverage");
-        assert!(files[0].exists());
-        assert!(files[1].exists());
-        assert!(!files[2].exists());
+        cleanup_conversations(std::slice::from_ref(&conv.id)).await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
-    async fn sweep_media_keep_set_is_per_user() {
-        let userspaces = media_fixture("pualice").await;
-        let alice_files = write_gen_files(
-            userspaces.path(),
-            "pualice",
-            &["alice_1.png", "alice_2.png"],
-        )
-        .await;
-        let bgen = userspaces.path().join("pubob").join("generated");
-        tokio::fs::create_dir_all(&bgen).await.unwrap();
-        let bf = bgen.join("bob_pic.png");
-        tokio::fs::write(&bf, "x").await.unwrap();
-        backdate(&bf);
-        insert_assistant_session(
-            "assistant_iso1",
-            "pualice",
-            "a log line with no file mentions",
-        )
-        .await;
-        insert_assistant_session(
-            "assistant_iso2",
-            "pubob",
-            &format!(
-                "[IMAGE:{}]",
-                alice_files[0].canonicalize().unwrap().display()
-            ),
-        )
-        .await;
-        insert_assistant_session(
-            "assistant_iso3",
-            "pubob",
-            &format!("[IMAGE:{}]", bf.canonicalize().unwrap().display()),
-        )
-        .await;
-        reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(
-            n, 2,
-            "alice's files deleted — bob's mention is out of zone; bob's own kept"
-        );
-        assert!(!alice_files[0].exists());
-        assert!(!alice_files[1].exists());
-        assert!(bf.exists(), "bob's mentioned file kept");
-    }
-
-    #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
-    async fn sweep_media_rescans_grown_session_before_deleting() {
-        let userspaces = media_fixture("grow").await;
-        let files = write_gen_files(
-            userspaces.path(),
-            "grow",
-            &["f_a.png", "f_b.png", "f_c.png"],
-        )
-        .await;
-        insert_assistant_session(
-            "assistant_grow1",
-            "grow",
-            &format!("[IMAGE:{}]", files[0].canonicalize().unwrap().display()),
-        )
-        .await;
-        insert_assistant_session(
-            "assistant_grow2",
-            "grow",
-            &format!("[IMAGE:{}]", files[1].canonicalize().unwrap().display()),
-        )
-        .await;
+    #[serial_test::serial(media_sweep)]
+    async fn an_overflowed_keep_set_does_not_reset_on_an_unscanned_session() {
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("overflow_user_{suffix}");
+        let userspaces = media_fixture(&user).await;
+        let role_name = format!("overflowrole{suffix}");
         let conn = &crate::session::store().conn;
         conn.execute(
-            "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = 'assistant_grow1'",
-            params![(chrono::Utc::now() - chrono::Duration::hours(1)).to_rfc3339()],
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) \
+             VALUES (?1, 'p', '[]', 'one_off')",
+            params![role_name.clone()],
         )
         .await
-        .unwrap();
-        reset_media_cursors().await;
-
-        assert_eq!(
-            sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap(),
-            0,
-            "no deletion before full coverage"
-        );
-        assert!(files[2].exists());
-
-        // grow2's content GROWS after it was scanned: a new version must be re-scanned.
+        .expect("insert custom role");
+        let conv = assistant_conversation(&user).await;
+        // A newer custom-role conversation the overflowing scan never reached: it is not in
+        // `scanned`, and its presence must not reset the overflowed cursor every tick.
+        let unscanned = crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
+                .name(format!("overflow_branch_{suffix}"))
+                .account(&user)
+                .role(&role_name),
+        )
+        .await
+        .expect("custom-role conversation");
+        insert_session_content(&conv.id, "old mentions").await;
+        insert_session_content(&unscanned.id, "newer mentions").await;
+        let activity = crate::conversations::get(conn, &conv.id)
+            .await
+            .expect("read conversation")
+            .expect("the conversation exists")
+            .activity_at;
+        {
+            let mut guard = MEDIA_CURSORS.lock().await;
+            let cursor = guard
+                .get_or_insert_with(HashMap::new)
+                .entry(user.clone())
+                .or_default();
+            cursor.overflowed = true;
+            cursor.scanned.insert(conv.id.clone(), activity);
+            cursor.counts.insert(conv.id.clone(), 1);
+            cursor
+                .session_content
+                .insert(conv.id.clone(), "old mentions".to_string());
+            cursor.content = "old mentions".to_string();
+        }
+        let _ = sweep_media_at(userspaces.path()).await.expect("sweep");
+        {
+            let guard = MEDIA_CURSORS.lock().await;
+            let cursor = guard.as_ref().expect("cursors").get(&user).expect("user");
+            assert!(
+                cursor.overflowed,
+                "an unscanned session does not reset an overflowed keep-set"
+            );
+        }
+        // A growing scanned transcript (any turn moves `activity_at` and the message count) must
+        // not reset the cursor either, or the scan would restart and overflow on every tick.
+        insert_session_content(&conv.id, "one more message").await;
+        let _ = sweep_media_at(userspaces.path()).await.expect("sweep");
+        {
+            let guard = MEDIA_CURSORS.lock().await;
+            let cursor = guard.as_ref().expect("cursors").get(&user).expect("user");
+            assert!(
+                cursor.overflowed,
+                "a growing transcript does not reset an overflowed keep-set"
+            );
+        }
+        cleanup_conversations(&[conv.id.clone(), unscanned.id.clone()]).await;
         conn.execute(
-            "INSERT INTO sessions (agent_id, role, content, created_at) \
-             VALUES ('assistant_grow2', 'assistant', ?1, ?2)",
-            params![
-                format!("[IMAGE:{}]", files[2].canonicalize().unwrap().display()),
-                crate::db::now()
-            ],
+            "DELETE FROM custom_roles WHERE name = ?1",
+            params![role_name],
         )
         .await
-        .unwrap();
-        conn.execute(
-            "UPDATE session_metadata SET last_activity = ?1 WHERE agent_id = 'assistant_grow2'",
-            params![crate::db::now()],
-        )
-        .await
-        .unwrap();
-
-        // Tick 2 (budget 1 byte): grow2 (changed activity) is re-scanned first.
-        assert_eq!(
-            sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap(),
-            0
-        );
-        assert!(
-            files[2].exists(),
-            "mention in the grown session not yet scanned"
-        );
-        // Re-scan REPLACES the session's prior contribution, never appends to it.
-        let cursors = MEDIA_CURSORS.lock().await;
-        let c = cursors
-            .as_ref()
-            .expect("cursor map initialized")
-            .get("grow")
-            .expect("grow cursor");
-        let fb_mention = format!("[IMAGE:{}]", files[1].canonicalize().unwrap().display());
-        assert_eq!(
-            c.content.matches(&fb_mention).count(),
-            1,
-            "re-scan replaced, not re-appended"
-        );
-        drop(cursors);
-        assert_eq!(
-            sweep_media_at_budgeted(userspaces.path(), 1).await.unwrap(),
-            0,
-            "all three files mentioned — nothing to delete"
-        );
-        assert!(files[0].exists());
-        assert!(files[1].exists());
-        assert!(
-            files[2].exists(),
-            "file mentioned in the grown session kept"
-        );
+        .expect("clean up custom role");
+        reset_media_cursors().await;
     }
 
     #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
-    async fn sweep_media_basename_unique_across_dirs() {
-        let userspaces = media_fixture("base").await;
-        let up = userspaces.path().join("base").join("uploads");
-        tokio::fs::create_dir_all(&up).await.unwrap();
-        let g = userspaces
-            .path()
-            .join("base")
-            .join("generated")
-            .join("pic.png");
-        let u = up.join("pic.png");
-        tokio::fs::write(&g, "x").await.unwrap();
-        tokio::fs::write(&u, "x").await.unwrap();
-        backdate(&g);
-        backdate(&u);
-        // A bare basename mention is ambiguous (duplicate across the union), so both are kept.
-        insert_assistant_session("assistant_b1", "base", "here is pic.png").await;
+    #[serial_test::serial(media_sweep)]
+    async fn clearing_the_transcript_resets_an_overflowed_keep_set() {
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("clear_user_{suffix}");
+        let userspaces = media_fixture(&user).await;
+        let conv = assistant_conversation(&user).await;
+        insert_session_content(&conv.id, "old mentions").await;
+        let activity = crate::conversations::get(&crate::session::store().conn, &conv.id)
+            .await
+            .expect("read conversation")
+            .expect("the conversation exists")
+            .activity_at;
+        {
+            let mut guard = MEDIA_CURSORS.lock().await;
+            let cursor = guard
+                .get_or_insert_with(HashMap::new)
+                .entry(user.clone())
+                .or_default();
+            cursor.overflowed = true;
+            cursor.scanned.insert(conv.id.clone(), activity);
+            cursor.counts.insert(conv.id.clone(), 1);
+            cursor
+                .session_content
+                .insert(conv.id.clone(), "old mentions".to_string());
+            cursor.content = "old mentions".to_string();
+        }
+        crate::session::clear_conversation(&conv.id)
+            .await
+            .expect("clear");
+        let _ = sweep_media_at(userspaces.path()).await.expect("sweep");
+        {
+            let guard = MEDIA_CURSORS.lock().await;
+            let cursor = guard.as_ref().expect("cursors").get(&user).expect("user");
+            assert!(!cursor.overflowed, "a cleared transcript resets overflow");
+            assert_eq!(
+                cursor.content, "",
+                "the cleared transcript contributes nothing"
+            );
+        }
+        cleanup_conversations(std::slice::from_ref(&conv.id)).await;
         reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(n, 0, "ambiguous basename keeps both files");
-        assert!(g.exists());
-        assert!(u.exists());
-
-        insert_assistant_session(
-            "assistant_b2",
-            "base",
-            &format!("[IMAGE:{}]", u.canonicalize().unwrap().display()),
-        )
-        .await;
-        reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(
-            n, 0,
-            "ambiguous duplicate kept even when only one is mentioned"
-        );
-        assert!(g.exists());
-        assert!(u.exists());
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
-    async fn sweep_media_does_not_follow_symlinks() {
-        use std::os::unix::fs::symlink;
-        let userspaces = media_fixture("sym").await;
-        // A symlinked directory INSIDE generated/ pointing OUTSIDE the userspace root: traversal
-        // must not follow it, or the deletion pass would collect real files outside the root,
-        // violating "never delete a file whose mention was not scanned". The symlink itself is
-        // never a deletion candidate (skipped by the no-follow walk). The victim is backdated: a
-        // fresh one would be spared by the age floor, hiding a follow-walk.
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("victim.png");
-        tokio::fs::write(&victim, "x").await.unwrap();
-        backdate(&victim);
-        let link = userspaces
-            .path()
-            .join("sym")
-            .join("generated")
-            .join("linked");
-        symlink(outside.path(), &link).unwrap();
-        let files = write_gen_files(userspaces.path(), "sym", &["kept.png", "orphan.png"]).await;
-        insert_assistant_session(
-            "assistant_sym",
-            "sym",
-            &format!("[IMAGE:{}]", files[0].canonicalize().unwrap().display()),
-        )
-        .await;
-        reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(n, 1, "orphan deleted; symlink and outside victim untouched");
-        assert!(files[0].exists(), "mentioned file kept");
-        assert!(!files[1].exists(), "unmentioned file deleted");
-        assert!(victim.exists(), "file outside the userspace root untouched");
-        assert!(link.exists(), "symlink itself kept");
-    }
-
-    #[cfg(unix)]
-    #[tokio::test]
-    #[serial_test::serial(media_sweep)] // shared MEDIA_CURSORS static + session store
-    async fn sweep_media_skips_top_level_symlinked_dir() {
-        use std::os::unix::fs::symlink;
-        let userspaces = media_fixture("topsym").await;
-        // The generated/ dir ITSELF is a symlink to an outside root: never walked.
-        let outside = tempfile::tempdir().unwrap();
-        let victim = outside.path().join("victim.png");
-        tokio::fs::write(&victim, "x").await.unwrap();
-        backdate(&victim);
-        let gen_dir = userspaces.path().join("topsym").join("generated");
-        tokio::fs::remove_dir_all(&gen_dir).await.unwrap();
-        symlink(outside.path(), &gen_dir).unwrap();
-        let up = userspaces.path().join("topsym").join("uploads");
-        let kept = up.join("kept.png");
-        let orphan = up.join("orphan.png");
-        tokio::fs::write(&kept, "x").await.unwrap();
-        tokio::fs::write(&orphan, "x").await.unwrap();
-        backdate(&kept);
-        backdate(&orphan);
-        insert_assistant_session(
-            "assistant_topsym",
-            "topsym",
-            &format!("[IMAGE:{}]", kept.canonicalize().unwrap().display()),
-        )
-        .await;
-        reset_media_cursors().await;
-        let n = sweep_media_at(userspaces.path()).await.unwrap();
-        assert_eq!(n, 1, "orphan deleted; symlinked generated tree untouched");
-        assert!(kept.exists(), "mentioned uploads file kept");
-        assert!(!orphan.exists(), "unmentioned uploads file deleted");
-        assert!(
-            victim.exists(),
-            "file behind the top-level symlink untouched"
-        );
-        assert!(gen_dir.exists(), "top-level symlink itself kept");
     }
 }

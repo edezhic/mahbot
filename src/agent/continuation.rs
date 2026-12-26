@@ -9,7 +9,7 @@
 //!
 //! Bounded by [`crate::retry::RetryPolicy::continuation`], checked against
 //! [`crate::shutdown::aborting`] and the host's cancel state between attempts. Exhaustion returns a
-//! [`crate::retry::RetryExhausted`] with `last_raw: None` and a class from the last failure
+//! [`crate::retry::RetryExhausted`] with a class from the last failure
 //! ([`crate::retry::FailureClass::NoResponse`], or `Shutdown` when the global abort fired) — the
 //! thinking text is never embedded.
 
@@ -182,7 +182,7 @@ pub(crate) async fn continue_reasoning_only_stop(
     let final_class = failures
         .last()
         .map_or(crate::retry::FailureClass::NoResponse, |r| r.class);
-    let exhausted = crate::retry::RetryExhausted::with_last_raw(failures, final_class, None);
+    let exhausted = crate::retry::RetryExhausted::new(failures, final_class);
     match last_request {
         Some(request) => crate::retry::fail_exhausted(&request, operation_started, exhausted),
         None => Err(exhausted),

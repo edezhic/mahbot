@@ -52,6 +52,7 @@ fn deadline_record() -> RetryFailureRecord {
 /// Scoped structured extraction with the hardened outer retry loop ([`crate::retry`] — default 13
 /// attempts); `policy_override` supplies a shorter schedule for fail-open comment-only callers
 /// ([`crate::retry::RetryPolicy::comment`] — 3 attempts).
+#[cfg(test)]
 pub(crate) async fn retry_extract_structured_scoped<T: DeserializeOwned>(
     history: &[ChatMessage],
     extraction_prompt: &str,
@@ -80,7 +81,7 @@ pub(crate) async fn retry_extract_structured_scoped<T: DeserializeOwned>(
 /// cached prefix — or `extraction/schema_retry.md` with [`Rules::feedback`].
 ///
 /// `validate` runs fail-closed, and terminal failure is [`RetryExhausted`], carrying the
-/// last-attempt raw text (`last_raw`) and the diagnostics trail.
+/// diagnostics trail.
 #[expect(clippy::too_many_lines)] // one loop: attempt, classify, re-ask
 pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
     history: &[ChatMessage],
@@ -111,7 +112,6 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
         .cloned()
         .unwrap_or_else(RetryPolicy::current);
     let mut loop_state = RetryLoop::new_scoped(&policy, &record_request);
-    let mut last_raw: Option<String> = None;
 
     for attempt in 1..=policy.max_attempts {
         // A spent budget starts no attempt at all; the remaining time caps the one that starts.
@@ -141,7 +141,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
         };
         match outcome {
             Ok(response) => {
-                last_raw = Some(response.text_or_empty().to_string());
+                let raw = response.text_or_empty().to_string();
 
                 // A truncated reply cannot be re-asked into a complete document.
                 if rules.truncation_terminal && response.finish_reason.as_deref() == Some("length")
@@ -158,8 +158,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
 
                 let (class, detail, feedback): (FailureClass, String, String) =
                     if response.tool_calls.is_empty() {
-                        let raw = last_raw.as_deref().unwrap_or_default();
-                        match parse_fenced_json::<T>(raw) {
+                        match parse_fenced_json::<T>(&raw) {
                             Ok(result) => {
                                 if let Some(validate) = validate
                                     && let Err(msg) = validate(&result)
@@ -205,7 +204,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
                 // Re-prompt: raw assistant text + retry prompt, only when another attempt will run.
                 if attempt < policy.max_attempts {
                     // An empty assistant turn gives the model nothing to correct — replay a marker.
-                    let prev = last_raw.clone().filter(|text| !text.trim().is_empty());
+                    let prev = (!raw.trim().is_empty()).then(|| raw.clone());
                     extraction_history.push(ChatMessage::assistant(
                         prev.unwrap_or_else(|| load_prompt("extraction/retry_no_output.md")),
                     ));
@@ -222,17 +221,11 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
             }
 
             Err(scoped_err) => {
-                // The final attempt died before producing text, so earlier text is cleared: the
-                // comment must not label it 'last attempt'.
-                last_raw = None;
                 let non_retryable = !scoped_err.class.is_retryable();
                 loop_state.record(scoped_err.record);
                 if non_retryable {
-                    let exhausted = RetryExhausted::with_last_raw(
-                        loop_state.into_failures(),
-                        scoped_err.class,
-                        last_raw,
-                    );
+                    let exhausted =
+                        RetryExhausted::new(loop_state.into_failures(), scoped_err.class);
                     return fail_exhausted(&record_request, operation_started, exhausted);
                 }
                 // A dead pin does not get the rest of the ladder.
@@ -250,8 +243,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
         };
         match slept {
             Ok(Err(class)) => {
-                let exhausted =
-                    RetryExhausted::with_last_raw(loop_state.into_failures(), class, last_raw);
+                let exhausted = RetryExhausted::new(loop_state.into_failures(), class);
                 return fail_exhausted(&record_request, operation_started, exhausted);
             }
             Ok(Ok(())) => {}
@@ -264,8 +256,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
 
     // Exhausted — report the last failure's class, never a generic one.
     let final_class = loop_state.final_class();
-    let exhausted =
-        RetryExhausted::with_last_raw(loop_state.into_failures(), final_class, last_raw);
+    let exhausted = RetryExhausted::new(loop_state.into_failures(), final_class);
     fail_exhausted(&record_request, operation_started, exhausted)
 }
 
@@ -531,7 +522,6 @@ mod tests {
         let failure = result.expect_err("must exhaust");
         assert_eq!(failure.final_class, crate::retry::FailureClass::Transport);
         assert_eq!(failure.failures.len(), 3);
-        assert_eq!(failure.last_raw, None, "no text ever produced");
     }
 
     #[tokio::test]
@@ -553,8 +543,8 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(provider)] // the fake provider is process-global
-    async fn transport_final_failure_clears_earlier_text_from_last_raw() {
-        // Mixed sequence: early text, then transport deaths, so `last_raw` must be None.
+    async fn transport_final_failure_keeps_the_whole_trail() {
+        // Mixed sequence: a parse failure, then transport deaths.
         let _policy_guard = crate::util::test::install_test_retry_policy(tiny_test_policy());
         let fake = Arc::new(
             FakeProvider::new()
@@ -565,10 +555,6 @@ mod tests {
         let result = extract_with(fake).await;
         let failure = result.expect_err("must exhaust on transport");
         assert_eq!(failure.final_class, crate::retry::FailureClass::Transport);
-        assert_eq!(
-            failure.last_raw, None,
-            "earlier attempt text must not be presented as the last attempt"
-        );
         assert_eq!(failure.failures.len(), 3);
         assert_eq!(failure.failures[0].class, crate::retry::FailureClass::Parse);
         assert_eq!(

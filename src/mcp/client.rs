@@ -1979,6 +1979,7 @@ mod tests {
         (address, task)
     }
 
+    #[expect(clippy::needless_pass_by_value)]
     fn reply(id: &serde_json::Value, result: serde_json::Value) -> serde_json::Value {
         serde_json::json!({"jsonrpc": "2.0", "id": id, "result": result})
     }
@@ -2090,7 +2091,7 @@ mod tests {
                             .with_protocol_version(ProtocolVersion::V_2025_11_25),
                     ))
                     .expect("an initialize result");
-                    vec![reply(&id, result)]
+                    vec![reply(id, result)]
                 }
                 Some("tools/call") => {
                     waiting = Some(id.clone());

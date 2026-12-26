@@ -23,8 +23,8 @@ size limit the oldest entries are dropped.
 2. **Enumerate the filesystem as *fact***: list the contents of the OS temp
    areas your shell environment points at — the daemon's private temp root and
    the platform's shared temp directory (`/tmp` on unix, the user's own temp
-   directory on Windows). The per-run folder itself is removed as a whole by the
-   run's completion flow, so you do not need to empty it. Delete temporary files
+   directory on Windows). The per-run folder itself is removed as a whole when this
+   cleanup completes, so you do not need to empty it. Delete temporary files
    that are attributable to THIS run — files whose creation this run's commands
    explain.
 3. **Report what you removed and what you left**, with paths. If nothing was

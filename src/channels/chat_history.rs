@@ -113,6 +113,33 @@ fn rows_to_entries(rows: &[Row]) -> Result<Vec<ChatHistoryEntry>> {
     Ok(entries)
 }
 
+/// Insert one chat-history row inside the caller's transaction (the acceptance transaction of an
+/// inbound message, or the turn-completion transaction).
+pub(crate) async fn insert_tx(
+    tx: &crate::db::TxGuard<'_>,
+    entry: &ChatHistoryInsert,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO chat_history \
+         (message_id, user_name, direction, content, agent_role, workspace, timestamp, \
+          reply_author, reply_snippet) \
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        db::params![
+            entry.message_id.clone(),
+            entry.user_name.clone(),
+            entry.direction.clone(),
+            entry.content.clone(),
+            entry.agent_role.clone(),
+            entry.workspace.clone(),
+            entry.timestamp.clone(),
+            entry.reply_reference.as_ref().map(|r| r.author.clone()),
+            entry.reply_reference.as_ref().map(|r| r.snippet.clone()),
+        ],
+    )
+    .await?;
+    Ok(())
+}
+
 impl ChatHistoryStore {
     /// `message_id` is a NanoID for dedup; the removal follows the write.
     pub async fn insert(&self, entry: &ChatHistoryInsert) -> Result<()> {

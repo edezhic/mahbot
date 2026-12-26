@@ -55,11 +55,11 @@ Usage:
                          commands, and its profile; 'mahbot workspace reference'
                          lists every action and field
   mahbot agents <operation> [flags]
-                         Hand work to any agent — dispatch a message, put a note
-                         into a running one, start a research round, list the
-                         active ones, stop one, or read a dispatch's result — and
-                         manage custom roles; the acknowledgement prints the
-                         branch name and the job id that 'mahbot agents result
+                         Hand work to any agent — send a message to an assistant,
+                         a branch, a manager or a custom role, or start an analysis
+                         run, list the active ones, stop one, or read a result —
+                         and manage custom roles; the acknowledgement prints the
+                         branch name and the message id that 'mahbot agents result
                          --job-id <id>' reads
   mahbot mcp <operation> [flags]
                          Add and connect MCP servers — remote over HTTP or local
@@ -383,12 +383,12 @@ const PROFILE_RESET: Operation = operation(
     )],
 );
 
-/// A dispatch's work: the same argument the old `send` family carried.
+/// The work of a `send`: self-contained, because the addressee sees nothing of the caller.
 const AGENTS_MESSAGE_FLAG: Flag = flag(
     "message",
     FlagKind::Value,
-    "The work to hand over; make it self-contained — the addressee cannot \
-     see your conversation (required)",
+    "The message: self-contained, because the addressee sees this text and \
+     nothing of your conversation (required)",
 );
 
 const AGENTS_ADDRESSEE_FLAG: Flag = flag(
@@ -397,115 +397,71 @@ const AGENTS_ADDRESSEE_FLAG: Flag = flag(
     crate::tools::send::ADDRESSEE_FLAG_HELP,
 );
 
-const AGENTS_PLACE_FLAG: Flag = flag(
-    "place",
+const AGENTS_ANALYSIS_FLAG: Flag = flag(
+    "analysis",
     FlagKind::Value,
-    "The folder the addressee works in: for 'manager', the managed \
-     workspace to message, by its managed name or its own folder; for \
-     'role', a folder path, or 'personal:<user>'; a worker or a worker \
-     branch works in a directory outside the managed workspaces (one \
-     inside is refused), and a managed workspace is entered from outside \
-     its pipeline only through its Manager — a pipeline stage's own \
-     dispatch may use its own managed workspace. A step that names no \
-     'place' works in the folder the nearest earlier step named — with \
-     none named anywhere before it, in your own workspace — and a folder \
-     named here is the one the chain's later steps work in when they name \
-     none",
+    "Start an analysis run instead of addressing a conversation: 'quick' is one \
+     round, 'deep' a multi-round investigation; refuses '--addressee', '--branch', \
+     '--name' and, for 'deep', '--workspace'",
+);
+
+const AGENTS_WORKSPACE_FLAG: Flag = flag(
+    "workspace",
+    FlagKind::Value,
+    "The folder the work runs in: a managed workspace's name (for 'manager' \
+     required; for 'branch'/'role' only from inside it), 'personal:<user>', or an \
+     absolute directory path. Omit for your own workspace; a 'deep' analysis \
+     refuses it",
 );
 
 const AGENTS_BRANCH_FLAG: Flag = flag(
     "branch",
     FlagKind::Value,
-    "The branch to continue or create — a worker branch's, or a custom \
-     role's own named branch (ASCII letters, digits, '_' and '-', at most \
-     32 chars)",
+    "The branch of a 'branch' address (omit for a generated name), or the named \
+     branch of a 'role' (ASCII letters, digits, '_' and '-', at most 32 chars)",
 );
 
 const AGENTS_NAME_FLAG: Flag = flag(
     "name",
     FlagKind::Value,
-    "The name the chosen address takes: for 'role', the custom role to \
-     start (it must exist); for 'guest', the account name of the guest whose \
-     own assistant receives the message",
+    "The custom role of a 'role' address, or the account of an 'assistant' address \
+     (omit for your own); for the custom-role operations, the role's name",
 );
 
 const AGENTS_FOR_FLAG: Flag = flag(
     "for",
     FlagKind::Value,
-    "Where this step's answer goes next, so one call runs a whole chain: a \
-     JSON object with an 'addressee' ('worker', 'worker_branch' or 'role'), \
-     that address's own 'place', 'branch' or 'name', and its own 'for' for \
-     the step after it — at most ten steps including this call. A step that \
-     names no 'place' works in the folder the nearest earlier step named. \
-     Only the final answer arrives; requires an explicit '--addressee'",
+    "Where this step's answer goes next, so one call runs a whole chain: a JSON \
+     object with an 'addressee' ('branch', 'manager' or 'role'), that address's own \
+     'branch', 'name' or 'workspace', and its own 'for' for the step after it — at \
+     most ten steps including this call. A step that names no 'workspace' works in \
+     the chain's own workspace. Only the final answer arrives; requires an explicit \
+     '--addressee'",
 );
 
 const AGENTS_EXTRACT_FLAG: Flag = flag(
     "extract",
     FlagKind::Value,
-    "The JSON schema the answer must come back as, inline or as @file: the \
-     answer then arrives as that JSON document instead of prose, and when \
-     it cannot be produced the whole answer is forwarded unchanged. \
-     Available for 'worker', 'worker_branch', 'manager' and 'role' only; \
-     requires an explicit '--addressee'",
+    "JSON schema of the answer — a transformation failure fails the row",
 );
 
-const AGENTS_DELIVER_FLAG: Flag = flag(
-    crate::tools::send::DELIVER_ARG,
+const AGENTS_IS_REQUEST_FLAG: Flag = flag(
+    "is_request",
     FlagKind::Present,
-    "Deliver the result to its addressee; on by default — write \
-     '--deliver=false' to suppress it: nothing is delivered, no notice and no \
-     failure, and the answer is readable only with 'mahbot agents result \
-     --job-id <id>'. Refused for 'assistant' and 'guest', where the message is the \
-     work itself",
-);
-
-/// The note a `message` puts into an agent that already exists.
-const AGENTS_NOTE_FLAG: Flag = flag(
-    "message",
-    FlagKind::Value,
-    "The note to put into the agent at its next round boundary, or as a new turn when \
-     idle; make it self-contained — the agent cannot see your conversation (required)",
+    "Whether an answer is awaited (default true); write '--is-request=false' to \
+     send a message that expects no answer",
 );
 
 const AGENTS_AGENT_FLAG: Flag = flag(
     "agent",
     FlagKind::Value,
-    "The branch name or the agent id, as 'mahbot agents list' shows it",
-);
-
-const AGENTS_ROLE_NAME_FLAG: Flag = flag(
-    "name",
-    FlagKind::Value,
-    "The custom role to start, when the note names no live agent — it must exist",
-);
-
-const AGENTS_QUESTION_FLAG: Flag = flag(
-    "message",
-    FlagKind::Value,
-    "The question for the analysts (required)",
-);
-
-const AGENTS_DEPTH_FLAG: Flag = flag(
-    "depth",
-    FlagKind::Value,
-    "'quick' for one round or 'deep' for a multi-round research",
-);
-
-const AGENTS_RESEARCH_PLACE_FLAG: Flag = flag(
-    "place",
-    FlagKind::Value,
-    "The folder a 'quick' round runs in: a managed workspace name \
-     or an absolute path — a managed workspace is entered from \
-     outside its pipeline only through its Manager, while a pipeline \
-     stage's own quick round may use its own managed workspace; a \
-     'deep' round refuses 'place'. Omit it for your own workspace",
+    "The branch name or the custom role name, as 'mahbot agents list' shows it",
 );
 
 const AGENTS_JOB_ID_FLAG: Flag = flag(
     "job_id",
     FlagKind::Value,
-    "The job id a dispatch's acknowledgement printed",
+    "The message id a send's acknowledgement printed",
 );
 
 /// The operation every family that publishes a reference uses; `mcp` lists it last.
@@ -920,61 +876,43 @@ pub(crate) const FAMILIES: &[Family] = &[
         word: "agents",
         tool: "agents",
         reference: None,
-        purpose: "Hand work to any agent — dispatch a message, put a note into a running one, \
-         start a research round, list the active ones, stop one, or read a dispatch's \
-         result — and manage custom roles. A dispatch finishes at once: its answer is \
-         injected into your assistant's conversation at its next round boundary if its turn \
-         is still running, or starts a new turn afterwards, and its acknowledgement prints \
-         the branch name and the job id 'mahbot agents result --job-id <id>' reads",
+        purpose: "Hand work to any agent — send a message to an assistant, a branch, a manager \
+         or a custom role, or start an analysis run, list the active ones, stop one, or read \
+         a result — and manage custom roles. A send's acknowledgement prints the branch name \
+         and the message id 'mahbot agents result --job-id <id>' reads",
         surface: Surface::Operations(&[
             operation(
-                "dispatch",
-                "Hand one message to an agent and finish — the answer is injected into \
-                 your assistant's conversation at its next round boundary if its turn is \
-                 still running, or starts a new turn afterwards, and the acknowledgement \
-                 prints the branch name and the job id 'mahbot agents result --job-id \
-                 <id>' reads",
+                "send",
+                "Hand one message to an addressee or start an analysis run; the \
+                 acknowledgement prints the branch name and the message id 'mahbot \
+                 agents result --job-id <id>' reads",
                 &[
                     AGENTS_MESSAGE_FLAG,
                     AGENTS_ADDRESSEE_FLAG,
-                    AGENTS_PLACE_FLAG,
+                    AGENTS_ANALYSIS_FLAG,
                     AGENTS_BRANCH_FLAG,
                     AGENTS_NAME_FLAG,
+                    AGENTS_WORKSPACE_FLAG,
                     AGENTS_FOR_FLAG,
                     AGENTS_EXTRACT_FLAG,
-                    AGENTS_DELIVER_FLAG,
-                ],
-            ),
-            operation(
-                "message",
-                "Put a note into an agent at its next round boundary, or as a new turn \
-                 when idle; a branch that is not running starts with the note as its \
-                 first step",
-                &[AGENTS_NOTE_FLAG, AGENTS_AGENT_FLAG, AGENTS_ROLE_NAME_FLAG],
-            ),
-            operation(
-                "research",
-                "Run a research round over a question and report the findings",
-                &[
-                    AGENTS_QUESTION_FLAG,
-                    AGENTS_DEPTH_FLAG,
-                    AGENTS_RESEARCH_PLACE_FLAG,
+                    AGENTS_IS_REQUEST_FLAG,
                 ],
             ),
             operation(
                 "list",
-                "List every active agent and dispatched job with its latest action",
+                "List every active agent and queued or running message with its latest \
+                 action",
                 &[],
             ),
             operation(
                 "stop",
-                "Stop a branch, a research round or a dispatched job at its next round \
-                 boundary; a job id also drops the report it has not delivered",
+                "Stop a branch, a role or a message at its next round boundary",
                 &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
             ),
             operation(
                 "result",
-                "Read a branch's or a job's state and answer, without waiting",
+                "Read a branch's, a role's or a message's state and answer, without \
+                 waiting",
                 &[AGENTS_AGENT_FLAG, AGENTS_JOB_ID_FLAG],
             ),
             operation(
@@ -3801,7 +3739,7 @@ mod tests {
         let Surface::Standalone(flags) = &family_of("read").surface else {
             panic!("'mahbot read' is a standalone family");
         };
-        let flags: &'static [Flag] = *flags;
+        let flags: &'static [Flag] = flags;
         let read = |tokens: &[&str]| -> Parsed {
             let tokens: Vec<String> = tokens.iter().map(ToString::to_string).collect();
             match parse_flags(None, "read", flags, &tokens) {
@@ -3821,7 +3759,6 @@ mod tests {
     /// forever, an endless device would exhaust memory. All of it is judged before anything is
     /// sent, naming the FLAG.
     #[test]
-    #[expect(clippy::too_many_lines)] // one section per way a named file can be unusable
     fn the_file_the_caller_names_must_be_a_regular_file_it_can_read() {
         let reason = parse("edit", "pdf-rotate", &["--path", "./no-such-file-here.pdf"])
             .err()

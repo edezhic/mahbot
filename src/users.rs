@@ -201,17 +201,65 @@ impl UserStore {
         }
     }
 
-    /// Delete an account and its channel bindings — its only child rows.
+    /// Delete an account, its channel bindings, its Assistant conversation and the unfinished work
+    /// on its behalf (`account`), addressed to it or running in its personal workspace.
     pub async fn delete_user(&self, name: &str) -> Result<()> {
-        let tx = self.conn.begin_tx().await?;
-        tx.execute(
-            "DELETE FROM user_channels WHERE user_name = ?1",
-            db::params![name],
+        let assistant = crate::conversations::find_named(
+            &self.conn,
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(name),
         )
         .await?;
-        tx.execute("DELETE FROM users WHERE name = ?1", db::params![name])
-            .await?;
-        tx.commit().await?;
+        let personal = crate::users::personal_workspace_name(name);
+        let assistant_id = assistant.as_ref().map(|conv| conv.id.clone());
+        let notify_id = assistant_id.clone();
+        let name_owned = name.to_string();
+        let conn = &self.conn;
+        let stopped = crate::db::write_tx(conn, move |tx| {
+            let name = name_owned.clone();
+            let personal = personal.clone();
+            let assistant_id = assistant_id.clone();
+            Box::pin(async move {
+                let mut stopped = crate::agent_messages::stop_account_rows_tx(
+                    tx,
+                    &name,
+                    Some("the account was deleted"),
+                )
+                .await?;
+                crate::agent_messages::extend_distinct(
+                    &mut stopped,
+                    crate::agent_messages::stop_workspace_rows_tx(
+                        tx,
+                        &personal,
+                        Some("the account was deleted"),
+                    )
+                    .await?,
+                );
+                tx.execute(
+                    "DELETE FROM user_channels WHERE user_name = ?1",
+                    db::params![name.as_str()],
+                )
+                .await?;
+                if let Some(conv_id) = assistant_id.as_deref() {
+                    crate::agent_messages::extend_distinct(
+                        &mut stopped,
+                        crate::conversations::delete_tx(tx, conv_id).await?,
+                    );
+                }
+                tx.execute(
+                    "DELETE FROM users WHERE name = ?1",
+                    db::params![name.as_str()],
+                )
+                .await?;
+                Ok::<Vec<String>, anyhow::Error>(stopped)
+            })
+        })
+        .await?;
+        if let Some(conv_id) = notify_id.as_deref() {
+            crate::conversations::after_delete(conv_id);
+        }
+        crate::agent_messages::signal_stopped(&stopped);
+        crate::agent_messages::settle_cleanups().await;
         Ok(())
     }
 
@@ -368,11 +416,12 @@ impl UserStore {
     /// Grant `tool` to `user_name`: idempotent, and never inserts a users row (a ghost user would
     /// show in the GUI).
     pub(crate) async fn add_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
-        self.update_grants(user_name, |grants| {
-            if grants.iter().any(|g| g == tool) {
+        let tool = tool.to_string();
+        self.update_grants(user_name, move |grants| {
+            if grants.iter().any(|g| g == &tool) {
                 return false;
             }
-            grants.push(tool.to_string());
+            grants.push(tool.clone());
             true
         })
         .await
@@ -382,9 +431,10 @@ impl UserStore {
     /// three cases it hit, so a missing user is reported instead of a false confirmation — a revoke
     /// never inserts a row either.
     pub(crate) async fn remove_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
-        self.update_grants(user_name, |grants| {
+        let tool = tool.to_string();
+        self.update_grants(user_name, move |grants| {
             let before = grants.len();
-            grants.retain(|g| g != tool);
+            grants.retain(|g| g != &tool);
             grants.len() != before
         })
         .await
@@ -417,33 +467,43 @@ impl UserStore {
     async fn update_grants(
         &self,
         user_name: &str,
-        mutate: impl FnOnce(&mut Vec<String>) -> bool,
+        mutate: impl FnMut(&mut Vec<String>) -> bool + Send + 'static,
     ) -> Result<GrantChange> {
-        let tx = self.conn.begin_tx().await?;
-        let rows = tx
-            .query(
-                "SELECT granted_tools FROM users WHERE name = ?1",
-                db::params![user_name],
-            )
-            .await?;
-        let Some(row) = rows.first() else {
-            tx.rollback().await?;
-            return Ok(GrantChange::NoUser);
-        };
-        let mut grants = parse_grants(row.get::<Option<String>>(0)?)?;
-        if !mutate(&mut grants) {
-            tx.rollback().await?;
-            return Ok(GrantChange::Unchanged);
-        }
-        // A push is the one thing that can break the parsed set's sorted order.
-        grants.sort();
-        tx.execute(
-            "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
-            db::params![serde_json::to_string(&grants)?, user_name],
-        )
-        .await?;
-        tx.commit().await?;
-        Ok(GrantChange::Changed)
+        let conn = &self.conn;
+        let user_name = user_name.to_string();
+        let mutate = std::sync::Arc::new(Mutex::new(mutate));
+        crate::db::write_tx(conn, move |tx| {
+            let user_name = user_name.clone();
+            let mutate = std::sync::Arc::clone(&mutate);
+            Box::pin(async move {
+                let rows = tx
+                    .query(
+                        "SELECT granted_tools FROM users WHERE name = ?1",
+                        db::params![user_name.as_str()],
+                    )
+                    .await?;
+                let Some(row) = rows.first() else {
+                    return Ok(GrantChange::NoUser);
+                };
+                let mut grants = parse_grants(row.get::<Option<String>>(0)?)?;
+                let changed = {
+                    let mut guard = mutate.lock().unwrap_poison();
+                    (*guard)(&mut grants)
+                };
+                if !changed {
+                    return Ok(GrantChange::Unchanged);
+                }
+                // A push is the one thing that can break the parsed set's sorted order.
+                grants.sort();
+                tx.execute(
+                    "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
+                    db::params![serde_json::to_string(&grants)?, user_name.as_str()],
+                )
+                .await?;
+                Ok(GrantChange::Changed)
+            })
+        })
+        .await
     }
 }
 
@@ -799,6 +859,7 @@ pub fn resolve_workspace_for_user_name(user_name: &str) -> Workspace {
 }
 
 #[must_use]
+#[cfg(test)]
 fn is_pinned_role(role: Role) -> bool {
     matches!(role, Role::Assistant)
 }
@@ -807,6 +868,7 @@ fn is_pinned_role(role: Role) -> bool {
 /// a non-personal workspace is re-pinned, another user's personal one too, and `None` refuses the
 /// routing — an empty `user_name` has no identity to pin to.
 #[must_use]
+#[cfg(test)]
 pub(crate) fn enforce_personal_pinning(
     role: Role,
     workspace_name: &str,
@@ -907,6 +969,15 @@ pub async fn is_admin(user_name: &str) -> bool {
             warn!(error = %e, user_name, "Failed to read the admin account");
             false
         })
+}
+
+/// Whether an account with `user_name` exists (the admin always does). A read fault fails closed
+/// (`false`), so an unknown sender gets the single channel reply.
+pub async fn account_exists(user_name: &str) -> bool {
+    let Some(store) = USER_STORE.get() else {
+        return false;
+    };
+    store.find_by_name(user_name).await.ok().flatten().is_some()
 }
 
 /// The tools granted to `user_name`; a failed read is reported, not answered as "no grants".

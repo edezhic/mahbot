@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use crate::retry::{FailureClass, RetryFailureRecord, RetryLoop, RetryPolicy};
-use crate::{ChatRequest, ChatRequestMeta, ChatResponse, Workspace};
+use crate::{ChatRequest, ChatResponse, Workspace};
 
 /// One member of a group: a flat global item id (the `{id}: {text}` input numbering), resolved to
 /// (agent, text) by the operation's [`ItemTable`], never by the model. The id raised first is `id`;
@@ -128,18 +128,12 @@ impl<'a> ItemTable<'a> {
     }
 
     #[must_use]
-    pub(crate) fn resolve_index(&self, id: usize) -> Option<(usize, usize)> {
-        self.rows.get(id).copied()
-    }
-
-    #[must_use]
     fn agent(&self, id: usize) -> Option<usize> {
         self.rows.get(id).map(|r| r.0)
     }
 }
 
-/// Distinct cited agent ids of a group, sorted. Collapsed ids count too, so the bracket reflects
-/// every agent behind a representative.
+/// Distinct cited agent ids of a group, sorted. Collapsed ids count too.
 #[must_use]
 pub(crate) fn distinct_agents(group: &GroupingGroup, table: &ItemTable<'_>) -> Vec<usize> {
     let mut agents: Vec<usize> = group
@@ -150,16 +144,6 @@ pub(crate) fn distinct_agents(group: &GroupingGroup, table: &ItemTable<'_>) -> V
     agents.sort_unstable();
     agents.dedup();
     agents
-}
-
-/// `[n/N]`, with ` · DISPUTED` appended only for a genuine contradiction.
-#[must_use]
-pub(crate) fn bracket_label(n: usize, n_valid: usize, disputed: bool) -> String {
-    if disputed {
-        format!("[{n}/{n_valid} · DISPUTED]")
-    } else {
-        format!("[{n}/{n_valid}]")
-    }
 }
 
 #[must_use]
@@ -732,11 +716,7 @@ pub(crate) async fn run_grouping_repair(
             loop_state.record_trail_only(rec);
         }
         let final_class = loop_state.final_class();
-        let exhausted = crate::retry::RetryExhausted::with_last_raw(
-            loop_state.into_failures(),
-            final_class,
-            None,
-        );
+        let exhausted = crate::retry::RetryExhausted::new(loop_state.into_failures(), final_class);
         crate::stats::record_llm_failure(&request, operation_started, &exhausted);
         return RepairOutcome::Fallback;
     }
@@ -767,6 +747,7 @@ pub(crate) async fn run_grouping_repair(
 
 /// Grouping request with the consumer-supplied system prompt, user material and model settings.
 #[expect(clippy::too_many_arguments)]
+#[cfg(test)]
 pub(crate) fn grouping_request(
     ws: &Workspace,
     purpose: &'static str,
@@ -789,7 +770,7 @@ pub(crate) fn grouping_request(
         max_tokens,
         reasoning_effort,
         provider,
-        meta: Some(ChatRequestMeta {
+        meta: Some(crate::ChatRequestMeta {
             purpose,
             agent_id: format!("grouping_{}_{}", ws.name, crate::generate_suffix()),
             role: "grouping".to_string(),
@@ -909,7 +890,7 @@ mod tests {
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
     async fn a_reference_only_repair_round_keeps_going() {
-        crate::util::test::init_management_test_stores().await;
+        crate::util::test::init_test_stores().await;
         let _policy_guard =
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = std::sync::Arc::new(

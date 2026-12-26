@@ -1,28 +1,23 @@
-//! Pipeline orchestration — the single-puller dispatch driver over `tickets.phase`.
+//! Pipeline orchestration — the single-puller driver over `tickets.phase` and the new messaging
+//! model.
 //!
-//! The poll loop ([`run_management`]) is the ONLY way a stage's work starts. Each phase owns a
-//! short-lived `jobs` row whose `kind` equals the ticket's phase; the ticket's `phase` is the sole
-//! durable running truth. The puller:
+//! The poll loop ([`run_management`]) is the only way a stage's work starts. Each working ticket
+//! owns one named `Kind::Stage` conversation; the ticket's `phase` is the durable running truth and
+//! the stage conversation's active top-level row is the pass occupancy:
 //!
-//! 1. claims `Backlog -> Analysis` and `Queued -> InDevelopment`,
-//! 2. creates a fresh phase job for any ticket in a working phase that has none (atomic via the
-//!    unique `(kind, ticket_id)` index),
-//! 3. spawns the phase body that runs the stage to completion.
-//!
-//! The body transitions the ticket and deletes its own job; the next job is created on a later
-//! tick. There is no finalizer dispatch and no in-memory dispatch latch — the only in-memory state
-//! is the running-body registry ([`PHASE_BODIES_RUNNING`]), which stops a second body on one job
-//! during the pre-roster window.
+//! 1. claim `Backlog -> Analysis` and `Queued -> InDevelopment`,
+//! 2. for every ticket in a working phase whose stage conversation has no active top-level row,
+//!    place one new pass row (a new top-level stage message),
+//! 3. the stage engine ([`stage_engine::run`]) runs the pass, places its slot rows, and advances
+//!    the ticket when the slots are terminal.
 //!
 //! The gate ([`process_single_workspace`]) runs the pipeline only for a workspace that is unpaused,
 //! past its first discovery and staffed with a confirmed profile: a freeze, an unrun or failed
-//! discovery and an unconfirmed profile hold every claim and job creation. A workspace runs one
-//! ticket at a time through development, verification and sanitation. A workspace holding a failed
-//! ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim.
+//! discovery and an unconfirmed profile hold every claim and pass creation. A workspace holding a
+//! failed ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim.
 //!
-//! A stage whose death STOPS the workspace — development, verification, sanitation — records a
-//! [`notice`] for its Manager: the row is the death, not its text, and only a Manager turn that ran
-//! to completion consumes it.
+//! A stage death pauses the workspace and leaves one notice row in the Manager's conversation (see
+//! [`stage_engine`] and [`notice`]).
 
 pub mod analysis;
 pub mod board;
@@ -30,39 +25,20 @@ pub mod chronicle;
 pub mod development;
 pub mod notice;
 pub mod sanitation;
+pub(crate) mod stage_engine;
 #[cfg(test)]
 mod tests;
 pub(crate) mod verdict;
 pub mod verification;
 
-use std::collections::{BTreeMap, HashSet};
-use std::fmt::Write;
-use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use futures_util::future::join_all;
-use tracing::{Instrument, debug, error, info, warn};
+use tracing::{debug, error, info, warn};
 
-use crate::agent::message_router;
-use crate::agent::role::SYSTEM_ROLE;
-use crate::agent::run_agent;
-use crate::db::TxGuard;
-use crate::git::commands::{list_new_or_untracked_files, run_git_status};
-use crate::outcome::Outcome;
-use crate::pipeline::board::{BoardStore, PIPELINE_ACTOR, Ticket, TicketPhase};
-use crate::prompt::{load_prompt, substitute};
-use crate::util::UnwrapPoison;
-use crate::workspace_profile::{Profile, Slot, SlotRole, Staffed};
-use crate::{Agent, Role, Workspace, WorkspaceStatus};
-
-pub(crate) use verdict::{
-    AgentSlot, ExtractionMode, JointRound, MemberOutcome, ParallelVerdict, build_round_grouping,
-    deserialize_verdict_outcome, issue_grade, render_joint_comment, round_member_failed,
-    serialize_verdict_outcome, validate_blocker_verification, validate_verdict_score,
-};
-
-use development::finalize_engineer_stage;
-use sanitation::finalize_sanitation_stage;
+use crate::pipeline::board::{BoardStore, Ticket, TicketPhase};
+use crate::workspace_profile::Staffed;
+use crate::{Workspace, WorkspaceStatus};
 
 #[inline]
 fn board() -> &'static BoardStore {
@@ -76,46 +52,32 @@ pub(crate) async fn git_usable(ws: &Workspace) -> bool {
         && crate::git::commands::is_git_repo(ws.as_path())
 }
 
-/// In-memory registry of phase-body job ids with a live spawned body. Runtime transport only —
-/// `tickets.phase` plus the job/roster remain the authority. It closes the sub-second window
-/// between a job's creation and its body's first roster write: the unique `(kind, ticket_id)` index
-/// prevents duplicate *jobs*, this registry duplicate *bodies* on one job.
-static PHASE_BODIES_RUNNING: LazyLock<std::sync::Mutex<HashSet<String>>> =
-    LazyLock::new(|| std::sync::Mutex::new(HashSet::new()));
-
-/// Claim a phase body's spawn slot; `false` = one is already live, do not re-spawn.
-fn claim_phase_body(job_id: &str) -> bool {
-    PHASE_BODIES_RUNNING
-        .lock()
-        .unwrap_poison()
-        .insert(job_id.to_string())
+/// One slot's assembled prompt and identity, returned by a phase's slot builder.
+#[derive(Debug, Clone)]
+pub(crate) struct SlotSpec {
+    pub role: String,
+    pub task: String,
+    pub cohort: String,
 }
 
-fn release_phase_body(job_id: &str) {
-    PHASE_BODIES_RUNNING.lock().unwrap_poison().remove(job_id);
+/// The role name a staffed slot runs as: the custom role's own name, or the shipped role's token.
+pub(crate) fn staffed_role_name(staffed: &Staffed) -> String {
+    staffed
+        .name()
+        .map_or_else(|| staffed.role().as_str().to_string(), str::to_string)
 }
 
-struct PhaseBodyGuard(String);
+/// Maximum tolerated bounces from the post-development stages before the workspace pauses for
+/// Manager triage.
+pub const MAX_BOUNCES: usize = 10;
 
-impl Drop for PhaseBodyGuard {
-    fn drop(&mut self) {
-        release_phase_body(&self.0);
-    }
-}
+/// GUI bounce-badge escalation threshold: at or below it the badge stays muted, above it the
+/// prereq-indicator warning yellow.
+pub const BOUNCE_BADGE_WARNING_THRESHOLD: usize = 5;
 
-/// The pipeline boot + poll driver: boot recovery, reclassification of stranded analyzing
-/// workspaces, then the single-puller poll every 100 milliseconds.
+/// The pipeline boot + poll driver: reclassification of stranded analyzing workspaces, then the
+/// single-puller poll every 100 milliseconds.
 pub async fn run_management() {
-    let resumable = match crate::jobs::recover_from_restart().await {
-        Ok(r) => r,
-        Err(e) => {
-            error!(error = %e, "Boot recovery scan failed — proceeding without resume");
-            Vec::new()
-        }
-    };
-
-    // Still 'analyzing' at startup is a crashed mid-discovery run: reclassify to 'pending' so
-    // pickup retries. Must precede the poll.
     if let Err(e) = crate::workspace::store()
         .reclassify_analyzing_to_pending()
         .await
@@ -123,10 +85,6 @@ pub async fn run_management() {
         warn!(error = %e, "Boot recovery: failed to reclassify stranded analyzing workspaces");
     }
 
-    resume_jobs(resumable).await;
-
-    // 100ms cadence: claim and job creation react ~10x faster than a 1s tick. If DB load surfaces,
-    // cheapen the round rather than raise this interval.
     let interval = Duration::from_millis(100);
     loop {
         if !crate::shutdown::sleep_or_shutdown_or_drain(interval).await {
@@ -180,7 +138,7 @@ async fn process_single_workspace(ws: Workspace) {
             WorkspaceStatus::Pending | WorkspaceStatus::Failed
         )
     {
-        tracing::debug!(
+        debug!(
             workspace = %ws.name,
             paused = ws.paused,
             status = %ws.status,
@@ -189,55 +147,19 @@ async fn process_single_workspace(ws: Workspace) {
         return;
     }
 
-    // The pipeline's own gate: an unconfirmed profile means no claim and no phase job this round.
+    // The pipeline's own gate: an unconfirmed profile means no claim and no pass this round.
     let read = crate::workspace_profile::read(&ws);
     if let Some(reason) = crate::workspace::pipeline_gate(&read) {
-        tracing::debug!(
+        debug!(
             workspace = %ws.name,
             reason = %reason,
             "Workspace pipeline waits — skipping claim/dispatch for this round"
         );
         return;
     }
-    // The staffing, read once and shared by the claim and the dispatch: a stage whose staffed role
-    // cannot be read is not dispatched at all, since its body would only bail and be re-driven
-    // every tick.
-    let staffing = StageStaffing::resolve(&read.profile).await;
 
-    run_claim_pipeline(&ws, &staffing).await;
-
-    dispatch_working_phases(&ws, &staffing).await;
-}
-
-/// What one tick decided about the stage staffing: the claim and the dispatch read one decision,
-/// and a stage whose staffed role cannot be read runs nothing.
-struct StageStaffing {
-    slots: BTreeMap<Slot, SlotRole>,
-}
-
-impl StageStaffing {
-    async fn resolve(profile: &Profile) -> Self {
-        let mut slots = BTreeMap::new();
-        for slot in Slot::ALL {
-            slots.insert(slot, profile.staffed(slot).await);
-        }
-        Self { slots }
-    }
-
-    fn roles(&self, phase: TicketPhase) -> impl Iterator<Item = &SlotRole> + '_ {
-        self.slots
-            .iter()
-            .filter(move |(slot, _)| slot.stage() == phase)
-            .map(|(_, role)| role)
-    }
-
-    /// Whether `phase` can run at all: a slot staffed with a role the store could not be read for
-    /// runs nothing.
-    fn runnable(&self, phase: TicketPhase) -> bool {
-        !self
-            .roles(phase)
-            .any(|role| matches!(role, SlotRole::Waiting(_)))
-    }
+    run_claim_pipeline(&ws).await;
+    dispatch_working_phases(&ws).await;
 }
 
 /// Claim a pending workspace into its first discovery, returning the fresh post-claim
@@ -305,189 +227,9 @@ async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
     Some((generation, discover_diagnostics))
 }
 
-/// The role that staffs a stage this round, or `None` when the owner's named role could not be
-/// read.
-async fn stage_staffing(profile: &Profile, slot: Slot) -> Option<Staffed> {
-    profile.staffed(slot).await.run()
-}
-
-/// The stages whose phase jobs this round may create or re-drive. A stage whose staffed role cannot
-/// be read waits.
-fn dispatchable_stages(
-    tickets: Vec<(TicketPhase, Ticket)>,
-    staffing: &StageStaffing,
-) -> Vec<(TicketPhase, Ticket)> {
-    tickets
-        .into_iter()
-        .filter(|(phase, ticket)| {
-            if !staffing.runnable(*phase) {
-                debug!(
-                    ticket = %ticket.id,
-                    phase = %phase,
-                    "A staffed role of this stage cannot be read — the stage waits for a later tick"
-                );
-                return false;
-            }
-            true
-        })
-        .collect()
-}
-
-/// Create a phase job (and spawn its body) for every ticket in a working phase that has no launched
-/// job, from one snapshot per tick in phase-major dispatch order; the unique `(kind, ticket_id)`
-/// index makes the create-once claim atomic.
-async fn dispatch_working_phases(ws: &Workspace, staffing: &StageStaffing) {
-    let conn = &crate::session::store().conn;
-    let tickets = match board().list_working_tickets(&ws.name).await {
-        Ok(t) => t,
-        Err(e) => {
-            warn!(workspace = %ws.name, error = %e, "Failed to list working-phase tickets");
-            return;
-        }
-    };
-    for (phase, ticket) in dispatchable_stages(tickets, staffing) {
-        match crate::jobs::find_phase_job(conn, &ticket.id, phase).await {
-            Ok(Some(job)) => {
-                // Re-drive a job whose body is NOT running: a crash or pause-freeze leaves it in
-                // place with no live body. The registry claim is atomic, so one tick respawns.
-                let has_agents = crate::jobs::job_has_launched_agents(conn, &job.id)
-                    .await
-                    .unwrap_or(true);
-                if has_agents {
-                    continue;
-                }
-                if !claim_phase_body(&job.id) {
-                    continue;
-                }
-                info!(ticket = %ticket.id, phase = %phase, job = %job.id, "Re-driving idle phase job");
-                spawn_phase_body(phase, Arc::new(ticket), ws.clone(), job.id);
-                continue;
-            }
-            Ok(None) => {}
-            Err(e) => {
-                warn!(ticket = %ticket.id, phase = %phase, error = %e, "Failed to check phase job");
-                continue;
-            }
-        }
-        let (task, role) = phase_task(&ticket, phase);
-        let job_id = crate::generate_id();
-        // Claim the spawn slot before inserting the job, so a concurrent tick cannot re-drive it
-        // before the body writes its first roster row.
-        claim_phase_body(&job_id);
-        if let Err(e) = crate::jobs::spawn_job(
-            conn,
-            &job_id,
-            &task,
-            &ws.name,
-            "",
-            "",
-            role,
-            &[],
-            &crate::jobs::SpawnChild::Phase {
-                phase,
-                ticket_id: ticket.id.clone(),
-            },
-            crate::jobs::Dispatch::default(),
-        )
-        .await
-        {
-            release_phase_body(&job_id);
-            warn!(ticket = %ticket.id, phase = %phase, error = %e, "Failed to create phase job (concurrent creation is a no-op)");
-            continue;
-        }
-        debug!(ticket = %ticket.id, phase = %phase, job = %job_id, "Created phase job — dispatching phase body");
-        spawn_phase_body(phase, Arc::new(ticket), ws.clone(), job_id);
-    }
-}
-
-fn phase_task(ticket: &Ticket, phase: TicketPhase) -> (String, Role) {
-    match phase {
-        TicketPhase::Analysis => (analyst_task_prompt(ticket), Role::Analyst),
-        _ => (format!("Implement ticket {}", ticket.title), Role::Engineer),
-    }
-}
-
-fn analyst_task_prompt(ticket: &Ticket) -> String {
-    if ticket.filed_by_maintainer() {
-        crate::prompt::load_prompt("analyze/maintainer_ticket.md")
-    } else {
-        crate::prompt::load_prompt("analyze/manager_ticket.md")
-    }
-}
-
-/// Re-fetch the ticket with comments so the body's work message and `<current-ticket>` render the
-/// live thread, including bounce feedback added after the last round: the poll lists tickets with
-/// `LoadComments::No`. Falls back to the poll copy so a body is never dropped.
-async fn ticket_with_comments(ticket: Arc<Ticket>) -> Arc<Ticket> {
-    match board().get_ticket(&ticket.id).await {
-        Ok(Some(fresh)) => Arc::new(fresh),
-        Ok(None) | Err(_) => ticket,
-    }
-}
-
-/// Spawn the phase body in a detached, panic-safe task. The caller already claimed the spawn slot;
-/// the RAII guard releases it on every exit path.
-fn spawn_phase_body(phase: TicketPhase, ticket: Arc<Ticket>, ws: Workspace, job_id: String) {
-    let span = tracing::info_span!("ticket", ticket = %ticket.id, workspace = %ws.name);
-    let log_job_id = job_id.clone();
-    let guard_job = job_id.clone();
-    tokio::spawn(
-        async move {
-            let _guard = PhaseBodyGuard(guard_job);
-            let ticket = ticket_with_comments(ticket).await;
-            let panic_ticket = Arc::clone(&ticket);
-            let run: futures_util::future::BoxFuture<'static, ()> = match phase {
-                TicketPhase::Analysis => Box::pin(analysis::run(ticket, ws, job_id)),
-                TicketPhase::InDevelopment => Box::pin(development::run(ticket, ws, job_id)),
-                TicketPhase::Verification => Box::pin(verification::run(ticket, ws, job_id)),
-                TicketPhase::InSanitation => Box::pin(sanitation::run(ticket, ws, job_id)),
-                _ => {
-                    error!(
-                        ticket = %ticket.id,
-                        phase = %phase,
-                        "spawn_phase_body called for a non-working phase",
-                    );
-                    return;
-                }
-            };
-            if let Err(payload) =
-                futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(run)).await
-            {
-                let message = crate::util::panic_message(&*payload);
-                error!(
-                    ticket = %panic_ticket.id,
-                    phase = %phase,
-                    job = %log_job_id,
-                    panic = %message,
-                    "Phase body panicked — resetting for a fresh attempt",
-                );
-                // A body that recorded its death before crashing keeps that one notice: one attempt
-                // records one notice.
-                reset_phase_attempt(
-                    &panic_ticket,
-                    phase,
-                    &log_job_id,
-                    Some(notice::Cause::Panic(crate::util::failure_detail(
-                        &message,
-                        "stage crash",
-                    ))),
-                )
-                .await;
-            }
-        }
-        .instrument(span),
-    );
-}
-
-/// The single prompt-driven claim pipeline: Backlog→Analysis (5s grace) and Queued→InDevelopment
-/// (occupancy and failed-sibling gates enforced).
-///
-/// `staffing` is the tick's reading: a stage whose staffed role cannot be read runs nothing.
-///
-/// Each claim is gated on a read-only existence probe over the SAME predicate and now/cutoff, so no
-/// one-tick false negative. The probe is a cost gate only; probe errors MUST fail open
-/// (`unwrap_or(true)`), since a false negative would stall the pipeline.
-async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
+/// Claim `Backlog -> Analysis` and `Queued -> InDevelopment` from the board. The queued claim's
+/// predicate already parks the workspace while a failed ticket awaits Manager triage.
+async fn run_claim_pipeline(ws: &Workspace) {
     // The claim-time clock, computed once per round and shared by the probes AND the claims, so
     // eligibility is never evaluated against a different instant.
     let now = crate::db::now();
@@ -503,308 +245,109 @@ async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
     {
         debug!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
     }
-    if staffing.runnable(TicketPhase::InDevelopment)
-        && board()
-            .queued_claim_candidate_exists(&ws.name)
-            .await
-            .unwrap_or(true)
+    if board()
+        .queued_claim_candidate_exists(&ws.name)
+        .await
+        .unwrap_or(true)
         && let Ok(Some(ticket)) = board().claim_queued_for_development(&ws.name, now).await
     {
         debug!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
     }
 }
 
-const PHASE_GATE_BAIL_REASON: &str = "ticket not in expected phase";
-
-/// Maximum tolerated bounces from the post-development stages before the ticket fails (the 11th
-/// fails).
-pub const MAX_BOUNCES: usize = 10;
-
-/// GUI bounce-badge escalation threshold: at or below it the badge stays muted, above it the
-/// prereq-indicator warning yellow.
-pub const BOUNCE_BADGE_WARNING_THRESHOLD: usize = 5;
-
-/// Every [`BOUNCE_NOTICE_INTERVAL`]-th return to development the Manager gets a bounce warning. See
-/// [`bounce_notice_mark`].
-const BOUNCE_NOTICE_INTERVAL: usize = 2;
-
-/// `true` only when the board says the ticket is still in `expected_phase` — fail-closed, so a
-/// moved, gone or unreadable ticket all answer `false`.
-#[must_use]
-async fn is_ticket_in_phase(ticket_id: &str, expected_phase: TicketPhase) -> bool {
-    matches!(
-        ticket_left_phase(ticket_id, expected_phase).await,
-        Some(false)
-    )
-}
-
-/// Whether the ticket provably left `expected_phase`: `Some(true)` when the board says it did,
-/// `Some(false)` when it is still there, `None` when the board cannot be read. A wait keeps waiting
-/// on `None`; a stage gate treats it as "not this stage".
-pub(crate) async fn ticket_left_phase(
-    ticket_id: &str,
-    expected_phase: TicketPhase,
-) -> Option<bool> {
-    match board().get_ticket_phase(ticket_id).await {
-        Ok(Some(phase)) => {
-            let left = phase != expected_phase;
-            if left {
-                debug!(
-                    ticket = %ticket_id,
-                    expected_phase = %expected_phase,
-                    actual = %phase,
-                    "Ticket moved externally — bailing out",
-                );
-            }
-            Some(left)
-        }
-        Ok(None) => {
-            debug!(ticket = %ticket_id, "Ticket not found — row missing (violates architecture invariant)");
-            Some(true)
-        }
+/// Place one new pass row for every working ticket whose stage conversation has no active
+/// top-level row. The stage row is nobody's (`sender = SYSTEM`) and is a request so the stage body
+/// wakes and runs it.
+async fn dispatch_working_phases(ws: &Workspace) {
+    let tickets = match board().list_working_tickets(&ws.name).await {
+        Ok(tickets) => tickets,
         Err(e) => {
-            warn!(ticket = %ticket_id, error = %e, "Failed to check ticket phase");
-            None
-        }
-    }
-}
-
-/// Bail when the ticket is no longer in the expected phase: complete the phase job and return
-/// `true`. Guards both a `run` prologue and a mid-round body a fresh attempt superseded.
-#[must_use]
-async fn guard_job_phase(ticket_id: &str, expected: TicketPhase, job_id: &str) -> bool {
-    if !is_ticket_in_phase(ticket_id, expected).await {
-        if let Err(e) = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await {
-            warn!(
-                ticket = %ticket_id,
-                job = %job_id,
-                error = %e,
-                "Failed to complete job after phase-moved",
-            );
-        }
-        return true;
-    }
-    false
-}
-
-#[derive(Debug, Copy, Clone, PartialEq, Eq)]
-enum NotifyPolicy {
-    Notify,
-    Buffer,
-}
-
-#[derive(Debug)]
-pub(crate) struct TransitionCtx<'t, 'l> {
-    ticket: &'t Ticket,
-    source: TicketPhase,
-    target: TicketPhase,
-    notify: NotifyPolicy,
-    log_label: &'l str,
-    actor: &'l str,
-    breaker_trip: bool,
-    /// The return-to-development count for the Manager's bounce warning; `Some` only on a bounce
-    /// that lands on the notice grid, which is what forces immediate notification.
-    bounce_notice: Option<i64>,
-}
-
-impl<'t, 'l> TransitionCtx<'t, 'l> {
-    fn new(
-        ticket: &'t Ticket,
-        source: TicketPhase,
-        target: TicketPhase,
-        notify: NotifyPolicy,
-        log_label: &'l str,
-        actor: &'l str,
-    ) -> Self {
-        Self {
-            ticket,
-            source,
-            target,
-            notify,
-            log_label,
-            actor,
-            breaker_trip: false,
-            bounce_notice: None,
-        }
-    }
-    fn notifying(
-        ticket: &'t Ticket,
-        source: TicketPhase,
-        target: TicketPhase,
-        log_label: &'l str,
-        actor: &'l str,
-    ) -> Self {
-        Self::new(
-            ticket,
-            source,
-            target,
-            NotifyPolicy::Notify,
-            log_label,
-            actor,
-        )
-    }
-    pub(crate) fn buffered(
-        ticket: &'t Ticket,
-        source: TicketPhase,
-        target: TicketPhase,
-        log_label: &'l str,
-        actor: &'l str,
-    ) -> Self {
-        Self::new(
-            ticket,
-            source,
-            target,
-            NotifyPolicy::Buffer,
-            log_label,
-            actor,
-        )
-    }
-    fn with_breaker(mut self, breaker_trip: bool) -> Self {
-        self.breaker_trip = breaker_trip;
-        self
-    }
-    fn with_bounce_notice(mut self, bounce_notice: Option<i64>) -> Self {
-        self.bounce_notice = bounce_notice;
-        self
-    }
-}
-
-#[must_use]
-async fn with_comment_and_transition<F>(ctx: TransitionCtx<'_, '_>, write_comments: F) -> Outcome
-where
-    F: AsyncFnOnce(&TxGuard<'_>) -> anyhow::Result<()>,
-{
-    let outcome = match crate::db::with_tx_outcome(
-        &board().conn,
-        &ctx.ticket.id,
-        ctx.log_label,
-        async move |tx| {
-            write_comments(tx).await?;
-            BoardStore::transition_to_tx(
-                tx,
-                &ctx.ticket.id,
-                Some(ctx.source),
-                ctx.target,
-                ctx.actor,
-            )
-            .await
-        },
-    )
-    .await
-    {
-        Ok(true) => Outcome::Done,
-        Ok(false) => {
-            debug!(
-                ticket = %ctx.ticket.id,
-                "{}: ticket moved externally while in {} — finalization skipped (nothing written)",
-                ctx.log_label, ctx.source,
-            );
-            Outcome::Superseded
-        }
-        Err(e) => {
-            warn!(
-                ticket = %ctx.ticket.id,
-                error = ?e,
-                "{}: transition to {} failed",
-                ctx.log_label, ctx.target,
-            );
-            Outcome::Failed
+            warn!(workspace = %ws.name, error = %e, "Failed to list working-phase tickets");
+            return;
         }
     };
-
-    if matches!(outcome, Outcome::Done) {
-        match ctx.notify {
-            NotifyPolicy::Notify => notify_ticket(&ctx).await,
-            NotifyPolicy::Buffer => {}
+    let connection = &crate::session::store().conn;
+    let admin = crate::users::ADMIN_USER_NAME;
+    for (phase, ticket) in tickets {
+        // Occupancy: the stage conversation plus the active top-level row, checked and placed in
+        // ONE transaction (one active stage row per ticket).
+        let task = phase_task_text(&ticket, phase);
+        let ticket_id = ticket.id.clone();
+        let ws_name = ws.name.clone();
+        let expected_phase = phase.as_ref().to_string();
+        let placed = crate::db::write_tx(connection, move |tx| {
+            let task = task.clone();
+            let ticket_id = ticket_id.clone();
+            let ws_name = ws_name.clone();
+            let expected_phase = expected_phase.clone();
+            Box::pin(async move {
+                let task = task.as_str();
+                let ticket_id = ticket_id.as_str();
+                let ws_name = ws_name.as_str();
+                let stage_conv = crate::conversations::ensure_named_tx(
+                    tx,
+                    &crate::conversations::NewConversation::new(crate::conversations::Kind::Stage)
+                        .ticket(ticket_id.to_string())
+                        .workspace(ws_name.to_string())
+                        .account(admin),
+                )
+                .await?;
+                let current_phase: Option<String> = tx
+                    .query(
+                        "SELECT phase FROM tickets WHERE id = ?1",
+                        crate::db::params![ticket_id],
+                    )
+                    .await?
+                    .first()
+                    .and_then(|row| row.get::<String>(0).ok());
+                if current_phase.as_deref() != Some(expected_phase.as_str()) {
+                    return Ok(None);
+                }
+                if crate::agent_messages::active_top_level_row_tx(tx, &stage_conv.id)
+                    .await?
+                    .is_some()
+                {
+                    return Ok(None);
+                }
+                let msg = crate::agent_messages::NewMessage::new(
+                    stage_conv.id.clone(),
+                    crate::agent_messages::SYSTEM,
+                    task.to_string(),
+                )
+                .request(true)
+                .workspace(ws_name.to_string());
+                let id = crate::agent_messages::insert_tx(tx, &msg).await?;
+                Ok(Some((stage_conv.id, id)))
+            })
+        })
+        .await;
+        match placed {
+            Ok(Some((conv_id, _))) => {
+                crate::agent_messages::wake(&conv_id);
+                debug!(ticket = %ticket.id, phase = %phase, "Placed a stage pass");
+            }
+            Ok(None) => {}
+            Err(e) => {
+                warn!(
+                    ticket = %ticket.id,
+                    workspace = %ws.name,
+                    error = %e,
+                    "Failed to place a stage pass"
+                );
+            }
         }
     }
-    outcome
 }
 
-#[must_use]
-async fn comment_and_transition(
-    ctx: TransitionCtx<'_, '_>,
-    role: &str,
-    role_name: Option<&str>,
-    text: &str,
-) -> Outcome {
-    let ticket = ctx.ticket;
-    with_comment_and_transition(ctx, async |tx| {
-        BoardStore::add_comment_tx(tx, &ticket.id, role, role_name, text).await?;
-        Ok(())
-    })
-    .await
+fn phase_task_text(ticket: &Ticket, phase: TicketPhase) -> String {
+    format!("{} pass for {}", phase.as_ref(), ticket.id)
 }
 
-async fn comment_and_transition_or_bail(
-    ctx: TransitionCtx<'_, '_>,
-    role: &str,
-    role_name: Option<&str>,
-    text: &str,
-    message: &str,
-) {
-    let ticket_id = &ctx.ticket.id;
-    let target = ctx.target;
-    if !matches!(
-        comment_and_transition(ctx, role, role_name, text).await,
-        Outcome::Done
-    ) {
-        return;
-    }
-    debug!(ticket = %ticket_id, target = %target, "{message}");
-}
-
-#[must_use]
-async fn resolve_ticket_workspace(ticket: &Ticket, log_label: &str) -> Option<Workspace> {
-    match crate::workspace::get_by_name(&ticket.workspace_name).await {
-        Ok(Some(ws)) => Some(ws),
-        Ok(None) => {
-            warn!(
-                ticket = %ticket.id,
-                workspace_name = %ticket.workspace_name,
-                "Workspace not found for ticket — {log_label}",
-            );
-            None
-        }
-        Err(e) => {
-            warn!(
-                ticket = %ticket.id,
-                workspace_name = %ticket.workspace_name,
-                error = %e,
-                "Failed to look up workspace for ticket — {log_label}",
-            );
-            None
-        }
-    }
-}
-
-/// Leave the phase job in place for the unpause re-drive after a cooperative pause-freeze, and mark
-/// still-`launched` roster rows `failed` (via [`crate::jobs::interrupt_phase_job_roster`]) so the
-/// puller re-dispatches: those rows carry the interrupted round's stored per-slot tasks, preserved
-/// for a slot-resume.
-async fn pause_freezing(ticket: &Ticket, job_id: &str) {
-    info!(
-        ticket = %ticket.id,
-        "Phase round paused — leaving job in place for the unpause re-drive"
-    );
-    if let Err(e) =
-        crate::jobs::interrupt_phase_job_roster(&crate::session::store().conn, job_id).await
-    {
-        warn!(ticket = %ticket.id, job = %job_id, error = %e, "Failed to mark paused agents on pause-freeze");
-    }
-}
-
-fn paused_workspace_sentence() -> &'static str {
-    "every round on a ticket stops and no pipeline stage advances until the workspace is resumed"
-}
-
-/// The `{{workspace_status}}` fragment of the failed-ticket notice: whether the workspace is
-/// paused.
-fn pause_status_sentence(paused: bool) -> String {
-    if paused {
-        format!("The workspace is paused — {}.", paused_workspace_sentence())
+pub(crate) fn analyst_task_prompt(ticket: &Ticket) -> String {
+    if ticket.filed_by_maintainer() {
+        crate::prompt::load_prompt("analyze/maintainer_ticket.md")
     } else {
-        "The workspace was not paused.".to_string()
+        crate::prompt::load_prompt("analyze/manager_ticket.md")
     }
 }
 
@@ -814,1048 +357,42 @@ pub(crate) async fn pause_workspace_on_failure(ticket: &Ticket, reason: &str) {
     if crate::shutdown::aborting() {
         return;
     }
-    let Some(ws) = resolve_ticket_workspace(ticket, "auto-pause skipped").await else {
-        return;
+    let ws = match crate::workspace::get_by_name(&ticket.workspace_name).await {
+        Ok(Some(ws)) => ws,
+        Ok(None) => {
+            warn!(
+                ticket = %ticket.id,
+                workspace_name = %ticket.workspace_name,
+                "Workspace not found — auto-pause skipped"
+            );
+            return;
+        }
+        Err(e) => {
+            warn!(
+                ticket = %ticket.id,
+                workspace_name = %ticket.workspace_name,
+                error = %e,
+                "Failed to look up workspace — auto-pause skipped"
+            );
+            return;
+        }
     };
     if ws.paused {
-        // Already frozen — the owner's pause, or a stage death's that landed without signalling the
-        // registry. Signal it here so the freeze stops in-flight agents at their next round
-        // boundary.
-        crate::agent::registry::AGENT_REGISTRY
-            .cancel_by_workspace_pause(&ws)
-            .await;
         return;
     }
     match crate::workspace::store().set_paused(&ws.name, true).await {
-        Ok(()) => {
-            info!(
-                ticket = %ticket.id,
-                workspace = %ws.name,
-                reason,
-                "Workspace auto-paused after failure"
-            );
-        }
-        Err(e) => {
-            warn!(
-                ticket = %ticket.id,
-                workspace = %ws.name,
-                reason,
-                error = %e,
-                "Failed to auto-pause workspace after technical failure",
-            );
-        }
-    }
-}
-
-/// Hard technical failure at a phase: destroy the CURRENT attempt (its phase job) so the puller
-/// creates a FRESH one. Cancels orphaned ticket agents, stops the workspace for the death, deletes
-/// the job. Leaves no ticket comment and consumes no bounce budget.
-///
-/// `death` is the stage death to report, or `None` when the round is not one. A death's notice and
-/// the pause it explains commit together ([`notice::stop_workspace`]).
-async fn reset_phase_attempt(
-    ticket: &Ticket,
-    phase: TicketPhase,
-    job_id: &str,
-    death: Option<notice::Cause>,
-) {
-    crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&ticket.id);
-    // The attempt's stages end with it: a round one left running, or a result it queued, must not
-    // be consumed by the fresh attempt.
-    if let Err(e) = crate::jobs::end_ticket_stages(&crate::session::store().conn, &ticket.id).await
-    {
-        warn!(ticket = %ticket.id, error = %e, "Failed to end a reset stage's sessions");
-    }
-    match (death, notice::Stage::of_phase(phase)) {
-        (Some(cause), Some(stage)) => notice::stop_workspace(ticket, stage, cause, job_id).await,
-        _ if phase.is_pipeline_occupied() => {
-            pause_workspace_on_failure(ticket, "a stage round failed without a reportable death")
-                .await;
-        }
-        _ => {}
-    }
-    let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
-}
-
-/// Discard a parallel round member's per-attempt session when its run died on the very first
-/// request: the slot id is attempt-scoped, and a session with no assistant row never became
-/// resumable. A session that already holds an assistant row is kept, and so is one whose rows
-/// cannot be read.
-async fn discard_failed_first_request_session(ticket_id: &str, agent: &Agent) {
-    if !agent.failed_technically() {
-        return;
-    }
-    let store = crate::session::store();
-    let produced_output = match store.last_assistant_created_at(&agent.agent_id).await {
-        Ok(last) => last.is_some(),
-        Err(e) => {
-            warn!(
-                ticket = %ticket_id,
-                agent = %agent.agent_id,
-                error = %e,
-                "Failed to check whether the failed round member's session ever produced output — keeping it",
-            );
-            return;
-        }
-    };
-    if produced_output {
-        return;
-    }
-    let deleted = match store.delete(&agent.agent_id).await {
-        Ok(deleted) => deleted,
-        Err(e) => {
-            warn!(
-                ticket = %ticket_id,
-                agent = %agent.agent_id,
-                error = %e,
-                "Failed to discard the session of a round member whose first request failed",
-            );
-            return;
-        }
-    };
-    if deleted {
-        info!(
-            ticket = %ticket_id,
-            agent = %agent.agent_id,
-            "Discarded the empty session of a round member whose first request failed",
-        );
-    }
-}
-
-async fn last_comment_as_failure_details(ticket_id: &str) -> String {
-    match board().get_comments(ticket_id).await {
-        Ok(comments) => comments.last().map_or_else(
-            || "(unknown failure reason)".to_string(),
-            |c| c.content.clone(),
-        ),
-        Err(_) => "(unknown failure reason)".to_string(),
-    }
-}
-
-fn envelope_body(blocks: &[String]) -> String {
-    blocks
-        .iter()
-        .map(|block| block.trim())
-        .filter(|block| !block.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-/// Whether a transition's notification carries the ticket header — the transition line, separator
-/// and the ticket's id, title and new phase. Keyed on the target phase.
-fn carries_header(target: TicketPhase) -> bool {
-    matches!(
-        target,
-        TicketPhase::Planning | TicketPhase::Done | TicketPhase::Failed
-    )
-}
-
-/// Hand the Manager a notification about a ticket transition: the envelope with the transition's
-/// digest plus the block the context calls for. It rides the one durable outbox, so a committed
-/// transition survives a restart.
-async fn notify_ticket(ctx: &TransitionCtx<'_, '_>) {
-    let ticket = ctx.ticket;
-    let Some(ws) = resolve_ticket_workspace(ticket, "skipping notification").await else {
-        error!(
+        Ok(()) => info!(
             ticket = %ticket.id,
-            workspace_name = %ticket.workspace_name,
-            "Workspace resolution failed — notification skipped"
-        );
-        return;
-    };
-
-    let transition_log = format!(
-        "[{}] {}: {} → {}",
-        ctx.actor,
-        ticket.id,
-        ctx.source.as_ref(),
-        ctx.target.as_ref(),
-    );
-
-    // The chronicle row is materialized by the CDC drainer: flush it now so the transition that
-    // triggered this notification is in the <ticket-updates> block.
-    if let Err(e) = crate::db::cdc::drain_once(&board().conn).await {
-        tracing::warn!(
-            ticket = %ctx.ticket.id,
+            workspace = %ws.name,
+            reason,
+            "Workspace auto-paused after failure"
+        ),
+        Err(e) => warn!(
+            ticket = %ticket.id,
+            workspace = %ws.name,
+            reason,
             error = %e,
-            "CDC flush before Manager notification failed",
-        );
-    }
-
-    let drained = crate::pipeline::chronicle::drain(&ws.name).await;
-    let mut blocks = vec![drained];
-
-    if ctx.target == TicketPhase::Failed {
-        let failure_details = last_comment_as_failure_details(&ticket.id).await;
-        // The rework budget is described only in the Manager's own instructions, so a failure it
-        // stopped says so here; the pause state is appended, never replaced.
-        let mut workspace_status = pause_status_sentence(ws.paused);
-        if ctx.breaker_trip {
-            workspace_status = format!(
-                "The rework budget was exhausted, so all the other tickets were moved back \
-                 from Queued to Planning. {workspace_status}"
-            );
-        }
-
-        blocks.push(substitute(
-            &load_prompt("pipeline/failure_notification.md"),
-            &[
-                ("{{failure_details}}", &failure_details),
-                ("{{workspace_status}}", &workspace_status),
-            ],
-        ));
-    }
-
-    if let Some(bounce_count) = ctx.bounce_notice {
-        blocks.push(substitute(
-            &load_prompt("pipeline/bounce_warning.md"),
-            &[
-                ("{{ticket_id}}", &ticket.id),
-                ("{{bounce_count}}", &bounce_count.to_string()),
-            ],
-        ));
-    }
-
-    let template = if carries_header(ctx.target) {
-        "pipeline/notification.md"
-    } else {
-        "pipeline/notification_no_header.md"
-    };
-    let message = substitute(
-        &load_prompt(template),
-        &[
-            ("{{ticket_id}}", &ticket.id),
-            ("{{ticket_title}}", &ticket.title),
-            ("{{ticket_phase}}", ctx.target.as_ref()),
-            ("{{transition_log}}", &transition_log),
-            ("{{body}}", &envelope_body(&blocks)),
-        ],
-    );
-
-    let agent_id = crate::address::AgentAddress::manager(ws.name.clone()).id();
-    message_router::stamp_and_route(
-        message_router::AgentJob::new(
-            message,
-            ws.name,
-            String::new(),
-            String::new(),
-            message_router::MessageKind::TicketNotify,
-            crate::Role::Manager,
+            "Failed to auto-pause workspace after technical failure",
         ),
-        &agent_id,
-        "ticket-notify",
-    )
-    .await;
-}
-
-async fn register_running_agent(
-    ticket_id: &str,
-    job_id: &str,
-    agent_id: &str,
-    kind: crate::jobs::AgentKind,
-    task: &str,
-    role_name: Option<&str>,
-    warn_message: &str,
-) -> tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob> {
-    let incoming_rx = message_router::register_agent(agent_id);
-
-    if let Err(e) = crate::jobs::upsert_job_agent(
-        &crate::session::store().conn,
-        job_id,
-        agent_id,
-        kind,
-        task,
-        role_name,
-    )
-    .await
-    {
-        warn!(
-            ticket = %ticket_id,
-            agent = agent_id,
-            job = job_id,
-            error = ?e,
-            "{warn_message}",
-        );
-    }
-
-    incoming_rx
-}
-
-/// The agent id of a phase roster slot: the ticket's own address with `_{idx}_{suffix}` folded into
-/// the ticket key.
-#[must_use]
-fn agent_id(ticket_id: &str, idx: i64, suffix: &str, role_token: &str) -> String {
-    crate::address::AgentAddress::ticket(
-        format!("{ticket_id}_{idx}_{suffix}"),
-        role_token.to_string(),
-    )
-    .id()
-}
-
-/// The FINAL per-agent task for a roster slot: the work prompt plus the slot's share of the
-/// cohort's directions (see [`crate::prompt::deal_sections`]).
-#[must_use]
-fn agent_slot_task(prompt: &str, angles: &[String], count: usize, k: usize) -> String {
-    let assigned = crate::prompt::deal_sections(angles, count, k);
-    if assigned.is_empty() {
-        prompt.to_string()
-    } else {
-        format!("{prompt}\n\n{assigned}")
-    }
-}
-
-/// Read a phase roster for slot-resume detection, bailing on read failure.
-///
-/// A read failure must NOT degrade to a fresh dispatch: that would derive a new-suffix roster and
-/// orphan the interrupted round's rows.
-async fn read_roster_or_bail(ticket_id: &str, job_id: &str) -> Option<Vec<crate::jobs::AgentRow>> {
-    match crate::jobs::list_agents_for_job(&crate::session::store().conn, job_id).await {
-        Ok(roster) => Some(roster),
-        Err(e) => {
-            warn!(ticket = %ticket_id, job = %job_id, error = %e, "Failed to read phase roster — bailing to preserve interrupted round");
-            None
-        }
-    }
-}
-
-/// Whether a stored roster's rows were all written by `role_name`'s staffing; another role's roster
-/// re-runs whole.
-#[must_use]
-fn roster_matches_staffing<'a>(
-    rows: impl IntoIterator<Item = &'a crate::jobs::AgentRow>,
-    role_name: Option<&str>,
-) -> bool {
-    rows.into_iter()
-        .all(|row| row.role_name.as_deref() == role_name)
-}
-
-/// Log a roster that cannot be resumed and terminalize its job, so the poller re-drives the round
-/// from scratch.
-async fn drop_unresumable_round(
-    ticket_id: &str,
-    job_id: &str,
-    reason: &str,
-    roster: &[crate::jobs::AgentRow],
-) {
-    warn!(
-        ticket = %ticket_id,
-        job = %job_id,
-        rows = roster.len(),
-        kinds = %roster.iter().map(|r| r.kind.as_str()).collect::<Vec<_>>().join(","),
-        "{reason}",
-    );
-    let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
-}
-
-#[must_use]
-fn build_agent_slots(
-    ticket_id: &str,
-    role_token: &str,
-    prompt: &str,
-    angles: &[String],
-    start_idx: i64,
-    count: usize,
-) -> Vec<AgentSlot> {
-    let suffix = crate::generate_suffix();
-    let mut slots = Vec::with_capacity(count);
-    for k in 0..count {
-        let idx = start_idx + i64::try_from(k).unwrap_or(i64::MAX);
-        let agent_id = agent_id(ticket_id, idx, &suffix, role_token);
-        let task = agent_slot_task(prompt, angles, count, k);
-        slots.push(AgentSlot {
-            idx,
-            agent_id,
-            task,
-            status: crate::outcome::Outcome::Running,
-            outcome: None,
-        });
-    }
-    slots
-}
-
-/// Build an [`AgentSlot`] from a stored roster row — the slot-resume counterpart to
-/// [`build_agent_slots`], reusing the durable id, idx, task, status and outcome.
-#[must_use]
-fn agent_slot_from_roster_row(r: &crate::jobs::AgentRow) -> AgentSlot {
-    AgentSlot {
-        idx: r.idx.unwrap_or(0),
-        agent_id: r.agent_id.clone(),
-        task: r.task.clone(),
-        status: crate::outcome::Outcome::parse(&r.status)
-            .unwrap_or(crate::outcome::Outcome::Failed),
-        outcome: r.outcome.clone(),
-    }
-}
-
-/// Write a round's roster — one `(kind, role_name, slots)` cohort per dispatch group — as launched
-/// rows, so the re-dispatch guard blocks and mid-run comments route.
-///
-/// The whole batch is ONE transaction: a half-written plan must never exist, so a caller that
-/// cannot write it bails rather than running a round the resume path could misread.
-async fn insert_round_slots(
-    job_id: &str,
-    cohorts: &[(crate::jobs::AgentKind, Option<&str>, &[AgentSlot])],
-) -> anyhow::Result<()> {
-    let conn = &crate::session::store().conn;
-    let tx = conn.begin_tx().await?;
-    for (kind, role_name, slots) in cohorts {
-        for slot in *slots {
-            tx.execute(
-                crate::jobs::AGENT_INSERT_SQL,
-                crate::jobs::agent_params(
-                    job_id,
-                    &slot.agent_id,
-                    *kind,
-                    Some(slot.idx),
-                    &slot.task,
-                    *role_name,
-                ),
-            )
-            .await?;
-        }
-    }
-    tx.commit().await?;
-    Ok(())
-}
-
-/// Re-arm every slot in `cohorts` that has not completed, so comment routing and the Running Agents
-/// view track the resumed members. Resume-only: the call also stamps the job's updated time.
-async fn rearm_resumed_slots(ticket_id: &str, job_id: &str, stage: &str, cohorts: &[&[AgentSlot]]) {
-    let not_done: Vec<String> = cohorts
-        .iter()
-        .flat_map(|cohort| cohort.iter())
-        .filter(|slot| slot.status != crate::outcome::Outcome::Done)
-        .map(|slot| slot.agent_id.clone())
-        .collect();
-    let conn = &crate::session::store().conn;
-    if let Err(e) = crate::jobs::rearm_roster_launched(conn, job_id, &not_done).await {
-        warn!(ticket = %ticket_id, job = %job_id, stage = %stage, error = %e, "Failed to re-arm resumed round slots");
-    }
-}
-
-async fn checkpoint_parallel_outcomes(
-    ticket_id: &str,
-    job_id: &str,
-    launched: &[&AgentSlot],
-    run_results: &[MemberOutcome],
-) {
-    let conn = &crate::session::store().conn;
-    for (slot, result) in launched.iter().zip(run_results) {
-        let outcome = serialize_verdict_outcome(&result.verdict);
-        // A ParseFailed member is not-Done (re-run on resume): its stored outcome is a diagnostic
-        // dump.
-        let status = if result.verdict.is_technical_failure() {
-            crate::outcome::Outcome::Failed
-        } else {
-            crate::outcome::Outcome::Done
-        };
-        if let Err(e) =
-            crate::jobs::write_agent_outcome(conn, job_id, &slot.agent_id, status, Some(&outcome))
-                .await
-        {
-            warn!(
-                ticket = %ticket_id,
-                job = %job_id,
-                agent = %slot.agent_id,
-                error = %e,
-                "Failed to checkpoint agent outcome",
-            );
-        }
-    }
-}
-
-/// Rebuild the per-slot outcomes: a Done slot carries its stored verdict, and every other slot
-/// takes the next run result. `run_results` is 1:1 with the non-Done slots of `slots`, in the
-/// order `launched` collected them.
-fn assemble_parallel_results(
-    slots: &[AgentSlot],
-    run_results: Vec<MemberOutcome>,
-) -> Vec<MemberOutcome> {
-    let mut run_results = run_results.into_iter();
-    let mut results = Vec::with_capacity(slots.len());
-    for slot in slots {
-        if slot.status == crate::outcome::Outcome::Done {
-            results.push(MemberOutcome::of_verdict(deserialize_verdict_outcome(
-                slot.outcome.as_deref().unwrap_or(""),
-            )));
-        } else {
-            let Some(r) = run_results.next() else {
-                unreachable!("every non-Done slot has a run result, 1:1 and in order");
-            };
-            results.push(r);
-        }
-    }
-    results
-}
-
-/// Run the given agent slots in parallel, then extract structured verdicts from their responses.
-/// Returns `(results, paused)`; each result carries whether its member was cut short rather than
-/// failing, so a cancellation or a phase-gate bail is never reported as a stage death.
-///
-/// `resume` marks a slot-resume round: not-Done slots re-run with session-continuation semantics.
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
-async fn run_parallel_agents(
-    ticket: &Arc<Ticket>,
-    ws: &Workspace,
-    staffed: &Staffed,
-    extraction_prompt: &str,
-    extract_mode: ExtractionMode,
-    job_id: &str,
-    slots: &[AgentSlot],
-    expected_phase: TicketPhase,
-    resume: bool,
-) -> (Vec<MemberOutcome>, bool) {
-    let launched: Vec<&AgentSlot> = slots
-        .iter()
-        .filter(|s| s.status != crate::outcome::Outcome::Done)
-        .collect();
-    let receivers: Vec<_> = launched
-        .iter()
-        .map(|s| message_router::register_agent(&s.agent_id))
-        .collect();
-    // A staffed stage is internal pipeline work, not a durable branch launch: its role snapshot
-    // stays in memory and is never saved or pointed at from the stage session.
-    let runs: Vec<Option<crate::agent::RunAs>> = launched
-        .iter()
-        .map(|slot| {
-            staffed
-                .run_as(&slot.agent_id, &ws.name)
-                .map(crate::agent::RunAs::Staffed)
-        })
-        .collect();
-
-    {
-        let members: Vec<_> = launched
-            .iter()
-            .zip(receivers)
-            .zip(runs)
-            .map(|((slot, rx), run)| {
-                let ticket = Arc::clone(ticket);
-                let ws = ws.clone();
-                let extraction_prompt = extraction_prompt.to_string();
-                let extract_mode = extract_mode.clone();
-                let agent_id = slot.agent_id.clone();
-                let task = slot.task.clone();
-                let role = staffed.role();
-                move |round: crate::agent::RoundOpts| async move {
-                    if !is_ticket_in_phase(&ticket.id, expected_phase).await {
-                        if let Some(notify) = &round.first_call_notify {
-                            notify.notify_one();
-                        }
-                        message_router::unregister_agent(&agent_id);
-                        // A bail, not a death: the ticket moved on, so the round is superseded.
-                        return MemberOutcome {
-                            verdict: ParallelVerdict::NoResponse(PHASE_GATE_BAIL_REASON.to_string()),
-                            paused: false,
-                            cut_short: true,
-                            class: None,
-                            attempts: None,
-                        };
-                    }
-                    // Session-non-emptiness discriminator: a resumed slot whose session already
-                    // holds the task continues with an empty message; a missing session dispatches
-                    // the stored task.
-                    let has_session =
-                        resume && crate::session::store().has_content(&agent_id).await;
-                    let (mut agent, response) = run_agent(
-                        agent_id.clone(),
-                        role,
-                        &ws,
-                        crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(&ticket)),
-                        &[if has_session { "" } else { task.as_str() }],
-                        String::new(),
-                        String::new(),
-                        Some(rx),
-                        resume,
-                        Some(round),
-                        run,
-                    )
-                    .await;
-
-                    let response = response.unwrap_or_default();
-                    if response.is_empty() {
-                        // A cooperative pause-freeze is a TYPED signal captured immutably at the
-                        // agent's LLM-boundary bail (an unpause never clears it): the agent stopped
-                        // rather than failing.
-                        if agent.is_paused_frozen() {
-                            MemberOutcome {
-                                verdict: ParallelVerdict::NoResponse("agent paused".to_string()),
-                                paused: true,
-                                cut_short: true,
-                                class: None,
-                                attempts: None,
-                            }
-                        } else {
-                            let reason = agent.failure_reason("agent produced no response");
-                            let cut_short = agent.cut_short();
-                            discard_failed_first_request_session(&ticket.id, &agent).await;
-                            MemberOutcome {
-                                verdict: ParallelVerdict::NoResponse(reason),
-                                paused: false,
-                                cut_short,
-                                class: agent.failure_class,
-                                attempts: agent.failure_attempts,
-                            }
-                        }
-                    } else {
-                        let verdict = match &extract_mode {
-                            ExtractionMode::ScoreVerdict => agent
-                                .extract_verdict::<crate::Verdict>(
-                                    &extraction_prompt,
-                                    Some(&validate_verdict_score),
-                                    None,
-                                )
-                                .await
-                                .map(ParallelVerdict::Verdict),
-                            ExtractionMode::ScorelessVerdict => agent
-                                .extract_verdict::<crate::AnalysisVerdict>(
-                                    &extraction_prompt,
-                                    None,
-                                    None,
-                                )
-                                .await
-                                .map(ParallelVerdict::Analysis),
-                            ExtractionMode::BlockerVerification { blockers } => {
-                                let blockers = std::sync::Arc::clone(blockers);
-                                let validator = move |v: &crate::BlockerVerificationVerdict| {
-                                    validate_blocker_verification(v, &blockers)
-                                };
-                                agent
-                                    .extract_verdict::<crate::BlockerVerificationVerdict>(
-                                        &extraction_prompt,
-                                        Some(&validator),
-                                        None,
-                                    )
-                                    .await
-                                    .map(ParallelVerdict::BlockerVerification)
-                            }
-                        };
-                        match verdict {
-                            Ok(v) => MemberOutcome::of_verdict(v),
-                            Err(e) => {
-                                warn!(
-                                    ticket = %ticket.id,
-                                    agent = %agent_id,
-                                    error = %crate::util::failure_detail(
-                                        &format!("{e:#}"),
-                                        "round member extraction",
-                                    ),
-                                    "Round member produced a response but its verdict could not be extracted",
-                                );
-                                MemberOutcome {
-                                    verdict: ParallelVerdict::ParseFailed(e),
-                                    paused: false,
-                                    cut_short: agent.cut_short(),
-                                    class: None,
-                                    attempts: None,
-                                }
-                            }
-                        }
-                    }
-                }
-            })
-            .collect();
-        let handles = crate::agent::spawn_staggered_round(members, resume).await;
-        let mut run_results: Vec<MemberOutcome> = Vec::with_capacity(handles.len());
-        let mut paused = false;
-        for handle in handles {
-            match handle.await {
-                Ok(outcome) => {
-                    paused |= outcome.paused;
-                    run_results.push(outcome);
-                }
-                Err(e) => {
-                    run_results.push(round_member_failed(&ticket.id, e));
-                }
-            }
-        }
-
-        checkpoint_parallel_outcomes(&ticket.id, job_id, &launched, &run_results).await;
-        (assemble_parallel_results(slots, run_results), paused)
-    }
-}
-
-fn raw_response_dump_section(failure: &crate::retry::RetryExhausted) -> String {
-    match failure.last_raw.as_deref() {
-        Some(text) if !text.trim().is_empty() => format!(
-            "Raw agent response (last attempt):\n```\n{}\n```",
-            crate::util::truncate_sandwich(
-                text,
-                crate::util::FAILURE_DETAIL_CAP,
-                "verdict response"
-            )
-        ),
-        Some(_) => "Final attempt was a tool call — no text response produced.".to_string(),
-        None => format!(
-            "Extraction failed after {} attempt(s) — final failure: {} ({})",
-            failure.failures.len(),
-            failure.final_class.label(),
-            failure.detail,
-        ),
-    }
-}
-
-macro_rules! stage_run_kinds {
-    ($($variant:ident),+ $(,)?) => {
-        #[derive(Clone, Copy)]
-        enum StageRunKind {
-            $($variant),+
-        }
-
-        impl StageRunKind {
-            fn agent_kind(self) -> crate::jobs::AgentKind {
-                match self {
-                    $(Self::$variant => crate::jobs::AgentKind::$variant),+
-                }
-            }
-        }
-    };
-}
-
-stage_run_kinds!(Engineer, Sanitation);
-
-/// Run one stage's single agent in the stage's own session. `staffed` is its role, its launch
-/// when a custom role runs it, and the name recorded on the roster row.
-#[expect(clippy::too_many_arguments)]
-async fn run_single_agent(
-    agent_id: String,
-    ws: &Workspace,
-    ticket: &std::sync::Arc<Ticket>,
-    job_id: &str,
-    message: &str,
-    incoming_rx: tokio::sync::mpsc::UnboundedReceiver<message_router::AgentJob>,
-    staffed: &Staffed,
-    resume: bool,
-) -> (Agent, Option<String>) {
-    let run = staffed
-        .run_as(&agent_id, &ws.name)
-        .map(crate::agent::RunAs::Staffed);
-    let pending_job_ids = [None];
-    crate::agent::run_agent_with_sources(
-        agent_id.clone(),
-        staffed.role(),
-        ws,
-        crate::work_unit::WorkUnit::of_ticket(std::sync::Arc::clone(ticket)),
-        &[message],
-        &pending_job_ids,
-        &[false],
-        Some(job_id),
-        String::new(),
-        String::new(),
-        Some(incoming_rx),
-        resume,
-        None,
-        run,
-        None,
-    )
-    .await
-}
-
-fn stage_drain_cut(ticket_id: &str, label: &str, response: Option<&str>) -> bool {
-    let drain_cut = response.is_none() && crate::shutdown::aborting();
-    if drain_cut {
-        info!(
-            ticket = %ticket_id,
-            "{label} round cut short by drain — job stays launched for boot resume",
-        );
-    }
-    drain_cut
-}
-
-async fn guard_stage(
-    ticket_id: &str,
-    phase: TicketPhase,
-    label: &str,
-    response: Option<&str>,
-    job_id: &str,
-) -> bool {
-    if guard_job_phase(ticket_id, phase, job_id).await {
-        return true;
-    }
-    if stage_drain_cut(ticket_id, label, response) {
-        return true;
-    }
-    false
-}
-
-/// Run the stage-agent round tail shared by fresh dispatch. The stage session is addressed by its
-/// ticket and staffed role token, so it survives round-job deletion while the ticket is live.
-async fn run_stage_agent(
-    ticket: &std::sync::Arc<Ticket>,
-    ws: &Workspace,
-    job_id: &str,
-    task: &str,
-    kind: StageRunKind,
-    staffed: &Staffed,
-) {
-    let agent_id = crate::jobs::stage_session_id(&ticket.id, &staffed.stage_role_token());
-    // This phase job's task message already landed unanswered means a re-drive of an interrupted
-    // round: the resumed turn continues it and catches up on comments added before the restart
-    // (like a slot-resume). The stored task's text is not compared — a re-derived task can differ.
-    let resume = crate::session::store()
-        .round_task_persisted(&agent_id, job_id)
-        .await;
-    let incoming_rx = register_running_agent(
-        &ticket.id,
-        job_id,
-        &agent_id,
-        kind.agent_kind(),
-        task,
-        staffed.name(),
-        match kind {
-            StageRunKind::Engineer => {
-                "Failed to register running engineer — stale agent already cancelled at dispatch, proceeding without roster registration"
-            }
-            StageRunKind::Sanitation => {
-                "Failed to register running sanitation agent — mid-run comments may not route"
-            }
-        },
-    )
-    .await;
-
-    let message = if resume {
-        String::new()
-    } else {
-        task.to_string()
-    };
-    let (mut agent, response) = run_single_agent(
-        agent_id,
-        ws,
-        ticket,
-        job_id,
-        &message,
-        incoming_rx,
-        staffed,
-        resume,
-    )
-    .await;
-
-    // The typed pause-freeze is an IMMUTABLE snapshot captured at the agent's LLM-boundary bail
-    // (`is_paused_frozen`), so an unpause racing in cannot clear it.
-    let paused = agent.is_paused_frozen();
-
-    match kind {
-        StageRunKind::Engineer => {
-            finalize_engineer_stage(
-                ticket,
-                &mut agent,
-                response.as_deref(),
-                job_id,
-                staffed.name(),
-                paused,
-            )
-            .await;
-        }
-        StageRunKind::Sanitation => {
-            finalize_sanitation_stage(ticket, &mut agent, response.as_deref(), job_id, ws, paused)
-                .await;
-        }
-    }
-}
-
-/// Persist the phase job's dispatch task at dispatch time; phase dispatch re-derives its prompt
-/// from live state, so this is not read for re-dispatch. Best-effort.
-async fn sync_phase_job_task(
-    conn: &crate::db::Connection,
-    ticket_id: &str,
-    job_id: &str,
-    task: &str,
-) {
-    if let Err(e) = crate::jobs::update_phase_job_task(conn, job_id, task).await {
-        warn!(
-            ticket = %ticket_id,
-            job = %job_id,
-            error = %e,
-            "Failed to sync phase job task",
-        );
-    }
-}
-
-/// Comment posted when the bounce breaker trips: a fixed failure notice naming the "circuit
-/// breaker" and `MAX_BOUNCES`.
-fn bounce_breaker_trip_comment() -> String {
-    let max = MAX_BOUNCES;
-    format!(
-        "Failed after {max} bounces — ticket bounced back too many times \
-         (circuit breaker, max: {max}). Ticket failed — Manager will triage."
-    )
-}
-
-#[must_use]
-fn bounce_exhausted(bounce_count: i64) -> bool {
-    usize::try_from(bounce_count).unwrap_or(usize::MAX) >= MAX_BOUNCES
-}
-
-/// The return-to-development count for the Manager's bounce warning when this bounce lands on the
-/// notice grid, `None` otherwise. `bounce_count` is the count *before* the increment, so matching
-/// exactly (never `>=`) keeps each notice once-per-ticket.
-#[must_use]
-fn bounce_notice_mark(bounce_count: i64) -> Option<i64> {
-    let next = bounce_count.checked_add(1)?;
-    let n = usize::try_from(next).ok()?;
-    (n % BOUNCE_NOTICE_INTERVAL == 0).then_some(next)
-}
-
-/// Move all other Queued tickets in the workspace to Planning after a breaker trip.
-///
-/// The visible half of triage, not the enforcement: the guarantee that a failed ticket stops new
-/// work lives in the claim predicate ([`BoardStore::claim_queued_for_development`]).
-async fn drain_queued_siblings(ticket: &Ticket) {
-    match board()
-        .drain_queued_to_planning(&ticket.workspace_name, PIPELINE_ACTOR)
-        .await
-    {
-        Ok(updated) if updated > 0 => {
-            info!(
-                ticket = %ticket.id,
-                tickets = updated,
-                workspace = %ticket.workspace_name,
-                "Moved {updated} Queued ticket(s) to Planning after bounce breaker trip",
-            );
-        }
-        Ok(_) => {
-            debug!(
-                ticket = %ticket.id,
-                workspace = %ticket.workspace_name,
-                "No Queued siblings to drain after bounce breaker trip",
-            );
-        }
-        Err(e) => {
-            warn!(
-                ticket = %ticket.id,
-                workspace = %ticket.workspace_name,
-                error = %e,
-                "Failed to move Queued tickets to Planning \
-                 — breaker trip proceeds without moving siblings",
-            );
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Author<'a> {
-    role: &'a str,
-    name: Option<&'a str>,
-}
-
-/// Unified bounce for a non-success in either post-development stage, incrementing the shared
-/// budget for EVERY such outcome. On exhaustion the ticket trips to Failed (terminal); otherwise it
-/// goes back to InDevelopment. Both paths delete the phase job so the puller re-drives.
-///
-/// `log_label` is the stage phrase used in tracing; `author` authors the failure comment (the
-/// stage's token and the custom role staffing it) while `actor` is the transition's recorded
-/// identity (the stage's token alone).
-async fn bounce_to_development(
-    ticket: &Ticket,
-    source: TicketPhase,
-    log_label: &str,
-    author: Author<'_>,
-    actor: &str,
-    failure_comment: &str,
-    job_id: &str,
-) -> Outcome {
-    let trip = bounce_exhausted(ticket.bounce_count);
-    let bounce_notice = bounce_notice_mark(ticket.bounce_count);
-    let target = if trip {
-        TicketPhase::Failed
-    } else {
-        TicketPhase::InDevelopment
-    };
-    let notify = if trip || bounce_notice.is_some() {
-        NotifyPolicy::Notify
-    } else {
-        NotifyPolicy::Buffer
-    };
-    let trip_comment = trip.then(bounce_breaker_trip_comment);
-    let ctx = TransitionCtx::new(ticket, source, target, notify, log_label, actor)
-        .with_breaker(trip)
-        .with_bounce_notice(bounce_notice);
-
-    let outcome = with_comment_and_transition(ctx, async |tx| {
-        if let Some(comment) = &trip_comment {
-            BoardStore::add_comment_tx(tx, &ticket.id, SYSTEM_ROLE, None, comment).await?;
-        }
-        if !failure_comment.is_empty() {
-            BoardStore::add_comment_tx(tx, &ticket.id, author.role, author.name, failure_comment)
-                .await?;
-        }
-        if !trip {
-            BoardStore::increment_bounce_count_tx(tx, &ticket.id).await?;
-        }
-        Ok(())
-    })
-    .await;
-
-    if matches!(outcome, Outcome::Done) {
-        let conn = &crate::session::store().conn;
-        let _ = crate::jobs::terminalize_job(conn, job_id).await;
-        if trip {
-            drain_queued_siblings(ticket).await;
-            info!(
-                ticket = %ticket.id,
-                "Bounce circuit breaker tripped ({} bounces) — ticket failed",
-                MAX_BOUNCES,
-            );
-        } else {
-            debug!(
-                ticket = %ticket.id,
-                target = %target,
-                "{log_label} failed — engineer re-dispatched via the puller on a fresh attempt",
-            );
-        }
-    }
-    outcome
-}
-
-/// Re-drive the rounds a restart or an unpause left behind: resolve each one's workspace and spawn
-/// its resume. Silent — the work is already durable.
-pub(crate) async fn resume_jobs(jobs: Vec<crate::jobs::ResumableJob>) {
-    for stage in jobs {
-        let (job_id, workspace_name) = match &stage {
-            crate::jobs::ResumableJob::Research {
-                job_id,
-                workspace_name,
-            }
-            | crate::jobs::ResumableJob::Analyze {
-                job_id,
-                workspace_name,
-                ..
-            }
-            | crate::jobs::ResumableJob::ResearchCleanup {
-                job_id,
-                workspace_name,
-            } => (job_id, workspace_name),
-        };
-        let Ok(Some(workspace)) = crate::users::resolve_workspace(workspace_name).await else {
-            warn!(
-                job = %job_id,
-                workspace = %workspace_name,
-                "Resume workspace unresolvable — job left in place (deleted only by explicit abandon)",
-            );
-            continue;
-        };
-        match stage {
-            crate::jobs::ResumableJob::Research { job_id, .. } => {
-                info!(job = %job_id, "Resuming research run");
-                tokio::spawn(async move {
-                    crate::tools::research::resume_research_run(&job_id, &workspace).await;
-                });
-            }
-            crate::jobs::ResumableJob::Analyze {
-                job_id, exec_dir, ..
-            } => {
-                info!(job = %job_id, "Resuming analyze round");
-                tokio::spawn(async move {
-                    crate::tools::resume_analyze_round(&job_id, &workspace, exec_dir.as_deref())
-                        .await;
-                });
-            }
-            crate::jobs::ResumableJob::ResearchCleanup { job_id, .. } => {
-                info!(job = %job_id, "Resuming research cleanup agent");
-                tokio::spawn(async move {
-                    crate::research_cleanup::resume_research_cleanup(&job_id, &workspace).await;
-                });
-            }
-        }
     }
 }

@@ -123,28 +123,28 @@ pub(crate) fn scripts_of(entries: &[String]) -> Vec<String> {
 
 /// The kinds a role may newly be granted, in interface order — the vocabulary the editor offers.
 #[must_use]
-pub(crate) fn kinds_of(tool: &str) -> Option<&'static [&'static str]> {
+pub(crate) fn kinds_of(tool: &str) -> Option<Vec<&'static str>> {
     match tool {
-        "agents" => Some(&AgentsKind::STRS),
-        "automations" => Some(&crate::tools::automations::ACTIONS),
+        "agents" => Some(AgentsKind::canonical_spellings()),
+        "automations" => Some(crate::tools::automations::ACTIONS.to_vec()),
         _ => None,
     }
 }
 
 /// The spellings the grammar accepts for `tool`, legacy ones included: what a stored grant may
 /// name even though the tool no longer offers it.
-fn accepted_kinds_of(tool: &str) -> Option<&'static [&'static str]> {
+fn accepted_kinds_of(tool: &str) -> Option<Vec<&'static str>> {
     match tool {
-        "agents" => Some(&AgentsKind::ACCEPTED),
+        "agents" => Some(AgentsKind::accepted_spellings()),
         _ => kinds_of(tool),
     }
 }
 
 /// The spellings a stored grant may still name that the tool no longer offers.
-fn legacy_kinds_of(tool: &str) -> &'static [&'static str] {
+fn legacy_kinds_of(tool: &str) -> Vec<&'static str> {
     match tool {
-        "agents" => AgentsKind::LEGACY,
-        _ => &[],
+        "agents" => AgentsKind::legacy_spellings(),
+        _ => Vec::new(),
     }
 }
 
@@ -250,8 +250,8 @@ pub(crate) fn held_kinds(grant: &Grant) -> Vec<String> {
     if !kinds.is_empty() {
         return kinds.clone();
     }
-    match kinds_of(tool).and_then(|vocab| vocab.first()) {
-        Some(narrowest) => vec![(*narrowest).to_string()],
+    match kinds_of(tool).and_then(|vocab| vocab.first().copied()) {
+        Some(narrowest) => vec![narrowest.to_string()],
         None => Vec::new(),
     }
 }
@@ -405,16 +405,78 @@ mod tests {
         );
     }
 
-    /// The grammar accepts only [`AgentsKind::ACCEPTED`], which [`AgentsKind::parse`] reads too,
-    /// so a kind outside the grant grammar is never parsed into a holder's reach.
+    /// The grammar accepts only [`AgentsKind::accepted_spellings`], which [`AgentsKind::parse`]
+    /// reads too, so a kind outside the grant grammar is never parsed into a holder's reach.
     #[test]
     fn a_grant_can_never_name_the_command_lines_own_assistant_or_the_guest_handover() {
+        assert!(parse(&entries(&["agents:send:assistant"])).is_err());
+        assert!(parse(&entries(&["agents:send:guest"])).is_err());
         assert!(parse(&entries(&["agents:dispatch:assistant"])).is_err());
         assert!(parse(&entries(&["agents:dispatch:guest"])).is_err());
         assert!(
-            parse(&entries(&["agents:dispatch:worker,dispatch:assistant"])).is_err(),
+            parse(&entries(&["agents:send:branch,dispatch:assistant"])).is_err(),
             "a known kind beside an unknown one does not make the entry valid"
         );
+        assert!(
+            parse(&entries(&["agents:send:branch,send:branch"])).is_err(),
+            "a kind named twice is refused"
+        );
+    }
+
+    /// The new send/research vocabulary is grantable and a stored legacy spelling still parses,
+    /// mapping to the kind it granted.
+    #[test]
+    fn the_agents_vocabulary_is_the_new_send_and_research_kinds() {
+        assert_eq!(
+            kinds_of("agents"),
+            Some(vec![
+                "research:quick",
+                "research:deep",
+                "research",
+                "send:branch",
+                "send:manager",
+                "send:role",
+                "stop",
+                "result",
+            ])
+        );
+        for kind in [
+            "research:quick",
+            "research:deep",
+            "research",
+            "send:branch",
+            "send:manager",
+            "send:role",
+            "stop",
+            "result",
+        ] {
+            let entry = format!("agents:{kind}");
+            assert!(
+                parse(&entries(&[entry.as_str()])).is_ok(),
+                "agents:{kind} must parse"
+            );
+        }
+        for legacy in [
+            "list",
+            "dispatch:worker",
+            "dispatch:worker_branch",
+            "dispatch:manager",
+            "dispatch:role",
+            "message",
+        ] {
+            let entry = format!("agents:{legacy}");
+            let grant = parse(&entries(&[entry.as_str()]))
+                .unwrap_or_else(|e| panic!("legacy agents:{legacy} must parse: {e}"));
+            assert_eq!(grant[0].tool(), Some("agents"));
+        }
+        assert!(
+            parse(&entries(&["agents:send:branch,send:manager"])).is_ok(),
+            "several send kinds in one entry"
+        );
+        let described = describe_all(&entries(&["agents"]));
+        assert_eq!(described, entries(&["agents:research:quick"]));
+        let bare = parse(&entries(&["agents"])).expect("a bare entry parses");
+        assert_eq!(held_kinds(&bare[0]), entries(&["research:quick"]));
     }
 
     /// A script entry is one script: `custom:read` is not `read`.
@@ -491,6 +553,11 @@ mod tests {
             Vec::<String>::new(),
             "unchecking the last offered kind removes the entry"
         );
+        assert_eq!(
+            toggle(&entries(&["agents:dispatch:worker"]), "agents", "stop"),
+            entries(&["agents:stop"]),
+            "a legacy dispatch spelling is dropped when the entry is rewritten"
+        );
     }
 
     /// The automations vocabulary is the tool's own list, and a bare entry takes its first kind —
@@ -499,7 +566,7 @@ mod tests {
     fn the_automations_vocabulary_is_the_tools_own_and_narrowest_first() {
         assert_eq!(
             kinds_of("automations"),
-            Some(&crate::tools::automations::ACTIONS[..])
+            Some(crate::tools::automations::ACTIONS.to_vec())
         );
         let bare = parse(&entries(&["automations"])).expect("a bare entry parses");
         assert_eq!(held_kinds(&bare[0]), entries(&["list"]));

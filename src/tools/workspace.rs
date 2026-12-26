@@ -602,15 +602,15 @@ pub(crate) async fn reset_profile(name: &str) -> anyhow::Result<String> {
     })
 }
 
-/// Delete a managed workspace: its row, jobs and research runs go; the folder on disk is untouched,
-/// which the answer names.
+/// Delete a managed workspace: its row, its conversations and their unfinished work go; the folder
+/// on disk is untouched, which the answer names.
 async fn delete_workspace(name: &str) -> anyhow::Result<String> {
     let ws = managed_workspace(name).await?;
     crate::workspace::store().delete(&ws.name).await?;
     Ok(format!(
-        "Deleted managed workspace '{name}'. Its jobs and its research runs are gone with it, \
-         and its plans folder was removed with it. {folder_note} The tickets filed against it \
-         stay in the board but are no longer listed.",
+        "Deleted managed workspace '{name}'. Its Manager conversation and unfinished work are gone \
+         with it, and its plans folder was removed with it. {folder_note} The tickets filed \
+         against it stay in the board but are no longer listed.",
         name = ws.name,
         folder_note = folder_note(&ws.path)
     ))

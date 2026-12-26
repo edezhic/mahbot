@@ -1253,13 +1253,6 @@ pub(crate) fn cleanup_turn_state(agent_key: &str) {
     core::cleanup_turn(agent_key);
 }
 
-/// End everything a reset session minted: its ids, its last surface, and macOS's window handles.
-pub(crate) fn end_session(agent_key: &str) {
-    core::end_session(agent_key);
-    #[cfg(target_os = "macos")]
-    macos::forget_agent_windows(agent_key);
-}
-
 /// The asset holding this platform's own half of the description; `None` for the stub.
 const PLATFORM_DESCRIPTION: Option<&str> = if cfg!(target_os = "linux") {
     Some("tool/computer_linux.md")
@@ -3935,6 +3928,7 @@ mod tests {
 
     /// The wait and batch argument rules: every refusal and acceptance in one table.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn wait_and_batch_are_validated() {
         let cases: &[(&str, Value, bool)] = &[
             ("wait", json!({}), false),
@@ -4130,6 +4124,7 @@ mod tests {
     }
 
     #[derive(Default)]
+    #[expect(clippy::struct_excessive_bools)]
     struct FakeState {
         observation: Option<core::Observation>,
         observations: std::collections::VecDeque<core::Observation>,
@@ -4725,9 +4720,8 @@ mod tests {
                 let appear = parsed_wait(json!({
                     "for": "appear", "kind": "button", "target": "screen"
                 }));
-                let err = match wait_condition(&appear).await {
-                    Ok(_) => panic!("an element condition on the screen is refused"),
-                    Err(err) => err,
+                let Err(err) = wait_condition(&appear).await else {
+                    panic!("an element condition on the screen is refused");
                 };
                 assert!(err.to_string().contains("no accessibility tree"), "{err}");
             })
@@ -4772,6 +4766,7 @@ mod tests {
         }
     }
 
+    #[expect(clippy::needless_pass_by_value)]
     fn parsed_wait(payload: Value) -> WaitCondition {
         match parsed_action("wait", json!({ "until": payload })) {
             ComputerAction::Wait {

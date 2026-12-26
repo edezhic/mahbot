@@ -5,13 +5,11 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use crate::Workspace;
 use crate::util::UnwrapPoison;
 #[cfg(windows)]
 use crate::util::token::{copy_sid, open_process_token, token_sid};
 use anyhow::Result;
 use chrono::{DateTime, Duration as ChronoDuration, Utc};
-use futures_util::FutureExt;
 
 /// The pinned private temp root, set once by [`init_temp_root`].
 static TEMP_ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -610,9 +608,7 @@ fn temp_cleanup_due(
 }
 
 /// The cleaner's dedicated cadence loop, spawned once from the background-task set and decoupled
-/// from every other periodic loop so its frequency follows free disk space alone. Panic posture
-/// matches the sibling loops: the task guard logs and ends the loop, while
-/// [`run_temp_cleanup_and_finish`] terminalizes the jobs row on every exit.
+/// from every other periodic loop so its frequency follows free disk space alone.
 pub async fn run_temp_cleanup_loop() {
     loop {
         // Sleep BEFORE the first check: a cleaner run must never compete with startup (store opens,
@@ -709,44 +705,37 @@ fn render_temp_cleanup_prompt(roots: &[CleanupRoot]) -> String {
     )
 }
 
-/// Synthetic workspace name for the cleaner: no `workspaces` row. It must be explicit — the pinned
-/// temp root's last component is "mahbot", which would collide with the managed repo workspace.
-const TEMP_CLEANUP_WORKSPACE_NAME: &str = "tmp";
-
-/// Dispatch the cleaner and run it to completion (Sanitation role).
-///
-/// The loop is the only dispatcher and awaits the run, so dispatch is serialized. The last-run
-/// timestamp is recorded right after the durable row exists (a failed dispatch leaves the cleanup
-/// due) in both `config_kv` and the mirror, and the row is terminalized on every exit path.
+/// Dispatch the cleaner: place one cleanup row (`sender = system`, `is_request = false`) into a
+/// one-off `cleanup` conversation. Only one temp cleanup runs at a time — a new row is placed only
+/// when the previous temp cleanup row has finished. Also sweeps orphan run folders older than 24 h
+/// (a folder without an active run row and without a cleanup row).
 async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
     let conn = &crate::session::store().conn;
-    let job_id = crate::generate_id();
-    let ws = Workspace::ephemeral_run(TEMP_CLEANUP_WORKSPACE_NAME, &roots[0].path);
+    sweep_orphan_run_folders(conn).await;
+
+    let temp_root = roots[0].path.display().to_string();
     let prompt = render_temp_cleanup_prompt(roots);
-
-    crate::jobs::spawn_job(
-        conn,
-        &job_id,
-        &prompt,
-        &ws.name,
-        "",
-        "",
-        crate::Role::Sanitation,
-        &[crate::jobs::NewAgent {
-            agent_id: crate::address::AgentAddress::cleanup(&job_id).id(),
-            kind: crate::jobs::AgentKind::Sanitation,
-            idx: None,
-            task: prompt.clone(),
-        }],
-        &crate::jobs::SpawnChild::TempCleanup,
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .map_err(|e| {
-        tracing::error!(job = %job_id, error = %e, "Failed to spawn temp cleaner job");
-        e
-    })?;
-
+    let placed = crate::db::write_tx(conn, move |tx| {
+        let temp_root = temp_root.clone();
+        let prompt = prompt.clone();
+        Box::pin(async move {
+            crate::agent_messages::place_cleanup_tx(
+                tx,
+                "temp",
+                &temp_root,
+                crate::users::ADMIN_USER_NAME,
+                &temp_root,
+                &prompt,
+            )
+            .await
+        })
+    })
+    .await?;
+    let Some((conv_id, row_id)) = placed else {
+        tracing::debug!("Temp cleaner: a temp cleanup is already active — skipping this pass");
+        return Ok(());
+    };
+    crate::agent_messages::wake(&conv_id);
     let now = Utc::now();
     *LAST_DISPATCH.lock().unwrap_poison() = Some(now);
     if let Some(store) = crate::config_db::CONFIG_STORE.get()
@@ -756,53 +745,71 @@ async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
     {
         tracing::warn!(error = %e, "Failed to record temp cleaner run start");
     }
-
-    tracing::info!(job = %job_id, "Temp cleaner dispatched");
-    run_temp_cleanup_and_finish(&job_id, &ws, &prompt).await;
+    tracing::info!(cleanup = %conv_id, row = row_id, "Temp cleaner row placed");
     Ok(())
 }
 
-/// Run the cleaner agent and terminalize the job row on EVERY exit path, a panic included: the row
-/// is deleted when the run finishes.
-async fn run_temp_cleanup_and_finish(job_id: &str, ws: &Workspace, prompt: &str) {
-    let agent_id = crate::address::AgentAddress::cleanup(job_id).id();
-    let run = std::panic::AssertUnwindSafe(crate::agent::run_default_agent(
-        &agent_id,
-        crate::Role::Sanitation,
-        ws,
-        prompt,
-        false,
-        None,
-        crate::work_unit::WorkUnit::Turn,
-    ))
-    .catch_unwind()
-    .await;
-    match run {
-        Ok((agent, response)) => {
-            let report = response.unwrap_or_else(|| {
-                format!(
-                    "Temp cleaner FAILED (job {job_id}): {}",
-                    agent
-                        .failure
-                        .clone()
-                        .unwrap_or_else(|| "no failure detail".to_string())
-                )
-            });
-            tracing::info!(
-                job = %job_id,
-                agent = %agent_id,
-                "Temp cleaner finished: {}",
-                &report
-            );
+/// Remove per-run folders under the research temp base older than 24 h that no active run row and
+/// no active cleanup row references. No startup sweep: the periodic temp sweep runs it.
+async fn sweep_orphan_run_folders(conn: &crate::db::Connection) {
+    let Ok(mut entries) = tokio::fs::read_dir(crate::run_folders::base_dir()).await else {
+        return;
+    };
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_hours(24);
+    let active_cleanups = conn
+        .query_map_strict(
+            "SELECT m.work FROM agent_messages m \
+             JOIN conversations c ON c.id = m.addressee \
+             WHERE c.kind = 'cleanup' AND m.status IN ('queued', 'running')",
+            (),
+            |row| row.get::<Option<String>>(0),
+        )
+        .await
+        .unwrap_or_default();
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata().await else {
+            continue;
+        };
+        if !metadata.is_dir() {
+            continue;
         }
-        Err(payload) => tracing::error!(
-            job = %job_id,
-            agent = %agent_id,
-            "Temp cleaner panicked: {}",
-            crate::util::panic_message(&*payload)
-        ),
+        let modified = metadata.modified().ok();
+        if modified.is_none_or(|modified| modified > cutoff) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        let active_run = conn
+            .query(
+                "SELECT 1 FROM agent_messages WHERE addressee = ?1 AND parent IS NULL \
+                 AND status IN ('queued', 'running') LIMIT 1",
+                crate::db::params![name.as_str()],
+            )
+            .await
+            .map_or(true, |rows| !rows.is_empty());
+        if active_run {
+            continue;
+        }
+        let path_text = path.display().to_string();
+        let cleanup_active = active_cleanups.iter().flatten().any(|work| {
+            serde_json::from_str::<serde_json::Value>(work)
+                .ok()
+                .and_then(|v| {
+                    v.get("exec_dir")
+                        .and_then(|d| d.as_str())
+                        .map(|d| d == path_text)
+                })
+                .unwrap_or(false)
+        });
+        if cleanup_active {
+            continue;
+        }
+        if let Err(e) = tokio::fs::remove_dir_all(&path).await {
+            tracing::warn!(folder = %path.display(), error = %e, "Orphan run-folder sweep failed");
+        } else {
+            tracing::info!(folder = %path.display(), "Swept an orphan run folder");
+        }
     }
-    let _ = crate::jobs::terminalize_job(&crate::session::store().conn, job_id).await;
 }
 
 #[cfg(test)]
@@ -875,5 +882,116 @@ mod tests {
             mode_after_free(CleanupMode::Weekly, 12 * GIB, small),
             CleanupMode::Weekly
         );
+    }
+
+    #[cfg(unix)]
+    struct FolderGuard(std::path::PathBuf);
+
+    #[cfg(unix)]
+    impl Drop for FolderGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[cfg(unix)]
+    fn backdate_folder(path: &std::path::Path) {
+        let file = std::fs::File::open(path).expect("open folder");
+        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_hours(25))
+            .expect("backdate folder");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn orphan_run_folder_older_than_a_day_is_removed() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let base = crate::run_folders::base_dir();
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        let folder = base.join(format!("run-{}", crate::generate_id()));
+        tokio::fs::create_dir_all(&folder).await.unwrap();
+        let _guard = FolderGuard(folder.clone());
+        backdate_folder(&folder);
+        sweep_orphan_run_folders(&crate::session::store().conn).await;
+        assert!(
+            !folder.exists(),
+            "an unreferenced old run folder is removed"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_folder_referenced_by_an_active_run_row_is_kept() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let base = crate::run_folders::base_dir();
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        let folder = base.join(format!("run-{}", crate::generate_id()));
+        tokio::fs::create_dir_all(&folder).await.unwrap();
+        let _guard = FolderGuard(folder.clone());
+        backdate_folder(&folder);
+        let name = folder.file_name().unwrap().to_string_lossy().to_string();
+        let now = crate::db::now();
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO agent_messages \
+             (addressee, sender, text, workspace, status, created_at, updated_at) \
+             VALUES (?1, 'user:admin', 'run', 'ws', 'queued', ?2, ?2)",
+            crate::db::params![name.as_str(), now.as_str()],
+        )
+        .await
+        .unwrap();
+        sweep_orphan_run_folders(conn).await;
+        assert!(folder.exists(), "an active run row keeps its folder");
+        conn.execute(
+            "DELETE FROM agent_messages WHERE addressee = ?1 AND text = 'run'",
+            crate::db::params![name.as_str()],
+        )
+        .await
+        .unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_folder_referenced_by_an_active_cleanup_row_is_kept() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let base = crate::run_folders::base_dir();
+        tokio::fs::create_dir_all(&base).await.unwrap();
+        let folder = base.join(format!("run-{}", crate::generate_id()));
+        tokio::fs::create_dir_all(&folder).await.unwrap();
+        let _guard = FolderGuard(folder.clone());
+        backdate_folder(&folder);
+        let path_text = folder.display().to_string();
+        let conv_id = format!("cleanup-{}", crate::generate_id());
+        let now = crate::db::now();
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO conversations (id, kind, workspace, account, activity_at) \
+             VALUES (?1, 'cleanup', 'temp', 'admin', ?2)",
+            crate::db::params![conv_id.as_str(), now.as_str()],
+        )
+        .await
+        .unwrap();
+        let work = serde_json::json!({ "exec_dir": path_text }).to_string();
+        conn.execute(
+            "INSERT INTO agent_messages \
+             (addressee, sender, text, workspace, status, work, created_at, updated_at) \
+             VALUES (?1, 'system', 'cleanup', 'temp', 'queued', ?2, ?3, ?3)",
+            crate::db::params![conv_id.as_str(), work.as_str(), now.as_str()],
+        )
+        .await
+        .unwrap();
+        sweep_orphan_run_folders(conn).await;
+        assert!(folder.exists(), "an active cleanup row keeps its folder");
+        conn.execute(
+            "DELETE FROM agent_messages WHERE addressee = ?1",
+            crate::db::params![conv_id.as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "DELETE FROM conversations WHERE id = ?1",
+            crate::db::params![conv_id.as_str()],
+        )
+        .await
+        .unwrap();
     }
 }

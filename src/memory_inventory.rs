@@ -83,17 +83,25 @@ async fn inventory_pass() {
             continue;
         }
 
-        let agent_id = crate::address::AgentAddress::assistant(&user).id();
-        let job = match crate::agent::message_router::commit_assistant_notice(
-            &store.conn,
-            &agent_id,
-            &user,
-            notice(is_admin),
-            async |tx| crate::users::set_memory_inventory_day_in_tx(tx, &user, &today).await,
-        )
+        let conv_id = match crate::db::write_tx(&store.conn, {
+            let user = user.clone();
+            let today = today.clone();
+            let reminder = notice(is_admin);
+            move |tx| {
+                let user = user.clone();
+                let today = today.clone();
+                let reminder = reminder.clone();
+                Box::pin(async move {
+                    let (conv_id, _) =
+                        crate::agent_messages::insert_notice_tx(tx, &user, reminder).await?;
+                    crate::users::set_memory_inventory_day_in_tx(tx, &user, &today).await?;
+                    Ok(conv_id)
+                })
+            }
+        })
         .await
         {
-            Ok(job) => job,
+            Ok(conv_id) => conv_id,
             Err(e) => {
                 warn!(user = %user, error = %e, "Memory inventory: failed to record the day — not asking");
                 continue;
@@ -105,8 +113,8 @@ async fn inventory_pass() {
             note_files,
             "Memory inventory: asking the assistant to tidy its memory and notes"
         );
-        crate::agent::message_router::route_persisted_notice(&agent_id, job);
-        if !wait_for_turn(&agent_id).await {
+        crate::agent_messages::wake(&conv_id);
+        if !wait_for_turn(&conv_id).await {
             return;
         }
     }

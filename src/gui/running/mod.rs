@@ -2,8 +2,8 @@
 //! work, grouped by WORKSPACE, then by DIRECT PARENT INVOCATION.
 //!
 //! Read-only: it reads the in-memory registries and live transcript snapshots at render time, so it
-//! reflects the unpersisted tail. The one durable input is the active-job list its caller re-reads
-//! on its own clock (`crate::jobs::active_jobs`), whose chain rows keep a waiting chain visible;
+//! reflects the unpersisted tail. The one durable input is the active `agent_messages` list its
+//! caller re-reads on its own clock, whose queued/running rows keep waiting work visible;
 //! re-renders otherwise follow coalesced runtime events.
 //!
 //! Each trace group renders one line derived from its newest step ([`trace_line`]); a group with no
@@ -13,7 +13,7 @@
 //! EXACTLY as passed, secrets included: the view is transient.
 //!
 //! The page renders no store query of its own: the only extra inputs are the managed-workspace map,
-//! for the "(external)" marker, and that job list.
+//! for the "(external)" marker, and the active rows its caller polls.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -43,26 +43,84 @@ mod trace_line;
 
 const MAX_PREVIOUS_GROUPS: usize = 5;
 
-/// Maximum display length of an analyze/research header label, cut at a word or path boundary.
+/// Maximum display length of a group header label, cut at a word or path boundary.
 const MAX_GROUP_LABEL_CHARS: usize = 104;
 
 /// Maximum width of a metric tooltip body.
 const MAX_METRIC_TOOLTIP_WIDTH: f32 = 360.0;
 
-/// What a stop action stops: a quick analysis round, a research run, one branch launch or one
-/// `dispatch` chain; never rendered as text.
+/// What a stop action stops: an active row id or a conversation id; never rendered as text.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum StopTarget {
-    AnalyzeRound(String),
-    Research(String),
-    Launch(String),
-    Chain(String),
+pub(crate) struct StopTarget {
+    pub key: String,
+}
+
+/// One active (`queued`/`running`) `agent_messages` row with its conversation's identity.
+#[derive(Debug, Clone)]
+pub(crate) struct ActiveRow {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub step: Option<i64>,
+    pub addressee: String,
+    pub sender: String,
+    pub text: String,
+    pub workspace: String,
+    pub status: String,
+    pub kind: String,
+    pub role: String,
+    pub name: String,
+    pub ticket: String,
+    pub work: Option<serde_json::Value>,
+}
+
+/// Read every queued or running `agent_messages` row, joined to its addressee conversation.
+pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
+    let conn = &crate::session::store().conn;
+    conn.query_map_strict(
+        "SELECT m.id, m.parent, m.step, m.addressee, m.sender, m.text, \
+                CASE WHEN m.workspace <> '' THEN m.workspace ELSE COALESCE(c.workspace, '') END, \
+                m.status, COALESCE(c.kind, ''), COALESCE(c.role, ''), COALESCE(c.name, ''), \
+                COALESCE(NULLIF(c.ticket, ''), (SELECT sc.ticket FROM agent_messages p \
+                    JOIN conversations sc ON sc.id = p.addressee WHERE p.id = m.parent), ''), \
+                m.work \
+         FROM agent_messages m LEFT JOIN conversations c ON c.id = m.addressee \
+         WHERE m.status IN ('queued', 'running') ORDER BY m.id",
+        (),
+        |row| -> anyhow::Result<ActiveRow> {
+            let work_raw: Option<String> = row.get(12)?;
+            let work = work_raw
+                .as_deref()
+                .filter(|raw| !raw.is_empty())
+                .map(|raw| {
+                    serde_json::from_str::<serde_json::Value>(raw)
+                        .map_err(|e| anyhow::anyhow!("agent_messages.work is not valid JSON: {e}"))
+                })
+                .transpose()?;
+            Ok(ActiveRow {
+                id: row.get(0)?,
+                parent: row.get(1)?,
+                step: row.get(2)?,
+                addressee: row.get(3)?,
+                sender: row.get(4)?,
+                text: row.get(5)?,
+                workspace: row.get(6)?,
+                status: row.get(7)?,
+                kind: row.get(8)?,
+                role: row.get(9)?,
+                name: row.get(10)?,
+                ticket: row.get(11)?,
+                work,
+            })
+        },
+    )
+    .await
+    .map_err(|e| format!("{e:#}"))
 }
 
 /// Messages the page emits; the pending confirmation lives on the [`Dashboard`](super::Dashboard).
 #[derive(Debug, Clone)]
 pub(crate) enum RunningMessage {
-    /// Stop pressed on a research-run or branch header; the target's key is never rendered.
+    /// Stop pressed on a group header; the target's key is never rendered.
     StopRequest(StopTarget),
     /// The dialog's danger button — start the async stop.
     StopConfirmed,
@@ -73,10 +131,10 @@ pub(crate) enum RunningMessage {
     /// Toggle a card's expansion, keyed by (agent_id, generation) so a recycled id inherits
     /// nothing.
     ToggleAgentExpanded { agent_id: String, generation: u64 },
-    /// Re-read the active jobs the page polls for its durable chain rows.
+    /// Re-read the active rows the page polls.
     Tick,
-    /// The jobs the tick read.
-    Jobs(Vec<crate::jobs::ActiveJob>),
+    /// The active rows the tick read.
+    Rows(Vec<ActiveRow>),
 }
 
 /// Render the live page. Its only self-emitted messages are the manual-stop flow and the card
@@ -85,7 +143,7 @@ pub(crate) fn view(
     workspaces: &HashMap<String, Workspace>,
     pending_stop: Option<&StopTarget>,
     expanded: &HashSet<(String, u64)>,
-    jobs: &[crate::jobs::ActiveJob],
+    rows: &[ActiveRow],
 ) -> Element<'static, Message> {
     let agents = crate::agent::registry::AGENT_REGISTRY.list();
     let mut calls = crate::agent::registry::NON_AGENT_CALLS.list();
@@ -95,7 +153,7 @@ pub(crate) fn view(
 
     // Workspace-first sections, each holding its groups sorted by kind; sections sort
     // alphabetically.
-    let sections = build_sections(build_groups(&agents, &calls, jobs), workspaces);
+    let sections = build_sections(build_groups(&agents, &calls, rows), workspaces);
 
     let body: Element<'_, RunningMessage> = if sections.is_empty() {
         // Shared empty-state pattern: large radar glyph + label, centered.
@@ -123,14 +181,24 @@ pub(crate) fn view(
 
 /// One running work item. The card is boxed because `AgentHandle` would dominate the enum.
 #[derive(Debug, Clone)]
+#[expect(clippy::large_enum_variant)]
 enum DisplayItem {
     Agent(Box<AgentCard>),
+    Row(RowItem),
     Call(CallRow),
 }
 
 #[derive(Debug, Clone)]
 struct AgentCard {
     handle: AgentHandle,
+    /// The branch name of the conversation the agent is working in, when it is a branch.
+    branch: Option<String>,
+}
+
+/// One active message row with no live agent of its own.
+#[derive(Debug, Clone)]
+struct RowItem {
+    row: ActiveRow,
 }
 
 #[derive(Debug, Clone)]
@@ -140,26 +208,27 @@ struct CallRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GroupKind {
-    Ticket,
-    AnalyzeRound,
-    Research,
-    Launch,
-    Chain,
+    /// A group rooted at an active `agent_messages` row.
+    Row,
+    /// Non-agent calls grouped by their work unit.
+    Call,
+    /// A live agent with no active row of its own.
     Singleton,
+    /// Non-agent calls with no work unit.
     Unattributed,
 }
 
 #[derive(Debug, Clone)]
 struct DisplayGroup {
     kind: GroupKind,
-    /// Group key (ticket id / round key / run key / launch agent id / chain id / workspace name).
+    /// Group key: a root row id, a conversation id, or a work key.
     key: String,
     workspace: String,
     /// Human-readable header label, captured observationally. `None` degrades to a generic label,
     /// never a raw key.
     label: Option<String>,
     items: Vec<DisplayItem>,
-    /// True for a whole-run operation: a research orchestrator or a running chain.
+    /// True for a whole-run operation: a run or a chain.
     run_lifetime: bool,
 }
 
@@ -176,55 +245,242 @@ impl DisplayGroup {
     /// Groups sort by kind order first, then by key.
     fn sort_key(&self) -> (u8, String) {
         let order = match self.kind {
-            GroupKind::Ticket => 0,
-            GroupKind::AnalyzeRound => 1,
-            GroupKind::Research => 2,
-            GroupKind::Launch => 3,
-            GroupKind::Chain => 4,
-            GroupKind::Singleton => 5,
-            GroupKind::Unattributed => 6,
+            GroupKind::Row => 0,
+            GroupKind::Call => 1,
+            GroupKind::Singleton => 2,
+            GroupKind::Unattributed => 3,
         };
         (order, self.key.clone())
     }
 }
 
-/// Map a work unit to its display group kind.
-fn parent_group_kind(work: &WorkUnit) -> GroupKind {
-    match work {
-        WorkUnit::Ticket { .. } => GroupKind::Ticket,
-        WorkUnit::AnalyzeRound { .. } => GroupKind::AnalyzeRound,
-        WorkUnit::Research { .. } => GroupKind::Research,
-        WorkUnit::Launch { .. } => GroupKind::Launch,
-        WorkUnit::Chain { .. } => GroupKind::Chain,
-        WorkUnit::Turn => GroupKind::Singleton,
+/// A group's header from its root row's conversation columns — never a job-kind label.
+fn row_group_label(row: &ActiveRow) -> String {
+    use crate::conversations::Kind;
+    let first = |parts: &[&str]| {
+        parts
+            .iter()
+            .copied()
+            .find(|part| !part.is_empty())
+            .map(str::to_string)
+            .unwrap_or_default()
+    };
+    let label = match Kind::parse(&row.kind) {
+        Some(Kind::Stage) => {
+            let phase = row
+                .work
+                .as_ref()
+                .and_then(|work| work.get("phase"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            match (row.ticket.is_empty(), phase.is_empty()) {
+                (false, false) => format!("[{}] {phase}", row.ticket),
+                (false, true) => format!("[{}]", row.ticket),
+                (true, false) => phase.to_string(),
+                (true, true) => "Stage".to_string(),
+            }
+        }
+        Some(Kind::StageSlot | Kind::RunAgent) => first(&[&row.role, &row.name, &row.kind]),
+        Some(Kind::Run) => match crate::agent_messages::work_analysis(&row.work) {
+            Some("deep") => "Research".to_string(),
+            Some("quick") => "Analysis".to_string(),
+            _ => "Run".to_string(),
+        },
+        Some(Kind::RoleRun) => first(&[&row.role, &row.name, "Role run"]),
+        Some(Kind::Chain) => truncate_at_boundary(&row.text, MAX_GROUP_LABEL_CHARS),
+        Some(Kind::Branch) => first(&[&row.name, "Branch"]),
+        Some(Kind::RoleBranch) => first(&[&row.name, &row.role, "Role branch"]),
+        Some(Kind::Role) => first(&[&row.role, &row.name, "Role"]),
+        Some(Kind::Manager) => first(&[&row.workspace, "Manager"]),
+        Some(Kind::Assistant) => first(&[&row.name, "Assistant"]),
+        Some(Kind::Cleanup) => "Cleanup".to_string(),
+        Some(Kind::Maintainer) => first(&[&row.workspace, "Maintainer"]),
+        Some(Kind::Discovery) => "Discovery".to_string(),
+        None => first(&[&row.name, &row.role, &row.text, &row.kind]),
+    };
+    if label.is_empty() {
+        "Active work".to_string()
+    } else {
+        label
     }
 }
 
-/// Group agents, non-agent calls and durable chain jobs by DIRECT PARENT INVOCATION: tickets,
-/// analyze rounds, research runs, branch launches, `dispatch` chains, workspace singletons and
-/// unattributed calls. A chain's durable job row creates its Chain group — its task labels the
-/// group and marks it active — so a chain waiting on a step (even across a restart) is shown, and a
-/// live step joins the same group.
-///
-/// Identity is (kind, key) plus the workspace for tickets/analyze rounds/singletons, closing
-/// cross-workspace collisions. Research, branch-launch and chain groups match on (kind, key) alone:
-/// a run, launch or chain moves between workspaces, and its key is durable and unique, so the
-/// group's displayed workspace resolves to the REAL one.
+/// A work unit's call group: its kind key and optional label.
+fn call_group(work: &WorkUnit, workspace: &str) -> (String, Option<String>) {
+    let clean = |text: &str| {
+        if text.is_empty() {
+            None
+        } else {
+            Some(text.to_string())
+        }
+    };
+    match work {
+        WorkUnit::Ticket { id, title, .. } => (
+            format!("ticket:{id}"),
+            title
+                .as_deref()
+                .filter(|text| !text.is_empty())
+                .map(str::to_string),
+        ),
+        WorkUnit::Research { id, label } => (format!("research:{id}"), clean(label)),
+        WorkUnit::Branch { id, .. } => (format!("branch:{id}"), None),
+        WorkUnit::Chain { id, label } => (format!("chain:{id}"), clean(label)),
+        WorkUnit::Turn => (format!("turn:{workspace}"), None),
+    }
+}
+
+/// Group active rows by their conversation tree root, then join each live agent to the row
+/// addressed to its conversation (or a singleton when it has none) and each non-agent call to its
+/// work unit.
+fn build_groups(
+    agents: &[AgentHandle],
+    calls: &[NonAgentCallHandle],
+    rows: &[ActiveRow],
+) -> Vec<DisplayGroup> {
+    let mut groups: Vec<DisplayGroup> = Vec::new();
+    let row_group = add_row_groups(rows, &mut groups);
+    add_agents(agents, rows, &row_group, &mut groups);
+    add_calls(calls, &mut groups);
+    groups
+}
+
+/// Create one group per conversation tree root among `rows`, returning each row's group index.
+fn add_row_groups(rows: &[ActiveRow], groups: &mut Vec<DisplayGroup>) -> HashMap<i64, usize> {
+    let by_id: HashMap<i64, &ActiveRow> = rows.iter().map(|row| (row.id, row)).collect();
+    let mut row_group: HashMap<i64, usize> = HashMap::new();
+    let mut root_group: HashMap<i64, usize> = HashMap::new();
+    for row in rows {
+        let mut root = row.id;
+        let mut depth = 0;
+        while let Some(parent) = by_id.get(&root).and_then(|current| current.parent) {
+            if !by_id.contains_key(&parent) {
+                break;
+            }
+            root = parent;
+            depth += 1;
+            if depth >= 32 {
+                break;
+            }
+        }
+        let idx = *root_group.entry(root).or_insert_with(|| {
+            let root_row = by_id.get(&root).copied().unwrap_or(row);
+            let kind = crate::conversations::Kind::parse(&root_row.kind);
+            groups.push(DisplayGroup {
+                kind: GroupKind::Row,
+                key: root.to_string(),
+                workspace: root_row.workspace.clone(),
+                label: Some(row_group_label(root_row)),
+                items: Vec::new(),
+                run_lifetime: matches!(
+                    kind,
+                    Some(crate::conversations::Kind::Run | crate::conversations::Kind::Chain)
+                ),
+            });
+            groups.len() - 1
+        });
+        row_group.insert(row.id, idx);
+    }
+    row_group
+}
+
+/// Attach each live agent to the group of the row addressed to its conversation, or a singleton;
+/// active rows with no live agent of their own render as compact rows in their group.
+fn add_agents(
+    agents: &[AgentHandle],
+    rows: &[ActiveRow],
+    row_group: &HashMap<i64, usize>,
+    groups: &mut Vec<DisplayGroup>,
+) {
+    let mut covered: HashSet<i64> = HashSet::new();
+    for agent in agents {
+        let matched = rows
+            .iter()
+            .filter(|row| row.addressee == agent.agent_id)
+            .min_by_key(|row| (row.parent.is_some(), row.id));
+        let (idx, branch) = if let Some(row) = matched {
+            covered.insert(row.id);
+            let branch = if matches!(
+                crate::conversations::Kind::parse(&row.kind),
+                Some(crate::conversations::Kind::Branch | crate::conversations::Kind::RoleBranch)
+            ) && !row.name.is_empty()
+            {
+                Some(row.name.clone())
+            } else {
+                None
+            };
+            (row_group[&row.id], branch)
+        } else {
+            groups.push(DisplayGroup {
+                kind: GroupKind::Singleton,
+                key: agent.agent_id.clone(),
+                workspace: agent.workspace_name.clone(),
+                label: None,
+                items: Vec::new(),
+                run_lifetime: false,
+            });
+            (groups.len() - 1, None)
+        };
+        groups[idx]
+            .items
+            .push(DisplayItem::Agent(Box::new(AgentCard {
+                handle: agent.clone(),
+                branch,
+            })));
+    }
+    for row in rows {
+        if covered.contains(&row.id) {
+            continue;
+        }
+        // A code kind's root row is the group's own header; only model-loop rows are shown.
+        let code = crate::conversations::Kind::parse(&row.kind)
+            .is_some_and(crate::conversations::Kind::is_code);
+        if code {
+            continue;
+        }
+        let idx = row_group[&row.id];
+        groups[idx]
+            .items
+            .push(DisplayItem::Row(RowItem { row: row.clone() }));
+    }
+}
+
+/// Attach each non-agent call to its work unit's group, or the unattributed group.
+fn add_calls(calls: &[NonAgentCallHandle], groups: &mut Vec<DisplayGroup>) {
+    for call in calls {
+        let workspace = call.workspace.clone();
+        if let Some(work) = &call.work {
+            let (key, label) = call_group(work, &workspace);
+            let idx = find_group(GroupKind::Call, &key, &workspace, groups);
+            adopt_label(label.as_deref(), &mut groups[idx]);
+            // Run-lifetime orchestrator markers render as an indicator on the group, not a call
+            // card.
+            if call.run_lifetime {
+                groups[idx].run_lifetime = true;
+            } else {
+                groups[idx].items.push(DisplayItem::Call(CallRow {
+                    handle: call.clone(),
+                }));
+            }
+        } else {
+            let idx = find_group(GroupKind::Unattributed, &workspace, &workspace, groups);
+            groups[idx].items.push(DisplayItem::Call(CallRow {
+                handle: call.clone(),
+            }));
+        }
+    }
+}
+
+/// Find or create a group by (kind, key, workspace).
 fn find_group(
     kind: GroupKind,
     key: &str,
     workspace: &str,
     groups: &mut Vec<DisplayGroup>,
 ) -> usize {
-    let research = kind == GroupKind::Research;
-    let workspace_agnostic = research || matches!(kind, GroupKind::Launch | GroupKind::Chain);
-    if let Some(idx) = groups.iter().position(|g| {
-        g.kind == kind && g.key == key && (workspace_agnostic || g.workspace == workspace)
-    }) {
-        if research && groups[idx].workspace == key && workspace != key {
-            // The group shows the ephemeral per-run workspace; adopt the joining member's real one.
-            groups[idx].workspace = workspace.to_string();
-        }
+    if let Some(idx) = groups
+        .iter()
+        .position(|group| group.kind == kind && group.key == key && group.workspace == workspace)
+    {
         return idx;
     }
     groups.push(DisplayGroup {
@@ -245,86 +501,6 @@ fn adopt_label(label: Option<&str>, group: &mut DisplayGroup) {
     {
         group.label = Some(label.to_string());
     }
-}
-
-/// A chain's durable row supplies its Chain group's label and active mark.
-fn add_chain_group(job: &crate::jobs::ActiveJob, groups: &mut Vec<DisplayGroup>) {
-    let idx = find_group(
-        GroupKind::Chain,
-        &job.row.id,
-        &job.row.workspace_name,
-        groups,
-    );
-    adopt_label(
-        (!job.row.task.is_empty()).then_some(job.row.task.as_str()),
-        &mut groups[idx],
-    );
-    groups[idx].run_lifetime = true;
-}
-
-fn build_groups(
-    agents: &[AgentHandle],
-    calls: &[NonAgentCallHandle],
-    jobs: &[crate::jobs::ActiveJob],
-) -> Vec<DisplayGroup> {
-    let mut groups: Vec<DisplayGroup> = Vec::new();
-
-    for agent in agents {
-        let workspace = agent.workspace_name.clone();
-        if agent.work != WorkUnit::Turn {
-            let idx = find_group(
-                parent_group_kind(&agent.work),
-                agent.work.key(),
-                &workspace,
-                &mut groups,
-            );
-            adopt_label(agent.work.label(), &mut groups[idx]);
-            groups[idx]
-                .items
-                .push(DisplayItem::Agent(Box::new(AgentCard {
-                    handle: agent.clone(),
-                })));
-        } else {
-            // Workspace singleton; an empty name groups under the empty key.
-            let idx = find_group(GroupKind::Singleton, &workspace, &workspace, &mut groups);
-            groups[idx]
-                .items
-                .push(DisplayItem::Agent(Box::new(AgentCard {
-                    handle: agent.clone(),
-                })));
-        }
-    }
-
-    for call in calls {
-        let workspace = call.workspace.clone();
-        if let Some(work) = &call.work {
-            let idx = find_group(parent_group_kind(work), work.key(), &workspace, &mut groups);
-            adopt_label(work.label(), &mut groups[idx]);
-            // Run-lifetime orchestrator markers render as an indicator on the group, not a call
-            // card.
-            if call.run_lifetime {
-                groups[idx].run_lifetime = true;
-            } else {
-                groups[idx].items.push(DisplayItem::Call(CallRow {
-                    handle: call.clone(),
-                }));
-            }
-        } else {
-            let idx = find_group(GroupKind::Unattributed, &workspace, &workspace, &mut groups);
-            groups[idx].items.push(DisplayItem::Call(CallRow {
-                handle: call.clone(),
-            }));
-        }
-    }
-
-    for job in jobs
-        .iter()
-        .filter(|job| job.row.kind == crate::jobs::CHAIN_KIND)
-    {
-        add_chain_group(job, &mut groups);
-    }
-
-    groups
 }
 
 /// Group the display groups into WORKSPACE SECTIONS, ordered alphabetically by label
@@ -365,59 +541,35 @@ fn render_section(
     groups.into()
 }
 
-/// Resolve a group's header: the primary label plus an optional ticket id. Tickets render `[{id}]
-/// {title}`; analyze/research groups the truncated question, never the raw key; other groups a
-/// generic label.
-fn group_title(group: &DisplayGroup) -> (String, Option<String>) {
+/// Resolve a group's header: the truncated label, never the raw key.
+fn group_title(group: &DisplayGroup) -> String {
     match &group.kind {
-        GroupKind::Ticket => match &group.label {
-            Some(title) => (title.clone(), Some(group.key.clone())),
-            None => (group.key.clone(), None),
-        },
-        GroupKind::AnalyzeRound => (
-            group.label.as_deref().map_or_else(
-                || "Analyze round".to_string(),
-                |l| truncate_at_boundary(l, MAX_GROUP_LABEL_CHARS),
-            ),
-            None,
+        GroupKind::Row => group.label.as_deref().map_or_else(
+            || "Active work".to_string(),
+            |label| truncate_at_boundary(label, MAX_GROUP_LABEL_CHARS),
         ),
-        GroupKind::Research => (
-            group.label.as_deref().map_or_else(
-                || "Research run".to_string(),
-                |l| truncate_at_boundary(l, MAX_GROUP_LABEL_CHARS),
-            ),
-            None,
+        GroupKind::Call => group.label.as_deref().map_or_else(
+            || "LLM call".to_string(),
+            |label| truncate_at_boundary(label, MAX_GROUP_LABEL_CHARS),
         ),
-        GroupKind::Launch => (
-            group
-                .label
-                .as_deref()
-                .map_or_else(|| "Launch".to_string(), str::to_string),
-            None,
-        ),
-        GroupKind::Chain => (
-            group.label.as_deref().map_or_else(
-                || "Dispatch chain".to_string(),
-                |l| truncate_at_boundary(l, MAX_GROUP_LABEL_CHARS),
-            ),
-            None,
-        ),
-        GroupKind::Singleton => ("Standalone".to_string(), None),
-        GroupKind::Unattributed => ("Other LLM work".to_string(), None),
+        GroupKind::Singleton => group
+            .label
+            .as_deref()
+            .map_or_else(|| "Standalone".to_string(), str::to_string),
+        GroupKind::Unattributed => "Other LLM work".to_string(),
     }
 }
 
-/// The manual stop a group header offers: the button label and its target. A ticket group has
-/// none — a ticket's stage agents are stopped on the board; the key is carried by the message,
-/// never rendered.
+/// The manual stop a group header offers: the button label and its target. The key is carried by
+/// the message, never rendered.
 fn group_stop(group: &DisplayGroup) -> Option<(&'static str, StopTarget)> {
     match group.kind {
-        GroupKind::AnalyzeRound => {
-            Some(("Cancel run", StopTarget::AnalyzeRound(group.key.clone())))
-        }
-        GroupKind::Research => Some(("Cancel run", StopTarget::Research(group.key.clone()))),
-        GroupKind::Launch => Some(("Stop launch", StopTarget::Launch(group.key.clone()))),
-        GroupKind::Chain => Some(("Stop chain", StopTarget::Chain(group.key.clone()))),
+        GroupKind::Row | GroupKind::Singleton => Some((
+            "Stop",
+            StopTarget {
+                key: group.key.clone(),
+            },
+        )),
         _ => None,
     }
 }
@@ -427,18 +579,9 @@ fn render_group(
     group: &DisplayGroup,
     expanded: &HashSet<(String, u64)>,
 ) -> Element<'static, RunningMessage> {
-    let (title, id) = group_title(group);
+    let title = group_title(group);
     let mut header_parts: Vec<Element<'_, RunningMessage>> = Vec::new();
-    // Ticket groups render one flat `[{id}] {title}` header; the id is never a separate element.
-    let header = if group.kind == GroupKind::Ticket {
-        match id {
-            Some(id) => format!("[{id}] {title}"),
-            None => title.clone(),
-        }
-    } else {
-        title.clone()
-    };
-    header_parts.push(widgets::secondary_text(header, theme::TEXT_12).into());
+    header_parts.push(widgets::secondary_text(title, theme::TEXT_12).into());
     if group.run_lifetime {
         header_parts.push(widgets::secondary_text("run active", theme::TEXT_11).into());
     }
@@ -460,6 +603,9 @@ fn render_group(
                     expanded.contains(&(card.handle.agent_id.clone(), card.handle.generation));
                 items = items.push(render_agent_card(card, is_expanded));
             }
+            DisplayItem::Row(item) => {
+                items = items.push(render_row_item(item));
+            }
             DisplayItem::Call(call) => {
                 items = items.push(render_call_row(call));
             }
@@ -478,66 +624,17 @@ fn render_group(
 
 /// Build the manual-stop confirmation dialog, mirroring the board's ticket-cancel pattern. The
 /// target's key is never displayed.
-fn stop_confirm_dialog(target: &StopTarget) -> Element<'static, RunningMessage> {
-    let (title, body, keep, confirm): (&str, &[&str], &str, &str) = match target {
-        StopTarget::AnalyzeRound(_) => (
-            "Cancel this analysis round?",
-            &[
-                "Confirming will:",
-                "• stop all agents of this round — an in-flight tool or LLM call \
-                 may finish, but no further work happens;\n\
-                 • drop its result — nothing is delivered to the conversation that \
-                 dispatched it;\n\
-                 • remove the round permanently — it can never resume.",
-            ],
-            "Keep round",
-            "Cancel run",
-        ),
-        StopTarget::Research(_) => (
-            "Cancel this research run?",
-            &[
-                "Confirming will:",
-                "• stop all agents of this run — an in-flight tool or LLM call \
-                 may finish, but no further work happens;\n\
-                 • stop the orchestrator — no more rounds, no report, and \
-                 nothing is delivered to the Manager;\n\
-                 • remove the run's temporary traces and its run folder — \
-                 dispatching the cleanup agent while the orchestrator is still \
-                 running, a direct sweep otherwise;\n\
-                 • remove the run permanently — it can never resume.",
-            ],
-            "Keep run",
-            "Cancel run",
-        ),
-        StopTarget::Chain(_) => (
-            "Stop this chain?",
-            &[
-                "Confirming will:",
-                "• stop the step running now — an in-flight tool or LLM call \
-                 may finish, but nothing further is delivered;\n\
-                 • drop the chain's remaining steps — no step's answer is \
-                 delivered, and no step is replayed;\n\
-                 • leave other chains untouched — a step another chain queued in \
-                 the same conversation still runs.",
-            ],
-            "Keep chain",
-            "Stop chain",
-        ),
-        StopTarget::Launch(_) => (
-            "Stop this launch?",
-            &[
-                "Confirming will:",
-                "• stop the launch — an in-flight tool or LLM call may finish, \
-                 but no further work happens;\n\
-                 • mark the branch as deliberately stopped — automatic recovery \
-                 never restarts it;\n\
-                 • drop the launch's pending messages — they are not replayed \
-                 when the service restarts.",
-            ],
-            "Keep launch",
-            "Stop launch",
-        ),
-    };
+fn stop_confirm_dialog(_target: &StopTarget) -> Element<'static, RunningMessage> {
+    let title = "Stop this work?";
+    let body = [
+        "Confirming will:",
+        "• stop the work now — an in-flight tool or LLM call may finish, but no \
+         further work happens;\n\
+         • mark its message row stopped for good — it can never resume and its \
+         result is dropped.",
+    ];
+    let keep = "Keep";
+    let confirm = "Stop";
     widgets::modal_backdrop(
         dialog::confirm_dialog(
             dialog::dialog_title(title),
@@ -581,10 +678,9 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         .role_name
         .as_ref()
         .map(|name| text(name.clone()).size(theme::TEXT_13).color(fg));
-    // The branch this run continues, which neither the role token nor the custom name says: read
-    // from the agent id, so a worker branch and a custom role's branch are told apart at a glance.
-    let branch = crate::address::AgentAddress::parse(&h.agent_id)
-        .and_then(|address| address.branch_identifier().map(str::to_string));
+    // The branch this run continues, which neither the role token nor the custom name says: taken
+    // from the conversation its active row names.
+    let branch = card.branch.as_deref();
     let elapsed = format_elapsed(h.started_at);
 
     // The live snapshot feeds the trace groups; the groups borrow the ledger, which outlives them
@@ -967,6 +1063,40 @@ fn render_metric_tooltip(label: String) -> Element<'static, RunningMessage> {
     .into()
 }
 
+/// Render a compact active-row line: status (and step), its text, and who sent it.
+fn render_row_item(item: &RowItem) -> Element<'static, RunningMessage> {
+    let active = &item.row;
+    let mut status = active.status.clone();
+    if let Some(step) = active.step {
+        status = format!("{status} · step {step}");
+    }
+    let sender = crate::agent_messages::sender_user(&active.sender).map_or_else(
+        || {
+            if crate::agent_messages::is_system(&active.sender) {
+                "system".to_string()
+            } else {
+                "conversation".to_string()
+            }
+        },
+        str::to_string,
+    );
+    row![
+        lucide::zap::<iced::Theme, iced::Renderer>()
+            .size(theme::TEXT_16)
+            .color(theme::ACCENT),
+        widgets::secondary_text(status, theme::TEXT_11),
+        widgets::secondary_text(
+            truncate_at_boundary(&active.text, MAX_GROUP_LABEL_CHARS),
+            theme::TEXT_12,
+        ),
+        Space::new().width(Length::Fill),
+        widgets::secondary_text(sender, theme::TEXT_11),
+    ]
+    .spacing(theme::SPACE_6)
+    .align_y(Alignment::Center)
+    .into()
+}
+
 /// Render a compact non-agent call row: zap marker + purpose + elapsed; no workspace name, never a
 /// raw kind name.
 fn render_call_row(call: &CallRow) -> Element<'static, RunningMessage> {
@@ -1091,41 +1221,32 @@ mod tests {
         }
     }
 
-    fn chain_job(id: &str, task: &str) -> crate::jobs::ActiveJob {
-        crate::jobs::ActiveJob {
-            row: crate::jobs::JobRow {
-                id: id.to_string(),
-                kind: crate::jobs::CHAIN_KIND.to_string(),
-                task: task.to_string(),
-                workspace_name: "ws".to_string(),
-                retry_count: 0,
-                ticket_id: None,
-                caller_agent_id: None,
-                exec_dir: None,
-                created_at: "2026-01-01T00:00:00+00:00".to_string(),
-                updated_at: "2026-01-01T00:00:00+00:00".to_string(),
-                status: crate::outcome::Outcome::Running.as_str().to_string(),
-                user_name: crate::users::ADMIN_USER_NAME.to_string(),
-                target_agent_id: String::new(),
-                conversation_agent_id: String::new(),
-            },
-            conversations: Vec::new(),
-            latest: None,
-            label: "chain",
+    fn active_row(id: i64, parent: Option<i64>, kind: &str, name: &str, text: &str) -> ActiveRow {
+        ActiveRow {
+            id,
+            parent,
+            step: None,
+            addressee: format!("conv-{id}"),
+            sender: "system".to_string(),
+            text: text.to_string(),
+            workspace: "ws".to_string(),
+            status: "running".to_string(),
+            kind: kind.to_string(),
+            role: String::new(),
+            name: name.to_string(),
+            ticket: String::new(),
+            work: None,
         }
     }
 
-    fn chain_step_agent(agent_id: &str, chain_id: &str, task: &str) -> AgentHandle {
+    fn live_agent(agent_id: &str) -> AgentHandle {
         AgentHandle {
             agent_id: agent_id.to_string(),
             role: "worker".to_string(),
             role_name: None,
             workspace_path: "/ws".to_string(),
             workspace_name: "ws".to_string(),
-            work: WorkUnit::Chain {
-                id: chain_id.to_string(),
-                label: task.to_string(),
-            },
+            work: WorkUnit::Turn,
             started_at: Utc::now(),
             generation: 1,
             activity: None,
@@ -1134,19 +1255,20 @@ mod tests {
         }
     }
 
-    /// A running chain is one Chain group: the durable row supplies its label and active mark, and
-    /// the live step joins that group instead of forming a second one.
+    /// A live step joins its root row's group instead of forming a second one; the group carries
+    /// the root conversation's label and can be stopped by its root row id.
     #[test]
-    fn a_running_chain_is_one_group_from_its_durable_row() {
-        let job = chain_job("chain-1", "draft it");
-        let agent = chain_step_agent("c-chain-1-1", "chain-1", "draft it");
+    fn a_live_step_joins_its_root_rows_group() {
+        let root = active_row(1, None, "chain", "", "draft it");
+        let child = active_row(2, Some(1), "branch", "step-one", "do the step");
+        let agent = live_agent("conv-2");
 
-        let groups = build_groups(&[agent], &[], &[job]);
+        let groups = build_groups(&[agent], &[], &[root, child]);
 
         assert_eq!(groups.len(), 1, "the chain is shown once");
         let group = &groups[0];
-        assert_eq!(group.kind, GroupKind::Chain);
-        assert_eq!(group.key, "chain-1");
+        assert_eq!(group.kind, GroupKind::Row);
+        assert_eq!(group.key, "1");
         assert_eq!(group.label.as_deref(), Some("draft it"));
         assert!(
             group.run_lifetime,
@@ -1158,85 +1280,72 @@ mod tests {
             "the live step is the group's only item"
         );
         assert!(matches!(group.items[0], DisplayItem::Agent(_)));
-        assert_eq!(group_title(group), ("draft it".to_string(), None));
+        assert_eq!(group_title(group), "draft it");
         assert_eq!(
             group_stop(group),
-            Some(("Stop chain", StopTarget::Chain("chain-1".to_string())))
+            Some((
+                "Stop",
+                StopTarget {
+                    key: "1".to_string()
+                }
+            ))
         );
     }
 
-    /// A chain waiting on its next step across a restart has no live agent or in-process marker:
-    /// its durable row alone still puts it in Running Agents as the Chain group.
+    /// A live agent with no active row is a singleton keyed by its conversation id.
     #[test]
-    fn a_chain_waiting_on_a_step_is_one_group_from_its_durable_row() {
-        let job = chain_job("chain-2", "wait for the step");
+    fn a_live_agent_without_an_active_row_is_a_singleton() {
+        let agent = live_agent("conv-live");
 
-        let groups = build_groups(&[], &[], &[job]);
+        let groups = build_groups(&[agent], &[], &[]);
 
-        assert_eq!(groups.len(), 1, "the waiting chain is shown");
-        let group = &groups[0];
-        assert_eq!(group.kind, GroupKind::Chain);
-        assert_eq!(group.key, "chain-2");
-        assert_eq!(group.label.as_deref(), Some("wait for the step"));
-        assert!(group.run_lifetime);
-        assert!(
-            group.items.is_empty(),
-            "no step is live, so the row is the whole group"
-        );
-        assert_eq!(group_title(group), ("wait for the step".to_string(), None));
+        assert_eq!(groups.len(), 1);
+        assert_eq!(groups[0].kind, GroupKind::Singleton);
+        assert_eq!(groups[0].key, "conv-live");
+        assert_eq!(groups[0].items.len(), 1);
         assert_eq!(
-            group_stop(group),
-            Some(("Stop chain", StopTarget::Chain("chain-2".to_string())))
+            group_stop(&groups[0]),
+            Some((
+                "Stop",
+                StopTarget {
+                    key: "conv-live".to_string()
+                }
+            ))
         );
     }
 
-    /// Non-chain dispatched jobs produce no group and no card: only a chain's durable row is
-    /// rendered here.
+    /// A waiting row with no live agent still creates its group.
     #[test]
-    fn non_chain_dispatch_jobs_produce_no_groups() {
-        let mut message = chain_job("turn-1", "say it");
-        message.row.kind = crate::jobs::TURN_KIND.to_string();
-        message.label = "dispatched message";
-        let mut round = chain_job("analyze-1", "check it");
-        round.row.kind = crate::jobs::ANALYZE_KIND.to_string();
-        round.label = "quick research round";
-
-        let groups = build_groups(&[], &[], &[message, round]);
-
-        assert!(groups.is_empty());
-    }
-
-    /// The durable chain row the page polls carries the chain's task, so a chain waiting on a step
-    /// with no live agent reaches the page as the Chain group.
-    #[tokio::test]
-    async fn a_waiting_chain_row_reaches_the_page_from_the_store() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
-        let chain = crate::launch::Chain {
-            id: "waiting_chain".to_string(),
-            task: "draft it".to_string(),
-            user: crate::users::ADMIN_USER_NAME.to_string(),
-            channel: "cli".to_string(),
-            workspace: "waiting_ws".to_string(),
-            inherited: None,
-            current: crate::launch::Step::worker(),
-            step: 1,
-            next: Vec::new(),
-            suppressed: false,
-        };
-        crate::jobs::open_chain_record(&chain)
-            .await
-            .expect("the chain's row");
-        let jobs = crate::jobs::active_jobs().await.expect("the active jobs");
-        let row = jobs
-            .into_iter()
-            .find(|job| job.row.id == chain.id)
-            .expect("the waiting chain is listed");
+    fn a_queued_row_without_a_live_agent_is_shown() {
+        let row = active_row(2, None, "chain", "", "wait for the step");
 
         let groups = build_groups(&[], &[], &[row]);
 
-        assert_eq!(groups.len(), 1);
-        assert_eq!(groups[0].kind, GroupKind::Chain);
-        assert_eq!(groups[0].label.as_deref(), Some("draft it"));
-        assert!(groups[0].run_lifetime);
+        assert_eq!(groups.len(), 1, "the waiting chain is shown");
+        let group = &groups[0];
+        assert_eq!(group.kind, GroupKind::Row);
+        assert_eq!(group.key, "2");
+        assert_eq!(group.label.as_deref(), Some("wait for the step"));
+        assert!(group.run_lifetime);
+        assert!(group.items.is_empty());
+    }
+
+    /// A run is labelled by its analysis mode, and a stage by its ticket and phase.
+    #[test]
+    fn row_groups_are_labelled_from_their_conversation() {
+        let mut run = active_row(5, None, "run", "", "what changed?");
+        run.work = Some(serde_json::json!({ "analysis": "deep" }));
+        let mut stage = active_row(7, None, "stage", "", "task");
+        stage.ticket = "proj-3".to_string();
+        stage.work = Some(serde_json::json!({ "phase": "in_development" }));
+
+        let groups = build_groups(&[], &[], &[run, stage]);
+
+        let labels: Vec<Option<&str>> = groups.iter().map(|group| group.label.as_deref()).collect();
+        assert!(labels.contains(&Some("Research")), "{labels:?}");
+        assert!(
+            labels.contains(&Some("[proj-3] in_development")),
+            "{labels:?}"
+        );
     }
 }

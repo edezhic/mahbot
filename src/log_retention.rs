@@ -161,6 +161,7 @@ mod tests {
     /// Every rule cuts at its own window and nothing else; the classes kept on purpose are
     /// untouched at any age.
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn only_records_past_their_window_are_removed() {
         let (store, _dir) = crate::open_test_store!(LogStore, "log");
         for age in [1, 9] {

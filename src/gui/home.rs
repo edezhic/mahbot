@@ -1169,17 +1169,11 @@ impl HomeState {
                 let clear_task = Task::perform(
                     async move {
                         // Clear the session the admin actually talks to — the same resolution as
-                        // routing and the chat /clear command: the admin's personal workspace.
-                        let (effective_role, ws) = crate::users::resolve_session_target(&sender);
+                        // routing: the admin's personal workspace.
+                        let (_, ws) = crate::users::resolve_session_target(&sender);
                         // Fail-closed: a failed abandon aborts the clear, so no divider is
                         // inserted.
-                        if let Err(e) = crate::session::clear_session(
-                            &sender,
-                            effective_role.as_str(),
-                            &ws.name,
-                        )
-                        .await
-                        {
+                        if let Err(e) = crate::session::clear_session(&sender).await {
                             tracing::warn!(
                                 user = %sender,
                                 error = %e,

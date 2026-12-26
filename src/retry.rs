@@ -45,9 +45,6 @@ const DEFAULT_SYNTHESIS_MAX_ATTEMPTS: u32 = 3;
 const DEFAULT_SYNTHESIS_BASE_BACKOFF_MS: u64 = 30_000;
 const DEFAULT_SYNTHESIS_MAX_BACKOFF_MS: u64 = 45_000;
 
-/// Fail-open comment-extraction attempt budget.
-const DEFAULT_COMMENT_MAX_ATTEMPTS: u32 = 3;
-
 /// Continuation schedule: up to 3 appended-only re-requests, so a stuck reasoning-only model fails
 /// the turn safely.
 const DEFAULT_CONTINUATION_MAX_ATTEMPTS: u32 = 3;
@@ -103,17 +100,6 @@ impl RetryPolicy {
             DEFAULT_SYNTHESIS_MAX_ATTEMPTS,
             DEFAULT_SYNTHESIS_BASE_BACKOFF_MS,
             DEFAULT_SYNTHESIS_MAX_BACKOFF_MS,
-        )
-    }
-
-    /// The comment-only extraction policy: a bounded count avoids stalling the pipeline (the
-    /// 13-attempt budget is for verdict gates).
-    #[must_use]
-    pub(crate) fn comment() -> Self {
-        Self::scheduled(
-            DEFAULT_COMMENT_MAX_ATTEMPTS,
-            DEFAULT_RETRY_BASE_BACKOFF_MS,
-            DEFAULT_RETRY_MAX_BACKOFF_MS,
         )
     }
 
@@ -215,8 +201,7 @@ pub(crate) enum FailureClass {
     /// retryable.
     Transport,
     /// The provider side could not serve the call: no provider can serve this model, or the named
-    /// upstream provider returned an error. Retryable, and it must never be terminal nor suppress
-    /// dead-session recovery.
+    /// upstream provider returned an error. Retryable, and it must never be terminal.
     Unavailable,
     /// Server truncated the response envelope: body-read error or content-length mismatch.
     TruncatedEnvelope,
@@ -259,11 +244,28 @@ impl FailureClass {
         )
     }
 
-    /// Whether re-sending the same request is pointless — what the dead-session poller needs. A
-    /// shutdown and a spent deadline are not verdicts on the request.
+    /// Whether re-sending the same request is pointless. A shutdown and a spent deadline are not
+    /// verdicts on the request.
     #[must_use]
     pub(crate) const fn is_deterministic(self) -> bool {
         !self.is_retryable() && !matches!(self, Self::Shutdown | Self::Deadline)
+    }
+
+    /// Whether a failure may clear on a later attempt: a provider-side failure (transport,
+    /// unavailable, truncated envelope or output, no response), as opposed to a terminal rejection
+    /// (a bad request, a content refusal, a guardrail, a spent deadline, a shutdown) or a
+    /// parse/validation defect in our own output. The discovery pickup returns the workspace to
+    /// `pending` on a transient failure and fails it on a genuine one.
+    #[must_use]
+    pub(crate) const fn is_transient(self) -> bool {
+        matches!(
+            self,
+            Self::Transport
+                | Self::Unavailable
+                | Self::TruncatedEnvelope
+                | Self::TruncatedOutput
+                | Self::NoResponse
+        )
     }
 
     /// Whether the provider could not serve the call — the set that starts its outage clock:
@@ -336,24 +338,17 @@ impl RetryFailureRecord {
     }
 }
 
-// Terminal failure of an outer retry loop: the trail plus the final classification. `last_raw` is
-// `Some` only when the last COMPLETED attempt produced text.
+// Terminal failure of an outer retry loop: the trail plus the final classification.
 #[derive(Debug, Clone)]
 pub(crate) struct RetryExhausted {
     pub failures: Vec<RetryFailureRecord>,
     pub final_class: FailureClass,
-    /// Last-attempt raw text.
-    pub last_raw: Option<String>,
     pub detail: String,
 }
 
 impl RetryExhausted {
     #[must_use]
-    fn with_trail(
-        failures: Vec<RetryFailureRecord>,
-        final_class: FailureClass,
-        last_raw: Option<String>,
-    ) -> Self {
+    pub(crate) fn new(failures: Vec<RetryFailureRecord>, final_class: FailureClass) -> Self {
         let detail = if let Some(last) = failures.last() {
             format!(
                 "{} attempt(s) failed (last: {}): {}",
@@ -367,23 +362,8 @@ impl RetryExhausted {
         Self {
             failures,
             final_class,
-            last_raw,
             detail,
         }
-    }
-
-    #[must_use]
-    fn new(failures: Vec<RetryFailureRecord>, final_class: FailureClass) -> Self {
-        Self::with_trail(failures, final_class, None)
-    }
-
-    #[must_use]
-    pub(crate) fn with_last_raw(
-        failures: Vec<RetryFailureRecord>,
-        final_class: FailureClass,
-        last_raw: Option<String>,
-    ) -> Self {
-        Self::with_trail(failures, final_class, last_raw)
     }
 
     #[must_use]

@@ -5,7 +5,7 @@ PRESERVE exactly:
 - Affected files, modules, symbols, and integration points
 - Edits made (file operations, diffs, refactors)
 - Commands and local checks run, with key results and errors
-- Sub-agent findings from analysts (`agents` `research`) and worker results (`agents` `dispatch`)
+- Sub-agent findings from analysis runs (`agents` `send` with `analysis`) and worker results (`agents` `send` to a branch)
 - Design constraints, conventions followed, and invariants respected
 - Blockers, unresolved technical questions, and remaining implementation steps
 - All identifiers (UUIDs, hashes, file paths, URLs, tokens, IPs)

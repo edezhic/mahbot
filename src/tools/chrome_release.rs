@@ -317,8 +317,9 @@ fn queue_run_session_release_after(
 
 /// Restore the records a previous process left queued, once: a pending release is retried rather
 /// than lost, a held record survives the restart with its attempt count, and an unreadable file is
-/// ignored.
-fn restore_pending_releases() {
+/// ignored. A record whose namespace no live conversation claims (an old agent id from before the
+/// conversation tables) is dropped without a report.
+async fn restore_pending_releases() {
     let Some(path) = release_settings().store else {
         return;
     };
@@ -336,11 +337,20 @@ fn restore_pending_releases() {
             return;
         }
     };
+    // The one alive guard: only a namespace a live conversation claims is restored. A guard read
+    // that could not be made keeps every record (fail-open).
+    let alive = durable_resume_namespaces_checked().await;
     let mut restored = 0usize;
     for record in records {
         // What [`merge_record`] would refuse is neither restored nor counted: it is no work this
         // process owes the browser a read for.
         if record.names.is_empty() || record.namespace.is_empty() {
+            continue;
+        }
+        if alive
+            .as_ref()
+            .is_some_and(|names| !names.contains(&record.namespace))
+        {
             continue;
         }
         merge_record(
@@ -371,8 +381,9 @@ fn restore_pending_releases() {
     }
 }
 
-/// Drop the per-agent tab records no live run, no held release record and no resumable job claims.
-/// Fail-closed: a read that could not be made prunes nothing.
+/// Drop the per-agent tab records no live run, no held release record and no live conversation
+/// ([`crate::conversations::alive_ids`]) claims. Fail-closed: a read that could not be made prunes
+/// nothing.
 async fn prune_tab_records() {
     let Some(durable) = durable_resume_namespaces_checked().await else {
         return;
@@ -466,7 +477,7 @@ pub async fn run_session_release_queue() {
 /// enqueue, on a live run's tracker going away, or on the next deadline. It does not gate passes on
 /// `shutdown::aborting()` — every pass releases runs that already ended.
 async fn release_queue(shutdown: CancellationToken) {
-    restore_pending_releases();
+    restore_pending_releases().await;
     // The restored records are in the queue above, so their namespaces count as protected here: the
     // boot prune must not drop the tab record of a release still waiting on the browser.
     prune_tab_records().await;
@@ -1443,11 +1454,11 @@ fn reclaim_unfinished() {
     arm_reclaim_at(Instant::now() + release_backoff(failures));
 }
 
-/// Namespaces durable state says a run may still be rebuilt under: the roster agent ids and active
-/// record conversations of every job not yet terminalized, minus finished slots. A cut round
-/// resumes IN PLACE, so its remaining slots come back under the same chrome namespaces, and an
-/// active record's conversation stays protected while its answer is still coming. Fail-open: no
-/// store or a failed read is a `debug!`.
+/// Namespaces durable state says a run may still be rebuilt under: the ids of the live
+/// conversations [`crate::conversations::alive_ids`] reports — the one alive guard. A cut round
+/// resumes IN PLACE, so its conversations come back under the same chrome namespaces, and an
+/// active conversation stays protected while its answer is still coming. Fail-open: no store or a
+/// failed read is a `debug!`.
 async fn durable_resume_namespaces() -> Vec<String> {
     durable_resume_namespaces_checked()
         .await
@@ -1458,7 +1469,7 @@ async fn durable_resume_namespaces() -> Vec<String> {
 /// durable state must not read a failed read as "nothing claims this".
 async fn durable_resume_namespaces_checked() -> Option<Vec<String>> {
     let store = crate::session::SESSIONS.get()?;
-    match crate::jobs::resumable_roster_agent_ids(&store.conn).await {
+    match crate::conversations::alive_ids(&store.conn).await {
         Ok(agent_ids) => Some(
             agent_ids
                 .iter()
@@ -1468,7 +1479,7 @@ async fn durable_resume_namespaces_checked() -> Option<Vec<String>> {
         Err(error) => {
             debug!(
                 %error,
-                "could not read the resumable runs' agent ids — reclaiming without them"
+                "could not read the live conversations' ids — reclaiming without them"
             );
             None
         }
@@ -1488,7 +1499,8 @@ fn claimed_names() -> HashSet<String> {
 }
 
 /// The namespaces a close must leave alone, snapshotted once per pass: every run live now, every
-/// queued record inside its hold, and `durable` — a not-yet-terminalized job's unfinished slots.
+/// queued record inside its hold, and `durable` — the live conversation namespaces from
+/// [`crate::conversations::alive_ids`].
 struct ProtectedNamespaces {
     namespaces: Vec<String>,
 }
@@ -2270,6 +2282,42 @@ exit 0
         logical.iter().map(|name| format!("{ns}{name}")).collect()
     }
 
+    /// A live conversation whose chrome namespace is `agent_id`'s: the alive guard keeps a
+    /// restored release record keyed by it. The caller holds `STORE_LOCK` and has initialised the
+    /// test stores.
+    async fn live_conversation(agent_id: &str) {
+        let conn = &crate::session::store().conn;
+        let now = crate::db::now();
+        conn.execute(
+            "INSERT OR IGNORE INTO conversations \
+             (id, kind, role, name, workspace, scope, account, ticket, activity_at) \
+             VALUES (?1, 'branch', '', ?1, 'ws', '', ?1, '', ?2)",
+            crate::db::params![agent_id, now.as_str()],
+        )
+        .await
+        .expect("insert a live conversation");
+        conn.execute(
+            "INSERT INTO agent_messages \
+             (addressee, sender, text, workspace, account, channel, is_request, status, \
+              retry_count, created_at, updated_at) \
+             VALUES (?1, 'system', 'live', 'ws', ?1, '', 0, 'queued', 0, ?2, ?2)",
+            crate::db::params![agent_id, now.as_str()],
+        )
+        .await
+        .expect("insert an unfinished row");
+    }
+
+    /// End the live conversation's work, so the alive guard no longer claims its namespace.
+    async fn finish_live_conversation(agent_id: &str) {
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE agent_messages SET status = 'done' WHERE addressee = ?1",
+            crate::db::params![agent_id],
+        )
+        .await
+        .expect("finish the live conversation's rows");
+    }
+
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn the_browsers_own_answers_settle_each_release_record() {
@@ -2816,6 +2864,7 @@ exit 0
     #[tokio::test]
     #[serial_test::serial(chrome_release)]
     async fn a_persisted_record_is_restored_and_released() {
+        let _store = crate::util::test::lock_and_init_test_stores().await;
         {
             let case = "a queued release survives the process that queued it";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
@@ -2834,7 +2883,8 @@ exit 0
             clear_pending_releases();
             assert!(pending_releases_snapshot().is_empty(), "case {case}");
 
-            restore_pending_releases();
+            live_conversation("run-durable").await;
+            restore_pending_releases().await;
             assert_eq!(
                 pending_names_and_attempts(),
                 vec![(
@@ -2850,20 +2900,45 @@ exit 0
             fs::write(guard.store_path(), "not a release record{")
                 .expect("write corrupt record file");
 
-            restore_pending_releases();
+            restore_pending_releases().await;
 
             assert!(
                 pending_releases_snapshot().is_empty(),
                 "case {case}: a corrupt file restores nothing and fails nothing"
             );
 
+            // A record whose namespace no live conversation claims (an old agent id) is dropped
+            // without a report.
             fs::write(
                 guard.store_path(),
                 r#"[{"namespace":"agent-tab-absurd-","names":["agent-tab-absurd-default"],"attempts":0,"next_attempt_at":18446744073709551615,"held":false,"run":"","left_open":0}]"#,
             )
+            .expect("write orphan record file");
+
+            restore_pending_releases().await;
+
+            assert!(
+                pending_releases_snapshot().is_empty(),
+                "case {case}: no live conversation claims the namespace"
+            );
+            assert!(
+                RECLAIM.lock().unwrap_poison().next_at.is_none(),
+                "case {case}: and it arms no read"
+            );
+
+            live_conversation("run-absurd").await;
+            let ns = ChromeRunSessions::for_run("run-absurd")
+                .namespace()
+                .to_string();
+            fs::write(
+                guard.store_path(),
+                format!(
+                    r#"[{{"namespace":"{ns}","names":["{ns}default"],"attempts":0,"next_attempt_at":18446744073709551615,"held":false,"run":"","left_open":0}}]"#
+                ),
+            )
             .expect("write absurd record file");
 
-            restore_pending_releases();
+            restore_pending_releases().await;
 
             let delays = pending_release_delays();
             assert_eq!(
@@ -2884,7 +2959,7 @@ exit 0
             )
             .expect("write refused record file");
 
-            restore_pending_releases();
+            restore_pending_releases().await;
 
             assert!(
                 pending_releases_snapshot().is_empty(),
@@ -2899,30 +2974,35 @@ exit 0
             let case = "a restored record releases its names exactly as written";
             let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
             clear_pending_releases();
+            live_conversation("run-written").await;
+            let ns = ChromeRunSessions::for_run("run-written")
+                .namespace()
+                .to_string();
             fs::write(
                 guard.store_path(),
-                r#"[{"namespace":"agent-tab-written-","names":["default","link-enricher-x","","agent-tab-other-default","agent-tab-written-kept"],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0},{"namespace":"agent-tab-nameless-","names":[],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0}]"#,
+                format!(
+                    r#"[{{"namespace":"{ns}","names":["default","link-enricher-x","","agent-tab-other-default","{ns}kept"],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0}},{{"namespace":"agent-tab-nameless-","names":[],"attempts":0,"next_attempt_at":0,"held":false,"run":"","left_open":0}}]"#
+                ),
             )
             .expect("write record file naming foreign sessions");
 
-            restore_pending_releases();
+            restore_pending_releases().await;
 
             let restored: Vec<String> = [
-                "default",
-                "link-enricher-x",
-                "",
-                "agent-tab-other-default",
-                "agent-tab-written-kept",
+                "default".to_string(),
+                "link-enricher-x".to_string(),
+                String::new(),
+                "agent-tab-other-default".to_string(),
+                format!("{ns}kept"),
             ]
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect();
+            .to_vec();
             assert_eq!(
                 pending_names_and_attempts(),
                 vec![(restored, 0)],
                 "case {case}: every name the entry carries is restored as written; the entry left with no names is not queued"
             );
 
+            finish_live_conversation("run-written").await;
             release_due().await;
 
             assert!(
@@ -2938,7 +3018,8 @@ exit 0
             queue_names("run-grace", &["agent-tab-g-default"]);
             clear_pending_releases();
 
-            restore_pending_releases();
+            live_conversation("run-grace").await;
+            restore_pending_releases().await;
             release_due().await;
             assert_eq!(
                 pending_releases_snapshot().len(),
@@ -2951,6 +3032,7 @@ exit 0
                 guard.log_lines()
             );
 
+            finish_live_conversation("run-grace").await;
             spend_eligibility();
             release_due().await;
             assert!(

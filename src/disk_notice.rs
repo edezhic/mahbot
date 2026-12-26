@@ -208,31 +208,41 @@ async fn deliver(
     temp_root: &Path,
     ladder: Ladder,
 ) {
-    let agent_id = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
-    let job = match crate::agent::message_router::commit_assistant_notice(
-        &store.conn,
-        &agent_id,
-        crate::users::ADMIN_USER_NAME,
-        render_notice(free, capacity, temp_root),
-        async |tx| crate::config_db::set_kv_in_tx(tx, LADDER_KV_KEY, &ladder.encode()).await,
-    )
-    .await
-    {
-        Ok(job) => job,
+    let tx = match store.conn.begin_tx().await {
+        Ok(tx) => tx,
+        Err(e) => {
+            warn!(error = %e, "Failed to record the low-disk notice state — retrying on the next tick");
+            return;
+        }
+    };
+    let result = async {
+        let (conv_id, _) = crate::agent_messages::insert_notice_tx(
+            &tx,
+            crate::users::ADMIN_USER_NAME,
+            render_notice(free, capacity, temp_root),
+        )
+        .await?;
+        crate::config_db::set_kv_in_tx(&tx, LADDER_KV_KEY, &ladder.encode()).await?;
+        tx.commit().await?;
+        Ok::<_, anyhow::Error>(conv_id)
+    }
+    .await;
+    match result {
+        Ok(conv_id) => {
+            *MIRROR.lock().unwrap_poison() = Some(ladder);
+            crate::agent_messages::wake(&conv_id);
+            info!(
+                free,
+                capacity, "Low disk space notice delivered to the admin assistant"
+            );
+        }
         Err(e) => {
             warn!(
                 error = %e,
                 "Failed to record the low-disk notice state — retrying on the next tick"
             );
-            return;
         }
-    };
-    *MIRROR.lock().unwrap_poison() = Some(ladder);
-    crate::agent::message_router::route_persisted_notice(&agent_id, job);
-    info!(
-        free,
-        capacity, "Low disk space notice delivered to the admin assistant"
-    );
+    }
 }
 
 /// Make `ladder` current: the mirror first, then the durable record.

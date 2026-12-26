@@ -1,12 +1,9 @@
-//! Core pipeline flow tests — the job-per-phase single-puller orchestration, claims, bounce/reset
-//! failure semantics, and the phase machine.
-//!
-//! End-to-end tests drive the real phase bodies through a scripted
-//! [`FakeProvider`](crate::util::test::FakeProvider); global-DB tests are serialized behind
-//! [`STORE_LOCK`](crate::util::test::STORE_LOCK).
+//! Core pipeline tests — claims, the board's comment delivery, and the stage helpers' prompt
+//! assembly. Global-DB tests are serialized behind [`crate::util::test::STORE_LOCK`] via
+//! `lock_and_init_test_stores`.
 
 use crate::pipeline::board::{BoardStore, Ticket, TicketPhase};
-use crate::util::test::{create_test_workspace, expect_ticket, expect_ticket_phase, make_ticket};
+use crate::util::test::{create_test_workspace, expect_ticket_phase, make_ticket};
 use crate::workspace_profile::{Profile, Slot, Staffed};
 use crate::{Workspace, WorkspaceStatus};
 
@@ -36,6 +33,20 @@ async fn claim_queued_blocks_on_pipeline_occupancy() {
             .is_none(),
         "Queued claim must be blocked while a pipeline-occupied sibling exists",
     );
+}
+
+async fn probe_then_claim_queued(store: &BoardStore, ws: &Workspace) -> (bool, Option<Ticket>) {
+    let probe = store.queued_claim_candidate_exists(&ws.name).await.unwrap();
+    let claimed = store
+        .claim_queued_for_development(&ws.name, crate::db::now())
+        .await
+        .unwrap();
+    assert_eq!(
+        probe,
+        claimed.is_some(),
+        "probe must agree with claim outcome",
+    );
+    (probe, claimed)
 }
 
 /// Queued → InDevelopment is parked while a sibling ticket is failed; the park is part of the claim
@@ -114,6 +125,7 @@ async fn done_ticket_phase_is_immutable() {
             "user",
         )
         .await
+        .map(|_| true)
     })
     .await
     .unwrap_err();
@@ -132,6 +144,7 @@ async fn done_ticket_phase_is_immutable() {
             "pipeline",
         )
         .await
+        .map(|_| true)
     })
     .await
     .unwrap_err();
@@ -177,975 +190,9 @@ async fn done_ticket_phase_is_immutable() {
     assert_eq!(expect_ticket_phase(&store, &id).await, TicketPhase::Done);
 }
 
-/// A phase job is unique per (kind, ticket_id); a duplicate is a no-op error, and completing it
-/// removes it. Runs on the consolidated test DB because `jobs.ticket_id` references `tickets`.
-#[tokio::test]
-async fn phase_job_is_unique_and_terminalizes() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/jobs_ws", "jobs_ws").await;
-    let ticket_id = make_ticket(store, &ws, "Jobs", TicketPhase::InDevelopment).await;
-    let conn = &crate::session::store().conn;
-    let phase = TicketPhase::InDevelopment;
-    let job_id = crate::generate_id();
-
-    crate::jobs::spawn_job(
-        conn,
-        &job_id,
-        "task",
-        &ws.name,
-        "",
-        "",
-        crate::Role::Engineer,
-        &[],
-        &crate::jobs::SpawnChild::Phase {
-            phase,
-            ticket_id: ticket_id.clone(),
-        },
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .unwrap();
-
-    // The (kind, ticket_id) index makes a second job a no-op.
-    crate::jobs::spawn_job(
-        conn,
-        &crate::generate_id(),
-        "task",
-        &ws.name,
-        "",
-        "",
-        crate::Role::Engineer,
-        &[],
-        &crate::jobs::SpawnChild::Phase {
-            phase,
-            ticket_id: ticket_id.clone(),
-        },
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .expect_err("duplicate phase job must be rejected by the unique index");
-
-    let row = crate::jobs::find_phase_job(conn, &ticket_id, phase)
-        .await
-        .unwrap()
-        .expect("phase job must be found");
-    assert_eq!(row.id, job_id);
-
-    crate::jobs::terminalize_job(conn, &job_id).await.unwrap();
-    assert!(
-        crate::jobs::find_phase_job(conn, &ticket_id, phase)
-            .await
-            .unwrap()
-            .is_none(),
-        "completed phase job must be removed",
-    );
-}
-
-#[tokio::test]
-async fn bounce_breaker_trips_to_failed() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/trip_ws", "trip_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "Trip", TicketPhase::Verification).await;
-    let job_id = crate::generate_id();
-    crate::jobs::spawn_job(
-        &crate::session::store().conn,
-        &job_id,
-        "verification",
-        &ws.name,
-        "",
-        "",
-        crate::Role::Reviewer,
-        &[],
-        &crate::jobs::SpawnChild::Phase {
-            phase: TicketPhase::Verification,
-            ticket_id: id.clone(),
-        },
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .unwrap();
-    let budget: i64 = 10;
-    store
-        .conn
-        .execute(
-            "UPDATE tickets SET bounce_count = ?1 WHERE id = ?2",
-            crate::db::params![budget, id.clone()],
-        )
-        .await
-        .unwrap();
-
-    super::bounce_to_development(
-        &expect_ticket(store, &id).await,
-        TicketPhase::Verification,
-        "Verification",
-        super::Author {
-            role: "Verification",
-            name: None,
-        },
-        "verification",
-        "failed",
-        &job_id,
-    )
-    .await;
-
-    let ticket = expect_ticket(store, &id).await;
-    assert_eq!(ticket.phase, TicketPhase::Failed);
-    assert_eq!(ticket.bounce_count, budget); // terminal: no further increment
-    let actor: String = store
-        .conn
-        .query_row(
-            "SELECT last_transition_actor FROM tickets WHERE id = ?1",
-            crate::db::params![id.clone()],
-            |row| row.get(0),
-        )
-        .await
-        .unwrap();
-    assert_eq!(
-        actor, "verification",
-        "the bounce records the merged stage's actor"
-    );
-}
-
-/// `reset_phase_attempt` destroys the current attempt: it cancels orphaned agents, pauses the
-/// workspace for an implementation phase, and deletes the phase job — with no ticket comment.
-///
-/// Serialized on `drain`: the auto-pause short-circuits while the process-global drain flag is set,
-/// so a test that drives a drain (see `session::dead_session`) must not overlap with this.
-#[serial_test::serial(drain)]
-#[tokio::test]
-async fn reset_phase_attempt_destroys_attempt_and_pauses() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/reset_ws", "reset_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "Reset", TicketPhase::InDevelopment).await;
-    let job_id = crate::generate_id();
-    crate::jobs::spawn_job(
-        &crate::session::store().conn,
-        &job_id,
-        "dev",
-        &ws.name,
-        "",
-        "",
-        crate::Role::Engineer,
-        &[],
-        &crate::jobs::SpawnChild::Phase {
-            phase: TicketPhase::InDevelopment,
-            ticket_id: id.clone(),
-        },
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .unwrap();
-
-    super::reset_phase_attempt(
-        &expect_ticket(store, &id).await,
-        TicketPhase::InDevelopment,
-        &job_id,
-        None,
-    )
-    .await;
-
-    assert!(
-        crate::jobs::find_phase_job(
-            &crate::session::store().conn,
-            &id,
-            TicketPhase::InDevelopment
-        )
-        .await
-        .unwrap()
-        .is_none(),
-        "reset must delete the phase job",
-    );
-    let ws_row = crate::workspace::store()
-        .get_by_name(&ws.name)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        ws_row.paused,
-        "implementation-phase reset must auto-pause the workspace",
-    );
-    let comments = store.get_comments(&id).await.unwrap();
-    assert!(
-        comments.is_empty(),
-        "a technical reset must leave no ticket comment",
-    );
-}
-
-/// Analysis is not an implementation phase: a hard-failure reset must not pause the workspace.
-#[tokio::test]
-async fn reset_phase_attempt_analysis_does_not_pause() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/analysis_ws", "analysis_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "Analysis", TicketPhase::Analysis).await;
-    let job_id = crate::generate_id();
-    crate::jobs::spawn_job(
-        &crate::session::store().conn,
-        &job_id,
-        "analysis",
-        &ws.name,
-        "",
-        "",
-        crate::Role::Analyst,
-        &[],
-        &crate::jobs::SpawnChild::Phase {
-            phase: TicketPhase::Analysis,
-            ticket_id: id.clone(),
-        },
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .unwrap();
-
-    super::reset_phase_attempt(
-        &expect_ticket(store, &id).await,
-        TicketPhase::Analysis,
-        &job_id,
-        None,
-    )
-    .await;
-
-    assert!(
-        crate::jobs::find_phase_job(&crate::session::store().conn, &id, TicketPhase::Analysis)
-            .await
-            .unwrap()
-            .is_none(),
-    );
-    let ws_row = crate::workspace::store()
-        .get_by_name(&ws.name)
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(
-        !ws_row.paused,
-        "analysis reset must NOT pause the workspace",
-    );
-}
-
-/// A round member that died on its first request never became a resumable session: its empty
-/// session is discarded.
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn first_request_failure_discards_only_empty_round_sessions() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/first_request_ws", "first_request_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "FirstRequest", TicketPhase::Analysis).await;
-    let job_id = crate::generate_id();
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::Analysis,
-        crate::Role::Analyst,
-        "analysis",
-    )
-    .await;
-
-    let fresh_id = format!("ticket_{id}_0_nano_analyst");
-    let resumed_id = format!("ticket_{id}_1_nano_analyst");
-    let slots = vec![
-        super::AgentSlot {
-            idx: 0,
-            agent_id: fresh_id.clone(),
-            task: "analyse the ticket".to_string(),
-            status: crate::outcome::Outcome::Running,
-            outcome: None,
-        },
-        super::AgentSlot {
-            idx: 1,
-            agent_id: resumed_id.clone(),
-            task: "analyse the ticket".to_string(),
-            status: crate::outcome::Outcome::Running,
-            outcome: None,
-        },
-    ];
-    super::insert_round_slots(
-        &job_id,
-        &[(crate::jobs::AgentKind::Analyst, None, &slots[..])],
-    )
-    .await
-    .unwrap();
-
-    let conn = &crate::session::store().conn;
-    crate::util::test::seed_session_row(conn, &resumed_id, "assistant", "earlier work").await;
-
-    let mut fake = crate::util::test::FakeProvider::new();
-    for _ in 0..6 {
-        fake = fake.err(
-            crate::retry::FailureClass::InvalidRequest,
-            "provider balance exhausted",
-        );
-    }
-    let _seam = crate::util::test::install_retry_seam(fake);
-
-    let (results, paused) = super::run_parallel_agents(
-        &std::sync::Arc::new(expect_ticket(store, &id).await),
-        &ws,
-        &Staffed::builtin(Slot::Tester),
-        "extract the verdict",
-        super::ExtractionMode::ScorelessVerdict,
-        &job_id,
-        &slots,
-        TicketPhase::Analysis,
-        true,
-    )
-    .await;
-
-    assert!(
-        results
-            .iter()
-            .all(|outcome| outcome.verdict.is_technical_failure()),
-        "both members must report a technical failure",
-    );
-    assert!(
-        results
-            .iter()
-            .all(|outcome| outcome.class.is_some() && !outcome.cut_short),
-        "a provider failure carries its class and is not a cut-short round",
-    );
-    assert!(!paused, "a provider failure is not a cooperative pause");
-
-    for table in ["sessions", "session_metadata"] {
-        let row = conn
-            .query_optional(
-                &format!("SELECT 1 FROM {table} WHERE agent_id = ?1 LIMIT 1"),
-                crate::db::params![fresh_id.clone()],
-                |_| Ok::<_, std::convert::Infallible>(()),
-            )
-            .await
-            .unwrap();
-        assert!(
-            row.is_none(),
-            "a first-request failure must drop the slot's {table} row",
-        );
-    }
-    let kept = conn
-        .query_optional(
-            "SELECT 1 FROM sessions WHERE agent_id = ?1 LIMIT 1",
-            crate::db::params![resumed_id.clone()],
-            |_| Ok::<_, std::convert::Infallible>(()),
-        )
-        .await
-        .unwrap();
-    assert!(
-        kept.is_some(),
-        "a session that already held an assistant row must be kept",
-    );
-}
-
-/// The workspace-stop notices recorded for a workspace, in order: `(stage, cause, stopped)`. The
-/// death sites only record; delivery renders and routes, so a phase body driven here directly never
-/// reaches a Manager.
-async fn recorded_notices(ws_name: &str) -> Vec<(String, crate::pipeline::notice::Cause, bool)> {
-    crate::session::store()
-        .conn
-        .query(
-            "SELECT stage, cause, stopped_workspace FROM pause_notices \
-             WHERE workspace_name = ?1 ORDER BY created_at",
-            crate::db::params![ws_name.to_string()],
-        )
-        .await
-        .expect("read the recorded workspace-stop notices")
-        .into_iter()
-        .map(|row| {
-            let cause = row.get::<String>(1).expect("cause");
-            (
-                row.get::<String>(0).expect("stage"),
-                serde_json::from_str(&cause).expect("a recorded cause this build can read"),
-                row.get::<i64>(2).expect("stopped_workspace") != 0,
-            )
-        })
-        .collect()
-}
-
-/// Create a phase job row without spawning a body.
-async fn spawn_phase_job(
-    job_id: &str,
-    ws: &Workspace,
-    ticket_id: &str,
-    phase: TicketPhase,
-    role: crate::Role,
-    task: &str,
-) {
-    crate::jobs::spawn_job(
-        &crate::session::store().conn,
-        job_id,
-        task,
-        &ws.name,
-        "",
-        "",
-        role,
-        &[],
-        &crate::jobs::SpawnChild::Phase {
-            phase,
-            ticket_id: ticket_id.to_string(),
-        },
-        crate::jobs::Dispatch::default(),
-    )
-    .await
-    .unwrap();
-}
-
-async fn expect_phase_job(
-    store: &BoardStore,
-    id: &str,
-    phase: TicketPhase,
-) -> Option<crate::jobs::TicketJobRow> {
-    crate::jobs::find_phase_job(&store.conn, id, phase)
-        .await
-        .unwrap()
-}
-
-/// A provider script for a round of `count` participants: every response is the same clean verdict.
-fn fake_clean_participants(count: usize) -> crate::util::test::FakeProvider {
-    let mut fake = crate::util::test::FakeProvider::new();
-    for _ in 0..count {
-        fake = fake
-            .ok(r#"{"score":10,"issues":[]}"#)
-            .ok(r#"{"score":10,"issues":[]}"#);
-    }
-    fake
-}
-
-/// Poll until an agent for `ticket_id` is registered, or panic after `timeout`.
-async fn wait_for_agent_registered(ticket_id: &str, timeout: std::time::Duration) {
-    tokio::time::timeout(timeout, async {
-        loop {
-            if crate::agent::registry::AGENT_REGISTRY
-                .list()
-                .iter()
-                .any(|h| h.work.ticket_id() == Some(ticket_id))
-            {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
-    })
-    .await
-    .expect("agent must register within the timeout");
-}
-
-async fn assert_workspace_paused(ws: &Workspace, expected: bool) {
-    let ws_row = crate::workspace::store()
-        .get_by_name(&ws.name)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(
-        ws_row.paused, expected,
-        "workspace {} paused={} expected {expected}",
-        ws.name, ws_row.paused,
-    );
-}
-
-/// Probe then claim Queued→InDevelopment, asserting the probe agrees with the claim.
-async fn probe_then_claim_queued(store: &BoardStore, ws: &Workspace) -> (bool, Option<Ticket>) {
-    let probe = store.queued_claim_candidate_exists(&ws.name).await.unwrap();
-    let claimed = store
-        .claim_queued_for_development(&ws.name, crate::db::now())
-        .await
-        .unwrap();
-    assert_eq!(
-        probe,
-        claimed.is_some(),
-        "probe must agree with claim outcome",
-    );
-    (probe, claimed)
-}
-
-/// Slot-resume reconstructs the Done slot from its stored outcome and re-runs only the not-Done
-/// one.
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn analysis_resume_reconstructs_done_slots_and_reruns_not_done() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/resume_analysis_ws", "resume_analysis_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "ResumeAnalysis", TicketPhase::Analysis).await;
-    let job_id = crate::generate_id();
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::Analysis,
-        crate::Role::Analyst,
-        "analysis",
-    )
-    .await;
-
-    // Seed a partially-completed round: idx 0 Done, idx 1 Failed.
-    let conn = &crate::session::store().conn;
-    let done_outcome = super::serialize_verdict_outcome(&super::ParallelVerdict::Analysis(
-        crate::AnalysisVerdict {
-            issues_detected: Vec::new(),
-        },
-    ));
-    let fail_outcome =
-        super::serialize_verdict_outcome(&super::ParallelVerdict::NoResponse("interrupted".into()));
-    let seeds = [
-        (
-            0_i64,
-            crate::outcome::Outcome::Done,
-            Some(done_outcome.as_str()),
-        ),
-        (
-            1_i64,
-            crate::outcome::Outcome::Failed,
-            Some(fail_outcome.as_str()),
-        ),
-    ];
-    for (idx, status, outcome) in seeds {
-        let agent_id = format!("ticket_{id}_{idx}_resume_analyst");
-        conn.execute(
-            crate::jobs::AGENT_INSERT_SQL,
-            crate::jobs::agent_params(
-                &job_id,
-                &agent_id,
-                crate::jobs::AgentKind::Analyst,
-                Some(idx),
-                &format!("resume task {idx}"),
-                None,
-            ),
-        )
-        .await
-        .unwrap();
-        crate::jobs::write_agent_outcome(conn, &job_id, &agent_id, status, outcome)
-            .await
-            .unwrap();
-    }
-
-    {
-        // Only the not-Done slot is re-run; the Done slot is reconstructed (0 calls).
-        let fake: std::sync::Arc<crate::util::test::FakeProvider> = std::sync::Arc::new(
-            crate::util::test::FakeProvider::new()
-                .ok("analyst one")
-                .ok(r#"{"issues":[]}"#),
-        );
-        let _seam = crate::util::test::install_retry_seam_dyn(fake.clone());
-        super::analysis::run(
-            std::sync::Arc::new(expect_ticket(store, &id).await),
-            ws.clone(),
-            job_id.clone(),
-        )
-        .await;
-        // The not-Done slot re-runs from its STORED task, while the Done slot's stored task is
-        // never dispatched. An exact call count would be racy: a verdict extraction can fail and
-        // retry, and retries still carry only the stored task.
-        let fps = fake.request_fingerprints.lock().unwrap();
-        assert!(
-            fps.iter().any(|f| f.contains("resume task 1")),
-            "the not-Done slot must be re-run with its stored task"
-        );
-        assert!(
-            fps.iter().all(|f| f.contains("resume task 1")),
-            "only the not-Done slot's stored task may be dispatched — a fresh rebuild \
-             (derived tasks) or a re-run of the Done slot is a resume regression"
-        );
-    }
-
-    assert_eq!(
-        expect_ticket_phase(store, &id).await,
-        TicketPhase::Planning,
-        "a resumed analysis round must still advance to Planning (fail-open)",
-    );
-    assert!(
-        expect_phase_job(store, &id, TicketPhase::Analysis)
-            .await
-            .is_none(),
-        "a resumed analysis round that advances must clean up its phase job",
-    );
-}
-
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn cancel_requested_engineer_goes_to_cancelled() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/cancel_ws", "cancel_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "CancelDev", TicketPhase::InDevelopment).await;
-    let job_id = crate::generate_id();
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::InDevelopment,
-        crate::Role::Engineer,
-        "dev",
-    )
-    .await;
-
-    {
-        // The engineer's first outcome is a tool call, keeping it in-flight until the cancel.
-        let mut fake = crate::util::test::FakeProvider::new().ok_tool_call("read");
-        for _ in 0..9 {
-            fake = fake.ok_tool_call("read");
-        }
-        let _seam = crate::util::test::install_retry_seam(fake);
-
-        let ticket = expect_ticket(store, &id).await;
-        let handle = tokio::spawn(super::development::run(
-            std::sync::Arc::new(ticket),
-            ws.clone(),
-            job_id.clone(),
-        ));
-        wait_for_agent_registered(&id, std::time::Duration::from_secs(2)).await;
-
-        // The GUI cancel path: pause, stop in-flight agents, transition to Cancelled.
-        crate::pipeline::pause_workspace_on_failure(
-            &expect_ticket(store, &id).await,
-            "user cancelled a ticket in the development pipeline",
-        )
-        .await;
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&id);
-        store
-            .transition_to(&id, TicketPhase::Cancelled, "test")
-            .await
-            .unwrap();
-        handle.await.unwrap();
-    }
-
-    let ticket = expect_ticket(store, &id).await;
-    assert_eq!(
-        ticket.phase,
-        TicketPhase::Cancelled,
-        "a user cancel must move the ticket to a terminal Cancelled phase",
-    );
-    assert!(
-        expect_phase_job(store, &id, TicketPhase::InDevelopment)
-            .await
-            .is_none(),
-    );
-    assert_workspace_paused(&ws, true).await;
-}
-
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn pause_and_resume_keeps_job_and_does_not_re_pause() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    // A short stagger keeps the round's shape while the pause lands.
-    let _stagger = crate::util::test::stagger_wait(std::time::Duration::from_millis(50));
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/pause_resume_ws", "pause_resume_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    // Not a git repo: the 2 reviewer-base fallback plus the functional tester.
-    let id = make_ticket(store, &ws, "PauseVerification", TicketPhase::Verification).await;
-    let job_id = crate::generate_id();
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::Verification,
-        crate::Role::Qa,
-        "verification",
-    )
-    .await;
-
-    {
-        // The first outcome is a tool call, holding every participant until the pause.
-        let mut fake = crate::util::test::FakeProvider::new().ok_tool_call("read");
-        for _ in 0..39 {
-            fake = fake.ok_tool_call("read");
-        }
-        let _seam = crate::util::test::install_retry_seam(fake);
-
-        let ticket = expect_ticket(store, &id).await;
-        let handle = tokio::spawn(super::verification::run(
-            std::sync::Arc::new(ticket),
-            ws.clone(),
-            job_id.clone(),
-        ));
-        wait_for_agent_registered(&id, std::time::Duration::from_secs(2)).await;
-        crate::workspace::store()
-            .set_paused(&ws.name, true)
-            .await
-            .unwrap();
-        handle.await.unwrap();
-
-        assert!(
-            expect_phase_job(store, &id, TicketPhase::Verification)
-                .await
-                .is_some(),
-            "a cooperative pause must retain the phase job for the unpause re-drive",
-        );
-        assert_workspace_paused(&ws, true).await;
-
-        // The roster is preserved with the stored tasks the resume re-runs.
-        let roster = crate::jobs::list_agents_for_job(&crate::session::store().conn, &job_id)
-            .await
-            .unwrap();
-        assert_eq!(
-            roster.len(),
-            3,
-            "the pause-freeze must preserve the interrupted round's roster (not clear it)",
-        );
-        assert!(
-            roster
-                .iter()
-                .all(|r| r.status != crate::outcome::Outcome::Running.as_str()),
-            "no paused participant may remain marked launched",
-        );
-    }
-
-    // Resume with a clean script: it completes to InSanitation without re-pausing.
-    crate::workspace::store()
-        .set_paused(&ws.name, false)
-        .await
-        .unwrap();
-    {
-        let fake = fake_clean_participants(3);
-        let _seam = crate::util::test::install_retry_seam(fake);
-        super::verification::run(
-            std::sync::Arc::new(expect_ticket(store, &id).await),
-            ws.clone(),
-            job_id.clone(),
-        )
-        .await;
-    }
-    assert_eq!(
-        expect_ticket_phase(store, &id).await,
-        TicketPhase::InSanitation,
-        "the unpause re-drive must complete the verification round",
-    );
-    assert_workspace_paused(&ws, false).await;
-}
-
-/// A sanitation agent that produces no output is a stage death: the attempt is reset and the
-/// workspace frozen.
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn a_sanitation_agent_with_no_output_records_a_stage_death() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
-    let ws = create_test_workspace(repo_path.to_str().unwrap(), "sanitation_no_output_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "SanitationNoOutput", TicketPhase::InSanitation).await;
-    // An empty untracked list commits straight to Done.
-    std::fs::write(repo_path.join("unexpected.txt"), b"x\n").unwrap();
-
-    let job_id = crate::generate_id();
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::InSanitation,
-        crate::Role::Sanitation,
-        "sanitation",
-    )
-    .await;
-    {
-        let mut fake = crate::util::test::FakeProvider::new();
-        for _ in 0..20 {
-            fake = fake.err(
-                crate::retry::FailureClass::InvalidRequest,
-                "provider balance exhausted",
-            );
-        }
-        let _seam = crate::util::test::install_retry_seam(fake);
-        super::sanitation::run(
-            std::sync::Arc::new(expect_ticket(store, &id).await),
-            ws.clone(),
-            job_id,
-        )
-        .await;
-    }
-
-    assert_eq!(
-        expect_ticket_phase(store, &id).await,
-        TicketPhase::InSanitation,
-        "a death of the sanitation agent must not move the ticket",
-    );
-    assert_workspace_paused(&ws, true).await;
-    let notices = recorded_notices(&ws.name).await;
-    assert_eq!(notices.len(), 1, "one death is one notice");
-    assert_eq!(notices[0].0, "sanitation");
-    let crate::pipeline::notice::Cause::Participants(participants) = &notices[0].1 else {
-        panic!("a sanitation agent's death names the participant");
-    };
-    assert_eq!(participants.len(), 1);
-    assert_eq!(participants[0].label, "sanitation agent");
-    assert!(matches!(
-        participants[0].produced,
-        crate::pipeline::notice::Produced::NoAnswer
-    ));
-    assert!(
-        participants[0]
-            .terms
-            .error
-            .contains("provider balance exhausted"),
-        "the notice must carry the real cause: {}",
-        participants[0].terms.error,
-    );
-    assert!(
-        notices[0].2,
-        "this failure is the one that stopped the workspace"
-    );
-
-    drop(repo_dir);
-}
-
-/// A persistent commit failure must STOP the round: the cause reaches the Manager, the workspace is
-/// frozen, the job deleted, and the ticket stays uncommitted.
-#[cfg(unix)]
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn sanitation_commit_failure_stops_round_and_freezes_workspace() {
-    use std::os::unix::fs::PermissionsExt;
-
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let (repo_dir, repo_path) = crate::util::test::init_temp_repo();
-    let ws = create_test_workspace(repo_path.to_str().unwrap(), "sanitation_stop_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
-        .await
-        .unwrap();
-    let id = make_ticket(store, &ws, "SanitationStop", TicketPhase::InSanitation).await;
-
-    let hook = repo_path.join(".git").join("hooks").join("pre-commit");
-    std::fs::write(
-        &hook,
-        "#!/bin/sh\necho 'rejected by test hook' >&2\nexit 1\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let head_before = crate::git::commands::run_git_head(repo_path.as_path())
-        .await
-        .unwrap();
-
-    // The dirty tree the pass round would have committed.
-    std::fs::write(repo_path.join("unexpected.txt"), b"x\n").unwrap();
-
-    let job_id = crate::generate_id();
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::InSanitation,
-        crate::Role::Sanitation,
-        "sanitation",
-    )
-    .await;
-    {
-        let fake = crate::util::test::FakeProvider::new()
-            .ok("sanitation inspected")
-            .ok(r#"{"pass":true,"garbage_files":[],"rationale":"clean"}"#);
-        let _seam = crate::util::test::install_retry_seam(fake);
-        super::sanitation::run(
-            std::sync::Arc::new(expect_ticket(store, &id).await),
-            ws.clone(),
-            job_id.clone(),
-        )
-        .await;
-
-        let notices = recorded_notices(&ws.name).await;
-        assert_eq!(
-            notices.len(),
-            1,
-            "the stop records exactly one notice for the Manager"
-        );
-        assert_eq!(notices[0].0, "sanitation");
-        let crate::pipeline::notice::Cause::SanitationStop { terms } = &notices[0].1 else {
-            panic!("a stopped sanitation round reports its own cause");
-        };
-        assert!(
-            terms.error.contains("rejected by test hook"),
-            "the notice must carry the real cause: {}",
-            terms.error,
-        );
-    }
-
-    assert_eq!(
-        expect_ticket_phase(store, &id).await,
-        TicketPhase::InSanitation,
-        "a stopped sanitation round must leave the ticket in its phase",
-    );
-    assert_workspace_paused(&ws, true).await;
-    assert!(
-        expect_phase_job(store, &id, TicketPhase::InSanitation)
-            .await
-            .is_none(),
-        "the stopped round's phase job must be deleted",
-    );
-    let comments = store.get_comments(&id).await.unwrap();
-    assert!(
-        comments
-            .iter()
-            .all(|c| !c.content.contains("rejected by test hook")
-                && !c.content.contains("Failed to commit changes")),
-        "a stopped sanitation round must not write a failure comment",
-    );
-    assert_eq!(
-        crate::git::commands::run_git_head(repo_path.as_path())
-            .await
-            .unwrap(),
-        head_before,
-        "the failing round must not create a commit",
-    );
-
-    // The frozen workspace holds the puller: the deleted job is not re-created.
-    super::process_single_workspace(
-        crate::workspace::store()
-            .get_by_name(&ws.name)
-            .await
-            .unwrap()
-            .unwrap(),
-    )
-    .await;
-    assert!(
-        expect_phase_job(store, &id, TicketPhase::InSanitation)
-            .await
-            .is_none(),
-        "a frozen workspace must not re-drive the stopped sanitation round",
-    );
-
-    crate::agent::message_router::unregister_agent(
-        &crate::address::AgentAddress::manager(&ws.name).id(),
-    );
-    drop(repo_dir);
-}
-
-/// A frozen pending workspace is still claimed into its first discovery: reading is outside the
-/// freeze, a re-analysis that returned the row to `pending` restarts itself under the pause, and
-/// the pause then holds the ticket pipeline.
-#[serial_test::serial(provider, config_persist)]
 #[tokio::test]
 async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
     let _config = crate::util::test::ConfigFixture::snapshot();
     crate::config::CONFIG.swap(crate::config::ConfigData {
         provider_key: Some("sk-test".to_string()),
@@ -1189,18 +236,23 @@ async fn a_paused_pending_workspace_is_still_picked_up_for_its_first_discovery()
 /// the insert.
 #[tokio::test]
 async fn board_text_masks_model_control_tokens_on_write() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
     let store = crate::pipeline::board::store();
     let ws = create_test_workspace("/tmp/token_ws", "token_ws").await;
 
     let id = crate::util::test::TicketBuilder::new(store, &ws)
-        .title("a title with <|image|> inside")
-        .desc("a description with <|image|> inside")
+        .title("a title with <|model-control-token|> inside")
+        .desc("a description with <|model-control-token|> inside")
         .create()
         .await
         .unwrap();
     store
-        .add_comment(&id, "engineer", None, "a comment with <|image|> inside")
+        .add_comment(
+            &id,
+            "engineer",
+            None,
+            "a comment with <|model-control-token|> inside",
+        )
         .await
         .unwrap();
 
@@ -1217,6 +269,10 @@ async fn board_text_masks_model_control_tokens_on_write() {
     let title: String = ticket_row[0].get(0).unwrap();
     let description: String = ticket_row[0].get(1).unwrap();
     for (label, text) in [("title", &title), ("description", &description)] {
+        assert!(
+            !text.contains("<|model-control-token|>"),
+            "{label} stored unmasked: {text}"
+        );
         assert!(!text.contains("<|"), "{label} stored unmasked: {text}");
         assert!(
             text.contains(placeholder),
@@ -1255,7 +311,7 @@ async fn board_comments_mask_model_control_tokens_on_read() {
              VALUES ('c1', ?1, 'analyst', ?2, ?3)",
             crate::db::params![
                 id.as_str(),
-                "a refusal body with <|image|> inside",
+                "a refusal body with <|model-control-token|> inside",
                 crate::db::now()
             ],
         )
@@ -1264,302 +320,384 @@ async fn board_comments_mask_model_control_tokens_on_read() {
 
     let comments = store.get_comments(&id).await.unwrap();
     assert_eq!(comments.len(), 1);
-    assert!(!comments[0].content.contains("<|"));
+    assert!(
+        !comments[0].content.contains("<|"),
+        "comment read unmasked: {}",
+        comments[0].content
+    );
     assert!(
         comments[0]
             .content
-            .contains(crate::util::control_token::PLACEHOLDER)
-    );
-
-    // The ticket's text reaches every phase prompt, so the same mask applies.
-    store
-        .conn
-        .execute(
-            "UPDATE tickets SET title = ?1, description = ?2 WHERE id = ?3",
-            crate::db::params![
-                "title with <|image|>",
-                "description with <|image|>",
-                id.as_str()
-            ],
-        )
-        .await
-        .unwrap();
-    let ticket = expect_ticket(&store, &id).await;
-    assert!(
-        !ticket.title.contains("<|"),
-        "title masked: {}",
-        ticket.title
-    );
-    assert!(
-        !ticket.description.contains("<|"),
-        "description masked: {}",
-        ticket.description
+            .contains(crate::util::control_token::PLACEHOLDER),
+        "comment read unmasked"
     );
 }
 
-/// A ticket-transition notification is durable: it rides the one outbox.
+/// A user comment reaches every live slot as a note row and is marked delivered in the same
+/// transaction; a stage's own comment is marked immediately and not routed back.
+#[expect(clippy::too_many_lines)]
 #[tokio::test]
-async fn a_manager_notification_rides_the_durable_outbox() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
+async fn add_comment_delivers_to_live_slots_and_marks_stage_comments() {
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
     let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/notify_outbox_ws", "notify_outbox_ws").await;
-    crate::workspace::store()
-        .set_status(&ws.name, &WorkspaceStatus::Ready)
+    let ws = create_test_workspace("/tmp/comment_delivery_ws", "comment_delivery_ws").await;
+    let ticket = crate::util::test::TicketBuilder::new(store, &ws)
+        .title("T")
+        .desc("D")
+        .create()
         .await
         .unwrap();
-    // A local inbox keeps the notification from spawning a real Manager turn.
-    let _inbox = crate::agent::message_router::register_agent(
-        &crate::address::AgentAddress::manager(&ws.name).id(),
-    );
-    let id = make_ticket(store, &ws, "Notify durably", TicketPhase::Planning).await;
-    let ticket = expect_ticket(store, &id).await;
-    super::notify_ticket(&super::TransitionCtx::notifying(
-        &ticket,
-        TicketPhase::Analysis,
-        TicketPhase::Planning,
-        "Analyst",
-        crate::Role::Analyst.as_str(),
-    ))
-    .await;
-    let pending: i64 = crate::session::store()
-        .conn
+
+    // A stage pass with one live slot row.
+    let stage_conv = crate::conversations::ensure_named(
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::Stage)
+            .ticket(ticket.clone())
+            .workspace(ws.name.clone())
+            .account(crate::users::ADMIN_USER_NAME),
+    )
+    .await
+    .unwrap();
+    let slot_conv = crate::conversations::create(
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::StageSlot)
+            .role("analyst")
+            .workspace(ws.name.clone())
+            .account(crate::users::ADMIN_USER_NAME)
+            .ticket(ticket.clone()),
+    )
+    .await
+    .unwrap();
+    let tx = store.conn.begin_tx().await.unwrap();
+    let stage_row = crate::agent_messages::insert_tx(
+        &tx,
+        &crate::agent_messages::NewMessage::new(
+            stage_conv.id.clone(),
+            crate::agent_messages::SYSTEM,
+            "pass",
+        )
+        .request(true)
+        .workspace(ws.name.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    crate::agent_messages::insert_tx(
+        &tx,
+        &crate::agent_messages::NewMessage::new(
+            slot_conv.id.clone(),
+            stage_conv.id.clone(),
+            "task",
+        )
+        .parent(Some(stage_row))
+        .step(Some(0))
+        .request(true)
+        .workspace(ws.name.clone()),
+    )
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    let tx = store.conn.begin_tx().await.unwrap();
+    let delivered = BoardStore::add_comment_tx(&tx, &ticket, "user:admin", None, "hello")
+        .await
+        .unwrap();
+    assert_eq!(delivered, vec![slot_conv.id.clone()]);
+    let comment = tx
         .query(
-            "SELECT COUNT(*) FROM pending_jobs WHERE target_agent_id = ?1",
-            crate::db::params![crate::address::AgentAddress::manager(&ws.name).id()],
+            "SELECT delivered_at FROM ticket_comments WHERE ticket_id = ?1",
+            crate::db::params![ticket.as_str()],
+        )
+        .await
+        .unwrap();
+    let delivered_at: Option<String> = comment[0].get(0).unwrap();
+    assert!(delivered_at.is_some(), "a delivered comment is marked");
+    let notes = tx
+        .query(
+            "SELECT sender, is_request, text FROM agent_messages WHERE addressee = ?1",
+            crate::db::params![slot_conv.id.as_str()],
+        )
+        .await
+        .unwrap();
+    let note = notes
+        .iter()
+        .find(|row| row.get::<String>(2).unwrap() == "hello")
+        .expect("the note row reaches the live slot");
+    assert_eq!(note.get::<i64>(1).unwrap(), 0);
+    assert_eq!(note.get::<String>(0).unwrap(), "user:admin");
+    tx.commit().await.unwrap();
+
+    // A stage's own comment is marked immediately and never routed to the slot.
+    let tx = store.conn.begin_tx().await.unwrap();
+    let delivered = BoardStore::add_comment_tx(&tx, &ticket, "engineer", None, "done")
+        .await
+        .unwrap();
+    assert!(delivered.is_empty());
+    let rows = tx
+        .query(
+            "SELECT delivered_at FROM ticket_comments WHERE content = 'done'",
+            (),
+        )
+        .await
+        .unwrap();
+    let delivered_at: Option<String> = rows[0].get(0).unwrap();
+    assert!(
+        delivered_at.is_some(),
+        "a stage comment is marked immediately"
+    );
+    tx.commit().await.unwrap();
+}
+
+/// A comment waits only for the active pass's slot between rows: a completed slot of an earlier
+/// pass neither holds a later pass's comment undelivered nor re-injects it on a retry, and a slot
+/// that already got the note row is not noted again.
+#[tokio::test]
+async fn a_comment_waits_only_for_the_active_pass_slot_between_rows() {
+    use crate::agent_messages::{NewMessage, SYSTEM, insert_tx};
+    use crate::conversations::{Kind, NewConversation};
+
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let ws = create_test_workspace("/tmp/comment_await_ws", "comment_await_ws").await;
+    let ticket = crate::util::test::TicketBuilder::new(store, &ws)
+        .title("T")
+        .desc("D")
+        .create()
+        .await
+        .unwrap();
+    let conn = &crate::session::store().conn;
+    let admin = crate::users::ADMIN_USER_NAME;
+    let stage_conv = crate::conversations::ensure_named(
+        &NewConversation::new(Kind::Stage)
+            .ticket(ticket.clone())
+            .workspace(ws.name.clone())
+            .account(admin),
+    )
+    .await
+    .unwrap();
+    let slot_spec = || {
+        NewConversation::new(Kind::StageSlot)
+            .role("analyst")
+            .workspace(ws.name.clone())
+            .account(admin)
+            .ticket(ticket.clone())
+    };
+    let old_slot = crate::conversations::create(&slot_spec()).await.unwrap();
+    let live_slot = crate::conversations::create(&slot_spec()).await.unwrap();
+    let now = crate::db::now();
+    {
+        let tx = conn.begin_tx().await.unwrap();
+        let phase = serde_json::json!({ "phase": "in_development" });
+        let old_stage = insert_tx(
+            &tx,
+            &NewMessage::new(stage_conv.id.clone(), SYSTEM, "old pass")
+                .request(true)
+                .workspace(ws.name.clone())
+                .work(Some(phase.clone())),
         )
         .await
         .unwrap()
-        .first()
-        .and_then(|row| row.get::<i64>(0).ok())
-        .unwrap_or(0);
-    assert!(
-        pending > 0,
-        "the Manager notification must be in the durable outbox"
-    );
-    crate::agent::message_router::unregister_agent(
-        &crate::address::AgentAddress::manager(&ws.name).id(),
-    );
-}
-
-/// Create a custom role for the staffing tests, with the given tool grants.
-async fn staffed_role(prompt: &str, tools: &[&str]) -> String {
-    let name = format!("staffed_{}", crate::generate_suffix());
-    let tools: Vec<String> = tools.iter().map(ToString::to_string).collect();
-    crate::custom_role::create(
-        &name,
-        prompt,
-        &tools,
-        crate::custom_role::CustomRoleBehavior::OneOff,
-    )
-    .await
-    .expect("create the custom role");
-    name
-}
-
-/// A stage staffed by a custom role runs as that role, under its own launch.
-#[serial_test::serial(provider, drain)]
-#[tokio::test]
-async fn a_stage_staffed_by_a_custom_role_runs_the_role_and_its_tools() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/staffed_stage_ws", "staffed_stage_ws").await;
-    let id = make_ticket(store, &ws, "Staffed", TicketPhase::Verification).await;
-    let ticket = std::sync::Arc::new(expect_ticket(store, &id).await);
-
-    let name = staffed_role("review it your own way", &["read"]).await;
-    let profile = Profile::resolve(Some(&format!(
-        r#"{{"roles":{{"reviewer":"{name}"}},"criteria":{{}}}}"#
-    )))
-    .expect("a legal profile");
-    let staffed = profile
-        .staffed(Slot::Reviewer)
-        .await
-        .run()
-        .expect("the role staffs the reviewer");
-    let _seam = crate::util::test::install_retry_seam(
-        crate::util::test::FakeProvider::new().ok("reviewed by the role"),
-    );
-
-    let agent_id = format!("staffed_run_{}", crate::generate_suffix());
-    let rx = crate::agent::message_router::register_agent(&agent_id);
-    let (agent, response) = super::run_single_agent(
-        agent_id.clone(),
-        &ws,
-        &ticket,
-        "staffed_job",
-        "review the ticket",
-        rx,
-        &staffed,
-        false,
-    )
-    .await;
-
-    let handle = crate::agent::registry::AGENT_REGISTRY
-        .list()
-        .into_iter()
-        .find(|handle| handle.agent_id == agent_id)
-        .expect("the stage run is registered");
-    assert_eq!(
-        handle.role,
-        crate::Role::Custom.as_str(),
-        "the run is made as the custom role, not as the shipped one"
-    );
-    assert_eq!(response.as_deref(), Some("reviewed by the role"));
-    let launch = agent.session.launch.as_ref().expect("the role's launch");
-    assert_eq!(launch.name, name, "the launch names the role");
-    assert_eq!(launch.prompt, "review it your own way");
-    let tools: Vec<&str> = agent
-        .tool_specs
-        .iter()
-        .map(|spec| spec.name.as_str())
-        .collect();
-    assert_eq!(
-        tools,
-        vec!["read", "reference"],
-        "the role's own tool set, nothing more"
-    );
-    assert!(
-        agent.session.staffs_stage,
-        "the session is a staffed stage, not a branch"
-    );
-    crate::agent::message_router::unregister_agent(&agent_id);
-}
-
-/// A stage whose staffed role cannot be read waits rather than run the shipped one.
-#[tokio::test]
-async fn a_waiting_role_dispatches_no_stage() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let editor = staffed_role("fix what you find", &["edit"]).await;
-    let profile = Profile::resolve(Some(&format!(
-        r#"{{"roles":{{"tester":"{editor}"}},"criteria":{{}}}}"#
-    )))
-    .expect("a legal profile");
-    let waiting = crate::workspace_profile::SlotRole::Waiting(editor);
-    assert!(
-        waiting.clone().run().is_none(),
-        "a waiting role runs nothing"
-    );
-    assert!(
-        profile.staffed(Slot::Tester).await.run().is_some(),
-        "a readable role runs the stage"
-    );
-}
-
-/// A roster written by another staffing is not this round's.
-#[test]
-fn a_roster_written_by_another_staffing_is_not_resumed() {
-    let row = |role_name: Option<&str>| crate::jobs::AgentRow {
-        agent_id: "roster_agent".to_string(),
-        kind: crate::jobs::AgentKind::Reviewer.as_str().to_string(),
-        idx: Some(0),
-        status: "launched".to_string(),
-        outcome: None,
-        task: "verify".to_string(),
-        role_name: role_name.map(ToString::to_string),
-    };
-
-    assert!(super::roster_matches_staffing(&[row(None)], None));
-    assert!(super::roster_matches_staffing(
-        &[row(Some("myreviewer"))],
-        Some("myreviewer")
-    ));
-    assert!(
-        !super::roster_matches_staffing(&[row(Some("myreviewer"))], None),
-        "a roster naming a custom role is not the shipped role's round"
-    );
-    assert!(
-        !super::roster_matches_staffing(&[row(Some("myreviewer"))], Some("another")),
-        "a changed assignment never resumes the previous role's slots"
-    );
-}
-
-/// A re-driven engineer round resumes its session with the round's task and sees comments added
-/// before the restart.
-#[tokio::test]
-#[serial_test::serial(provider, drain)]
-async fn a_redriven_engineer_stage_sees_a_comment_added_before_restart() {
-    let _guard = crate::util::test::lock_and_init_management_stores().await;
-    let store = crate::pipeline::board::store();
-    let ws = create_test_workspace("/tmp/redrive_engineer_ws", "redrive_engineer_ws").await;
-    let id = make_ticket(store, &ws, "Redrive comment", TicketPhase::InDevelopment).await;
-    let job_id = crate::generate_id();
-    let task = "implement the redrive ticket";
-    spawn_phase_job(
-        &job_id,
-        &ws,
-        &id,
-        TicketPhase::InDevelopment,
-        crate::Role::Engineer,
-        task,
-    )
-    .await;
-    let agent_id = crate::jobs::stage_session_id(&id, crate::Role::Engineer.as_str());
-    // The interrupted round: its roster row carries the task and its session holds the message.
-    crate::jobs::upsert_job_agent(
-        &crate::session::store().conn,
-        &job_id,
-        &agent_id,
-        crate::jobs::AgentKind::Engineer,
-        task,
-        None,
-    )
-    .await
-    .expect("the interrupted round's roster row");
-    let persisted = crate::session::user_msg_with_ts(task, None).content;
-    crate::util::test::seed_session_row_with_round(
-        &crate::session::store().conn,
-        &agent_id,
-        "user",
-        &persisted,
-        Some("turn_redrive"),
-        Some(&job_id),
-    )
-    .await;
-    let comment = "comment added before the restart";
-    store
-        .add_comment(&id, "manager", None, comment)
-        .await
-        .expect("the comment lands on the board");
-    let ticket = std::sync::Arc::new(expect_ticket(store, &id).await);
-    let fake = std::sync::Arc::new(
-        crate::util::test::FakeProvider::new()
-            .ok("implemented")
-            .ok(r#"{"items":["implemented"]}"#),
-    );
-    let _seam = crate::util::test::install_retry_seam_dyn(fake);
-
-    super::run_stage_agent(
-        &ticket,
-        &ws,
-        &job_id,
-        "implement the redrive ticket (re-derived)",
-        super::StageRunKind::Engineer,
-        &Staffed::builtin(Slot::InDevelopment),
-    )
-    .await;
-
-    let rows = crate::session::store()
-        .conn
-        .query(
-            "SELECT content FROM sessions WHERE agent_id = ?1 AND role = 'user' ORDER BY id",
-            crate::db::params![agent_id],
+        .unwrap();
+        let old_slot_row = insert_tx(
+            &tx,
+            &NewMessage::new(old_slot.id.clone(), stage_conv.id.clone(), "old task")
+                .parent(Some(old_stage))
+                .step(Some(0))
+                .request(true)
+                .workspace(ws.name.clone()),
         )
         .await
-        .expect("read the stage session");
-    let messages: Vec<String> = rows
-        .iter()
-        .filter_map(|row| row.get::<String>(0).ok())
-        .collect();
+        .unwrap()
+        .unwrap();
+        tx.execute(
+            "UPDATE agent_messages SET status = 'done', answer = 'done', finished_at = ?1 \
+             WHERE id IN (?2, ?3)",
+            crate::db::params![now.as_str(), old_stage, old_slot_row],
+        )
+        .await
+        .unwrap();
+        let live_stage = insert_tx(
+            &tx,
+            &NewMessage::new(stage_conv.id.clone(), SYSTEM, "new pass")
+                .request(true)
+                .workspace(ws.name.clone())
+                .work(Some(phase)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        insert_tx(
+            &tx,
+            &NewMessage::new(live_slot.id.clone(), stage_conv.id.clone(), "task")
+                .parent(Some(live_stage))
+                .step(Some(0))
+                .request(true)
+                .workspace(ws.name.clone()),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    // A comment now goes to the live slot only and is marked delivered: the earlier pass's
+    // completed slot does not hold it.
+    let tx = conn.begin_tx().await.unwrap();
+    let delivered = BoardStore::add_comment_tx(&tx, &ticket, "user:admin", None, "first")
+        .await
+        .unwrap();
+    assert_eq!(delivered, vec![live_slot.id.clone()]);
+    let rows = tx
+        .query(
+            "SELECT id, delivered_at FROM ticket_comments \
+             WHERE ticket_id = ?1 AND content = 'first'",
+            crate::db::params![ticket.as_str()],
+        )
+        .await
+        .unwrap();
+    let first_id: String = rows[0].get(0).unwrap();
+    let delivered_at: Option<String> = rows[0].get(1).unwrap();
     assert!(
-        messages.iter().any(|message| message.contains(comment)),
-        "the resumed engineer round sees the comment added before the restart: {messages:?}"
+        delivered_at.is_some(),
+        "the live slot was the last delivery"
+    );
+    assert!(
+        crate::pipeline::board::comment_noted_to_tx(&tx, &live_slot.id, &first_id)
+            .await
+            .unwrap(),
+        "the live slot received a note row"
+    );
+    tx.commit().await.unwrap();
+
+    // The live slot fails: it is between rows, so the next comment waits for its next row.
+    let tx = conn.begin_tx().await.unwrap();
+    tx.execute(
+        "UPDATE agent_messages SET status = 'failed', reason = 'boom', finished_at = ?1 \
+         WHERE addressee = ?2",
+        crate::db::params![now.as_str(), live_slot.id.clone()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        crate::pipeline::board::awaiting_slot_conversations_tx(&tx, &ticket)
+            .await
+            .unwrap(),
+        "a slot between rows awaits the comment"
+    );
+    let delivered = BoardStore::add_comment_tx(&tx, &ticket, "user:admin", None, "second")
+        .await
+        .unwrap();
+    assert!(delivered.is_empty(), "no live slot");
+    let rows = tx
+        .query(
+            "SELECT delivered_at FROM ticket_comments \
+             WHERE ticket_id = ?1 AND content = 'second'",
+            crate::db::params![ticket.as_str()],
+        )
+        .await
+        .unwrap();
+    let pending: Option<String> = rows[0].get(0).unwrap();
+    assert!(
+        pending.is_none(),
+        "the comment waits for the slot's next row"
+    );
+    tx.commit().await.unwrap();
+}
+
+#[test]
+fn analysis_slots_deal_the_angles_and_append_extraction() {
+    let ticket = Ticket {
+        id: "ws-1".to_string(),
+        title: "T".to_string(),
+        description: "D".to_string(),
+        phase: TicketPhase::Analysis,
+        workspace_name: "ws".to_string(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        comments: Vec::new(),
+        prerequisites: Vec::new(),
+        supersedes: None,
+        superseded_by: None,
+        commit_hash: None,
+        lines_added: None,
+        lines_removed: None,
+        reporter: "manager".to_string(),
+        is_archived: false,
+        priority: 1,
+        label: crate::pipeline::board::TicketLabel::Feat,
+        reviewed_head: None,
+        reviewed_tree: None,
+        done_at: None,
+        bounce_count: 0,
+    };
+    let slots = super::analysis::slots(&ticket);
+    assert_eq!(slots.len(), 2);
+    assert!(slots.iter().all(|slot| slot.role == "analyst"));
+    assert!(slots.iter().all(|slot| slot.cohort == "analyst"));
+    let extraction = crate::prompt::load_prompt("extraction/analyst.md");
+    assert!(
+        slots
+            .iter()
+            .all(|slot| slot.task.contains(extraction.trim()))
+    );
+    let angles = crate::prompt::load_prompt_sections("analyze/angles.md");
+    assert!(slots[0].task.contains(angles[0].trim()));
+    assert!(slots[1].task.contains(angles[1].trim()));
+}
+
+#[test]
+fn verification_slots_include_reviewers_and_the_tester() {
+    let ticket = Ticket {
+        id: "ws-1".to_string(),
+        title: "T".to_string(),
+        description: "D".to_string(),
+        phase: TicketPhase::Verification,
+        workspace_name: "ws".to_string(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        comments: Vec::new(),
+        prerequisites: Vec::new(),
+        supersedes: None,
+        superseded_by: None,
+        commit_hash: None,
+        lines_added: None,
+        lines_removed: None,
+        reporter: "manager".to_string(),
+        is_archived: false,
+        priority: 1,
+        label: crate::pipeline::board::TicketLabel::Feat,
+        reviewed_head: None,
+        reviewed_tree: None,
+        done_at: None,
+        bounce_count: 0,
+    };
+    let profile = Profile::default();
+    let reviewer = Staffed::builtin(Slot::Reviewer);
+    let tester = Staffed::builtin(Slot::Tester);
+    let brief = super::verification::commands_brief(None);
+    let count = 2;
+    let mut slots = Vec::new();
+    for k in 0..count {
+        slots.push(super::verification::reviewer_slot(
+            &ticket, &profile, &reviewer, &brief, k, count,
+        ));
+    }
+    slots.push(super::verification::tester_slot(
+        &ticket, &profile, &tester, &brief,
+    ));
+    assert_eq!(slots.len(), 3);
+    assert_eq!(
+        slots
+            .iter()
+            .filter(|slot| slot.cohort == "reviewer")
+            .count(),
+        2
     );
     assert_eq!(
-        messages
+        slots.iter().filter(|slot| slot.cohort == "tester").count(),
+        1
+    );
+    assert!(slots.iter().all(|slot| !slot.task.contains("{{")));
+    assert!(
+        slots
             .iter()
-            .filter(|message| message.contains("implement the redrive ticket"))
-            .count(),
-        1,
-        "a re-derived task does not append a second task message: {messages:?}"
+            .all(|slot| slot.role == "reviewer" || slot.role == "qa")
     );
 }

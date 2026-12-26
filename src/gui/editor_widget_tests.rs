@@ -90,6 +90,7 @@ fn test_masked_render_buffer_single_line_does_not_wrap() {
 }
 
 #[test]
+#[expect(clippy::too_many_lines)]
 fn test_cursor_move_boundaries_and_selection() {
     // Each case starts from `start` in "ab\ncd\nef" and applies one Move.
     type Case = (

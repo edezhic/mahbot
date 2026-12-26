@@ -431,7 +431,7 @@ mod tests {
             "the holder of `for` is actually handed its entry: {full}"
         );
         assert!(
-            full.contains("the folder the nearest earlier step named"),
+            full.contains("works in the chain's own workspace"),
             "and the folder a chain step that names none works in: {full}"
         );
         assert!(

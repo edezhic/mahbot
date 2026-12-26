@@ -98,8 +98,6 @@ pub async fn open_stores() -> anyhow::Result<Arc<crate::logs::LogStore>> {
     crate::workspace_index::init_global(); // sync — no I/O
     crate::pipeline::chronicle::init_global(); // sync — no I/O
     // Not a store, so it names none — but it is still a start-up failure and is recorded.
-    crate::agent::message_router::init_global()
-        .map_err(|e| record_startup_failure("agent::message_router::init_global", e))?;
     crate::audio::voice::init_global()
         .map_err(|e| record_startup_failure("audio::voice::init_global", e))?;
     crate::db::init_all_stores()

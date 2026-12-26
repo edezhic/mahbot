@@ -93,6 +93,18 @@ pub(crate) async fn set_kv_in_tx(tx: &db::TxGuard<'_>, key: &str, value: &str) -
     Ok(())
 }
 
+/// Read one `config_kv` row inside an existing transaction (a durable guard re-checked under the
+/// write lock).
+pub(crate) async fn get_kv_in_tx(tx: &db::TxGuard<'_>, key: &str) -> Result<Option<String>> {
+    let rows = tx
+        .query(
+            "SELECT value FROM config_kv WHERE key = ?1",
+            db::params![key],
+        )
+        .await?;
+    Ok(rows.first().and_then(|row| row.get::<String>(0).ok()))
+}
+
 /// Delete one `config_kv` row inside an existing transaction.
 pub(crate) async fn delete_kv_in_tx(tx: &db::TxGuard<'_>, key: &str) -> Result<()> {
     tx.execute(DELETE_KV_SQL, db::params![key]).await?;

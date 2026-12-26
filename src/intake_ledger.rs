@@ -59,6 +59,11 @@ impl IntakeLedgerStore {
         self.conn
             .execute("DELETE FROM telegram_bursts", db::params![])
             .await?;
+        // A changed Bot API server renumbers update ids, so the old inbound identities no longer
+        // deduplicate anything: reset them on every row.
+        self.conn
+            .execute("UPDATE agent_messages SET inbound_id = NULL", db::params![])
+            .await?;
         Ok(())
     }
 
@@ -108,6 +113,33 @@ pub(crate) async fn settle_events(account_id: &str, ids: &[i64]) -> bool {
     )
     .settle(ids)
     .await
+}
+
+/// Settle `ids` inside the caller's transaction (the acceptance transaction of an inbound message):
+/// the ledger row closes in the same transaction that inserts the message row.
+pub(crate) async fn settle_events_tx(
+    tx: &crate::db::TxGuard<'_>,
+    account_id: &str,
+    ids: &[i64],
+) -> anyhow::Result<()> {
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let mut values = Vec::with_capacity(ids.len() + 3);
+    values.push(db::Value::from(DONE));
+    values.push(db::Value::from(db::now()));
+    values.push(db::Value::from(account_id));
+    values.extend(ids.iter().copied().map(db::Value::from));
+    tx.execute(
+        &format!(
+            "UPDATE telegram_intake SET state = ?, decided_at = ?, payload = NULL \
+             WHERE account_id = ? AND update_id IN ({})",
+            db::sql_in_placeholders(ids.len())
+        ),
+        values,
+    )
+    .await?;
+    Ok(())
 }
 
 /// One run's handle onto the ledger: the channel whose events it takes, the identity it claims them

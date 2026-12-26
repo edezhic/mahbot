@@ -20,4 +20,4 @@ Write the answer to the question below from the accumulated research evidence. I
 4. Where the evidence leaves something unresolved, qualify the conclusion it bears on — the open questions themselves are appended to the answer by the product, so do not enumerate them.
 5. If the question is genuinely unanswerable with the accumulated evidence, say so explicitly and state what evidence would be needed.
 6. Do not invent facts beyond the evidence. Do not call any tools.
-7. Do not reproduce the evidence list, the per-analyst reports, the verification results or the run bookkeeping: they are delivered in the detail file alongside this answer.
+7. Do not reproduce the evidence list, the per-analyst reports, the verification results or the run bookkeeping.

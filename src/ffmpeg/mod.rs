@@ -434,9 +434,6 @@ fn audio_args(
 }
 
 #[cfg(test)]
-pub(crate) use install::ROOT_ENV;
-
-#[cfg(test)]
 pub(crate) struct ReleasesHook(Option<std::ffi::OsString>);
 
 #[cfg(test)]

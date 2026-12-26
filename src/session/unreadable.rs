@@ -4,8 +4,8 @@
 //!
 //! Both wait for that turn, the conversation's only writer: a row appended from the listener would
 //! break a live session's `history[..persisted_len]` mirror in `id` order, and a trailing `system`
-//! row would make an interrupted turn look finished to the dead-session recovery. The turn writes
-//! the line as a `system` row ahead of its message, in the same transaction.
+//! row would make an interrupted turn look finished when it is resumed. The turn writes the line
+//! as a `system` row ahead of its message, in the same transaction.
 //!
 //! The queue is in memory, bounded per conversation and forgotten when it ends; a restart loses a
 //! fact no turn was ever told about.
@@ -53,11 +53,6 @@ pub(crate) fn record(agent_id: &str, person: &str, kind: &'static str) {
     if facts.len() > PENDING_PER_CONVERSATION {
         facts.pop_front();
     }
-}
-
-/// Called when a conversation's session ends, so a fact never rides a new conversation's turn.
-pub(crate) fn forget(agent_id: &str) {
-    PENDING.lock().unwrap_poison().remove(agent_id);
 }
 
 /// What the conversation is owed and no turn has written yet, oldest first; the Sessions page shows

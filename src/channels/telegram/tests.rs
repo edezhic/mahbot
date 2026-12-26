@@ -975,10 +975,13 @@ async fn an_unrecognised_content_kind_is_told_and_recorded_for_the_next_turn() {
         "the line goes to the chat the message came from"
     );
 
-    let (role, workspace) = crate::users::resolve_session_target("alice");
-    let agent_id =
-        crate::agent::message_router::user_message_agent_id("alice", role, &workspace.name);
-    let noted = crate::session::unreadable::drain(&agent_id).note;
+    let conv = crate::conversations::ensure_named(
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+            .account("alice"),
+    )
+    .await
+    .expect("alice's assistant conversation");
+    let noted = crate::session::unreadable::drain(&conv.id).note;
     assert!(
         noted.contains("a message of an unsupported kind")
             && noted.starts_with("<unreadable-message>"),
@@ -2656,7 +2659,7 @@ struct HeldBurst {
 async fn held_burst() -> HeldBurst {
     let fake = FakeTelegram::start(&[("token-a", 700)]);
     fake.push_batch("token-a", vec![test_update(&[])]);
-    let (store, _dir) = test_store().await;
+    let (store, dir) = test_store().await;
 
     // A pipeline with no room in it: the collector cannot hand the burst over until the check takes
     // something out, which is what holds the listener's frame open.
@@ -2677,7 +2680,7 @@ async fn held_burst() -> HeldBurst {
         telegram,
         rx,
         listener,
-        _dir,
+        _dir: dir,
     }
 }
 

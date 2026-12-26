@@ -6,7 +6,7 @@ One tool, three actions: `add`, `list` and `remove`. Only `action` is required; 
 
 ### Arguments
 
-- `text` — the automation's own text, stored with it and delivered when it fires. On a role-addressed automation it is the role's launch message, so it must not be empty.
+- `text` — the automation's own text, stored with it and delivered when it fires. On a role-addressed automation it is the role's message, so it must not be empty.
 - `fire_at` — the one-shot fire time: RFC3339/ISO-8601, UTC, in the future. Convert the user's local time to UTC; a time already past is refused.
 - `interval_seconds` — the periodic interval in seconds: at least 5, at most about 292 years. The first fire is one interval from now.
 - `daily_time` — the daily local time of day: strict 24-hour `HH:MM` in the host's local timezone, e.g. `09:00`. Pass the user's local time as written and never convert it to UTC; an invalid time is refused.
@@ -27,7 +27,7 @@ A firing that comes due while the product is not running is delivered when it ne
 
 A triggered automation runs its check at fire time instead of only delivering `text`:
 
-- What can be a check: a usable script from your shared folder, or a built-in tool your own set holds that does its work on its own and reports back. A tool that acts on the conversation that armed it — `automations` itself, a dispatch, starting a research round — cannot be one, and neither can a tool this machine cannot serve right now, or a script whose header is unusable: a broken script is never answered by the built-in of the same name.
+- What can be a check: a usable script from your shared folder, or a built-in tool your own set holds that does its work on its own and reports back. A tool that acts on the conversation that armed it — `automations` itself, sending a message, starting an analysis run — cannot be one, and neither can a tool this machine cannot serve right now, or a script whose header is unusable: a broken script is never answered by the built-in of the same name.
 - The arguments are checked against the tool's own schema when the automation is armed: a field it does not declare, a required one left out, or a value of the wrong type is refused then rather than stored.
 - The check runs under the grants of whoever armed it — yours, or the custom role's own — and is re-checked at fire time, so a grant withdrawn in between refuses the check instead of running it.
 - Any output from the check wakes you with that output; a check that prints nothing delivers nothing and the automation stays armed.
@@ -38,7 +38,7 @@ The check runs as you, in your personal workspace: a custom tool with the same g
 
 ### Role-addressed automations
 
-`role` wakes a custom role's launch with `text` as its launch message, and the role's result comes back to you. Such an automation cannot carry a `trigger` — the text is the whole message — and only the administrator may arm one.
+`role` sends `text` to a custom role's conversation, and the role's answer comes back to you. Such an automation cannot carry a `trigger` — the text is the whole message — and only the administrator may arm one.
 
 An automation aimed at a managed workspace from outside its pipeline is refused when armed, and again at fire time if it comes to point at one — it is not deleted: a periodic one stays armed for its next period, while a one-shot is marked fired.
 

@@ -504,6 +504,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn probe_responses_classify_image_refusals_and_transients() {
         let ep = endpoint();
         let ok = classify_probe_response(

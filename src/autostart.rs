@@ -879,7 +879,7 @@ mod tests {
             .expect("DRAIN_CAP_SECS is a number of seconds");
         assert_eq!(
             drain_cap,
-            crate::jobs::DRAIN_CAP_SECS,
+            crate::agent::DRAIN_CAP_SECS,
             "the unit's stop timeout must not drift from the product's drain cap"
         );
     }

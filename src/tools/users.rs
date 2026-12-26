@@ -449,7 +449,7 @@ mod tests {
     /// A gated built-in granted here reaches the guest's own turn, and a revoke takes it out.
     #[tokio::test]
     async fn a_granted_builtin_reaches_the_guest_turn_and_revoking_takes_it_back() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = UsersTool;
         let ws = test_ws("/tmp/test_ws");
         let guest = "granted_builtin_guest";
@@ -502,7 +502,7 @@ mod tests {
     /// A revoke of a name the list does not hold answers honestly.
     #[tokio::test]
     async fn an_unstorable_grant_entry_is_never_reported_as_a_permission() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = UsersTool;
         let ws = test_ws("/tmp/test_ws");
         let guest = "unstorable_grant_guest";
@@ -677,7 +677,7 @@ mod tests {
     /// An MCP grant or revoke that changes nothing says so, for accounts and custom roles alike.
     #[tokio::test]
     async fn an_unchanged_mcp_grant_or_revoke_says_so() {
-        let _guard = crate::util::test::lock_and_init_management_stores().await;
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
         let tool = UsersTool;
         let ws = test_ws("/tmp/test_ws");
         let server = "probe_mcp_grant";

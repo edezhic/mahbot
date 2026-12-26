@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`118`.
+//! `102`–`119`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,21 +44,24 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`118` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`119` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
 //!   per-slot provider priority columns to `config_model_routing`; `110` moves each active
 //!   account's legacy `.compaction/` dumps into its personal workspace's `compactions/` folder;
-//!   `111` adds the durable inbound acceptance ledger (`inbound_messages`); `112` marks note
-//!   rows on `sessions` (`note`); `113` binds a stage round's task row to its phase job
-//!   (`round_job_id`); `114` adds the permanent daily usage aggregates table (`usage_daily`);
-//!   `115` adds `automations.daily_time` and seeds the admin's three default daily reminders;
-//!   `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
-//!   into its empty slot columns and leaving media rows untouched; `117` adds
-//!   `session_metadata.context_version`, the version of the cached Manager context block;
-//!   `118` drops the `editor_tabs` table and the `users.selected_workspace` column, retiring
-//!   the active-workspace picker. Next id: `119`.
+//!   `111` adds the durable inbound acceptance ledger (`inbound_messages`); `112` and `113` were
+//!   cut before shipping, so on a store at or below 0.12.2 they simply do not apply; `114` adds
+//!   the permanent daily usage aggregates table (`usage_daily`); `115` adds
+//!   `automations.daily_time` and seeds the admin's three default daily reminders; `116` retires
+//!   the shared chat provider priority list, moving a chat row's `provider_order` into its empty
+//!   slot columns and leaving media rows untouched; `117` adds
+//!   `session_metadata.context_version`, the version of the cached Manager context block; `118`
+//!   drops the `editor_tabs` table and the `users.selected_workspace` column, retiring the
+//!   active-workspace picker; `119` replaces the legacy agent/session/job model with
+//!   `conversations` and `agent_messages`, migrating surviving conversations, sessions, metadata,
+//!   pending work and pause notices, rewriting custom-role grants and references, and dropping
+//!   the legacy job/launch tables. Next id: `120`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -94,7 +97,7 @@ use futures_util::future::BoxFuture;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use crate::db::{Connection, TxGuard, params};
+use crate::db::{Connection, TxGuard, Value, params};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TargetDb {
@@ -786,9 +789,9 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`118`, the entries that can still be pending on a store that has run a 0.10.x
-/// build. `69`, `84`, `86` and `101` are retired and never reused; each entry's own doc says what
-/// it does.
+/// `87`–`100`, `102`–`119`, the entries that can still be pending on a store that has run a 0.10.x
+/// build. `69`, `84`, `86` and `101` are retired and never reused; `112` and `113` were cut before
+/// shipping and never recorded by a shipped build. Each entry's own doc says what it does.
 ///
 /// - `24` builds the core schema and `26` the logs schema — strict no-ops on an existing store.
 /// - `79` creates `guest_reports`; `80` adds the conversation-pin columns; `81` deletes one stored
@@ -825,10 +828,6 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 ///   `compactions/` folder, leaving existing destination files untouched.
 /// - `111` creates `inbound_messages`, the durable acceptance record for channels without an
 ///   intake ledger.
-/// - `112` adds `sessions.note`, marking agent-note messages and backfilling pre-upgrade note
-///   rows by their pending envelope or stored note frame.
-/// - `113` adds `sessions.round_job_id`, binding a pipeline stage's task message to its phase job
-///   without overloading `pending_job_id` and adopting pre-upgrade task rows.
 /// - `114` creates the permanent daily usage aggregates table (`usage_daily`) in logs.
 /// - `115` adds `automations.daily_time` and seeds the admin's three default daily reminders.
 /// - `116` retires the shared chat provider priority list, moving a chat row's `provider_order`
@@ -836,6 +835,9 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `117` adds `session_metadata.context_version`, the version of the cached Manager context block.
 /// - `118` drops the retired editor-tab persistence (`editor_tabs`) and the active-workspace
 ///   picker's per-user selection (`users.selected_workspace`).
+/// - `119` replaces the legacy agent/session/job model with `conversations` and `agent_messages`:
+///   it migrates surviving conversations, sessions, metadata, pending work and pause notices,
+///   rewrites custom-role grants and references, and drops the retired job/launch tables.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -998,16 +1000,6 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         body: MigrationBody::Sql(INBOUND_MESSAGES_TABLE),
     },
     Migration {
-        id: "112",
-        target: TargetDb::Core,
-        body: MigrationBody::Rust(add_session_note),
-    },
-    Migration {
-        id: "113",
-        target: TargetDb::Core,
-        body: MigrationBody::Rust(add_session_round_job_id),
-    },
-    Migration {
         id: "114",
         target: TargetDb::Logs,
         body: MigrationBody::Sql(USAGE_DAILY_TABLE),
@@ -1031,6 +1023,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "118",
         target: TargetDb::Core,
         body: MigrationBody::Rust(drop_editor_tabs_and_workspace_selection),
+    },
+    Migration {
+        id: "119",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(migrate_agent_messages),
     },
 ];
 
@@ -1189,7 +1186,7 @@ fn add_record_answer(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
 /// `answer` is the bare text the addressee's recipient would have received — after extraction,
 /// before any envelope — stored when the record settles so `mahbot agents result` can read it back: a
 /// script that started a job has no other addressable place for its outcome. A DELIBERATE reversal
-/// of keeping answers out of the record (see [`crate::jobs::settle_where`]). `suppressed` records
+/// of keeping answers out of the record (the removed `settle_where` helper). `suppressed` records
 /// that the caller asked for no delivery, so no restart path can deliver what it refused.
 async fn run_add_record_answer(conn: &Connection) -> anyhow::Result<()> {
     add_column_if_missing(conn, "jobs", "answer", "TEXT").await?;
@@ -1290,56 +1287,6 @@ async fn run_add_role_snapshots(conn: &Connection) -> anyhow::Result<()> {
 
 fn add_slot_provider_orders(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_slot_provider_orders(conn))
-}
-
-fn add_session_note(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
-    Box::pin(async move {
-        add_column_if_missing(conn, "sessions", "note", "INTEGER NOT NULL DEFAULT 0").await?;
-        backfill_session_notes(conn).await
-    })
-}
-
-/// Mark pre-upgrade note rows: a row whose pending envelope is an agent note, or whose content
-/// carries the note frame, is a note even though the new column defaulted to 0.
-async fn backfill_session_notes(conn: &Connection) -> anyhow::Result<()> {
-    let with_envelope = conn
-        .query(
-            "SELECT s.id, p.envelope FROM sessions s JOIN pending_jobs p ON p.id = s.pending_job_id \
-             WHERE s.role = 'user' AND s.note = 0",
-            (),
-        )
-        .await
-        .context("read pending envelopes for the note backfill")?;
-    for row in &with_envelope {
-        let id: i64 = row.get(0)?;
-        let envelope: String = row.get(1)?;
-        let is_note = serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope)
-            .is_ok_and(|job| job.kind == crate::agent::message_router::MessageKind::AgentNote);
-        if is_note {
-            conn.execute("UPDATE sessions SET note = 1 WHERE id = ?1", params![id])
-                .await
-                .context("mark a pre-upgrade note row")?;
-        }
-    }
-    let prefix = crate::agent::note_frame_prefix();
-    if prefix.is_empty() {
-        return Ok(());
-    }
-    let framed = conn
-        .query(
-            "SELECT id FROM sessions \
-             WHERE role = 'user' AND note = 0 AND substr(content, 1, length(?1)) = ?1",
-            params![prefix],
-        )
-        .await
-        .context("read framed note rows for the note backfill")?;
-    for row in &framed {
-        let id: i64 = row.get(0)?;
-        conn.execute("UPDATE sessions SET note = 1 WHERE id = ?1", params![id])
-            .await
-            .context("mark a pre-upgrade framed note row")?;
-    }
-    Ok(())
 }
 
 fn add_daily_automation_schedule(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -1500,71 +1447,1397 @@ fn drop_editor_tabs_and_workspace_selection(
     })
 }
 
-fn add_session_round_job_id(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
-    Box::pin(async move {
-        add_column_if_missing(conn, "sessions", "round_job_id", "TEXT").await?;
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_sessions_round_job ON sessions(agent_id, round_job_id)",
-            (),
-        )
-        .await
-        .context("index the stage-round binding")?;
-        bind_existing_stage_rounds(conn).await
-    })
+/// The new conversation/message schema entry `119` installs. The baseline is not rewritten, so a
+/// fresh install gets it from this entry after `24` and the entries that shape the legacy tables
+/// it migrates.
+const CONVERSATIONS_AND_MESSAGES_SCHEMA: &str = "\
+CREATE TABLE IF NOT EXISTS conversations (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    role TEXT NOT NULL DEFAULT '',
+    name TEXT NOT NULL DEFAULT '',
+    workspace TEXT NOT NULL DEFAULT '',
+    scope TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL,
+    ticket TEXT NOT NULL DEFAULT '',
+    activity_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS conversations_named ON conversations(kind, account, scope, name, role, ticket)
+  WHERE kind IN ('assistant','manager','branch','role','role-branch','stage','maintainer','discovery');
+CREATE UNIQUE INDEX IF NOT EXISTS conversations_branch_names ON conversations(name)
+  WHERE kind IN ('branch','role-branch');
+CREATE INDEX IF NOT EXISTS idx_conversations_kind ON conversations(kind);
+
+CREATE TABLE IF NOT EXISTS agent_messages (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    parent INTEGER,
+    step INTEGER,
+    addressee TEXT NOT NULL,
+    sender TEXT NOT NULL,
+    text TEXT NOT NULL,
+    workspace TEXT NOT NULL DEFAULT '',
+    account TEXT NOT NULL DEFAULT '',
+    channel TEXT NOT NULL DEFAULT '',
+    is_request INTEGER NOT NULL DEFAULT 1,
+    work TEXT,
+    inbound_id TEXT,
+    status TEXT NOT NULL DEFAULT 'queued',
+    answer TEXT,
+    reason TEXT,
+    retry_count INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_addressee_status_id ON agent_messages(addressee, status, id);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_parent ON agent_messages(parent);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_messages_inbound ON agent_messages(inbound_id);
+CREATE INDEX IF NOT EXISTS idx_agent_messages_status_finished ON agent_messages(status, finished_at);";
+
+/// The old indexes entry `119` drops before the columns and tables they cover disappear.
+const LEGACY_INDEXES_TO_DROP: &[&str] = &[
+    "idx_sessions_pending_job",
+    "idx_sessions_turn",
+    "idx_sessions_round_job",
+    "idx_session_metadata_launch",
+    "idx_pending_jobs_launch",
+    "idx_pending_jobs_pinned_launch",
+    "idx_jobs_launch",
+    "idx_sessions_pending_job_id",
+];
+
+/// The built-in role names a custom role may not shadow after entry `119` (the conversation kinds
+/// and the role grammar name them).
+const BUILTIN_ROLE_NAMES: &[&str] = &[
+    "qa",
+    "engineer",
+    "analyst",
+    "worker",
+    "reviewer",
+    "sanitation",
+    "assistant",
+    "manager",
+    "discovery",
+    "maintainer",
+    "custom",
+];
+
+/// One old `session_metadata` row's transcript columns and conversation identity hints, read before
+/// entry `119` drops the columns that carried them.
+struct OldSessionMetadata {
+    last_activity: String,
+    active_models: Option<String>,
+    token_length: Option<i64>,
+    message_count: i64,
+    context_block_len: Option<i64>,
+    user_activity: Option<String>,
+    provider: Option<String>,
+    provider_model: Option<String>,
+    context_version: Option<i64>,
+    user_name: Option<String>,
+    workspace_name: Option<String>,
 }
 
-/// Bind a pre-upgrade stage task row to its active phase job so a re-drive resumes the interrupted
-/// round instead of appending the task a second time. Only the single-agent stages (`in_development`
-/// and `in_sanitation`) carry a round binding.
-async fn bind_existing_stage_rounds(conn: &Connection) -> anyhow::Result<()> {
-    let jobs = conn
-        .query(
-            "SELECT id, kind, ticket_id FROM jobs \
-             WHERE status = 'launched' AND ticket_id IS NOT NULL \
-               AND kind IN ('in_development', 'in_sanitation')",
-            (),
-        )
-        .await
-        .context("read active stage jobs for the round binding")?;
-    let mut active: HashMap<(String, crate::Role), Vec<String>> = HashMap::new();
-    for job in &jobs {
-        let job_id: String = job.get(0)?;
-        let kind: String = job.get(1)?;
-        let ticket_id: String = job.get(2)?;
-        let role = if kind == "in_sanitation" {
-            crate::Role::Sanitation
-        } else {
-            crate::Role::Engineer
-        };
-        active.entry((ticket_id, role)).or_default().push(job_id);
-    }
-    if active.is_empty() {
+/// One old `launches` row, reduced to what a migrated pending job needs.
+struct PendingLaunch {
+    agent_id: String,
+    asker_agent_id: Option<String>,
+    extract: Option<String>,
+}
+
+/// One old `pending_jobs` row.
+struct PendingJobRow {
+    id: String,
+    target_agent_id: String,
+    envelope: String,
+    created_at: String,
+}
+
+/// The legacy `AgentJob` envelope, decoded defensively: every field defaults, so an older or newer
+/// envelope's missing or extra fields never fail the migration.
+#[derive(Default, serde::Deserialize)]
+#[expect(
+    dead_code,
+    reason = "the envelope's remaining fields are accepted for decoding, not read"
+)]
+struct PendingEnvelope {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    workspace_name: String,
+    #[serde(default)]
+    user_name: String,
+    #[serde(default)]
+    channel: String,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    role: String,
+    #[serde(default)]
+    reply_target: Option<String>,
+    #[serde(default)]
+    pending_job_id: Option<String>,
+    #[serde(default)]
+    pause_notice_id: Option<String>,
+    #[serde(default)]
+    originating_workspace: Option<String>,
+    #[serde(default)]
+    launch_id: Option<String>,
+    #[serde(default)]
+    launch_own: bool,
+    #[serde(default)]
+    delivered_bindings: Vec<String>,
+    #[serde(default, rename = "urgent")]
+    legacy_urgent: bool,
+}
+
+/// The old agent id's conversation kind and key parts, before its conversation row is created.
+enum OldAgentKind {
+    Assistant { account: String },
+    Manager { workspace: String },
+    Branch { name: String },
+    Role { role: String },
+    RoleBranch { role: String, name: String },
+}
+
+/// One old agent id mapped to the conversation row it becomes.
+struct OldAgentMapping {
+    kind: &'static str,
+    role: String,
+    name: String,
+    workspace: String,
+    scope: String,
+    account: String,
+    activity_at: String,
+}
+
+/// Entry `119`: replace the legacy agent/session/job model with durable `conversations` and
+/// `agent_messages`. The body owns its transaction and is idempotent: once `agent_messages` exists
+/// and `pending_jobs` is gone the migration already committed.
+fn migrate_agent_messages(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_migrate_agent_messages(conn))
+}
+
+async fn run_migrate_agent_messages(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "agent_messages").await? && !table_exists(conn, "pending_jobs").await? {
         return Ok(());
     }
-    let sessions = conn
+    let tx = conn
+        .begin_tx()
+        .await
+        .context("Migration 119: failed to begin transaction")?;
+    migrate_agent_messages_tx(&tx).await?;
+    tx.commit()
+        .await
+        .context("Migration 119: failed to commit")?;
+    Ok(())
+}
+
+async fn migrate_agent_messages_tx(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    tx.execute_batch(CONVERSATIONS_AND_MESSAGES_SCHEMA)
+        .await
+        .context("create conversations and agent_messages")?;
+    tx_add_column_if_missing(tx, "ticket_comments", "delivered_at", "TEXT").await?;
+    tx.execute(
+        "UPDATE ticket_comments SET delivered_at = created_at WHERE delivered_at IS NULL",
+        (),
+    )
+    .await
+    .context("backfill ticket_comments.delivered_at")?;
+    tx_add_column_if_missing(tx, "sessions", "message_id", "INTEGER").await?;
+
+    let old_ids = load_old_agent_ids(tx).await?;
+    let metadata = load_old_session_metadata(tx).await?;
+    let launches = load_old_launches(tx).await?;
+    let (by_old_id, conversation_info, mut manager_conversations) =
+        create_migrated_conversations(tx, &old_ids, &metadata).await?;
+    delete_untracked_agent_rows(tx, &old_ids, &by_old_id).await?;
+    move_surviving_session_metadata(tx, &by_old_id, &metadata).await?;
+
+    let custom_roles = load_custom_roles(tx).await?;
+    let renames = rewrite_custom_roles(tx, &custom_roles).await?;
+    let automations = load_automations(tx).await?;
+    let profiles = load_workspace_profiles(tx).await?;
+    rewrite_role_references(tx, &renames, &automations, &profiles, &by_old_id).await?;
+
+    let work_ids = migrate_pending_jobs(tx, &by_old_id, &conversation_info, &launches).await?;
+    migrate_pause_notices(tx, &mut manager_conversations).await?;
+    assign_session_message_ids(tx, &work_ids).await?;
+    delete_empty_session_metadata(tx, &by_old_id, &metadata).await?;
+    drop_legacy_schema(tx).await?;
+    Ok(())
+}
+
+/// `PRAGMA table_info` inside the migration transaction.
+async fn tx_column_exists(tx: &TxGuard<'_>, table: &str, column: &str) -> anyhow::Result<bool> {
+    Ok(tx
+        .query(&format!("PRAGMA table_info({table})"), ())
+        .await
+        .with_context(|| format!("probe {table}.{column}"))?
+        .iter()
+        .any(|row| row.get::<String>(1).ok().as_deref() == Some(column)))
+}
+
+async fn tx_add_column_if_missing(
+    tx: &TxGuard<'_>,
+    table: &str,
+    column: &str,
+    ty: &str,
+) -> anyhow::Result<()> {
+    if !tx_column_exists(tx, table, column).await? {
+        tx.execute(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"), ())
+            .await
+            .with_context(|| format!("add {table}.{column}"))?;
+    }
+    Ok(())
+}
+
+async fn tx_drop_column_if_exists(
+    tx: &TxGuard<'_>,
+    table: &str,
+    column: &str,
+) -> anyhow::Result<()> {
+    if tx_column_exists(tx, table, column).await? {
+        tx.execute(&format!("ALTER TABLE {table} DROP COLUMN {column}"), ())
+            .await
+            .with_context(|| format!("drop {table}.{column}"))?;
+    }
+    Ok(())
+}
+
+async fn tx_drop_index_if_exists(tx: &TxGuard<'_>, index: &str) -> anyhow::Result<()> {
+    let exists = !tx
         .query(
-            "SELECT DISTINCT agent_id FROM sessions \
-             WHERE role = 'user' AND pending_job_id IS NULL AND round_job_id IS NULL AND note = 0",
+            "SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = ?1",
+            params![index],
+        )
+        .await
+        .with_context(|| format!("probe index {index}"))?
+        .is_empty();
+    if exists {
+        tx.execute(&format!("DROP INDEX IF EXISTS {index}"), ())
+            .await
+            .with_context(|| format!("drop index {index}"))?;
+    }
+    Ok(())
+}
+
+/// Every old agent id named by any legacy carrier, sorted for deterministic conversation ids.
+async fn load_old_agent_ids(tx: &TxGuard<'_>) -> anyhow::Result<Vec<String>> {
+    let mut ids = HashSet::new();
+    for sql in [
+        "SELECT agent_id FROM sessions",
+        "SELECT agent_id FROM session_metadata",
+        "SELECT target_agent_id FROM pending_jobs",
+        "SELECT target_agent_id FROM jobs",
+        "SELECT conversation_agent_id FROM jobs",
+        "SELECT agent_id FROM launches",
+        "SELECT asker_agent_id FROM launches",
+        "SELECT session_id FROM automations",
+    ] {
+        let rows = tx
+            .query(sql, ())
+            .await
+            .with_context(|| format!("read old agent ids: {sql}"))?;
+        for row in rows {
+            let Some(id) = row.get::<Option<String>>(0).ok().flatten() else {
+                continue;
+            };
+            if !id.is_empty() {
+                ids.insert(id);
+            }
+        }
+    }
+    let mut ids: Vec<String> = ids.into_iter().collect();
+    ids.sort();
+    Ok(ids)
+}
+
+async fn load_old_session_metadata(
+    tx: &TxGuard<'_>,
+) -> anyhow::Result<HashMap<String, OldSessionMetadata>> {
+    let rows = tx
+        .query(
+            "SELECT agent_id, last_activity, active_models, token_length, message_count, \
+                    context_block_len, user_activity, provider, provider_model, context_version, \
+                    user_name, workspace_name FROM session_metadata",
             (),
         )
         .await
-        .context("read stage session task rows for the round binding")?;
-    for row in &sessions {
+        .context("read old session metadata")?;
+    let mut metadata = HashMap::new();
+    for row in rows {
         let agent_id: String = row.get(0)?;
-        let Some(address) = crate::address::AgentAddress::parse(&agent_id) else {
-            continue;
+        metadata.insert(
+            agent_id,
+            OldSessionMetadata {
+                last_activity: row.get(1)?,
+                active_models: row.get(2)?,
+                token_length: row.get(3)?,
+                message_count: row.get(4)?,
+                context_block_len: row.get(5)?,
+                user_activity: row.get(6)?,
+                provider: row.get(7)?,
+                provider_model: row.get(8)?,
+                context_version: row.get(9)?,
+                user_name: row.get(10)?,
+                workspace_name: row.get(11)?,
+            },
+        );
+    }
+    Ok(metadata)
+}
+
+async fn load_old_launches(tx: &TxGuard<'_>) -> anyhow::Result<HashMap<String, PendingLaunch>> {
+    let rows = tx
+        .query(
+            "SELECT id, agent_id, asker_agent_id, extract FROM launches",
+            (),
+        )
+        .await
+        .context("read old launches")?;
+    let mut launches = HashMap::new();
+    for row in rows {
+        let id: String = row.get(0)?;
+        launches.insert(
+            id,
+            PendingLaunch {
+                agent_id: row.get(1)?,
+                asker_agent_id: row.get(2)?,
+                extract: row.get(3)?,
+            },
+        );
+    }
+    Ok(launches)
+}
+
+async fn load_old_pending_jobs(tx: &TxGuard<'_>) -> anyhow::Result<Vec<PendingJobRow>> {
+    let rows = tx
+        .query(
+            "SELECT id, target_agent_id, envelope, created_at FROM pending_jobs \
+             ORDER BY created_at, id",
+            (),
+        )
+        .await
+        .context("read old pending jobs")?;
+    let mut pending = Vec::with_capacity(rows.len());
+    for row in rows {
+        pending.push(PendingJobRow {
+            id: row.get(0)?,
+            target_agent_id: row.get(1)?,
+            envelope: row.get(2)?,
+            created_at: row.get(3)?,
+        });
+    }
+    Ok(pending)
+}
+
+async fn load_custom_roles(tx: &TxGuard<'_>) -> anyhow::Result<Vec<(String, String)>> {
+    let rows = tx
+        .query("SELECT name, tools FROM custom_roles", ())
+        .await
+        .context("read custom roles")?;
+    let mut roles = Vec::with_capacity(rows.len());
+    for row in rows {
+        roles.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(roles)
+}
+
+/// One automation row as entry `119` reads it.
+struct OldAutomation {
+    id: String,
+    session_id: String,
+    user_name: String,
+    workspace: Option<String>,
+    role: Option<String>,
+    trigger: Option<String>,
+}
+
+async fn load_automations(tx: &TxGuard<'_>) -> anyhow::Result<Vec<OldAutomation>> {
+    let rows = tx
+        .query(
+            "SELECT id, session_id, user_name, workspace, role, trigger FROM automations",
+            (),
+        )
+        .await
+        .context("read automations")?;
+    let mut automations = Vec::with_capacity(rows.len());
+    for row in rows {
+        automations.push(OldAutomation {
+            id: row.get(0)?,
+            session_id: row.get(1)?,
+            user_name: row.get(2)?,
+            workspace: row.get(3)?,
+            role: row.get(4)?,
+            trigger: row.get(5)?,
+        });
+    }
+    Ok(automations)
+}
+
+async fn load_workspace_profiles(tx: &TxGuard<'_>) -> anyhow::Result<Vec<(String, String)>> {
+    let rows = tx
+        .query(
+            "SELECT name, profile FROM workspaces WHERE profile IS NOT NULL",
+            (),
+        )
+        .await
+        .context("read workspace profiles")?;
+    let mut profiles = Vec::with_capacity(rows.len());
+    for row in rows {
+        profiles.push((row.get(0)?, row.get(1)?));
+    }
+    Ok(profiles)
+}
+
+/// Parse an old agent id into the conversation kind it survives as; `None` means a transient or
+/// other direct id that is not transferred.
+fn parse_old_agent_id(id: &str) -> Option<OldAgentKind> {
+    if let Some(segment) = id.strip_suffix("_personal:assistant") {
+        let account = segment.strip_prefix("user_").unwrap_or(segment);
+        return Some(OldAgentKind::Assistant {
+            account: account.to_string(),
+        });
+    }
+    if let Some(workspace) = id.strip_prefix("manager_") {
+        return Some(OldAgentKind::Manager {
+            workspace: workspace.to_string(),
+        });
+    }
+    if let Some(branch) = id.strip_prefix("worker_") {
+        return Some(OldAgentKind::Branch {
+            name: branch.to_string(),
+        });
+    }
+    if let Some(rest) = id.strip_prefix("role_") {
+        return match rest.split_once(':') {
+            Some((role, identifier)) => Some(OldAgentKind::RoleBranch {
+                role: role.to_string(),
+                name: identifier.to_string(),
+            }),
+            None => Some(OldAgentKind::Role {
+                role: rest.to_string(),
+            }),
         };
-        let (Some(key), Some(role)) = (address.stage_session_key(), address.ticket_staffed_role())
-        else {
-            continue;
+    }
+    None
+}
+
+fn branch_priority(kind: &OldAgentKind) -> u8 {
+    match kind {
+        OldAgentKind::Branch { .. } => 0,
+        _ => 1,
+    }
+}
+
+/// Give every branch and custom-role branch a globally unique name: a worker branch keeps the
+/// name, a colliding role-branch takes the first free numeric suffix, and same-name role-branches
+/// resolve in `session_metadata.agent_id` order.
+fn assign_branch_names(mut parsed: Vec<(String, OldAgentKind)>) -> Vec<(String, OldAgentKind)> {
+    let mut branch_indices: Vec<usize> = parsed
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, kind))| {
+            matches!(
+                kind,
+                OldAgentKind::Branch { .. } | OldAgentKind::RoleBranch { .. }
+            )
+        })
+        .map(|(index, _)| index)
+        .collect();
+    branch_indices.sort_by(|&left, &right| {
+        branch_priority(&parsed[left].1)
+            .cmp(&branch_priority(&parsed[right].1))
+            .then_with(|| parsed[left].0.cmp(&parsed[right].0))
+    });
+    let mut taken = HashSet::new();
+    for index in branch_indices {
+        let candidate = match &parsed[index].1 {
+            OldAgentKind::Branch { name } | OldAgentKind::RoleBranch { name, .. } => name.clone(),
+            _ => continue,
         };
-        let Some(jobs) = active.get(&(key.ticket.to_string(), role)) else {
-            continue;
-        };
-        for job_id in jobs {
-            let _ = crate::session::adopt_legacy_round_task(conn, &agent_id, job_id).await?;
+        let mut chosen = candidate.clone();
+        let mut suffix = 2u32;
+        while taken.contains(&chosen) {
+            chosen = format!("{candidate}{suffix}");
+            suffix += 1;
+        }
+        taken.insert(chosen.clone());
+        match &mut parsed[index].1 {
+            OldAgentKind::Branch { name } | OldAgentKind::RoleBranch { name, .. } => *name = chosen,
+            _ => {}
         }
     }
+    parsed
+}
+
+fn build_old_agent_mapping(
+    kind: OldAgentKind,
+    metadata: Option<&OldSessionMetadata>,
+    now: &str,
+) -> OldAgentMapping {
+    let activity_at = metadata
+        .map(|meta| meta.last_activity.clone())
+        .filter(|activity| !activity.is_empty())
+        .unwrap_or_else(|| now.to_string());
+    let account = metadata
+        .and_then(|meta| meta.user_name.clone())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or_else(|| crate::users::ADMIN_USER_NAME.to_string());
+    let workspace = metadata
+        .and_then(|meta| meta.workspace_name.clone())
+        .unwrap_or_default();
+    match kind {
+        OldAgentKind::Assistant { account: user } => OldAgentMapping {
+            kind: "assistant",
+            role: String::new(),
+            name: String::new(),
+            workspace: String::new(),
+            scope: String::new(),
+            account: user,
+            activity_at,
+        },
+        OldAgentKind::Manager { workspace: ws } => OldAgentMapping {
+            kind: "manager",
+            role: String::new(),
+            name: String::new(),
+            workspace: ws.clone(),
+            scope: ws,
+            account: crate::users::ADMIN_USER_NAME.to_string(),
+            activity_at,
+        },
+        OldAgentKind::Branch { name } => OldAgentMapping {
+            kind: "branch",
+            role: String::new(),
+            name,
+            workspace,
+            scope: String::new(),
+            account,
+            activity_at,
+        },
+        OldAgentKind::Role { role } => OldAgentMapping {
+            kind: "role",
+            role,
+            name: String::new(),
+            workspace,
+            scope: String::new(),
+            account,
+            activity_at,
+        },
+        OldAgentKind::RoleBranch { role, name } => OldAgentMapping {
+            kind: "role-branch",
+            role,
+            name,
+            workspace,
+            scope: String::new(),
+            account,
+            activity_at,
+        },
+    }
+}
+
+/// Create the conversations of every surviving old agent id. Returns old id → new id, new id →
+/// (kind, account), and workspace → manager conversation id.
+async fn create_migrated_conversations(
+    tx: &TxGuard<'_>,
+    old_ids: &[String],
+    metadata: &HashMap<String, OldSessionMetadata>,
+) -> anyhow::Result<(
+    HashMap<String, String>,
+    HashMap<String, (String, String)>,
+    HashMap<String, String>,
+)> {
+    let now = crate::db::now();
+    let mut parsed: Vec<(String, OldAgentKind)> = old_ids
+        .iter()
+        .filter_map(|id| parse_old_agent_id(id).map(|kind| (id.clone(), kind)))
+        .collect();
+    parsed.sort_by(|left, right| left.0.cmp(&right.0));
+    let parsed = assign_branch_names(parsed);
+    let mut by_old_id = HashMap::new();
+    let mut info = HashMap::new();
+    let mut managers = HashMap::new();
+    for (old_id, kind) in parsed {
+        let mapping = build_old_agent_mapping(kind, metadata.get(&old_id), &now);
+        let id = crate::generate_id();
+        tx.execute(
+            "INSERT INTO conversations \
+             (id, kind, role, name, workspace, scope, account, ticket, activity_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, '', ?8)",
+            params![
+                id.as_str(),
+                mapping.kind,
+                mapping.role.as_str(),
+                mapping.name.as_str(),
+                mapping.workspace.as_str(),
+                mapping.scope.as_str(),
+                mapping.account.as_str(),
+                mapping.activity_at.as_str(),
+            ],
+        )
+        .await
+        .with_context(|| format!("create conversation for '{old_id}'"))?;
+        if mapping.kind == "manager" {
+            managers.insert(mapping.workspace.clone(), id.clone());
+        }
+        info.insert(
+            id.clone(),
+            (mapping.kind.to_string(), mapping.account.clone()),
+        );
+        by_old_id.insert(old_id, id);
+    }
+    Ok((by_old_id, info, managers))
+}
+
+/// Delete every row of a non-transferred old agent id.
+async fn delete_untracked_agent_rows(
+    tx: &TxGuard<'_>,
+    old_ids: &[String],
+    by_old_id: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    for old_id in old_ids {
+        if by_old_id.contains_key(old_id) {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM sessions WHERE agent_id = ?1",
+            params![old_id.as_str()],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM session_personal_changes WHERE agent_id = ?1",
+            params![old_id.as_str()],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM session_metadata WHERE agent_id = ?1",
+            params![old_id.as_str()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Move each surviving conversation's transcript metadata and its personal-change baseline onto
+/// its new id, and repoint its session rows.
+async fn move_surviving_session_metadata(
+    tx: &TxGuard<'_>,
+    by_old_id: &HashMap<String, String>,
+    metadata: &HashMap<String, OldSessionMetadata>,
+) -> anyhow::Result<()> {
+    for (old_id, new_id) in by_old_id {
+        if let Some(meta) = metadata.get(old_id) {
+            tx.execute(
+                "INSERT INTO session_metadata \
+                 (agent_id, last_activity, active_models, token_length, message_count, \
+                  context_block_len, user_activity, provider, provider_model, context_version) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                params![
+                    new_id.as_str(),
+                    meta.last_activity.as_str(),
+                    meta.active_models.as_deref(),
+                    meta.token_length,
+                    meta.message_count,
+                    meta.context_block_len,
+                    meta.user_activity.as_deref(),
+                    meta.provider.as_deref(),
+                    meta.provider_model.as_deref(),
+                    meta.context_version,
+                ],
+            )
+            .await
+            .with_context(|| format!("move session metadata for '{old_id}'"))?;
+            tx.execute(
+                "UPDATE session_personal_changes SET agent_id = ?1 WHERE agent_id = ?2",
+                params![new_id.as_str(), old_id.as_str()],
+            )
+            .await?;
+            tx.execute(
+                "DELETE FROM session_metadata WHERE agent_id = ?1",
+                params![old_id.as_str()],
+            )
+            .await?;
+        }
+        tx.execute(
+            "UPDATE sessions SET agent_id = ?1 WHERE agent_id = ?2",
+            params![new_id.as_str(), old_id.as_str()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Case-insensitive rename map for custom roles whose names shadow a built-in role.
+fn custom_role_renames(names: &[String]) -> HashMap<String, String> {
+    let mut taken: HashSet<String> = names.iter().map(|name| name.to_lowercase()).collect();
+    let mut sorted: Vec<&String> = names.iter().collect();
+    sorted.sort();
+    let mut renames = HashMap::new();
+    for name in sorted {
+        let lowered = name.to_lowercase();
+        if !BUILTIN_ROLE_NAMES.contains(&lowered.as_str()) {
+            continue;
+        }
+        let mut suffix = 2u32;
+        let chosen = loop {
+            let candidate = format!("{name}{suffix}");
+            if !taken.contains(&candidate.to_lowercase()) {
+                break candidate;
+            }
+            suffix += 1;
+        };
+        taken.insert(chosen.to_lowercase());
+        renames.insert(name.clone(), chosen);
+    }
+    renames
+}
+
+/// Repoint a stored custom-role tool grant list: the `agents:dispatch:*` and `agents:message`
+/// names become the surviving `agents:send:*` names, other dispatch names drop, and the result is
+/// sorted and deduplicated. Unreadable JSON returns `None` and is left untouched.
+fn rewrite_custom_role_tools(raw: &str) -> Option<String> {
+    let Ok(tools) = serde_json::from_str::<Vec<String>>(raw) else {
+        return None;
+    };
+    let mut rewritten = Vec::new();
+    for tool in tools {
+        if tool == "agents:dispatch:worker" || tool == "agents:dispatch:worker_branch" {
+            rewritten.push("agents:send:branch".to_string());
+        } else if tool == "agents:dispatch:manager" {
+            rewritten.push("agents:send:manager".to_string());
+        } else if tool == "agents:dispatch:role" {
+            rewritten.push("agents:send:role".to_string());
+        } else if tool == "agents:message" {
+            rewritten.push("agents:send:branch".to_string());
+            rewritten.push("agents:send:role".to_string());
+        } else if !tool.starts_with("agents:dispatch:") {
+            rewritten.push(tool);
+        }
+    }
+    rewritten.sort();
+    rewritten.dedup();
+    serde_json::to_string(&rewritten).ok()
+}
+
+/// Rename colliding custom roles and rewrite their stored grant lists. Returns old → new names.
+async fn rewrite_custom_roles(
+    tx: &TxGuard<'_>,
+    roles: &[(String, String)],
+) -> anyhow::Result<HashMap<String, String>> {
+    let names: Vec<String> = roles.iter().map(|(name, _)| name.clone()).collect();
+    let renames = custom_role_renames(&names);
+    for (name, tools) in roles {
+        let new_name = renames.get(name).cloned().unwrap_or_else(|| name.clone());
+        let new_tools = rewrite_custom_role_tools(tools).unwrap_or_else(|| tools.clone());
+        if new_name == *name && new_tools == *tools {
+            continue;
+        }
+        tx.execute(
+            "UPDATE custom_roles SET name = ?1, tools = ?2 WHERE name = ?3",
+            params![new_name.as_str(), new_tools.as_str(), name.as_str()],
+        )
+        .await
+        .with_context(|| format!("rewrite custom role '{name}'"))?;
+    }
+    Ok(renames)
+}
+
+/// Rewrite a custom role's name wherever a stored reference names it: the role and role-branch
+/// conversations, the automation's role target and trigger JSON, a workspace profile's staffing
+/// values, and ticket-comment role snapshots.
+async fn rewrite_role_references(
+    tx: &TxGuard<'_>,
+    renames: &HashMap<String, String>,
+    automations: &[OldAutomation],
+    profiles: &[(String, String)],
+    by_old_id: &HashMap<String, String>,
+) -> anyhow::Result<()> {
+    for (old, new) in renames {
+        tx.execute(
+            "UPDATE conversations SET role = ?1 \
+             WHERE kind IN ('role', 'role-branch') AND role = ?2",
+            params![new.as_str(), old.as_str()],
+        )
+        .await?;
+        tx.execute(
+            "UPDATE ticket_comments SET role_name = ?1 WHERE role_name = ?2",
+            params![new.as_str(), old.as_str()],
+        )
+        .await?;
+    }
+    let migration_now = crate::db::now();
+    for automation in automations {
+        let new_role = automation
+            .role
+            .as_ref()
+            .map(|name| renames.get(name).cloned().unwrap_or_else(|| name.clone()));
+        let new_session = match by_old_id.get(&automation.session_id) {
+            Some(survived) => survived.clone(),
+            None => {
+                ensure_automation_session_tx(
+                    tx,
+                    &automation.user_name,
+                    automation.workspace.as_deref(),
+                    new_role.as_deref(),
+                    &migration_now,
+                )
+                .await?
+            }
+        };
+        let new_trigger = automation
+            .trigger
+            .clone()
+            .map(|raw| rewrite_trigger_role_refs(&raw, renames).unwrap_or(raw));
+        if new_session == automation.session_id
+            && new_role == automation.role
+            && new_trigger == automation.trigger
+        {
+            continue;
+        }
+        tx.execute(
+            "UPDATE automations SET session_id = ?1, role = ?2, trigger = ?3 WHERE id = ?4",
+            params![
+                new_session.as_str(),
+                new_role.as_deref(),
+                new_trigger.as_deref(),
+                automation.id.as_str(),
+            ],
+        )
+        .await
+        .with_context(|| format!("rewrite automation '{}'", automation.id))?;
+    }
+    for (name, profile) in profiles {
+        if let Some(rewritten) = rewrite_profile_role_refs(profile, renames) {
+            tx.execute(
+                "UPDATE workspaces SET profile = ?1 WHERE name = ?2",
+                params![rewritten.as_str(), name.as_str()],
+            )
+            .await
+            .with_context(|| format!("rewrite workspace profile '{name}'"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The conversation an automation owns when its stored `session_id` did not survive entry `119`:
+/// the role conversation for a role-addressed automation, otherwise the account's Assistant,
+/// created when absent.
+async fn ensure_automation_session_tx(
+    tx: &TxGuard<'_>,
+    user_name: &str,
+    workspace: Option<&str>,
+    role: Option<&str>,
+    now: &str,
+) -> anyhow::Result<String> {
+    if let Some(role) = role {
+        // A OneOff role resolves every firing into a fresh `role-run`, so its automation's owner
+        // conversation is the account's Assistant; a Continuous role's own conversation is the
+        // firing target.
+        let one_off = tx
+            .query(
+                "SELECT behavior FROM custom_roles WHERE name = ?1",
+                params![role],
+            )
+            .await?
+            .first()
+            .and_then(|row| row.get::<String>(0).ok())
+            .is_some_and(|behavior| behavior == "one_off");
+        if !one_off {
+            let existing = tx
+                .query(
+                    "SELECT id FROM conversations \
+                     WHERE kind = 'role' AND role = ?1 AND account = ?2 LIMIT 1",
+                    params![role, user_name],
+                )
+                .await?;
+            if let Some(row) = existing.first() {
+                return Ok(row.get(0)?);
+            }
+            let id = crate::generate_id();
+            let workspace = workspace
+                .map(str::trim)
+                .filter(|workspace| !workspace.is_empty())
+                .map_or_else(
+                    || crate::users::personal_workspace_name(user_name),
+                    str::to_string,
+                );
+            tx.execute(
+                "INSERT INTO conversations (id, kind, role, workspace, account, activity_at) \
+                 VALUES (?1, 'role', ?2, ?3, ?4, ?5)",
+                params![id.as_str(), role, workspace.as_str(), user_name, now],
+            )
+            .await?;
+            return Ok(id);
+        }
+    }
+    let existing = tx
+        .query(
+            "SELECT id FROM conversations WHERE kind = 'assistant' AND account = ?1 LIMIT 1",
+            params![user_name],
+        )
+        .await?;
+    if let Some(row) = existing.first() {
+        return Ok(row.get(0)?);
+    }
+    let id = crate::generate_id();
+    tx.execute(
+        "INSERT INTO conversations (id, kind, workspace, account, activity_at) \
+         VALUES (?1, 'assistant', '', ?2, ?3)",
+        params![id.as_str(), user_name, now],
+    )
+    .await?;
+    Ok(id)
+}
+
+/// Replace a role name under a role-bearing key anywhere in a stored trigger's JSON. Unreadable
+/// JSON returns `None` and is left untouched.
+fn rewrite_trigger_role_refs(raw: &str, renames: &HashMap<String, String>) -> Option<String> {
+    if renames.is_empty() {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if !rewrite_role_refs_in_value(&mut value, renames) {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
+fn rewrite_role_refs_in_value(
+    value: &mut serde_json::Value,
+    renames: &HashMap<String, String>,
+) -> bool {
+    let mut changed = false;
+    match value {
+        serde_json::Value::Object(map) => {
+            for (key, item) in map.iter_mut() {
+                if matches!(key.as_str(), "role" | "entitled_by_role" | "role_name")
+                    && let Some(name) = item.as_str()
+                    && let Some(new_name) = renames.get(name)
+                {
+                    *item = serde_json::Value::String(new_name.clone());
+                    changed = true;
+                    continue;
+                }
+                if rewrite_role_refs_in_value(item, renames) {
+                    changed = true;
+                }
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                if rewrite_role_refs_in_value(item, renames) {
+                    changed = true;
+                }
+            }
+        }
+        _ => {}
+    }
+    changed
+}
+
+/// Rewrite only custom-role staffing values in a workspace profile's JSON, leaving `builtin` and
+/// `none` alone. Unreadable or unchanged profiles return `None`.
+fn rewrite_profile_role_refs(raw: &str, renames: &HashMap<String, String>) -> Option<String> {
+    if renames.is_empty() {
+        return None;
+    }
+    let mut value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let roles = value.get_mut("roles")?.as_object_mut()?;
+    let mut changed = false;
+    for staffing in roles.values_mut() {
+        let Some(name) = staffing.as_str() else {
+            continue;
+        };
+        if matches!(name, "builtin" | "none") {
+            continue;
+        }
+        if let Some(new_name) = renames.get(name) {
+            *staffing = serde_json::Value::String(new_name.clone());
+            changed = true;
+        }
+    }
+    if !changed {
+        return None;
+    }
+    serde_json::to_string(&value).ok()
+}
+
+fn reply_target_present(job: &PendingEnvelope) -> bool {
+    job.reply_target
+        .as_deref()
+        .is_some_and(|target| !target.trim().is_empty())
+}
+
+fn pending_sender_and_request(
+    job: &PendingEnvelope,
+    launch: Option<&PendingLaunch>,
+    by_old_id: &HashMap<String, String>,
+) -> (String, bool) {
+    let mapped_asker = launch
+        .and_then(|launch| launch.asker_agent_id.as_deref())
+        .and_then(|asker| by_old_id.get(asker))
+        .cloned()
+        .unwrap_or_else(|| crate::agent_messages::SYSTEM.to_string());
+    match job.kind.as_str() {
+        "AgentMessage" => (mapped_asker, true),
+        "UserMessage" if job.launch_id.is_some() => {
+            if job.channel == "cli" {
+                (format!("user:{}", job.user_name), true)
+            } else {
+                (mapped_asker, true)
+            }
+        }
+        "UserMessage" if reply_target_present(job) => (format!("user:{}", job.user_name), true),
+        _ => (crate::agent_messages::SYSTEM.to_string(), false),
+    }
+}
+
+fn pending_inbound_id(job: &PendingEnvelope, pending_id: &str) -> Option<String> {
+    if job.kind == "UserMessage"
+        && job.launch_id.is_none()
+        && reply_target_present(job)
+        && job.channel != "cli"
+    {
+        Some(pending_id.to_string())
+    } else {
+        None
+    }
+}
+
+fn sender_account(sender: &str, conversation_info: &HashMap<String, (String, String)>) -> String {
+    if let Some(user) = sender.strip_prefix("user:") {
+        return user.to_string();
+    }
+    if let Some((kind, account)) = conversation_info.get(sender)
+        && kind == "assistant"
+    {
+        return account.clone();
+    }
+    crate::users::ADMIN_USER_NAME.to_string()
+}
+
+fn pending_account(
+    addressee: &str,
+    sender: &str,
+    conversation_info: &HashMap<String, (String, String)>,
+) -> String {
+    if let Some((kind, account)) = conversation_info.get(addressee)
+        && kind == "assistant"
+    {
+        return account.clone();
+    }
+    sender_account(sender, conversation_info)
+}
+
+/// The `work` of a migrated row: the launch's extract schema when the launch belongs to the same
+/// conversation. A chain in flight is not transferred (its old plan is not the new `ChainPlan`), so
+/// the row migrates as a plain request.
+fn pending_work(
+    launch: Option<&PendingLaunch>,
+    addressee: &str,
+    by_old_id: &HashMap<String, String>,
+) -> Option<serde_json::Value> {
+    let launch = launch?;
+    if by_old_id.get(&launch.agent_id).map(String::as_str) != Some(addressee) {
+        return None;
+    }
+    let raw = launch.extract.as_deref()?;
+    let value = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    Some(serde_json::json!({ "schema": value }))
+}
+
+/// Move unfinished pending jobs into `agent_messages` and return the old work id → new message id
+/// map (`pending_jobs.id` and the pointed-at `launches.id`).
+async fn migrate_pending_jobs(
+    tx: &TxGuard<'_>,
+    by_old_id: &HashMap<String, String>,
+    conversation_info: &HashMap<String, (String, String)>,
+    launches: &HashMap<String, PendingLaunch>,
+) -> anyhow::Result<HashMap<String, i64>> {
+    let pending = load_old_pending_jobs(tx).await?;
+    let old_jobs: HashMap<String, String> = tx
+        .query("SELECT id, kind FROM jobs", ())
+        .await
+        .context("read old jobs")?
+        .into_iter()
+        .filter_map(|row| Some((row.get::<String>(0).ok()?, row.get::<String>(1).ok()?)))
+        .collect();
+    let now = crate::db::now();
+    let cutoff = chrono::Utc::now() - chrono::Duration::days(30);
+    let mut work_ids = HashMap::new();
+    let mut inbound_ids = HashSet::new();
+    for row in pending {
+        // Chain step records/reports and non-turn job rows are transient work owned by their
+        // parent chain/analyze/research job; they are not standalone requests.
+        let base = row.id.strip_suffix("#report").unwrap_or(&row.id);
+        if base.starts_with("chain_") || old_jobs.get(base).is_some_and(|kind| kind != "turn") {
+            continue;
+        }
+        let Ok(job) = serde_json::from_str::<PendingEnvelope>(&row.envelope) else {
+            continue;
+        };
+        let launch = job.launch_id.as_deref().and_then(|id| launches.get(id));
+        // A launch handover keeps its destination only in the launch record; a non-launch outbox
+        // row names its target directly.
+        let target = if row.target_agent_id.is_empty() {
+            launch.map(|launch| launch.agent_id.as_str())
+        } else {
+            Some(row.target_agent_id.as_str())
+        };
+        let Some(addressee) = target.and_then(|target| by_old_id.get(target)) else {
+            continue;
+        };
+        let created_at = if row.created_at.trim().is_empty() {
+            now.clone()
+        } else {
+            row.created_at.clone()
+        };
+        if let Ok(timestamp) = crate::db::parse_utc_timestamp(&created_at)
+            && timestamp < cutoff
+        {
+            continue;
+        }
+        let (sender, is_request) = pending_sender_and_request(&job, launch, by_old_id);
+        let account = pending_account(addressee, &sender, conversation_info);
+        let work_json = pending_work(launch, addressee, by_old_id)
+            .map(|value| serde_json::to_string(&value))
+            .transpose()
+            .context("serialize migrated work")?;
+        let inbound_id = pending_inbound_id(&job, &row.id);
+        if let Some(inbound) = inbound_id.as_deref()
+            && !inbound_ids.insert(inbound.to_string())
+        {
+            continue;
+        }
+        let id: i64 = tx
+            .execute_one(
+                "INSERT INTO agent_messages \
+                 (parent, step, addressee, sender, text, workspace, account, channel, is_request, \
+                  work, inbound_id, status, retry_count, created_at, updated_at) \
+                 VALUES (NULL, NULL, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'queued', 0, ?10, ?10) \
+                 RETURNING id",
+                params![
+                    addressee.as_str(),
+                    sender.as_str(),
+                    job.content.as_str(),
+                    job.workspace_name.as_str(),
+                    account.as_str(),
+                    job.channel.as_str(),
+                    i64::from(is_request),
+                    work_json.as_deref(),
+                    inbound_id.as_deref(),
+                    created_at.as_str(),
+                ],
+                |row| row.get::<i64>(0),
+            )
+            .await
+            .with_context(|| format!("migrate pending job '{}'", row.id))?;
+        work_ids.insert(row.id.clone(), id);
+        if let Some(launch_id) = job.launch_id.as_deref()
+            && launches.contains_key(launch_id)
+        {
+            work_ids.insert(launch_id.to_string(), id);
+        }
+    }
+    Ok(work_ids)
+}
+
+/// Turn each pause notice into a note row addressed to its workspace's Manager conversation.
+async fn migrate_pause_notices(
+    tx: &TxGuard<'_>,
+    manager_conversations: &mut HashMap<String, String>,
+) -> anyhow::Result<()> {
+    let rows = tx
+        .query(
+            "SELECT workspace_name, ticket_id, ticket_title, stage, cause, created_at \
+             FROM pause_notices",
+            (),
+        )
+        .await
+        .context("read old pause notices")?;
+    let now = crate::db::now();
+    for row in rows {
+        let workspace: String = row.get(0)?;
+        let ticket_id: String = row.get(1)?;
+        let ticket_title: String = row.get(2)?;
+        let stage: String = row.get(3)?;
+        let cause: String = row.get(4)?;
+        let created_at: String = row.get(5)?;
+        let created_at = if created_at.trim().is_empty() {
+            now.clone()
+        } else {
+            created_at
+        };
+        let conversation = if let Some(id) = manager_conversations.get(&workspace) {
+            id.clone()
+        } else {
+            let id = crate::generate_id();
+            tx.execute(
+                "INSERT INTO conversations \
+                 (id, kind, role, name, workspace, scope, account, ticket, activity_at) \
+                 VALUES (?1, 'manager', '', '', ?2, ?2, ?3, '', ?4)",
+                params![
+                    id.as_str(),
+                    workspace.as_str(),
+                    crate::users::ADMIN_USER_NAME,
+                    created_at.as_str(),
+                ],
+            )
+            .await
+            .with_context(|| format!("create manager conversation for '{workspace}'"))?;
+            manager_conversations.insert(workspace.clone(), id.clone());
+            id
+        };
+        let paused: bool = tx
+            .query(
+                "SELECT paused FROM workspaces WHERE name = ?1",
+                params![workspace.as_str()],
+            )
+            .await
+            .context("read a workspace's paused state for a pause notice")?
+            .first()
+            .and_then(|row| row.get::<i64>(0).ok())
+            .is_some_and(|paused| paused != 0);
+        let stage = stage
+            .parse::<crate::pipeline::board::TicketPhase>()
+            .ok()
+            .and_then(crate::pipeline::notice::Stage::of_phase)
+            .unwrap_or(crate::pipeline::notice::Stage::Development);
+        let text = crate::pipeline::notice::render_workspace_stop(
+            &workspace,
+            &ticket_id,
+            &ticket_title,
+            stage,
+            &cause,
+            paused,
+        );
+        tx.execute(
+            "INSERT INTO agent_messages \
+             (parent, step, addressee, sender, text, workspace, account, channel, is_request, \
+              work, inbound_id, status, retry_count, created_at, updated_at) \
+             VALUES (NULL, NULL, ?1, 'system', ?2, ?3, ?4, '', 0, NULL, NULL, 'queued', 0, ?5, ?5)",
+            params![
+                conversation.as_str(),
+                text.as_str(),
+                workspace.as_str(),
+                crate::users::ADMIN_USER_NAME,
+                created_at.as_str(),
+            ],
+        )
+        .await
+        .context("migrate a pause notice into a manager note")?;
+    }
+    Ok(())
+}
+
+/// Bind each session row's `message_id` to the migrated message its `pending_job_id` names.
+async fn assign_session_message_ids(
+    tx: &TxGuard<'_>,
+    work_ids: &HashMap<String, i64>,
+) -> anyhow::Result<()> {
+    let rows = tx
+        .query("SELECT id, pending_job_id FROM sessions", ())
+        .await
+        .context("read old session pending ids")?;
+    for row in rows {
+        let id: i64 = row.get(0)?;
+        let pending_job_id: Option<String> = row.get(1)?;
+        let message_id = pending_job_id
+            .as_deref()
+            .and_then(|pending| work_ids.get(pending))
+            .copied();
+        tx.execute(
+            "UPDATE sessions SET message_id = ?1 WHERE id = ?2",
+            params![message_id, id],
+        )
+        .await
+        .context("bind a session row to its migrated message")?;
+    }
+    Ok(())
+}
+
+/// Drop the transcript metadata of a surviving conversation that has neither sessions nor messages.
+async fn delete_empty_session_metadata(
+    tx: &TxGuard<'_>,
+    by_old_id: &HashMap<String, String>,
+    metadata: &HashMap<String, OldSessionMetadata>,
+) -> anyhow::Result<()> {
+    for (old_id, new_id) in by_old_id {
+        if !metadata.contains_key(old_id) {
+            continue;
+        }
+        let has_session = !tx
+            .query(
+                "SELECT 1 FROM sessions WHERE agent_id = ?1 LIMIT 1",
+                params![new_id.as_str()],
+            )
+            .await
+            .context("probe a migrated conversation's sessions")?
+            .is_empty();
+        if has_session {
+            continue;
+        }
+        let has_message = !tx
+            .query(
+                "SELECT 1 FROM agent_messages WHERE addressee = ?1 OR sender = ?1 LIMIT 1",
+                params![new_id.as_str()],
+            )
+            .await
+            .context("probe a migrated conversation's messages")?
+            .is_empty();
+        if has_message {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM session_personal_changes WHERE agent_id = ?1",
+            params![new_id.as_str()],
+        )
+        .await?;
+        tx.execute(
+            "DELETE FROM session_metadata WHERE agent_id = ?1",
+            params![new_id.as_str()],
+        )
+        .await?;
+    }
+    Ok(())
+}
+
+/// Drop the legacy indexes, columns and tables entry `119` replaces.
+async fn drop_legacy_schema(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    for &index in LEGACY_INDEXES_TO_DROP {
+        tx_drop_index_if_exists(tx, index).await?;
+    }
+    for column in ["turn_id", "pending_job_id", "round_job_id", "note"] {
+        tx_drop_column_if_exists(tx, "sessions", column).await?;
+    }
+    for column in [
+        "launch_id",
+        "launch_stopped",
+        "sleep_ended",
+        "role",
+        "channel",
+        "user_name",
+        "workspace_name",
+    ] {
+        tx_drop_column_if_exists(tx, "session_metadata", column).await?;
+    }
+    tx.execute(
+        "CREATE INDEX IF NOT EXISTS idx_sessions_message_id ON sessions(agent_id, message_id)",
+        (),
+    )
+    .await
+    .context("index sessions.message_id")?;
+    tx.execute_batch(
+        "DROP TABLE IF EXISTS agents; \
+         DROP TABLE IF EXISTS research_jobs; \
+         DROP TABLE IF EXISTS pending_jobs; \
+         DROP TABLE IF EXISTS pause_notices; \
+         DROP TABLE IF EXISTS launches; \
+         DROP TABLE IF EXISTS jobs;",
+    )
+    .await
+    .context("drop the legacy job/launch tables")?;
     Ok(())
 }
 
@@ -2165,7 +3438,7 @@ async fn delete_removed_kind_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
         let Ok(kind) = row.get::<String>(1) else {
             continue;
         };
-        if crate::jobs::is_known_kind(&kind) {
+        if is_known_kind(&kind) {
             continue;
         }
         delete_job_completely(tx, &id).await?;
@@ -2245,13 +3518,49 @@ async fn clean_pending_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
             continue;
         };
         if serde_json::from_str::<LegacyAgentJob>(&envelope).is_ok()
-            || serde_json::from_str::<crate::agent::message_router::AgentJob>(&envelope).is_ok()
+            || serde_json::from_str::<AgentJob>(&envelope).is_ok()
         {
             continue;
         }
         delete_job_completely(tx, &id).await?;
     }
     Ok(())
+}
+
+/// The legacy `research_jobs.state` checkpoint shape entry `98` decodes to judge readability; the
+/// old deep-research module is gone, so the mirror lives beside the historical entry.
+#[expect(
+    dead_code,
+    reason = "the legacy checkpoint shape is decoded only to judge readability"
+)]
+#[derive(serde::Deserialize)]
+struct LegacyResearchState {
+    stage: LegacyResearchStage,
+    plan: Option<serde_json::Value>,
+    gap_list: Option<serde_json::Value>,
+    acc: serde_json::Value,
+    ledger: serde_json::Value,
+    markers: Vec<String>,
+    gap_outcome: serde_json::Value,
+    budget_spent: usize,
+    round_index: usize,
+    verification: Vec<serde_json::Value>,
+    worker_rounds_done: Vec<usize>,
+    examined: Vec<usize>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum LegacyResearchStage {
+    Decompose,
+    Round1,
+    GapRounds,
+    Synthesis,
+}
+
+fn checkpoint_is_readable(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    !trimmed.is_empty() && serde_json::from_str::<LegacyResearchState>(trimmed).is_ok()
 }
 
 async fn clean_research_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
@@ -2266,7 +3575,7 @@ async fn clean_research_jobs(tx: &TxGuard<'_>) -> anyhow::Result<()> {
         let Ok(state) = row.get::<String>(1) else {
             continue;
         };
-        if crate::tools::research::checkpoint_is_readable(&state) {
+        if checkpoint_is_readable(&state) {
             continue;
         }
         delete_job_completely(tx, &id).await?;
@@ -2369,6 +3678,323 @@ fn add_launch_records(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_launch_records(conn))
 }
 
+// The legacy shapes the historical entries read. The modules that owned them (`jobs`, `launch`,
+// `launch_record`, `agent::message_router`) were removed with the conversation rewrite; the
+// migrations still decode and write their stored shapes verbatim, so the mirrors live here.
+
+const TURN_KIND: &str = "turn";
+const CHAIN_KIND: &str = "chain";
+const ANALYZE_KIND: &str = "analyze";
+const RESEARCH_KIND: &str = "research";
+const RESEARCH_CLEANUP_KIND: &str = "research_cleanup";
+const TEMP_CLEANUP_KIND: &str = "temp_cleanup";
+
+fn is_dispatch_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        TURN_KIND | CHAIN_KIND | ANALYZE_KIND | RESEARCH_KIND | RESEARCH_CLEANUP_KIND
+    )
+}
+
+fn is_known_kind(kind: &str) -> bool {
+    is_dispatch_kind(kind)
+        || kind == TEMP_CLEANUP_KIND
+        || crate::pipeline::board::WORKING_PHASES
+            .iter()
+            .any(|phase| <&str>::from(*phase) == kind)
+}
+
+fn target_agent_id(
+    custom: Option<&LaunchRecord>,
+    user_name: &str,
+    role: &str,
+    workspace_name: &str,
+) -> String {
+    if let Some(custom) = custom {
+        return custom.agent_id.clone();
+    }
+    crate::address::AgentAddress::routed(user_name, role, workspace_name).id()
+}
+
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct AgentJob {
+    content: String,
+    workspace_name: String,
+    user_name: String,
+    channel: String,
+    kind: MessageKind,
+    role: crate::Role,
+    reply_target: Option<String>,
+    pending_job_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pause_notice_id: Option<String>,
+    originating_workspace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_id: Option<String>,
+    #[serde(default)]
+    launch_own: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    delivered_bindings: Vec<String>,
+}
+
+impl AgentJob {
+    fn new(
+        content: impl Into<String>,
+        workspace_name: impl Into<String>,
+        user_name: impl Into<String>,
+        channel: impl Into<String>,
+        kind: MessageKind,
+        role: crate::Role,
+    ) -> Self {
+        Self {
+            content: content.into(),
+            workspace_name: workspace_name.into(),
+            user_name: user_name.into(),
+            channel: channel.into(),
+            kind,
+            role,
+            reply_target: None,
+            pending_job_id: None,
+            pause_notice_id: None,
+            originating_workspace: None,
+            launch_id: None,
+            launch_own: false,
+            delivered_bindings: Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+enum MessageKind {
+    UserMessage,
+    TicketNotify,
+    AnalyzeToolResult,
+    ImplementResult,
+    ResearchResult,
+    TicketComment,
+    RecoveryRetry,
+    AgentMessage,
+    ManagerNotify,
+    CustomRoleNotify,
+    GuestMessage,
+    GuestReport,
+    AgentNote,
+}
+
+/// The removed `tools::send::Addressee` wire spellings, as stored inside a chain step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ChainAddressee {
+    Assistant,
+    Worker,
+    WorkerBranch,
+    Manager,
+    Role,
+    Guest,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchChainStep {
+    addressee: ChainAddressee,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    place: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    extract: Option<crate::extract::Extract>,
+}
+
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchChain {
+    id: String,
+    task: String,
+    user: String,
+    channel: String,
+    workspace: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inherited: Option<String>,
+    current: LaunchChainStep,
+    step: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    next: Vec<LaunchChainStep>,
+    suppressed: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LaunchAsker {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launch_id: Option<String>,
+    agent_id: String,
+    role: crate::Role,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    identifier: Option<String>,
+    workspace: String,
+}
+
+#[derive(Debug, Clone)]
+struct LaunchRecord {
+    id: Option<String>,
+    role: crate::Role,
+    name: String,
+    identifier: Option<String>,
+    prompt: String,
+    tools: Vec<String>,
+    agent_id: String,
+    reply_to: Option<Box<LaunchAsker>>,
+    chain: Option<Box<LaunchChain>>,
+    extract: Option<crate::extract::Extract>,
+    workspace_name: String,
+    user_name: String,
+    channel: String,
+    suppressed: bool,
+}
+
+#[cfg(test)]
+const LEGACY_LAUNCH_COLUMNS: &str = "l.id, l.role, l.name, l.identifier, l.prompt, l.tools, \
+     l.agent_id, l.asker, l.workspace_name, l.user_name, l.channel, l.extract, l.chain, \
+     l.suppressed";
+
+const LEGACY_LAUNCH_INSERT_SQL: &str = "INSERT INTO launches \
+     (id, role, name, identifier, prompt, tools, agent_id, asker, asker_agent_id, \
+      asker_launch_id, workspace_name, user_name, channel, extract, chain, chain_id, \
+      suppressed, created_at) \
+     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, \
+      ?17, ?18) \
+     ON CONFLICT(id) DO NOTHING";
+
+fn launch_text_or_null(value: Option<String>) -> Value {
+    value.map_or(Value::Null, Value::Text)
+}
+
+fn launch_insert_values(launch: &LaunchRecord) -> anyhow::Result<Vec<Value>> {
+    let id = launch
+        .id
+        .as_deref()
+        .context("a launch record needs a durable id")?;
+    let tools = serde_json::to_string(&launch.tools).context("serialize launches.tools")?;
+    let asker = launch
+        .reply_to
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serialize launches.asker")?;
+    let asker_agent_id = launch.reply_to.as_ref().map(|asker| asker.agent_id.clone());
+    let asker_launch_id = launch
+        .reply_to
+        .as_ref()
+        .and_then(|asker| asker.launch_id.clone());
+    let extract = launch
+        .extract
+        .as_ref()
+        .map(crate::extract::Extract::canonical);
+    let chain = launch
+        .chain
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()
+        .context("serialize launches.chain")?;
+    let chain_id = launch.chain.as_ref().map(|chain| chain.id.clone());
+    Ok(vec![
+        Value::Text(id.to_string()),
+        Value::Text(launch.role.as_str().to_string()),
+        Value::Text(launch.name.clone()),
+        launch_text_or_null(launch.identifier.clone()),
+        Value::Text(launch.prompt.clone()),
+        Value::Text(tools),
+        Value::Text(launch.agent_id.clone()),
+        launch_text_or_null(asker),
+        launch_text_or_null(asker_agent_id),
+        launch_text_or_null(asker_launch_id),
+        Value::Text(launch.workspace_name.clone()),
+        Value::Text(launch.user_name.clone()),
+        Value::Text(launch.channel.clone()),
+        launch_text_or_null(extract),
+        launch_text_or_null(chain),
+        launch_text_or_null(chain_id),
+        Value::Integer(i64::from(launch.suppressed)),
+        Value::Text(crate::db::now()),
+    ])
+}
+
+async fn launch_record_save(conn: &Connection, launch: &LaunchRecord) -> anyhow::Result<()> {
+    let id = launch.id.as_deref().unwrap_or("<missing>");
+    conn.execute(LEGACY_LAUNCH_INSERT_SQL, launch_insert_values(launch)?)
+        .await
+        .with_context(|| format!("save launch record {id}"))?;
+    Ok(())
+}
+
+async fn launch_record_exists(conn: &Connection, id: &str) -> anyhow::Result<bool> {
+    Ok(conn
+        .query_optional("SELECT 1 FROM launches WHERE id = ?1", params![id], |_| {
+            Ok::<(), anyhow::Error>(())
+        })
+        .await
+        .context("check a launch record")?
+        .is_some())
+}
+
+#[cfg(test)]
+async fn launch_record_get(conn: &Connection, id: &str) -> anyhow::Result<Option<LaunchRecord>> {
+    let rows = conn
+        .query(
+            &format!("SELECT {LEGACY_LAUNCH_COLUMNS} FROM launches l WHERE l.id = ?1"),
+            params![id],
+        )
+        .await
+        .context("read a launch record")?;
+    rows.first().map(decode_launch_record).transpose()
+}
+
+#[cfg(test)]
+fn decode_launch_record(row: &crate::db::Row) -> anyhow::Result<LaunchRecord> {
+    let role_text: String = row.get(1)?;
+    let role = role_text
+        .parse::<crate::Role>()
+        .with_context(|| format!("unknown launch role '{role_text}'"))?;
+    let tools_raw: String = row.get(5)?;
+    let tools: Vec<String> =
+        serde_json::from_str(&tools_raw).context("launches.tools is unreadable")?;
+    let asker = row
+        .get::<Option<String>>(7)?
+        .map(|raw| serde_json::from_str::<LaunchAsker>(&raw))
+        .transpose()
+        .context("launches.asker is unreadable")?
+        .map(Box::new);
+    let extract = crate::extract::Extract::from_stored(row.get::<Option<String>>(11)?)?;
+    let chain = row
+        .get::<Option<String>>(12)?
+        .map(|raw| {
+            serde_json::from_str::<LaunchChain>(&raw).context("launches.chain is unreadable")
+        })
+        .transpose()?
+        .map(Box::new);
+    Ok(LaunchRecord {
+        id: Some(row.get(0)?),
+        role,
+        name: row.get(2)?,
+        identifier: row.get(3)?,
+        prompt: row.get(4)?,
+        tools,
+        agent_id: row.get(6)?,
+        reply_to: asker,
+        chain,
+        extract,
+        workspace_name: row.get(8)?,
+        user_name: row.get(9)?,
+        channel: row.get(10)?,
+        suppressed: row.get::<i64>(13)? != 0,
+    })
+}
+
 #[derive(Debug, Clone, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LegacyLaunch {
@@ -2379,7 +4005,7 @@ struct LegacyLaunch {
     tools: Vec<String>,
     agent_id: String,
     reply_to: Option<Box<LegacyAsker>>,
-    chain: Option<Box<crate::launch::Chain>>,
+    chain: Option<Box<LaunchChain>>,
     extract: Option<crate::extract::Extract>,
 }
 
@@ -2404,9 +4030,9 @@ impl LegacyLaunch {
     /// The one legacy-shape → durable-launch conversion: the role snapshot and chain/extract come
     /// from the serialized launch, context and suppression from the carrier, and the asker is
     /// deferred for the final resolution pass instead of being copied into the snapshot.
-    fn to_launch(&self, carrier: LegacyCarrier<'_>) -> (crate::Launch, Option<LegacyAsker>) {
+    fn to_launch(&self, carrier: LegacyCarrier<'_>) -> (LaunchRecord, Option<LegacyAsker>) {
         let asker = self.reply_to.as_deref().or(carrier.fallback_asker).cloned();
-        let launch = crate::Launch {
+        let launch = LaunchRecord {
             id: Some(carrier.id),
             role: self.role,
             name: self.name.clone(),
@@ -2433,8 +4059,8 @@ fn migrated_launch(
     workspace_name: String,
     user_name: String,
     channel: String,
-) -> crate::Launch {
-    crate::Launch {
+) -> LaunchRecord {
+    LaunchRecord {
         id: Some(id),
         role,
         name: String::new(),
@@ -2459,7 +4085,7 @@ struct LegacyAgentJob {
     workspace_name: String,
     user_name: String,
     channel: String,
-    kind: crate::agent::message_router::MessageKind,
+    kind: MessageKind,
     role: crate::Role,
     reply_target: Option<String>,
     pending_job_id: Option<String>,
@@ -2601,11 +4227,8 @@ async fn apply_carrier_links(conn: &Connection, links: &[CarrierLink]) -> anyhow
     Ok(())
 }
 
-fn migrated_agent_job(
-    legacy: &LegacyAgentJob,
-    role: crate::Role,
-) -> crate::agent::message_router::AgentJob {
-    let mut job = crate::agent::message_router::AgentJob::new(
+fn migrated_agent_job(legacy: &LegacyAgentJob, role: crate::Role) -> AgentJob {
+    let mut job = AgentJob::new(
         legacy.content.clone(),
         legacy.workspace_name.clone(),
         legacy.user_name.clone(),
@@ -2643,7 +4266,7 @@ async fn migrate_pending_launch_envelopes(
             continue;
         };
         let created_at = row.get::<String>(3).unwrap_or_default();
-        if serde_json::from_str::<crate::agent::message_router::AgentJob>(&raw).is_ok() {
+        if serde_json::from_str::<AgentJob>(&raw).is_ok() {
             continue;
         }
         let legacy = match serde_json::from_str::<LegacyAgentJob>(&raw) {
@@ -2667,10 +4290,10 @@ async fn migrate_pending_launch_envelopes(
         };
         let carries_dispatch = matches!(
             legacy.kind,
-            crate::agent::message_router::MessageKind::UserMessage
-                | crate::agent::message_router::MessageKind::AgentMessage
-                | crate::agent::message_router::MessageKind::GuestMessage
-                | crate::agent::message_router::MessageKind::RecoveryRetry
+            MessageKind::UserMessage
+                | MessageKind::AgentMessage
+                | MessageKind::GuestMessage
+                | MessageKind::RecoveryRetry
         );
         let is_launch = carries_dispatch
             && (legacy.custom_role.is_some()
@@ -2690,9 +4313,9 @@ async fn migrate_pending_launch_envelopes(
             && (crate::address::is_launch_branch_id(&target)
                 || matches!(
                     legacy.kind,
-                    crate::agent::message_router::MessageKind::CustomRoleNotify
-                        | crate::agent::message_router::MessageKind::ManagerNotify
-                        | crate::agent::message_router::MessageKind::ImplementResult
+                    MessageKind::CustomRoleNotify
+                        | MessageKind::ManagerNotify
+                        | MessageKind::ImplementResult
                 ));
         let (resolved_role, launch_id, pinned_launch_id, launch_own) = if is_launch
             && launch_destination
@@ -2739,7 +4362,7 @@ fn legacy_launch_agent_id(
         return custom.agent_id.clone();
     }
     if target.is_empty() {
-        crate::jobs::target_agent_id(
+        target_agent_id(
             None,
             &legacy.user_name,
             legacy.role.as_str(),
@@ -2758,7 +4381,7 @@ fn legacy_custom_snapshot_launch(
     target: &str,
     legacy: &LegacyAgentJob,
     suppressed: bool,
-) -> anyhow::Result<Option<(crate::Launch, Option<LegacyAsker>)>> {
+) -> anyhow::Result<Option<(LaunchRecord, Option<LegacyAsker>)>> {
     let custom = legacy
         .custom_role
         .as_ref()
@@ -2785,7 +4408,7 @@ async fn launch_from_legacy_pending(
     target: &str,
     legacy: &LegacyAgentJob,
     deferred_askers: &mut Vec<(String, LegacyAsker)>,
-) -> anyhow::Result<Option<crate::Launch>> {
+) -> anyhow::Result<Option<LaunchRecord>> {
     let (launch, asker) = if legacy.custom_role.is_some() {
         let Some(converted) =
             legacy_custom_snapshot_launch(id.to_string(), target, legacy, legacy.suppressed)?
@@ -2813,7 +4436,7 @@ async fn launch_from_legacy_pending(
     if let Some(asker) = asker {
         deferred_askers.push((id.to_string(), asker));
     }
-    crate::launch_record::save(conn, &launch).await?;
+    launch_record_save(conn, &launch).await?;
     Ok(Some(launch))
 }
 
@@ -2850,7 +4473,7 @@ async fn branch_launch_from_legacy_snapshot(
     target: &str,
     legacy: &LegacyAgentJob,
     deferred_askers: &mut Vec<(String, LegacyAsker)>,
-) -> anyhow::Result<Option<crate::Launch>> {
+) -> anyhow::Result<Option<LaunchRecord>> {
     let custom = legacy
         .custom_role
         .as_ref()
@@ -2868,7 +4491,7 @@ async fn branch_launch_from_legacy_snapshot(
         return Ok(None);
     };
     if !existed {
-        crate::launch_record::save(conn, &launch).await?;
+        launch_record_save(conn, &launch).await?;
     }
     if let Some(asker) = asker {
         deferred_askers.push((launch_id, asker));
@@ -2876,10 +4499,10 @@ async fn branch_launch_from_legacy_snapshot(
     Ok(Some(launch))
 }
 
-async fn map_legacy_asker(conn: &Connection, legacy: &LegacyAsker) -> anyhow::Result<crate::Asker> {
+async fn map_legacy_asker(conn: &Connection, legacy: &LegacyAsker) -> anyhow::Result<LaunchAsker> {
     let inner: &LegacyLaunch = &legacy.launch;
     let launch_id = find_snapshot_launch(conn, inner, &inner.agent_id).await?;
-    Ok(crate::Asker {
+    Ok(LaunchAsker {
         launch_id,
         agent_id: inner.agent_id.clone(),
         role: inner.role,
@@ -2977,7 +4600,7 @@ impl JobBackfill {
         &self,
         deferred_askers: &mut Vec<(String, LegacyAsker)>,
         existing: bool,
-    ) -> Option<crate::Launch> {
+    ) -> Option<LaunchRecord> {
         let raw = self.custom_launch.as_deref()?;
         let legacy = match serde_json::from_str::<LegacyLaunch>(raw) {
             Ok(legacy) => legacy,
@@ -3023,8 +4646,8 @@ impl JobBackfill {
     async fn extract_fallback_launch(
         &self,
         conn: &Connection,
-    ) -> anyhow::Result<Option<crate::Launch>> {
-        if self.kind != crate::jobs::TURN_KIND || (self.extract.is_none() && !self.suppressed) {
+    ) -> anyhow::Result<Option<LaunchRecord>> {
+        if self.kind != TURN_KIND || (self.extract.is_none() && !self.suppressed) {
             return Ok(None);
         }
         let agent_id = self
@@ -3067,7 +4690,7 @@ impl JobBackfill {
     }
 
     fn derived_agent_id(&self) -> String {
-        crate::jobs::target_agent_id(
+        target_agent_id(
             None,
             &self.user_name,
             self.role.as_str(),
@@ -3115,7 +4738,7 @@ async fn migrate_job_launches(
         let kind = row.get::<String>(1).unwrap_or_default();
         // Phase jobs, analyze/research rounds and maintenance rows are internal work, not launches:
         // they get no launch record even when the legacy row carried the caller's snapshot.
-        if kind != crate::jobs::TURN_KIND && kind != crate::jobs::CHAIN_KIND {
+        if kind != TURN_KIND && kind != CHAIN_KIND {
             continue;
         }
         let Ok(role) = row
@@ -3141,7 +4764,7 @@ async fn migrate_job_launches(
             suppressed: row.get::<Option<i64>>(9).unwrap_or(None).unwrap_or(0) != 0,
             conversation: row.get::<Option<String>>(10).unwrap_or(None),
         };
-        let existing = crate::launch_record::exists(conn, &job.id).await?;
+        let existing = launch_record_exists(conn, &job.id).await?;
         // The job snapshot's asker may still fill an envelope launch's missing asker; only a new
         // record is saved, so the envelope snapshot itself stays authoritative.
         let mut created = job.snapshot_launch(deferred_askers, existing);
@@ -3153,7 +4776,7 @@ async fn migrate_job_launches(
             created = Some(launch);
         }
         if let Some(launch) = created {
-            crate::launch_record::save(conn, &launch).await?;
+            launch_record_save(conn, &launch).await?;
             links.push(CarrierLink::Job {
                 id: job.id.clone(),
                 launch_id: job.id,
@@ -3244,7 +4867,7 @@ async fn launch_is_job_fallback(conn: &Connection, id: &str) -> anyhow::Result<b
             "SELECT 1 FROM jobs j WHERE j.id = ?1 AND j.kind = ?2 AND j.custom_launch IS NULL \
              AND NOT EXISTS (SELECT 1 FROM pending_jobs p \
                              WHERE p.launch_id = j.id OR p.pinned_launch_id = j.id) LIMIT 1",
-            params![id, crate::jobs::TURN_KIND],
+            params![id, TURN_KIND],
             |_| Ok::<(), anyhow::Error>(()),
         )
         .await?
@@ -3279,7 +4902,7 @@ async fn save_session_launch(
     launch.prompt = prompt.to_string();
     launch.tools = tools.to_vec();
     launch.extract = extract;
-    crate::launch_record::save(conn, &launch).await?;
+    launch_record_save(conn, &launch).await?;
     Ok(new_id)
 }
 
@@ -3916,6 +5539,16 @@ mod tests {
             .collect()
     }
 
+    /// The core catalog up to (but excluding) `id`, for tests of entries whose tables or columns a
+    /// later entry replaces.
+    fn catalog_before(id: u32) -> Vec<Migration> {
+        MIGRATIONS
+            .iter()
+            .copied()
+            .filter(|migration| migration.id.parse::<u32>().is_ok_and(|entry| entry < id))
+            .collect()
+    }
+
     /// Every `config_kv` row as (key, value), sorted so comparisons are stable.
     async fn config_kv_rows(conn: &Connection) -> Vec<(String, String)> {
         let mut rows: Vec<(String, String)> = conn
@@ -4007,16 +5640,27 @@ mod tests {
     /// order-insensitively so an ALTER-produced shape equals the baseline's.
     const EXPECTED_CORE_TABLE_COLUMNS: &[(&str, &[&str])] = &[
         (
-            "agents",
+            "agent_messages",
             &[
-                "job_id",
-                "agent_id",
-                "kind",
-                "idx",
+                "id",
+                "parent",
+                "step",
+                "addressee",
+                "sender",
+                "text",
+                "workspace",
+                "account",
+                "channel",
+                "is_request",
+                "work",
+                "inbound_id",
                 "status",
-                "outcome",
-                "task",
-                "role_name",
+                "answer",
+                "reason",
+                "retry_count",
+                "created_at",
+                "updated_at",
+                "finished_at",
             ],
         ),
         (
@@ -4065,60 +5709,25 @@ mod tests {
                 "worker_provider_order",
             ],
         ),
+        (
+            "conversations",
+            &[
+                "id",
+                "kind",
+                "role",
+                "name",
+                "workspace",
+                "scope",
+                "account",
+                "ticket",
+                "activity_at",
+            ],
+        ),
         ("custom_roles", &["name", "prompt", "tools", "behavior"]),
         ("guest_reports", &["user_name", "day", "digest"]),
         (
             "inbound_messages",
             &["id", "channel", "payload", "created_at"],
-        ),
-        (
-            "jobs",
-            &[
-                "id",
-                "kind",
-                "status",
-                "task",
-                "workspace_name",
-                "user_name",
-                "channel",
-                "role",
-                "retry_count",
-                "created_at",
-                "updated_at",
-                "ticket_id",
-                "caller_agent_id",
-                "exec_dir",
-                "launch_id",
-                "round_profile",
-                "reason",
-                "chain_steps",
-                "target_agent_id",
-                "conversation_agent_id",
-                "answer",
-            ],
-        ),
-        (
-            "launches",
-            &[
-                "id",
-                "role",
-                "name",
-                "identifier",
-                "prompt",
-                "tools",
-                "agent_id",
-                "asker",
-                "asker_agent_id",
-                "asker_launch_id",
-                "workspace_name",
-                "user_name",
-                "channel",
-                "extract",
-                "chain",
-                "chain_id",
-                "suppressed",
-                "created_at",
-            ],
         ),
         (
             "mcp_servers",
@@ -4140,50 +5749,15 @@ mod tests {
                 "updated_at",
             ],
         ),
-        (
-            "pause_notices",
-            &[
-                "id",
-                "workspace_name",
-                "ticket_id",
-                "ticket_title",
-                "stage",
-                "cause",
-                "stopped_workspace",
-                "job_id",
-                "created_at",
-                "attempted_at",
-                "delivery_attempts",
-            ],
-        ),
-        (
-            "pending_jobs",
-            &[
-                "id",
-                "target_agent_id",
-                "launch_id",
-                "pinned_launch_id",
-                "envelope",
-                "created_at",
-            ],
-        ),
-        ("research_jobs", &["id", "state"]),
         ("schema_migrations", &["id", "applied_at"]),
         (
             "session_metadata",
             &[
                 "agent_id",
                 "last_activity",
-                "channel",
-                "user_name",
-                "workspace_name",
-                "role",
                 "active_models",
                 "token_length",
                 "message_count",
-                "sleep_ended",
-                "launch_stopped",
-                "launch_id",
                 "context_block_len",
                 "user_activity",
                 "provider",
@@ -4200,10 +5774,7 @@ mod tests {
                 "role",
                 "content",
                 "created_at",
-                "turn_id",
-                "pending_job_id",
-                "note",
-                "round_job_id",
+                "message_id",
             ],
         ),
         (
@@ -4252,6 +5823,7 @@ mod tests {
                 "content",
                 "created_at",
                 "role_name",
+                "delivered_at",
             ],
         ),
         ("ticket_counters", &["workspace_name", "next_id"]),
@@ -4315,33 +5887,22 @@ mod tests {
     const EXPECTED_CORE_INDEXES: &[&str] = &[
         "idx_ticket_comments_ticket_id",
         "idx_sessions_agent_id",
-        "idx_sessions_pending_job",
-        "idx_sessions_turn",
-        "idx_sessions_round_job",
-        "idx_jobs_kind_status",
-        "idx_jobs_target_agent",
-        "idx_jobs_conversation_agent",
-        "idx_pending_jobs_agent_created",
-        "idx_pending_jobs_launch",
-        "idx_pending_jobs_pinned_launch",
-        "idx_jobs_launch",
-        "idx_session_metadata_launch",
-        "idx_sessions_pending_job_id",
-        "idx_launches_agent",
-        "idx_launches_asker",
-        "idx_launches_asker_launch",
-        "idx_launches_role_name",
-        "idx_launches_chain",
+        "idx_sessions_message_id",
+        "conversations_named",
+        "conversations_branch_names",
+        "idx_conversations_kind",
+        "idx_agent_messages_addressee_status_id",
+        "idx_agent_messages_parent",
+        "idx_agent_messages_inbound",
+        "idx_agent_messages_status_finished",
         "workspace_contexts_null_role",
         "idx_chat_history_user_ws_id",
         "idx_tickets_title_fts",
         "idx_tickets_board_active",
-        "idx_jobs_phase_ticket",
         "idx_ticket_chronicle_ws_id",
         "idx_ticket_chronicle_dedup",
         "idx_automations_due",
         "idx_tickets_workspace_phase",
-        "idx_pause_notices_job",
     ];
 
     /// Assert `conn`'s table and column name sets, plus its explicit index names, against the
@@ -4416,9 +5977,9 @@ mod tests {
         assert_eq!(
             applied,
             [
-                "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "112", "113",
-                "115", "116", "117", "118", "24", "79", "80", "81", "82", "83", "85", "87", "88",
-                "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
+                "117", "118", "119", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
+                "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -4496,7 +6057,7 @@ mod tests {
             .expect("seed a roster row");
         }
 
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
             .await
             .expect("apply entry 107");
 
@@ -4527,7 +6088,7 @@ mod tests {
         )
         .await
         .unwrap();
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
             .await
             .expect("a re-run is a no-op");
         let pins = conn
@@ -4880,6 +6441,7 @@ mod tests {
     /// a round's analyst row stays, the body is idempotent, and the upgraded `jobs` shape matches a
     /// fresh store's.
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn record_conversation_pointers_backfill_from_turn_rows_and_match_a_fresh_store() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = v0_10_0_store(
@@ -4918,7 +6480,7 @@ mod tests {
             .expect("seed a pre-104 roster row");
         }
 
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
             .await
             .expect("upgrade the store");
 
@@ -4980,9 +6542,15 @@ mod tests {
             assert_eq!(pointer.as_deref(), expected, "{id} after re-run");
         }
 
-        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh"))
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("fresh store");
+        run_catalog(&fresh, TargetDb::Core, &catalog_before(119))
             .await
-            .expect("fresh store");
+            .expect("fresh pre-119 store");
         assert_eq!(
             column_shapes(&conn, "jobs").await,
             column_shapes(&fresh, "jobs").await,
@@ -5376,7 +6944,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .expect("a receipt on the retired table");
         }
 
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
             .await
             .expect("upgrade the store");
 
@@ -5469,8 +7037,6 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         conn.execute_batch(
             "INSERT INTO workspaces (name, path, created_at, updated_at) \
                  VALUES ('ws', '/tmp/ws', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'); \
-             INSERT INTO session_metadata (agent_id, last_activity, created_at) \
-                 VALUES ('a', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'); \
              INSERT INTO chat_history (message_id, user_name, direction, content, workspace, broadcast_id) \
                  VALUES ('m', 'user', 'user', 'hi', 'ws', 'b-1'); \
              INSERT INTO custom_roles (name, prompt, tools, behavior, created_at) \
@@ -5480,6 +7046,21 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         )
         .await
         .expect("seed the write-only column values");
+        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, created_at) \
+             VALUES (?1, '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z')",
+            params![assistant.as_str()],
+        )
+        .await
+        .expect("seed a surviving session metadata row");
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at) \
+             VALUES (?1, 'user', 'hi', '2026-01-01T00:00:00Z')",
+            params![assistant.as_str()],
+        )
+        .await
+        .expect("seed a session for the surviving metadata row");
         for (table, column) in WRITE_ONLY_COLUMNS {
             assert!(
                 column_exists(&conn, table, column).await.unwrap(),
@@ -5608,13 +7189,21 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             V0_10_0_CORE_IDS,
         )
         .await;
+        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
         conn.execute(
             "INSERT INTO session_metadata (agent_id, last_activity, image_count) \
-             VALUES ('retired_count', ?1, 7)",
-            params![crate::db::now()],
+             VALUES (?1, ?2, 7)",
+            params![assistant.as_str(), crate::db::now()],
         )
         .await
         .expect("seed a session carrying the duplicate count");
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at) \
+             VALUES (?1, 'user', 'hi', '2026-01-01T00:00:00Z')",
+            params![assistant.as_str()],
+        )
+        .await
+        .expect("seed a session for the surviving metadata row");
         assert!(
             column_exists(&conn, "session_metadata", "image_count")
                 .await
@@ -5633,13 +7222,14 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "the duplicate column is gone, not left behind"
         );
         let kept = conn
-            .query(
-                "SELECT agent_id FROM session_metadata WHERE agent_id = 'retired_count'",
-                (),
-            )
+            .query("SELECT COUNT(*) FROM session_metadata", ())
             .await
             .expect("read the session row");
-        assert_eq!(kept.len(), 1, "the row survives its column");
+        assert_eq!(
+            kept[0].get::<i64>(0).unwrap(),
+            1,
+            "the row survives its column"
+        );
 
         run_drop_session_metadata_image_count(&conn)
             .await
@@ -6122,6 +7712,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
     /// Entry `97` on automation triggers: a built-in's tool and action move to the surviving door,
     /// and a row that never recorded the bit names a script, which is never repointed.
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn migrate_tool_names_repoints_automation_triggers() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open_consolidated_store(tmp.path())
@@ -6237,6 +7828,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn entry_98_strips_old_profiles_and_deletes_unreadable_rows() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = v0_10_0_store(
@@ -6453,7 +8045,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         .await
         .unwrap();
 
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
             .await
             .expect("apply entry 99 through the catalog");
 
@@ -6492,6 +8084,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
     /// snapshot), askers reference only existing launches, an unreadable envelope is dropped, and
     /// a re-run is a no-op.
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn launch_records_backfill_from_every_carrier_and_drop_the_copies() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = v0_10_0_store(
@@ -6778,11 +8371,11 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         .await
         .unwrap();
 
-        run_migrations(&conn, TargetDb::Core)
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
             .await
             .expect("apply entry 106");
 
-        let launch = crate::launch_record::get(&conn, "launch_env")
+        let launch = launch_record_get(&conn, "launch_env")
             .await
             .unwrap()
             .expect("the envelope's launch record");
@@ -6798,7 +8391,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             Some("asker_env"),
             "an asker references the matching existing launch"
         );
-        let asker_launch_record = crate::launch_record::get(&conn, "asker_env")
+        let asker_launch_record = launch_record_get(&conn, "asker_env")
             .await
             .unwrap()
             .expect("the asker's own launch record");
@@ -6833,13 +8426,13 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             dropped.is_empty(),
             "an unreadable envelope is dropped, not boot-fatal"
         );
-        let survivor = crate::launch_record::get(&conn, "bad_env")
+        let survivor = launch_record_get(&conn, "bad_env")
             .await
             .unwrap()
             .expect("the decodable job-row snapshot survives an unreadable pending envelope");
         assert_eq!(survivor.prompt, "job snapshot survives bad envelope");
         assert_eq!(survivor.name, "survivor");
-        let noasker = crate::launch_record::get(&conn, "noasker_env")
+        let noasker = launch_record_get(&conn, "noasker_env")
             .await
             .unwrap()
             .expect("the pending-carried launch");
@@ -6865,15 +8458,11 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
                 None,
                 "a non-launch outbox envelope stays launch-less"
             );
-            let stored: crate::agent::message_router::AgentJob =
-                serde_json::from_str(&row[0].get::<String>(2).unwrap())
-                    .expect("rewritten to the pure outbox envelope");
+            let stored: AgentJob = serde_json::from_str(&row[0].get::<String>(2).unwrap())
+                .expect("rewritten to the pure outbox envelope");
             assert!(stored.launch_id.is_none());
             assert!(
-                crate::launch_record::get(&conn, id)
-                    .await
-                    .unwrap()
-                    .is_none(),
+                launch_record_get(&conn, id).await.unwrap().is_none(),
                 "no launch is fabricated for a non-launch outbox envelope"
             );
         }
@@ -6900,12 +8489,11 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get::<Option<String>>(2)
             .unwrap()
             .expect("the branch reply pins its branch's launch");
-        let reply_stored: crate::agent::message_router::AgentJob =
-            serde_json::from_str(&reply_row[0].get::<String>(3).unwrap())
-                .expect("rewritten branch reply envelope");
+        let reply_stored: AgentJob = serde_json::from_str(&reply_row[0].get::<String>(3).unwrap())
+            .expect("rewritten branch reply envelope");
         assert_eq!(reply_stored.launch_id.as_deref(), Some(pinned.as_str()));
         assert!(!reply_stored.launch_own);
-        let reply_launch = crate::launch_record::get(&conn, &pinned)
+        let reply_launch = launch_record_get(&conn, &pinned)
             .await
             .unwrap()
             .expect("the snapshot preserved from the queued branch reply");
@@ -6926,7 +8514,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "the queued reply snapshot outranks a later job-row snapshot"
         );
 
-        let round = crate::launch_record::get(&conn, "round_job")
+        let round = launch_record_get(&conn, "round_job")
             .await
             .unwrap()
             .expect("the job snapshot's launch record");
@@ -6965,10 +8553,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         }
         for id in ["plain_turn", "plain_chain", "internal_round"] {
             assert!(
-                crate::launch_record::get(&conn, id)
-                    .await
-                    .unwrap()
-                    .is_none(),
+                launch_record_get(&conn, id).await.unwrap().is_none(),
                 "a plain {id} row gets no fabricated launch record"
             );
         }
@@ -6996,7 +8581,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get::<Option<String>>(0)
             .unwrap()
             .expect("the reconstructed launch");
-        let rebuilt = crate::launch_record::get(&conn, &rebuilt_id)
+        let rebuilt = launch_record_get(&conn, &rebuilt_id)
             .await
             .unwrap()
             .expect("the reconstructed record");
@@ -7016,7 +8601,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get::<Option<String>>(0)
             .unwrap()
             .expect("a deleted live role still reconstructs");
-        let deleted = crate::launch_record::get(&conn, &deleted_id)
+        let deleted = launch_record_get(&conn, &deleted_id)
             .await
             .unwrap()
             .expect("the deleted-role record");
@@ -7055,9 +8640,18 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             launch_rows,
             "re-running the migration duplicates nothing"
         );
-        let fresh = crate::db::open_consolidated_store(&tmp.path().join("fresh106"))
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("fresh106"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("fresh store");
+        run_catalog(&fresh, TargetDb::Core, &catalog_before(119))
             .await
-            .expect("fresh store");
+            .expect("fresh pre-119 store");
         for table in ["launches", "jobs", "pending_jobs", "session_metadata"] {
             assert_eq!(
                 column_shapes(&conn, table).await,
@@ -7071,6 +8665,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
     /// `extract`/`suppressed` remain: a re-run still reconstructs the launch from the surviving
     /// carrier instead of skipping every job row.
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn launch_records_rerun_after_partial_drop_backfills_from_extract_and_suppressed() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = v0_10_0_store(
@@ -7215,21 +8810,21 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .await
             .expect("entry 106 re-run finishes the backfill");
 
-        let extract_launch = crate::launch_record::get(&conn, "extract_job")
+        let extract_launch = launch_record_get(&conn, "extract_job")
             .await
             .unwrap()
             .expect("backfilled from the extract carrier");
         assert!(extract_launch.extract.is_some());
         assert!(!extract_launch.suppressed);
         assert_eq!(extract_launch.agent_id, extract_agent);
-        let suppressed_launch = crate::launch_record::get(&conn, "suppressed_job")
+        let suppressed_launch = launch_record_get(&conn, "suppressed_job")
             .await
             .unwrap()
             .expect("backfilled from the suppressed carrier");
         assert!(suppressed_launch.suppressed);
         assert!(suppressed_launch.extract.is_none());
         assert_eq!(suppressed_launch.agent_id, suppressed_agent);
-        let custom_extract_launch = crate::launch_record::get(&conn, "custom_extract_job")
+        let custom_extract_launch = launch_record_get(&conn, "custom_extract_job")
             .await
             .unwrap()
             .expect("backfilled from the custom-role job carrier");
@@ -7257,7 +8852,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get::<Option<String>>(0)
             .unwrap()
             .expect("a worker branch reconstructs without custom_role");
-        let worker_launch = crate::launch_record::get(&conn, &worker_launch_id)
+        let worker_launch = launch_record_get(&conn, &worker_launch_id)
             .await
             .unwrap()
             .expect("the reconstructed worker launch");
@@ -7280,7 +8875,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get::<Option<String>>(0)
             .unwrap()
             .expect("a custom-role branch reconstructs without custom_role");
-        let custom_launch = crate::launch_record::get(&conn, &custom_launch_id)
+        let custom_launch = launch_record_get(&conn, &custom_launch_id)
             .await
             .unwrap()
             .expect("the reconstructed custom launch");
@@ -7307,7 +8902,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "a partial drop never misclassifies a custom branch as a worker branch"
         );
         assert!(
-            crate::launch_record::get(&conn, "suppressed_chain")
+            launch_record_get(&conn, "suppressed_chain")
                 .await
                 .unwrap()
                 .is_none(),
@@ -7457,174 +9052,22 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         }
     }
 
-    /// Entry `112`: pre-upgrade note rows are marked both when their pending envelope is an agent
-    /// note and when only the stored note frame survives.
-    #[tokio::test]
-    async fn entry_112_backfills_pre_upgrade_note_rows() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(&tmp.path().join("db"))
-            .await
-            .expect("fresh store");
-        let note_job = crate::agent::message_router::AgentJob::new(
-            "a note".to_string(),
-            "ws".to_string(),
-            "admin".to_string(),
-            "gui".to_string(),
-            crate::agent::message_router::MessageKind::AgentNote,
-            crate::Role::Worker,
-        );
-        conn.execute(
-            crate::jobs::PENDING_JOB_INSERT_SQL,
-            crate::jobs::pending_job_params(
-                "note_env",
-                &note_job,
-                "branch",
-                None,
-                &crate::db::now(),
-            )
-            .expect("encode the note envelope"),
-        )
-        .await
-        .unwrap();
-        let framed = crate::agent::format_note_message("analyst", "remember");
-        for (content, pending) in [
-            ("plain user message", None),
-            (framed.as_str(), Some("reclaimed_note")),
-            ("a note whose envelope remains", Some("note_env")),
-        ] {
-            conn.execute(
-                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id, \
-                 pending_job_id) VALUES ('branch', 'user', ?1, ?2, 'turn', ?3)",
-                params![content, crate::db::now().as_str(), pending],
-            )
-            .await
-            .unwrap();
-        }
-        backfill_session_notes(&conn)
-            .await
-            .expect("entry 112 backfill");
-        let read_notes = || async {
-            conn.query("SELECT note FROM sessions ORDER BY id", ())
-                .await
-                .unwrap()
-                .iter()
-                .map(|row| row.get::<i64>(0).unwrap())
-                .collect::<Vec<_>>()
-        };
-        assert_eq!(
-            read_notes().await,
-            vec![0, 1, 1],
-            "both pre-upgrade note shapes are marked"
-        );
-        backfill_session_notes(&conn)
-            .await
-            .expect("a re-run is a no-op");
-        assert_eq!(read_notes().await, vec![0, 1, 1]);
-    }
-
-    /// Entry `113`: an interrupted stage round's task row is bound to its active phase job while a
-    /// finished round's task is left unbound.
-    #[tokio::test]
-    async fn entry_113_binds_a_pre_upgrade_stage_task_to_its_phase_job() {
-        let tmp = tempfile::TempDir::new().unwrap();
-        let conn = crate::db::open_consolidated_store(&tmp.path().join("db"))
-            .await
-            .expect("fresh store");
-        let old = "2020-01-01T00:00:00+00:00";
-        let ticket = "ticket_1";
-        let stage = crate::jobs::stage_session_id(ticket, crate::Role::Engineer.as_str());
-        let job = "phase_job_1";
-        conn.execute(
-            "INSERT INTO tickets (id, title, description, workspace_name, created_at, updated_at) \
-             VALUES (?1, 'a ticket', 'body', 'ws', ?2, ?2)",
-            params![ticket, old],
-        )
-        .await
-        .unwrap();
-        conn.execute(
-            "INSERT INTO jobs (id, kind, status, workspace_name, role, ticket_id, created_at, \
-             updated_at) VALUES (?1, 'in_development', 'launched', 'ws', 'engineer', ?2, ?3, ?3)",
-            params![job, ticket, old],
-        )
-        .await
-        .unwrap();
-        let custom_job = "phase_job_2";
-        conn.execute(
-            "INSERT INTO jobs (id, kind, status, workspace_name, role, ticket_id, created_at, \
-             updated_at) VALUES (?1, 'in_sanitation', 'launched', 'ws', 'sanitation', ?2, ?3, ?3)",
-            params![custom_job, ticket, old],
-        )
-        .await
-        .unwrap();
-        let now = crate::db::now();
-        for (role, content, turn) in [
-            ("user", "old task", "turn_old"),
-            ("assistant", "old answer", "turn_old"),
-            ("user", "the interrupted task", "turn_new"),
-        ] {
-            conn.execute(
-                "INSERT INTO sessions (agent_id, role, content, created_at, turn_id) \
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![stage.as_str(), role, content, now.as_str(), turn],
-            )
-            .await
-            .unwrap();
-        }
-        let custom_stage = crate::jobs::stage_session_id(ticket, "sanitation~cleaner");
-        conn.execute(
-            "INSERT INTO sessions (agent_id, role, content, created_at, turn_id) \
-             VALUES (?1, 'user', 'the custom stage task', ?2, 'turn_custom')",
-            params![custom_stage.as_str(), now.as_str()],
-        )
-        .await
-        .unwrap();
-        add_session_round_job_id(&conn).await.expect("entry 113");
-        let rows = conn
-            .query(
-                "SELECT content, round_job_id FROM sessions WHERE agent_id = ?1 ORDER BY id",
-                params![stage.as_str()],
-            )
-            .await
-            .unwrap();
-        let bound: Vec<(String, Option<String>)> = rows
-            .iter()
-            .map(|row| {
-                (
-                    row.get::<String>(0).unwrap(),
-                    row.get::<Option<String>>(1).unwrap(),
-                )
-            })
-            .collect();
-        assert_eq!(bound[0].1, None, "a finished round's task is not bound");
-        assert_eq!(
-            bound[2].1.as_deref(),
-            Some(job),
-            "the interrupted round's task is bound to its phase job"
-        );
-        let custom_bound: Option<String> = conn
-            .query_optional(
-                "SELECT round_job_id FROM sessions WHERE agent_id = ?1",
-                params![custom_stage.as_str()],
-                |row| row.get::<Option<String>>(0),
-            )
-            .await
-            .unwrap()
-            .flatten();
-        assert_eq!(
-            custom_bound.as_deref(),
-            Some(custom_job),
-            "a custom-role stage session is bound through its address"
-        );
-    }
-
     #[tokio::test]
     async fn entry_115_seeds_three_admin_daily_reminders_and_is_idempotent() {
         let tmp = tempfile::TempDir::new().unwrap();
         let conn = crate::db::open_consolidated_store(tmp.path())
             .await
             .expect("fresh consolidated store");
-        let session_id =
-            crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let session_id: String = conn
+            .query(
+                "SELECT id FROM conversations WHERE kind = 'assistant' AND account = ?1",
+                params![crate::users::ADMIN_USER_NAME],
+            )
+            .await
+            .unwrap()
+            .first()
+            .map(|row| row.get::<String>(0).unwrap())
+            .expect("the admin assistant conversation");
         let rows = conn
             .query(
                 "SELECT id, session_id, user_name, kind, daily_time, text, status \
@@ -7685,5 +9128,701 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .unwrap()
             .unwrap();
         assert_eq!(status, "removed");
+    }
+
+    /// Entry `119`: legacy agent/session/job rows become `conversations` and `agent_messages`,
+    /// sessions and metadata move to the new ids, custom-role grants and references are rewritten,
+    /// transient and stale rows are dropped, and the legacy tables disappear.
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn entry_119_migrates_agents_sessions_and_messages_into_conversations() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate119"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the old-shape store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(119))
+            .await
+            .expect("seed the pre-119 catalog");
+        // The cut entries' optional columns, as an older store could still carry them.
+        conn.execute_batch(
+            "ALTER TABLE sessions ADD COLUMN note INTEGER NOT NULL DEFAULT 0; \
+             ALTER TABLE sessions ADD COLUMN round_job_id TEXT; \
+             CREATE INDEX IF NOT EXISTS idx_sessions_round_job ON sessions(agent_id, round_job_id);",
+        )
+        .await
+        .expect("seed the optional legacy columns");
+
+        let assistant = crate::address::AgentAddress::assistant(crate::users::ADMIN_USER_NAME).id();
+        let manager = "manager_ws";
+        let branch = crate::address::AgentAddress::worker_branch("feature").id();
+        let role_branch = crate::address::AgentAddress::custom_role("qa", Some("feature")).id();
+        let role = crate::address::AgentAddress::custom_role("writer", None).id();
+        let empty_role = crate::address::AgentAddress::custom_role("empty", None).id();
+        let transient = "research_ws_1_worker";
+        let now = crate::db::now();
+
+        for (agent_id, user_name, workspace) in [
+            (assistant.as_str(), "admin", "personal"),
+            (manager, "admin", "ws"),
+            (branch.as_str(), "alice", "ws"),
+            (role_branch.as_str(), "alice", "ws"),
+            (role.as_str(), "admin", ""),
+            (transient, "admin", "ws"),
+        ] {
+            conn.execute(
+                "INSERT INTO session_metadata \
+                 (agent_id, last_activity, message_count, user_name, workspace_name) \
+                 VALUES (?1, '2026-01-01T00:00:00Z', 1, ?2, ?3)",
+                params![agent_id, user_name, workspace],
+            )
+            .await
+            .expect("seed old session metadata");
+        }
+        conn.execute(
+            "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+             VALUES (?1, '2026-01-01T00:00:00Z', 0)",
+            params![empty_role.as_str()],
+        )
+        .await
+        .expect("seed an empty metadata claim");
+        conn.execute(
+            "INSERT INTO session_personal_changes (agent_id, baseline) VALUES (?1, '{}')",
+            params![assistant.as_str()],
+        )
+        .await
+        .expect("seed the assistant baseline");
+
+        conn.execute(
+            "INSERT INTO launches \
+             (id, role, agent_id, asker_agent_id, extract, chain, created_at) \
+             VALUES ('launch_branch', 'worker', ?1, ?2, '{\"type\":\"object\"}', NULL, ?3), \
+                    ('launch_manager', 'manager', ?4, ?1, NULL, '{\"id\":\"c\"}', ?3)",
+            params![branch.as_str(), assistant.as_str(), now.as_str(), manager],
+        )
+        .await
+        .expect("seed old launches");
+
+        let branch_job = serde_json::json!({
+            "content": "do the branch work",
+            "workspace_name": "ws",
+            "user_name": "alice",
+            "channel": "gui",
+            "kind": "UserMessage",
+            "role": "Worker",
+            "reply_target": "telegram:1",
+            "launch_id": "launch_branch",
+        });
+        let assistant_job = serde_json::json!({
+            "content": "hello",
+            "workspace_name": "personal",
+            "user_name": "admin",
+            "channel": "telegram",
+            "kind": "UserMessage",
+            "role": "Assistant",
+            "reply_target": "telegram:2",
+        });
+        let manager_job = serde_json::json!({
+            "content": "manager update",
+            "workspace_name": "ws",
+            "user_name": "admin",
+            "channel": "gui",
+            "kind": "AgentMessage",
+            "role": "Manager",
+            "reply_target": null,
+            "launch_id": "launch_manager",
+        });
+        let stale_job = serde_json::json!({
+            "content": "stale",
+            "workspace_name": "ws",
+            "user_name": "admin",
+            "channel": "gui",
+            "kind": "UserMessage",
+            "role": "Worker",
+            "reply_target": null,
+        });
+        let untracked_job = serde_json::json!({
+            "content": "untracked",
+            "workspace_name": "ws",
+            "user_name": "admin",
+            "channel": "gui",
+            "kind": "UserMessage",
+            "role": "Worker",
+            "reply_target": null,
+        });
+        let chain_report_job = serde_json::json!({
+            "content": "chain report",
+            "workspace_name": "ws",
+            "user_name": "alice",
+            "channel": "gui",
+            "kind": "AgentMessage",
+            "role": "Worker",
+            "reply_target": null,
+        });
+        let analyze_job = serde_json::json!({
+            "content": "analyze step",
+            "workspace_name": "ws",
+            "user_name": "admin",
+            "channel": "gui",
+            "kind": "AgentMessage",
+            "role": "Worker",
+            "reply_target": null,
+        });
+        for (id, target, envelope, created) in [
+            ("pending_branch", "", branch_job.to_string(), now.as_str()),
+            (
+                "pending_assistant",
+                assistant.as_str(),
+                assistant_job.to_string(),
+                now.as_str(),
+            ),
+            (
+                "pending_manager",
+                manager,
+                manager_job.to_string(),
+                now.as_str(),
+            ),
+            (
+                "pending_stale",
+                branch.as_str(),
+                stale_job.to_string(),
+                "2000-01-01T00:00:00Z",
+            ),
+            (
+                "pending_untracked",
+                transient,
+                untracked_job.to_string(),
+                now.as_str(),
+            ),
+            (
+                "chain_rec#report",
+                branch.as_str(),
+                chain_report_job.to_string(),
+                now.as_str(),
+            ),
+            (
+                "analyze_rec",
+                branch.as_str(),
+                analyze_job.to_string(),
+                now.as_str(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO pending_jobs (id, target_agent_id, envelope, created_at) \
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![id, target, envelope.as_str(), created],
+            )
+            .await
+            .expect("seed an old pending job");
+        }
+        conn.execute(
+            "INSERT INTO sessions (agent_id, role, content, created_at, pending_job_id) \
+             VALUES (?1, 'user', 'branch turn', ?2, 'pending_branch'), \
+                    (?3, 'user', 'assistant turn', ?2, 'pending_assistant'), \
+                    (?4, 'user', 'transient turn', ?2, NULL)",
+            params![branch.as_str(), now.as_str(), assistant.as_str(), transient],
+        )
+        .await
+        .expect("seed old sessions");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, workspace_name, role, created_at, updated_at) \
+             VALUES ('job_1', 'turn', 'ws', 'worker', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed an old job");
+        conn.execute(
+            "INSERT INTO jobs (id, kind, workspace_name, role, created_at, updated_at) \
+             VALUES ('chain_rec', 'chain', 'ws', 'worker', ?1, ?1), \
+                    ('analyze_rec', 'analyze', 'ws', 'worker', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed transient old jobs");
+        conn.execute(
+            "INSERT INTO agents (job_id, agent_id, kind, task) \
+             VALUES ('job_1', ?1, 'worker', '')",
+            params![branch.as_str()],
+        )
+        .await
+        .expect("seed an old roster row");
+        conn.execute(
+            "INSERT INTO pause_notices \
+             (id, workspace_name, ticket_id, ticket_title, stage, cause, stopped_workspace, \
+              job_id, created_at) \
+             VALUES ('notice_1', 'ws', '42', 'Fix it', 'development', 'panic', 1, 'job_1', ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed an old pause notice");
+        conn.execute(
+            "INSERT INTO tickets (id, title, description, workspace_name, created_at, updated_at) \
+             VALUES ('42', 'Fix it', 'desc', 'ws', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed the comment's ticket");
+        conn.execute(
+            "INSERT INTO ticket_comments (id, ticket_id, role, content, created_at, role_name) \
+             VALUES ('comment_1', '42', 'custom', 'looks good', ?1, 'qa')",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed a custom-role comment");
+        conn.execute(
+            "INSERT INTO custom_roles (name, prompt, tools, behavior) \
+             VALUES ('qa', 'prompt', ?1, 'continuous'), ('writer', 'p', '[]', 'continuous')",
+            params![
+                r#"["agents:dispatch:worker","agents:message","agents:research:deep","agents:dispatch:other","edit"]"#
+            ],
+        )
+        .await
+        .expect("seed custom roles");
+        conn.execute(
+            "INSERT INTO workspaces (name, path, created_at, updated_at, profile) \
+             VALUES ('ws', '/tmp/ws119', ?1, ?1, ?2)",
+            params![
+                now.as_str(),
+                r#"{"roles":{"engineer":"qa","reviewer":"builtin","analyst":"none"},"criteria":{}}"#
+            ],
+        )
+        .await
+        .expect("seed a workspace profile");
+        conn.execute(
+            "INSERT INTO automations \
+             (id, session_id, user_name, kind, text, next_fire_at, created_at, trigger, role) \
+             VALUES ('auto_1', ?1, 'admin', 'one-shot', 't', ?2, ?2, ?3, 'qa')",
+            params![
+                assistant.as_str(),
+                now.as_str(),
+                r#"{"tool":"agents","args":{"role":"qa"},"builtin":true,"entitled_by_role":"qa"}"#
+            ],
+        )
+        .await
+        .expect("seed an automation");
+        conn.execute(
+            "INSERT INTO automations \
+             (id, session_id, user_name, kind, text, next_fire_at, created_at, trigger, role, workspace) \
+             VALUES \
+             ('auto_2', 'rolerun_qa_transient', 'admin', 'one-shot', 't2', ?1, ?1, NULL, 'qa', 'ws'), \
+             ('auto_3', 'assistant_guest_transient', 'guest', 'periodic', 't3', ?1, ?1, NULL, NULL, NULL)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed automations with dead session ids");
+        conn.execute(
+            "INSERT INTO users (name, granted_tools) VALUES ('guest', ?1)",
+            params![r#"["agents:message","agents:dispatch:worker"]"#],
+        )
+        .await
+        .expect("seed a user's grants");
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("apply entry 119");
+
+        for table in [
+            "agents",
+            "jobs",
+            "launches",
+            "pause_notices",
+            "pending_jobs",
+            "research_jobs",
+        ] {
+            assert!(
+                !table_exists(&conn, table).await.unwrap(),
+                "{table} is dropped"
+            );
+        }
+        for column in ["turn_id", "pending_job_id", "round_job_id", "note"] {
+            assert!(
+                !column_exists(&conn, "sessions", column).await.unwrap(),
+                "sessions.{column} is dropped"
+            );
+        }
+        assert!(
+            column_exists(&conn, "sessions", "message_id")
+                .await
+                .unwrap()
+        );
+        assert!(
+            !column_exists(&conn, "session_metadata", "user_name")
+                .await
+                .unwrap()
+        );
+        assert!(
+            column_exists(&conn, "session_metadata", "context_version")
+                .await
+                .unwrap()
+        );
+
+        let assistant_conv: String = conn
+            .query(
+                "SELECT id FROM conversations WHERE kind = 'assistant' AND account = 'admin'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        let manager_conv: String = conn
+            .query(
+                "SELECT id FROM conversations \
+                 WHERE kind = 'manager' AND scope = 'ws' AND workspace = 'ws' \
+                   AND account = 'admin'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        let branch_rows = conn
+            .query(
+                "SELECT id, account, workspace FROM conversations \
+                 WHERE kind = 'branch' AND name = 'feature'",
+                (),
+            )
+            .await
+            .unwrap();
+        let branch_row = &branch_rows[0];
+        let branch_conv: String = branch_row.get(0).unwrap();
+        assert_eq!(branch_row.get::<String>(1).unwrap(), "alice");
+        assert_eq!(branch_row.get::<String>(2).unwrap(), "ws");
+        let role_branch_rows = conn
+            .query(
+                "SELECT id, role, name, account, workspace FROM conversations \
+                 WHERE kind = 'role-branch'",
+                (),
+            )
+            .await
+            .unwrap();
+        let role_branch_row = &role_branch_rows[0];
+        assert_eq!(role_branch_row.get::<String>(1).unwrap(), "qa2");
+        assert_eq!(role_branch_row.get::<String>(2).unwrap(), "feature2");
+        assert_eq!(role_branch_row.get::<String>(3).unwrap(), "alice");
+        assert_eq!(role_branch_row.get::<String>(4).unwrap(), "ws");
+        let writer_conv: String = conn
+            .query(
+                "SELECT id FROM conversations WHERE kind = 'role' AND role = 'writer'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert!(!writer_conv.is_empty());
+        let empty_conv: String = conn
+            .query(
+                "SELECT id FROM conversations WHERE kind = 'role' AND role = 'empty'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        let conversation_count: i64 = conn
+            .query("SELECT COUNT(*) FROM conversations", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            conversation_count, 8,
+            "the surviving agents plus the conversations automations with dead session ids own"
+        );
+        let auto_2 = conn
+            .query(
+                "SELECT a.session_id, c.kind, c.role, c.workspace, c.account \
+                 FROM automations a JOIN conversations c ON c.id = a.session_id \
+                 WHERE a.id = 'auto_2'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            auto_2.len(),
+            1,
+            "auto_2's session_id points at a conversation"
+        );
+        assert_eq!(auto_2[0].get::<String>(1).unwrap(), "role");
+        assert_eq!(auto_2[0].get::<String>(2).unwrap(), "qa2");
+        assert_eq!(auto_2[0].get::<String>(3).unwrap(), "ws");
+        assert_eq!(auto_2[0].get::<String>(4).unwrap(), "admin");
+        let auto_3 = conn
+            .query(
+                "SELECT a.session_id, c.kind, c.workspace, c.account \
+                 FROM automations a JOIN conversations c ON c.id = a.session_id \
+                 WHERE a.id = 'auto_3'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            auto_3.len(),
+            1,
+            "auto_3's session_id points at a conversation"
+        );
+        assert_eq!(auto_3[0].get::<String>(1).unwrap(), "assistant");
+        assert_eq!(
+            auto_3[0].get::<String>(2).unwrap(),
+            "",
+            "an assistant conversation's workspace is empty"
+        );
+        assert_eq!(auto_3[0].get::<String>(3).unwrap(), "guest");
+
+        let branch_msgs = conn
+            .query(
+                "SELECT id, addressee, sender, account, is_request, work, inbound_id \
+                 FROM agent_messages WHERE text = 'do the branch work'",
+                (),
+            )
+            .await
+            .unwrap();
+        let branch_msg = &branch_msgs[0];
+        assert_eq!(branch_msg.get::<String>(1).unwrap(), branch_conv);
+        assert_eq!(branch_msg.get::<String>(2).unwrap(), assistant_conv);
+        assert_eq!(branch_msg.get::<String>(3).unwrap(), "admin");
+        assert_eq!(branch_msg.get::<i64>(4).unwrap(), 1);
+        let branch_work: serde_json::Value =
+            serde_json::from_str(&branch_msg.get::<String>(5).unwrap()).unwrap();
+        assert_eq!(branch_work["schema"]["type"], "object");
+        assert!(branch_work.get("chain").is_none());
+        assert_eq!(
+            branch_msg.get::<Option<String>>(6).unwrap(),
+            None,
+            "a launch-backed user message carries no inbound id"
+        );
+        let assistant_msgs = conn
+            .query(
+                "SELECT id, sender, account, is_request, inbound_id \
+                 FROM agent_messages WHERE text = 'hello'",
+                (),
+            )
+            .await
+            .unwrap();
+        let assistant_msg = &assistant_msgs[0];
+        assert_eq!(assistant_msg.get::<String>(1).unwrap(), "user:admin");
+        assert_eq!(assistant_msg.get::<String>(2).unwrap(), "admin");
+        assert_eq!(assistant_msg.get::<i64>(3).unwrap(), 1);
+        assert_eq!(
+            assistant_msg.get::<Option<String>>(4).unwrap().as_deref(),
+            Some("pending_assistant")
+        );
+        let manager_msgs = conn
+            .query(
+                "SELECT sender, is_request, work FROM agent_messages \
+                 WHERE text = 'manager update'",
+                (),
+            )
+            .await
+            .unwrap();
+        let manager_msg = &manager_msgs[0];
+        assert_eq!(manager_msg.get::<String>(0).unwrap(), branch_conv);
+        assert_eq!(manager_msg.get::<i64>(1).unwrap(), 1);
+        assert_eq!(
+            manager_msg.get::<Option<String>>(2).unwrap(),
+            None,
+            "an old chain plan is not transferred into work"
+        );
+        let notices = conn
+            .query(
+                "SELECT addressee, sender, is_request, text FROM agent_messages \
+                 WHERE sender = 'system' AND is_request = 0",
+                (),
+            )
+            .await
+            .unwrap();
+        let notice = &notices[0];
+        assert_eq!(notice.get::<String>(0).unwrap(), manager_conv);
+        let notice_text = notice.get::<String>(3).unwrap();
+        assert!(notice_text.contains("Development stage"), "{notice_text}");
+        assert!(notice_text.contains("Workspace: ws"), "{notice_text}");
+        assert!(notice_text.contains("Ticket: 42 — Fix it"), "{notice_text}");
+        assert!(notice_text.contains("panic"), "{notice_text}");
+        assert!(
+            notice_text.contains("paused right now"),
+            "the seeded workspace is paused: {notice_text}"
+        );
+        let message_count: i64 = conn
+            .query("SELECT COUNT(*) FROM agent_messages", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            message_count, 4,
+            "stale and untracked pending jobs are not migrated"
+        );
+        let transient_msgs: i64 = conn
+            .query(
+                "SELECT COUNT(*) FROM agent_messages \
+                 WHERE text IN ('chain report', 'analyze step')",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            transient_msgs, 0,
+            "chain and analyze child rows are not migrated"
+        );
+
+        let sessions = conn
+            .query(
+                "SELECT agent_id, message_id, content FROM sessions ORDER BY id",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sessions.len(), 2, "the transient session is deleted");
+        let branch_session = sessions
+            .iter()
+            .find(|row| row.get::<String>(2).unwrap() == "branch turn")
+            .unwrap();
+        assert_eq!(branch_session.get::<String>(0).unwrap(), branch_conv);
+        assert_eq!(
+            branch_session.get::<Option<i64>>(1).unwrap(),
+            Some(branch_msg.get::<i64>(0).unwrap())
+        );
+        let assistant_session = sessions
+            .iter()
+            .find(|row| row.get::<String>(2).unwrap() == "assistant turn")
+            .unwrap();
+        assert_eq!(assistant_session.get::<String>(0).unwrap(), assistant_conv);
+        assert_eq!(
+            assistant_session.get::<Option<i64>>(1).unwrap(),
+            Some(assistant_msg.get::<i64>(0).unwrap())
+        );
+
+        let moved_metadata: i64 = conn
+            .query(
+                "SELECT COUNT(*) FROM session_metadata WHERE agent_id = ?1",
+                params![assistant_conv.as_str()],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(moved_metadata, 1);
+        let empty_metadata: i64 = conn
+            .query(
+                "SELECT COUNT(*) FROM session_metadata WHERE agent_id = ?1",
+                params![empty_conv.as_str()],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(empty_metadata, 0, "an empty metadata claim is dropped");
+        let moved_baseline: i64 = conn
+            .query(
+                "SELECT COUNT(*) FROM session_personal_changes WHERE agent_id = ?1",
+                params![assistant_conv.as_str()],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(moved_baseline, 1);
+        let transient_metadata: i64 = conn
+            .query(
+                "SELECT COUNT(*) FROM session_metadata WHERE agent_id = ?1",
+                params![transient],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(transient_metadata, 0);
+
+        let tools: String = conn
+            .query("SELECT tools FROM custom_roles WHERE name = 'qa2'", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            tools,
+            r#"["agents:research:deep","agents:send:branch","agents:send:role","edit"]"#
+        );
+        let old_role: i64 = conn
+            .query("SELECT COUNT(*) FROM custom_roles WHERE name = 'qa'", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(old_role, 0);
+        let grants: String = conn
+            .query("SELECT granted_tools FROM users WHERE name = 'guest'", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            grants, r#"["agents:message","agents:dispatch:worker"]"#,
+            "users.granted_tools is untouched"
+        );
+        let profile: String = conn
+            .query("SELECT profile FROM workspaces WHERE name = 'ws'", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        let profile: serde_json::Value = serde_json::from_str(&profile).unwrap();
+        assert_eq!(profile["roles"]["engineer"], "qa2");
+        assert_eq!(profile["roles"]["reviewer"], "builtin");
+        assert_eq!(profile["roles"]["analyst"], "none");
+
+        let automations = conn
+            .query(
+                "SELECT session_id, role, trigger FROM automations WHERE id = 'auto_1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let automation = &automations[0];
+        assert_eq!(automation.get::<String>(0).unwrap(), assistant_conv);
+        assert_eq!(
+            automation.get::<Option<String>>(1).unwrap().as_deref(),
+            Some("qa2")
+        );
+        let trigger: serde_json::Value =
+            serde_json::from_str(&automation.get::<String>(2).unwrap()).unwrap();
+        assert_eq!(trigger["entitled_by_role"], "qa2");
+        assert_eq!(trigger["args"]["role"], "qa2");
+
+        let comments = conn
+            .query(
+                "SELECT delivered_at, created_at, role_name \
+                 FROM ticket_comments WHERE id = 'comment_1'",
+                (),
+            )
+            .await
+            .unwrap();
+        let comment = &comments[0];
+        let delivered: Option<String> = comment.get(0).unwrap();
+        let created: String = comment.get(1).unwrap();
+        assert_eq!(delivered.as_deref(), Some(created.as_str()));
+        assert_eq!(
+            comment.get::<Option<String>>(2).unwrap().as_deref(),
+            Some("qa2")
+        );
+
+        run_migrate_agent_messages(&conn)
+            .await
+            .expect("a re-run is a no-op");
+        let message_count_after: i64 = conn
+            .query("SELECT COUNT(*) FROM agent_messages", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(message_count_after, message_count);
     }
 }

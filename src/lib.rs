@@ -14,23 +14,23 @@
 
 // One agent's work loop, tool rounds, role metadata and running-agent registry.
 pub mod agent;
+// Who a conversation is: one row of `conversations` per conversation.
+pub(crate) mod conversations;
+// One message record for every message and every piece of work addressed to a conversation.
+pub(crate) mod agent_messages;
+// Resolving an addressee to a conversation: the one addressing scheme.
+pub(crate) mod targets;
 // Automations that outlive the process, and who is told when one fires.
 pub mod automations;
 // Admin-defined custom roles: the record, its validation, its tool subset.
 pub(crate) mod custom_role;
-// The durable rows behind async work, boot recovery and the shutdown drain.
-pub mod jobs;
-// Branch lifecycle for custom roles and worker branches.
-pub(crate) mod launch;
-// The durable launch record (`launches` table): the single home of a launch's facts.
-pub(crate) mod launch_record;
-// The `dispatch` extract schema: the answer returns as JSON matching it.
+// Answer extraction: the schema transformation an answer can be required to match.
 pub(crate) mod extract;
 // `mahbot ask`: one conversation, one answer, from the command line.
 pub(crate) mod ask;
 
 // Where parallel participants' answers are merged into one verdict.
-pub(crate) mod consensus;
+pub mod consensus;
 // Tickets from backlog to done: claim, dispatch, bounce handling, pause, and the notice that tells
 // a Manager why a stage's technical death stopped it.
 pub mod pipeline;
@@ -52,11 +52,10 @@ pub mod workspace;
 pub(crate) mod workspace_profile;
 // Why a run stopped, and the one place a run's stop is owned.
 pub(crate) mod stop;
-// Which agent the product is talking to: one type, one formatter, one parse.
+// Which agent the product is talking to: one type, one formatter, one parse (the legacy id form
+// the migration from the old tables reads).
 pub(crate) mod address;
-// What became of a piece of work handed to an agent: the one outcome vocabulary.
-pub(crate) mod outcome;
-// What one agent invocation works for: its ticket, round, run, launch, chain step or plain turn.
+// What one agent invocation works for: its ticket, round, run, chain step or plain turn.
 pub(crate) mod work_unit;
 // The per-workspace file index shared by search, read and edit.
 pub mod workspace_index;
@@ -193,9 +192,8 @@ pub(crate) mod user_activity;
 // The cancel behind a research round, confined to the caller's own runs.
 // Stopping a research run on request, and settling runs cancelled earlier.
 pub(crate) mod cancel;
-// The single release point for a research run's folders, archive and command dump.
 pub mod media_sweep;
-pub mod research_cleanup;
+pub mod run_folders;
 
 // Shared helpers: HTTP and TLS, locking, paths, managed binaries, media markers, fixtures.
 pub mod util;
@@ -516,109 +514,7 @@ pub enum Role {
     Custom,
 }
 
-/// The conversation that asked for a launch's answer: a reference to the asking launch or
-/// conversation, never a nested copy of its launch snapshot.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Asker {
-    /// Durable id of the asking branch's launch record, when the asker is a launch.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub launch_id: Option<String>,
-    /// The asking conversation's address.
-    pub agent_id: String,
-    /// The role the asking conversation runs as.
-    pub role: Role,
-    /// The custom role name when the asker is a custom-role branch.
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub name: String,
-    /// The named branch identifier, when it has one.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub identifier: Option<String>,
-    /// The folder the asking conversation works in.
-    pub workspace: String,
-}
-
-impl Asker {
-    /// The reference to `launch` as an asker working in `workspace`.
-    #[must_use]
-    pub(crate) fn of(launch: &Launch, workspace: impl Into<String>) -> Self {
-        Self {
-            launch_id: launch.id.clone(),
-            agent_id: launch.agent_id.clone(),
-            role: launch.role,
-            name: launch.name.clone(),
-            identifier: launch.identifier.clone(),
-            workspace: workspace.into(),
-        }
-    }
-}
-
-/// One durable launch: a dispatch's facts as they stood at launch. The `launches` table
-/// ([`crate::launch_record`]) is its single home — no pending envelope, job row or session
-/// metadata keeps a copy. The role's definition is the snapshot here, so a later edit takes effect
-/// only on the next launch.
-#[derive(Debug, Clone)]
-pub struct Launch {
-    /// The durable record id (`launches.id`); `None` for an in-memory role snapshot that is not a
-    /// durable launch (a staffed stage or a not-yet-handed-over launch).
-    pub id: Option<String>,
-    /// `custom` for an administrator-defined role, `worker` for a worker branch, or the built-in
-    /// role of a plain dispatch.
-    pub role: Role,
-    pub name: String,
-    /// The branch this launch continues; `None` for the record's default branch or a one-off run.
-    pub identifier: Option<String>,
-    /// The authorial prompt text, taken at launch; empty for a worker branch.
-    pub prompt: String,
-    /// The chosen subset of the admin Assistant's tools and custom-tool scripts
-    /// (`custom:<script>`), taken at launch.
-    pub tools: Vec<String>,
-    /// The destination address (`role_{name}:{id}`, `rolerun_{name}:{suffix}`, `worker_{branch}` or
-    /// a built-in session address).
-    pub agent_id: String,
-    /// Who receives the answer, as a reference to the asking launch or conversation.
-    pub reply_to: Option<Box<Asker>>,
-    /// The chain this launch is a step of: the remaining steps and the final recipient, so a
-    /// restart resumes it. `None` for an ordinary launch.
-    pub chain: Option<Box<crate::launch::Chain>>,
-    /// The JSON schema this launch's answer must come back as ([`crate::extract`]); cleared once
-    /// its answer is delivered.
-    pub extract: Option<crate::extract::Extract>,
-    /// Context at launch, recorded with the snapshot for the role.
-    pub workspace_name: String,
-    pub user_name: String,
-    pub channel: String,
-    /// Delivered nowhere: no notice, no turn, no failure.
-    pub suppressed: bool,
-}
-
-impl Launch {
-    /// A delegation's view of this launch: the step's chain, extract schema and suppression stay
-    /// with the launch itself.
-    #[must_use]
-    pub(crate) fn delegation_snapshot(&self) -> Self {
-        let mut launch = self.clone();
-        launch.chain = None;
-        launch.extract = None;
-        launch.suppressed = false;
-        launch
-    }
-
-    /// The custom role's own name when this launch runs a custom role.
-    #[must_use]
-    pub(crate) fn custom_role_name(&self) -> Option<&str> {
-        (self.role == Role::Custom && !self.name.is_empty()).then_some(self.name.as_str())
-    }
-}
-
 impl Role {
-    /// The role a dispatched round belongs to: the launch's own, whatever the tool's construction
-    /// role was — the job row and result envelope must say so.
-    #[must_use]
-    pub(crate) fn for_launch(self, launch: Option<&Launch>) -> Self {
-        launch.map_or(self, |launch| launch.role)
-    }
-
     /// The owner's own assistant: the one role whose toolset, with admin rights, holds `agents` and
     /// its `for`/`extract` arguments. [`crate::tools::send`] and [`Self::tools`] both ask this.
     #[must_use]
@@ -675,14 +571,6 @@ pub struct Agent {
     pub(crate) channel: String,
     /// The provider this run's model calls are pinned to; see [`crate::providers::selection`].
     pub(crate) provider: crate::providers::selection::ProviderSelection,
-    /// Mid-work messages (e.g. ticket comments), drained before each LLM call and injected into the
-    /// session history.
-    pub(crate) incoming_rx:
-        Option<tokio::sync::mpsc::UnboundedReceiver<crate::agent::message_router::AgentJob>>,
-    /// The conversation's note inbox: a note pushed here by the router is injected before the next
-    /// model call, exactly like a ticket comment. `None` for a run whose registration carries its
-    /// own inbox ([`Self::incoming_rx`]).
-    pub(crate) note_inbox: Option<std::sync::Arc<crate::agent::message_router::NoteInbox>>,
     /// Round-fixed timestamp for the first user message, so parallel members send byte-identical
     /// task messages.
     pub(crate) round_ts: Option<String>,
@@ -698,33 +586,26 @@ pub struct Agent {
     pub(crate) failure_attempts: Option<usize>,
     /// The classification captured at failure time, never re-derived.
     pub(crate) run_failure: Option<RunFailure>,
-    /// Whether the turn ended via a successful `sleep` call.
-    pub(crate) sleep_ended: bool,
     /// Whether this turn's user message was recorded. The personal-workspace change report rides
     /// that message, so a turn that recorded none must not advance the folder's baseline.
     pub(crate) turn_recorded: bool,
     /// The turn settled previously dangling tool results — the trail a resume is recovered from.
     pub(crate) settled_tool_results: bool,
-    /// The consumer loop's sink for an answer delivered mid-turn, before the turn continues with
-    /// messages that arrived while it was being generated.
-    pub(crate) answer_tx:
-        Option<tokio::sync::mpsc::UnboundedSender<crate::agent::message_router::TurnAnswer>>,
-    /// Every pending-envelope record this turn drained mid-turn (all of them, for confirmation).
-    pub(crate) turn_records: Vec<crate::agent::message_router::TurnRecord>,
-    /// The drained records not yet covered by a delivered answer.
-    pub(crate) unanswered_records: Vec<crate::agent::message_router::TurnRecord>,
-    /// The first answer of a direct (sinkless) turn that continued for pending messages, returned
-    /// when the turn finally ends so the generated answer is not discarded.
-    pub(crate) retained_answer: Option<String>,
-    /// Workspace roots of the messages this turn drained itself (notes, ticket comments, awaited
-    /// results), so their media markers resolve from their own origins.
+    /// The conversation this turn belongs to (kind, role, account, folder).
+    pub(crate) conversation: crate::conversations::Conversation,
+    /// The custom role definition, read live for a `Custom` role (no snapshot).
+    pub(crate) custom_role: Option<crate::custom_role::CustomRole>,
+    /// The `running` rows this turn absorbed; the turn settles them in one transaction.
+    pub(crate) running_rows: Vec<crate::agent_messages::AgentMessage>,
+    /// Workspace roots of the messages this turn drained itself, so their media markers resolve
+    /// from their own origins.
     pub(crate) file_roots: Vec<std::path::PathBuf>,
     /// Background shell sessions (Full shell roles only), force-killed on teardown ([`Drop`]).
     background_sessions: std::sync::Arc<crate::tools::shell::BackgroundSessions>,
 }
 
 /// Result of a single verification pass (code reviewer or functional tester).
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct Verdict {
     /// Quality score from 0 (worst) to 10 (best).
     #[serde(deserialize_with = "de_verdict_score")]
@@ -752,26 +633,35 @@ impl IssueGrade {
     }
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AnalysisIssue {
     pub text: String,
     pub grade: IssueGrade,
 }
 
 /// Score-less analysis verdict: individually-graded issues, minor/major/blocker.
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct AnalysisVerdict {
     #[serde(rename = "issues")]
     pub issues_detected: Vec<AnalysisIssue>,
 }
 
-/// Whether an aggregated blocker hinders the main implementation path; the human label is emitted
-/// at render time.
+/// What kind of concern a verified blocker is.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum BlockerKind {
     MainPathBlocker,
     RiskEdgeCase,
+}
+
+impl BlockerKind {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::MainPathBlocker => "main_path_blocker",
+            Self::RiskEdgeCase => "risk_edge_case",
+        }
+    }
 }
 
 /// Severity of an aggregated blocker. `Ord` uses declaration order so the merge can take the max.
@@ -784,7 +674,20 @@ pub(crate) enum BlockerSeverity {
     Critical,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+impl BlockerSeverity {
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Low => "low",
+            Self::Medium => "medium",
+            Self::High => "high",
+            Self::Critical => "critical",
+        }
+    }
+}
+
+/// One blocker's verification outcome, indexed into the injected blocker list.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BlockerVerificationItem {
     pub index: usize,
     pub kind: BlockerKind,
@@ -793,9 +696,17 @@ pub(crate) struct BlockerVerificationItem {
     pub reasoning: String,
 }
 
-#[derive(Clone, Serialize, Deserialize)]
+/// The blocker-verification round's verdict: one item per injected blocker.
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct BlockerVerificationVerdict {
     pub verdicts: Vec<BlockerVerificationItem>,
+}
+
+/// One claim's independent verification outcome.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(crate) struct VerificationVerdict {
+    pub verdict: String,
+    pub evidence: String,
 }
 
 /// Deserialize a verdict score, self-healing common model emissions:
@@ -1110,18 +1021,9 @@ pub(crate) enum ChatRole {
 pub(crate) struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
-    /// Identifies the turn this message was persisted in; shared by every row of one turn.
+    /// The `agent_messages` row this user frame absorbed, when one did (dedup by row id).
     #[serde(default, skip_serializing)]
-    pub turn_id: Option<String>,
-    /// The pending envelope row that produced this message, when one did.
-    #[serde(default, skip_serializing)]
-    pub pending_job_id: Option<String>,
-    /// The phase `jobs.id` a pipeline stage round's task message belongs to.
-    #[serde(default, skip_serializing)]
-    pub round_job_id: Option<String>,
-    /// The message is an agent note: it joins a turn but owns none of its answer or delivery.
-    #[serde(default, skip_serializing)]
-    pub note: bool,
+    pub message_id: Option<i64>,
 }
 
 impl ChatMessage {
@@ -1130,10 +1032,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::System,
             content: content.into(),
-            turn_id: None,
-            pending_job_id: None,
-            round_job_id: None,
-            note: false,
+            message_id: None,
         }
     }
 
@@ -1142,10 +1041,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::User,
             content: content.into(),
-            turn_id: None,
-            pending_job_id: None,
-            round_job_id: None,
-            note: false,
+            message_id: None,
         }
     }
 
@@ -1154,10 +1050,7 @@ impl ChatMessage {
         Self {
             role: ChatRole::Assistant,
             content: content.into(),
-            turn_id: None,
-            pending_job_id: None,
-            round_job_id: None,
-            note: false,
+            message_id: None,
         }
     }
 
@@ -1171,10 +1064,7 @@ impl ChatMessage {
             role: ChatRole::Tool,
             content: serde_json::to_string(&payload)
                 .expect("ToolResultPayload is always serializable"),
-            turn_id: None,
-            pending_job_id: None,
-            round_job_id: None,
-            note: false,
+            message_id: None,
         }
     }
 }

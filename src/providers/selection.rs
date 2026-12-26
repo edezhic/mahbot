@@ -22,7 +22,7 @@ use crate::util::UnwrapPoison;
 pub(crate) const MOVE_AFTER: Duration = Duration::from_secs(300);
 
 /// The durable pair: the provider held and the model it was chosen for.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StoredProvider {
     pub model: String,
     pub provider: String,
@@ -246,12 +246,6 @@ pub(crate) fn force_outage(model: &str, provider: &str, since: Instant) {
         .entry(model.to_string())
         .or_default()
         .insert(provider.to_string(), since);
-}
-
-/// Forget `model`'s outages, so no other test's marking leaks in.
-#[cfg(test)]
-pub(crate) fn clear_outages(model: &str) {
-    OUTAGES.write().unwrap_poison().remove(model);
 }
 
 #[cfg(test)]

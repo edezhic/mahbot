@@ -139,14 +139,13 @@ mod tests {
     use crate::retry::{FailureClass, RetryFailureRecord};
 
     fn trail(error_chain: &str) -> RetryExhausted {
-        RetryExhausted::with_last_raw(
+        RetryExhausted::new(
             vec![RetryFailureRecord::new_simple(
                 FailureClass::InvalidRequest,
                 &anyhow::anyhow!("{error_chain}"),
                 None,
             )],
             FailureClass::InvalidRequest,
-            None,
         )
     }
 

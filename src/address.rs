@@ -1,19 +1,11 @@
-//! One addressing: which agent the product is talking to, spelled once.
+//! The legacy agent-id spelling the migration reads: the old tables keyed conversations by a string
+//! id, and [`AgentAddress`] is that id rendered and parsed once. Nothing writes an agent id any
+//! more — a conversation is a row of `conversations` with an opaque NanoID — so this module exists
+//! only for the migration entries that read the old ids (`crate::db::migrations`).
 //!
-//! Every agent id the product produces is an [`AgentAddress`] rendered by [`AgentAddress::id`].
-//! Agent ids are session primary keys, so the spellings here are frozen: a changed one orphans
-//! every stored conversation.
-//!
-//! This is not a registry of live agents ([`crate::agent::registry`] is). [`AgentAddress::parse`]
-//! is the inverse only where a stored id decides its parts exactly: a transient round's suffix is
-//! ambiguous, and a direct id's user and workspace segments are both free-form, so those parse to
-//! the kind alone and must never be rendered back.
-//!
-//! The invariant: the prefix families the SQL layers match (`LIKE 'prefix_%'` — the transient TTL
-//! purge, the dead-session filter, the user-name escaper) are projections of this enum's kinds. The
-//! branch families ([`AgentAddress::is_branch`]) are the one shape the layers spell out in SQL: a
-//! worker branch (`worker_%`) and a custom role's NAMED branch (`role_%:%`) expire on their own
-//! week-long clock, while the role's own conversation (`role_{name}`) is durable memory.
+//! [`AgentAddress::parse`] is the inverse only where a stored id decides its parts exactly: a
+//! transient round's suffix is ambiguous, and a direct id's user and workspace segments are both
+//! free-form, so those parse to the kind alone and must never be rendered back.
 
 use std::borrow::Cow;
 
@@ -62,6 +54,7 @@ pub(crate) enum AgentAddress {
     ResearchVerifier { workspace: String, suffix: String },
     /// The research run's orchestrator: `research_{ws_name}_orchestrator` — two segments, not
     /// [`Self::Research`]'s three.
+    #[cfg(test)]
     ResearchOrchestrator { workspace: String },
     /// Workspace role discovery: `discovery_{ws_name}_{suffix}_{role}`, role last.
     Discovery {
@@ -123,28 +116,6 @@ impl AgentAddress {
         }
     }
 
-    #[must_use]
-    pub(crate) fn ticket(ticket: impl Into<String>, role: impl Into<String>) -> Self {
-        Self::Ticket {
-            ticket: ticket.into(),
-            role: role.into(),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn maintainer(workspace: impl Into<String>) -> Self {
-        Self::Maintainer {
-            workspace: workspace.into(),
-        }
-    }
-
-    #[must_use]
-    pub(crate) fn cleanup(job_id: impl Into<String>) -> Self {
-        Self::Cleanup {
-            job_id: job_id.into(),
-        }
-    }
-
     /// A sub-agent analyze round. The suffix is generated here: a transient address is fresh per
     /// run.
     #[must_use]
@@ -157,17 +128,8 @@ impl AgentAddress {
         }
     }
 
-    /// A parallel analyze round's analyst slot, the slot index folded into the round's own suffix.
     #[must_use]
-    pub(crate) fn analyze_slot(workspace: &str, suffix: &str, index: usize, role: &str) -> Self {
-        Self::Analyze {
-            workspace: workspace.to_string(),
-            suffix: format!("{suffix}_{index}"),
-            role: role.to_string(),
-        }
-    }
-
-    #[must_use]
+    #[cfg(test)]
     pub(crate) fn research(workspace: &str, label: &str) -> Self {
         Self::Research {
             workspace: workspace.to_string(),
@@ -178,6 +140,7 @@ impl AgentAddress {
 
     /// An analyze round's verification analyst, the slot index folded into the round's own suffix.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn analyze_verifier(workspace: &str, suffix: &str, index: usize) -> Self {
         Self::AnalyzeVerifier {
             workspace: workspace.to_string(),
@@ -186,6 +149,7 @@ impl AgentAddress {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn research_verifier(workspace: &str, suffix: &str, index: usize) -> Self {
         Self::ResearchVerifier {
             workspace: workspace.to_string(),
@@ -195,6 +159,7 @@ impl AgentAddress {
 
     /// The research run's orchestrator: unsuffixed, because it speaks for the run.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn research_orchestrator(workspace: &str) -> Self {
         Self::ResearchOrchestrator {
             workspace: workspace.to_string(),
@@ -202,6 +167,7 @@ impl AgentAddress {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn discovery(workspace: &str, role: &str) -> Self {
         Self::Discovery {
             workspace: workspace.to_string(),
@@ -211,6 +177,7 @@ impl AgentAddress {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn custom_role_run(name: &str) -> Self {
         Self::CustomRoleRun {
             name: name.to_string(),
@@ -221,6 +188,7 @@ impl AgentAddress {
     /// A custom role's continuable branch: `role_{name}`, or `role_{name}:{identifier}` for a named
     /// one.
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn custom_role(name: &str, identifier: Option<&str>) -> Self {
         Self::CustomRole {
             name: name.to_string(),
@@ -229,6 +197,7 @@ impl AgentAddress {
     }
 
     #[must_use]
+    #[cfg(test)]
     pub(crate) fn worker_branch(branch: impl Into<String>) -> Self {
         Self::WorkerBranch {
             branch: branch.into(),
@@ -292,6 +261,7 @@ impl AgentAddress {
             Self::ResearchVerifier { workspace, suffix } => {
                 format!("research_{workspace}_verify_{suffix}")
             }
+            #[cfg(test)]
             Self::ResearchOrchestrator { workspace } => {
                 format!("research_{workspace}_orchestrator")
             }
@@ -412,27 +382,6 @@ impl AgentAddress {
         })
     }
 
-    /// Whether this address is transient — background-only and TTL-purged
-    /// ([`crate::session::cleanup_old_transient_sessions`]). Answered from the variant, not by
-    /// prefix-matching the id: [`TRANSIENT_AGENT_ID_PREFIXES`] is its SQL projection, pinned by a
-    /// test.
-    #[must_use]
-    pub(crate) fn is_transient(&self) -> bool {
-        matches!(
-            self,
-            Self::Ticket { .. }
-                | Self::Maintainer { .. }
-                | Self::Analyze { .. }
-                | Self::AnalyzeVerifier { .. }
-                | Self::Research { .. }
-                | Self::ResearchVerifier { .. }
-                | Self::ResearchOrchestrator { .. }
-                | Self::Discovery { .. }
-                | Self::Cleanup { .. }
-                | Self::CustomRoleRun { .. }
-        )
-    }
-
     /// The branch-role family this address names, from the one variant match every role/branch
     /// predicate reads.
     #[must_use]
@@ -447,24 +396,9 @@ impl AgentAddress {
     }
 
     #[must_use]
-    pub(crate) fn is_custom_role(&self) -> bool {
-        matches!(self.branch_role(), Some(BranchRole::CustomRole { .. }))
-    }
-
-    #[must_use]
     pub(crate) fn custom_role_name(&self) -> Option<&str> {
         match self.branch_role() {
             Some(BranchRole::CustomRole { name }) => Some(name),
-            _ => None,
-        }
-    }
-
-    /// A worker branch's name, for the callers that ask whether the address is a worker branch at
-    /// all ([`Self::branch_identifier`] answers for every family that is a branch).
-    #[must_use]
-    pub(crate) fn branch_name(&self) -> Option<&str> {
-        match self.branch_role() {
-            Some(BranchRole::WorkerBranch { branch }) => Some(branch),
             _ => None,
         }
     }
@@ -484,108 +418,12 @@ impl AgentAddress {
         }
     }
 
-    /// The account an agent id belongs to, where the id decides it: a direct chat's or Assistant's
-    /// user, or the personal workspace a round runs in. `None` for the families that name no user.
-    #[must_use]
-    pub(crate) fn user_name(&self) -> Option<&str> {
-        match self {
-            Self::Direct { user, .. } | Self::Assistant { user } => Some(user),
-            Self::Analyze { workspace, .. }
-            | Self::Research { workspace, .. }
-            | Self::AnalyzeVerifier { workspace, .. }
-            | Self::ResearchVerifier { workspace, .. }
-            | Self::Discovery { workspace, .. } => crate::users::personal_user_name(workspace),
-            Self::Manager { .. }
-            | Self::Ticket { .. }
-            | Self::Maintainer { .. }
-            | Self::ResearchOrchestrator { .. }
-            | Self::Cleanup { .. }
-            | Self::CustomRole { .. }
-            | Self::CustomRoleRun { .. }
-            | Self::WorkerBranch { .. } => None,
-        }
-    }
-
-    /// Whether this address names a branch — the two families the week sweep
-    /// ([`crate::session::cleanup_stale_branches`]) expires and the display surfaces name.
-    #[must_use]
-    pub(crate) fn is_branch(&self) -> bool {
-        self.branch_identifier().is_some()
-    }
-
     /// Whether this address is a launch branch conversation: a custom role's own conversation,
     /// one-off run or named branch, or a worker branch. One predicate for every launch-pointer
     /// and role-branch check.
     #[must_use]
     pub(crate) fn is_launch_branch(&self) -> bool {
         self.branch_role().is_some()
-    }
-
-    /// The shipped base role a ticket stage runs: the role token before the optional `~` custom
-    /// role suffix. `None` for a non-ticket address or an unrecognised role token.
-    #[must_use]
-    pub(crate) fn ticket_staffed_role(&self) -> Option<crate::Role> {
-        let Self::Ticket { role, .. } = self else {
-            return None;
-        };
-        let base = role.split_once('~').map_or(role.as_str(), |(base, _)| base);
-        base.parse().ok()
-    }
-
-    /// The ticket key of an engineer or sanitation stage session (`~custom` role suffix included),
-    /// with the base ticket id when the key also has a round-slot shape.
-    #[must_use]
-    pub(crate) fn stage_session_key(&self) -> Option<StageSessionKey<'_>> {
-        let Self::Ticket { ticket, .. } = self else {
-            return None;
-        };
-        let is_stage = matches!(
-            self.ticket_staffed_role(),
-            Some(crate::Role::Engineer | crate::Role::Sanitation)
-        );
-        (!ticket.is_empty() && is_stage).then(|| StageSessionKey {
-            ticket,
-            round_slot_base: round_slot_base(ticket),
-        })
-    }
-
-    /// Whether the dead-session poller never resumes this address: background work a round or a
-    /// stage re-drives, with no user-visible turn to resume. A workspace Manager and a one-off
-    /// custom-role run ARE recoverable, though the former is non-user-facing and the latter
-    /// transient.
-    #[must_use]
-    pub(crate) fn is_unrecoverable(&self) -> bool {
-        self.is_transient() && !matches!(self, Self::CustomRoleRun { .. })
-    }
-}
-
-/// The ticket key of an engineer or sanitation stage-session address: a stage session's key is
-/// the ticket id itself, while a round slot folds `_{idx}_{suffix}` into the same key.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct StageSessionKey<'a> {
-    pub ticket: &'a str,
-    pub round_slot_base: Option<&'a str>,
-}
-
-/// `{ticket_id}` of a round-slot ticket key `{ticket_id}_{idx}_{suffix}`: the suffix is the
-/// generated 6-char tail and `idx` its decimal slot index.
-fn round_slot_base(ticket: &str) -> Option<&str> {
-    let (head, suffix) = ticket.split_at_checked(ticket.len().checked_sub(6)?)?;
-    if !crate::is_generated_suffix(suffix) {
-        return None;
-    }
-    let head = head.strip_suffix('_')?;
-    let (base, idx) = head.rsplit_once('_')?;
-    (!idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit())).then_some(base)
-}
-
-/// Encode a ticket stage's role token: the shipped role token or that token followed by `~` and
-/// the custom role name (`_` written as `.`, because the address splitter treats `_` as a
-/// separator).
-pub(crate) fn stage_role_token(role: crate::Role, custom_role: Option<&str>) -> String {
-    match custom_role {
-        Some(name) => format!("{}~{}", role.as_str(), name.replace('_', ".")),
-        None => role.as_str().to_string(),
     }
 }
 
@@ -625,11 +463,24 @@ fn split_round(rest: &str) -> (String, String, String) {
     (workspace.to_string(), suffix.to_string(), label.to_string())
 }
 
-/// Agent-id prefixes for transient (background-only, non-user-facing) sessions.
-///
-/// User-facing agents persist and are deliberately excluded: direct chat, `manager_{ws_name}`, a
-/// custom role's branch and a worker branch. A new user-facing kind must be excluded here too.
-pub(crate) const TRANSIENT_AGENT_ID_PREFIXES: &[&str] = &[
+/// Agent-id prefix of a custom role's continuable branch — `role_{name}` or
+/// `role_{name}:{identifier}`. The `:` keeps the two forms injective, since names and identifiers
+/// may both contain `_`.
+pub(crate) const CUSTOM_ROLE_AGENT_ID_PREFIX: &str = "role_";
+
+/// Agent-id prefix of a custom role's ONE-OFF run — `rolerun_{name}:{suffix}`, the same `:`
+/// injectivity rule: the [`crate::generate_suffix`] NanoID may itself contain `_`.
+pub(crate) const CUSTOM_ROLE_RUN_AGENT_ID_PREFIX: &str = "rolerun_";
+
+/// Agent-id prefix of a worker branch — `worker_{branch}`.
+pub(crate) const WORKER_BRANCH_AGENT_ID_PREFIX: &str = "worker_";
+
+/// Every agent-id prefix a direct user id must not shadow: the non-user-facing namespaces plus the
+/// custom-role branch and worker-branch prefixes. The user-name escaper reads this one list, so a
+/// user literally named `ticket` becomes `user_ticket` and no direct id can be mistaken for another
+/// family's session.
+pub(crate) const RESERVED_AGENT_ID_PREFIXES: &[&str] = &[
+    "manager_",
     "ticket_",
     "analyze_",
     "research_",
@@ -637,62 +488,17 @@ pub(crate) const TRANSIENT_AGENT_ID_PREFIXES: &[&str] = &[
     "maintainer_",
     "discovery_",
     "rolerun_",
+    CUSTOM_ROLE_AGENT_ID_PREFIX,
+    WORKER_BRANCH_AGENT_ID_PREFIX,
 ];
 
-/// Agent-id prefix of a custom role's continuable branch — `role_{name}` or
-/// `role_{name}:{identifier}`. The `:` keeps the two forms injective, since names and identifiers
-/// may both contain `_`.
-///
-/// NOT in [`TRANSIENT_AGENT_ID_PREFIXES`] (never TTL-purged, eligible for dead-session recovery),
-/// and in [`reserved_agent_id_prefixes`] — so a user literally named `role` becomes `user_role`.
-pub(crate) const CUSTOM_ROLE_AGENT_ID_PREFIX: &str = "role_";
-
-/// Agent-id prefix of a custom role's ONE-OFF run — `rolerun_{name}:{suffix}`, the same `:`
-/// injectivity rule: the [`crate::generate_suffix`] NanoID may itself contain `_`. Transient, so it
-/// expires with the ordinary session lifetime.
-pub(crate) const CUSTOM_ROLE_RUN_AGENT_ID_PREFIX: &str = "rolerun_";
-
-/// Agent-id prefix of a worker branch — `worker_{branch}`: NOT in [`TRANSIENT_AGENT_ID_PREFIXES`],
-/// IS recovered by the dead-session poller, and IS in [`reserved_agent_id_prefixes`] so that no
-/// direct user id can shadow it.
-pub(crate) const WORKER_BRANCH_AGENT_ID_PREFIX: &str = "worker_";
-
-/// Agent-id prefixes of the sessions the dead-session poller never resumes: background work a
-/// round or stage re-drives, with no user-visible turn to resume. It is the transient set minus a
-/// one-off custom-role run (`rolerun_`), which IS resumed, and holds no `manager_` (a Manager turn
-/// is resumed too).
-pub(crate) fn unrecoverable_agent_id_prefixes() -> impl Iterator<Item = &'static str> {
-    TRANSIENT_AGENT_ID_PREFIXES
-        .iter()
-        .copied()
-        .filter(|prefix| *prefix != CUSTOM_ROLE_RUN_AGENT_ID_PREFIX)
-}
-
-/// The prefixes of every non-user-facing agent id: `manager_` plus every
-/// [`TRANSIENT_AGENT_ID_PREFIXES`] entry.
-///
-/// The TTL purge covers only the transient entries (`manager_` deliberately excluded there); the
-/// user-name escaper and custom-role name reservation cover this whole union. Both match via SQL
-/// `LIKE 'prefix_%'`, which Turso applies case-insensitively with `_` as any one char — so every
-/// prefix here must be at least as long as the shortest id it must not swallow.
-pub(crate) fn non_user_facing_agent_id_prefixes() -> impl Iterator<Item = &'static str> {
-    std::iter::once("manager_").chain(TRANSIENT_AGENT_ID_PREFIXES.iter().copied())
-}
-
-/// Every prefix a direct user id must not shadow: the non-user-facing set plus the custom-role
-/// branch and worker-branch prefixes, which a user-visible session still owns.
-pub(crate) fn reserved_agent_id_prefixes() -> impl Iterator<Item = &'static str> {
-    non_user_facing_agent_id_prefixes()
-        .chain([CUSTOM_ROLE_AGENT_ID_PREFIX, WORKER_BRANCH_AGENT_ID_PREFIX])
-}
-
 /// Does a user name collide with a reserved agent-ID prefix as the leading segment of a direct id?
-/// Such a name would otherwise be purged by the SQL exclusion `LIKE 'prefix_%'`, so `ticket`,
-/// `ticketx` and `TicketBob` all collide. Names starting with `user_` collide too, to keep the
-/// escape injective.
+/// Such a name would otherwise shadow another family's session id, so `ticket`, `ticketx` and
+/// `TicketBob` all collide. Names starting with `user_` collide too, to keep the escape injective.
 #[must_use]
 fn user_segment_collides(user_name: &str) -> bool {
-    let touches_reserved = reserved_agent_id_prefixes()
+    let touches_reserved = RESERVED_AGENT_ID_PREFIXES
+        .iter()
         .any(|prefix| starts_with_ignore_ascii_case(user_name, prefix.trim_end_matches('_')));
     touches_reserved || starts_with_ignore_ascii_case(user_name, "user_")
 }
@@ -728,21 +534,16 @@ pub(crate) fn starts_with_ignore_ascii_case(s: &str, prefix: &str) -> bool {
 mod tests {
     use super::*;
 
-    /// Every transient kind's id starts with a [`TRANSIENT_AGENT_ID_PREFIXES`] prefix (or the TTL
-    /// purge never removes it), and no user-facing kind's id does (or the purge deletes user
-    /// history).
+    /// Every prefixed family id starts with a reserved prefix, so no direct user id can shadow it.
     #[test]
-    fn the_transient_kinds_are_exactly_the_prefixes_the_purge_matches() {
-        let transient = [
+    fn every_family_id_starts_with_a_reserved_prefix() {
+        let families = [
             AgentAddress::Ticket {
                 ticket: "abc123".to_string(),
                 role: "analyst".to_string(),
             },
             AgentAddress::analyze("ws", "worker"),
-            AgentAddress::analyze_slot("ws", "nano", 1, "analyst"),
-            AgentAddress::analyze_verifier("ws", "nano", 2),
             AgentAddress::research("ws", "decomposer"),
-            AgentAddress::research_verifier("ws", "nano", 0),
             AgentAddress::research_orchestrator("ws"),
             AgentAddress::Cleanup {
                 job_id: "run_abc123".to_string(),
@@ -752,117 +553,30 @@ mod tests {
             },
             AgentAddress::discovery("ws", "analyst"),
             AgentAddress::custom_role_run("ws"),
-        ];
-        for address in &transient {
-            let id = address.id();
-            assert!(
-                address.is_transient(),
-                "{id} is transient but is_transient says otherwise"
-            );
-            let prefix = TRANSIENT_AGENT_ID_PREFIXES
-                .iter()
-                .find(|prefix| id.starts_with(*prefix))
-                .unwrap_or_else(|| {
-                    panic!(
-                        "{id} starts with no registered transient prefix — its sessions would \
-                         never be cleaned up.\nFix: add its prefix to TRANSIENT_AGENT_ID_PREFIXES."
-                    )
-                });
-            assert!(
-                prefix.trim_end_matches('_').len() > 1,
-                "{prefix} is too short to be a namespace"
-            );
-        }
-
-        let user_facing = [
-            AgentAddress::Direct {
-                user: "alice".to_string(),
-                role: "analyst".to_string(),
-                workspace: "test-ws".to_string(),
-            },
-            AgentAddress::assistant("admin"),
             AgentAddress::manager("test-ws"),
             AgentAddress::custom_role("briefer", None),
-            AgentAddress::custom_role("briefer", Some("hourly")),
             AgentAddress::WorkerBranch {
                 branch: "drafting".to_string(),
             },
         ];
-        for address in &user_facing {
+        for address in &families {
             let id = address.id();
             assert!(
-                !address.is_transient(),
-                "{id} is user-facing but is_transient says otherwise"
-            );
-            for prefix in TRANSIENT_AGENT_ID_PREFIXES {
-                assert!(
-                    !id.starts_with(prefix),
-                    "USER-FACING COLLISION: prefix='{prefix}' matches id='{id}'"
-                );
-            }
-        }
-    }
-
-    /// Every kind the dead-session poller never resumes is in
-    /// [`unrecoverable_agent_id_prefixes`], and the recoverable kinds (including a Manager and a
-    /// one-off custom-role run) are not.
-    #[test]
-    fn the_unrecoverable_kinds_are_exactly_the_poller_exclusions() {
-        let unrecoverable_prefixes: Vec<&str> = unrecoverable_agent_id_prefixes().collect();
-        let unrecoverable = [
-            AgentAddress::Ticket {
-                ticket: "abc123".to_string(),
-                role: "analyst".to_string(),
-            },
-            AgentAddress::analyze("ws", "worker"),
-            AgentAddress::analyze_slot("ws", "nano", 1, "analyst"),
-            AgentAddress::analyze_verifier("ws", "nano", 2),
-            AgentAddress::research("ws", "decomposer"),
-            AgentAddress::research_verifier("ws", "nano", 0),
-            AgentAddress::research_orchestrator("ws"),
-            AgentAddress::Cleanup {
-                job_id: "run_abc123".to_string(),
-            },
-            AgentAddress::Maintainer {
-                workspace: "ws".to_string(),
-            },
-            AgentAddress::discovery("ws", "analyst"),
-        ];
-        for address in &unrecoverable {
-            let id = address.id();
-            assert!(address.is_unrecoverable(), "{id}");
-            assert!(
-                unrecoverable_prefixes
+                RESERVED_AGENT_ID_PREFIXES
                     .iter()
-                    .any(|prefix| id.starts_with(*prefix)),
-                "{id} starts with no unrecoverable prefix"
+                    .any(|prefix| id.starts_with(prefix)),
+                "{id} starts with no reserved prefix"
             );
         }
-        let recoverable = [
-            AgentAddress::assistant("admin"),
-            AgentAddress::manager("test-ws"),
-            AgentAddress::custom_role("briefer", None),
-            AgentAddress::custom_role_run("briefer"),
-            AgentAddress::WorkerBranch {
-                branch: "drafting".to_string(),
-            },
-        ];
-        for address in &recoverable {
-            let id = address.id();
-            assert!(!address.is_unrecoverable(), "{id} is recoverable");
-            for prefix in &unrecoverable_prefixes {
-                assert!(
-                    !id.starts_with(prefix),
-                    "RECOVERABLE COLLISION: prefix='{prefix}' matches id='{id}'"
-                );
-            }
-        }
+        assert_eq!(
+            AgentAddress::assistant("admin").id(),
+            "admin_personal:assistant"
+        );
     }
 
     #[test]
     fn a_user_name_never_shadows_a_reserved_namespace() {
-        let reserved_prefixes: Vec<&str> = reserved_agent_id_prefixes().collect();
-        for prefix in &reserved_prefixes {
+        for prefix in RESERVED_AGENT_ID_PREFIXES {
             let bare_word = prefix.trim_end_matches('_');
             // Capitalized variant covers the ASCII case-insensitivity of Turso's `LIKE` (`Ticket`,
             // `Manager`).
@@ -955,7 +669,6 @@ mod tests {
             },
         ] {
             let id = address.id();
-            assert!(address.is_transient(), "{id} is not a conversation");
             assert_eq!(
                 AgentAddress::parse(&id),
                 Some(address),
@@ -989,44 +702,5 @@ mod tests {
             AgentAddress::parse("research_ws_verify_nano_0"),
             Some(AgentAddress::Research { .. })
         ));
-    }
-
-    /// Only the engineer and sanitation stage addresses are stage sessions; a round slot folds
-    /// `_{idx}_{suffix}` into the ticket key and exposes its base separately.
-    #[test]
-    fn a_stage_session_key_covers_engineer_and_sanitation_and_exposes_a_round_slots_base() {
-        let stage = AgentAddress::ticket("my_ws-0", "engineer");
-        assert_eq!(
-            stage.stage_session_key(),
-            Some(StageSessionKey {
-                ticket: "my_ws-0",
-                round_slot_base: None,
-            })
-        );
-        let custom = AgentAddress::ticket("my_ws-0", "sanitation~cleaner");
-        assert_eq!(
-            custom.stage_session_key(),
-            Some(StageSessionKey {
-                ticket: "my_ws-0",
-                round_slot_base: None,
-            })
-        );
-        assert_eq!(
-            AgentAddress::ticket("my_ws-0", "reviewer").stage_session_key(),
-            None
-        );
-        // A generated suffix may itself contain `_`, so the tail is taken by its fixed length.
-        for suffix in ["abCD12", "ab_CD1"] {
-            let key = format!("my_ws-0_0_{suffix}");
-            let round = AgentAddress::ticket(key.clone(), "engineer");
-            assert_eq!(
-                round.stage_session_key(),
-                Some(StageSessionKey {
-                    ticket: key.as_str(),
-                    round_slot_base: Some("my_ws-0"),
-                }),
-                "round slot {suffix}"
-            );
-        }
     }
 }

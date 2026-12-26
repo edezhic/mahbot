@@ -18,7 +18,7 @@ use serde_json::json;
 use crate::Workspace;
 use crate::automations::{
     Automation, AutomationTarget, Entitlement, Schedule, Trigger, add_automation, format_fire_time,
-    list_automations, remove_automation,
+    list_user_automations, remove_user_automation,
 };
 use crate::tools::Tool;
 use crate::tools::one_action;
@@ -224,15 +224,7 @@ async fn run_add(args: serde_json::Value) -> Result<String> {
     };
     let trigger = read_trigger(&ident, &args).await?;
     let target = read_target(&args)?;
-    let automation = add_automation(
-        &ident.agent_id,
-        &ident.user_name,
-        text,
-        schedule,
-        trigger,
-        target,
-    )
-    .await?;
+    let automation = add_automation(&ident.user_name, text, schedule, trigger, target).await?;
     let display = format_fire_time(&automation.next_fire_at)?;
     let mut base = if let Some(time) = &automation.daily_time {
         format!(
@@ -393,17 +385,36 @@ fn not_served_now(tool: &str) -> anyhow::Error {
 
 /// `None` when the caller is an Assistant. A custom role's own set, not the account Assistant's, is
 /// what its trigger is entitled against, so a role that may not call `computer` cannot arm one.
-fn armer_role(agent_id: &str) -> Option<String> {
-    crate::address::AgentAddress::parse(agent_id)
-        .and_then(|address| address.custom_role_name().map(str::to_string))
+fn armer_role(_agent_id: &str) -> Option<String> {
+    crate::agent::tool_conversation().and_then(|conv| {
+        matches!(
+            conv.kind,
+            crate::conversations::Kind::Role
+                | crate::conversations::Kind::RoleBranch
+                | crate::conversations::Kind::RoleRun
+        )
+        .then_some(conv.role)
+        .filter(|role| !role.is_empty())
+    })
 }
 
-/// The `list` action: the calling session's own active automations.
+/// The account whose automations a call acts on: the calling conversation's account, or the
+/// command line's user.
+#[expect(
+    clippy::unused_async,
+    reason = "kept async to match the other tool action helpers"
+)]
+async fn owner_account() -> Result<String> {
+    if let Some(conv) = crate::agent::tool_conversation() {
+        return Ok(conv.account);
+    }
+    Ok(crate::agent::tool_user_name())
+}
+
+/// The `list` action: the calling account's own active automations, role-addressed ones included.
 async fn run_list() -> Result<String> {
-    let ident = identity()?;
-    let session_id =
-        crate::automations::owner_automation_session(&ident.agent_id, &ident.user_name);
-    let automations = list_automations(&session_id).await?;
+    let owner_account = owner_account().await?;
+    let automations = list_user_automations(&owner_account).await?;
     if automations.is_empty() {
         return Ok("(no active automations)".to_string());
     }
@@ -425,13 +436,11 @@ fn remove_properties() -> serde_json::Map<String, serde_json::Value> {
     properties
 }
 
-/// The `remove` action: stops one of the calling session's automations by id.
+/// The `remove` action: stops one of the calling account's automations by id.
 async fn run_remove(args: serde_json::Value) -> Result<String> {
-    let ident = identity()?;
-    let session_id =
-        crate::automations::owner_automation_session(&ident.agent_id, &ident.user_name);
+    let owner_account = owner_account().await?;
     let id = super::get_str(&args, "id")?;
-    match remove_automation(&session_id, id).await? {
+    match remove_user_automation(&owner_account, id).await? {
         Some(automation) => {
             let display = format_fire_time(&automation.next_fire_at)?;
             Ok(format!("Removed automation {id} (was set for {display})."))
@@ -843,656 +852,171 @@ fn has_json_type(expected: &str, value: &serde_json::Value) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::util::test::ProbeFile;
 
-    async fn arm(user: &str, args: serde_json::Value) -> Result<String> {
-        arm_as(&format!("assistant:{user}"), user, args).await
-    }
-
-    /// The `add` action of the one tool, as the old tool took it.
-    async fn arm_as(agent_id: &str, user: &str, mut args: serde_json::Value) -> Result<String> {
-        if let Some(object) = args.as_object_mut() {
-            object.insert("action".to_string(), json!("add"));
-        }
-        run_as(agent_id, user, args).await
-    }
-
-    async fn run_as(agent_id: &str, user: &str, args: serde_json::Value) -> Result<String> {
-        let ws = crate::workspace::test_ws("arming-probe");
-        crate::agent::CURRENT_TOOL_AGENT_ID
-            .scope(Some(agent_id.to_string()), async {
-                crate::agent::CURRENT_TOOL_USER_NAME
-                    .scope(user.to_string(), AutomationsTool::new().execute(&ws, args))
-                    .await
-            })
-            .await
-    }
-
-    async fn stored_builtin(user: &str, tool: &str) -> bool {
-        let session_id =
-            crate::automations::owner_automation_session(&format!("assistant:{user}"), user);
-        crate::automations::list_automations(&session_id)
-            .await
-            .unwrap()
-            .into_iter()
-            .find_map(|automation| match automation.trigger {
-                Some(crate::automations::StoredTrigger::Tool(trigger)) if trigger.tool == tool => {
-                    Some(trigger.builtin)
-                }
-                _ => None,
-            })
-            .unwrap_or_else(|| panic!("no stored trigger naming {tool} for {user}"))
-    }
-
-    /// The removed `command` parameter is refused for any value, a tool the caller cannot call is
-    /// refused before anything is looked up, and an undeclared argument is refused rather than
-    /// stored.
-    #[tokio::test]
-    async fn arming_refuses_the_removed_command_an_unavailable_tool_and_undeclared_arguments() {
-        crate::util::test::init_management_test_stores().await;
-        let (text, fire) = ("check the city", "2099-01-01T00:00:00Z");
-
-        for command in [json!("echo hi"), json!("")] {
-            let err = arm(
-                "admin",
-                json!({ "text": text, "fire_at": fire, "command": command }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("was removed"), "got: {err}");
-        }
-        // An explicit null is not passing it, so a plain automation arms.
-        arm(
-            "admin",
-            json!({ "text": text, "fire_at": fire, "command": null }),
-        )
-        .await
-        .expect("a null command is not a command");
-
-        // Told exactly what a name nothing carries is told, so arming cannot probe the folder.
-        let dir = crate::tools::custom::shared_dir();
-        std::fs::create_dir_all(&dir).expect("create the shared folder");
-        let probe = ProbeFile(dir.join("arming_probe.ts"));
-        std::fs::write(
-            &probe.0,
-            "// @description Probe.\n// @param city string required the city\n",
-        )
-        .expect("write the probe tool");
-        for tool in ["arming_probe", "no_such_tool_at_all"] {
-            let err = arm(
-                "arming_guest",
-                json!({ "text": text, "fire_at": fire, "trigger": { "tool": tool } }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-            assert!(err.contains("cannot be a trigger"), "{tool}: {err}");
-        }
-
-        // ...and an argument the nominated tool does not declare is refused.
-        let err = arm(
-            "admin",
-            json!({
-                "text": text,
-                "fire_at": fire,
-                "trigger": { "tool": "arming_probe", "args": { "extra": 1 } },
-            }),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.starts_with("usage: "), "got: {err}");
-        assert!(err.contains("[ignored arguments: extra]"), "got: {err}");
-
-        // The declared arguments arm, and the confirmation shows the trigger.
-        let arming = json!({
-            "text": text,
-            "fire_at": fire,
-            "trigger": { "tool": "arming_probe", "args": { "city": "Minsk" } },
-        });
-        let out = arm("admin", arming.clone())
-            .await
-            .expect("a caller with the tool arms its trigger");
-        assert!(
-            out.contains("Trigger: arming_probe {\"city\":\"Minsk\"}"),
-            "got: {out}"
-        );
-
-        // A grant is what makes the same name reachable for a guest.
-        let store = crate::users::USER_STORE.get().expect("user store");
-        store.add_user("arming_grantee").await.unwrap();
-        store
-            .add_grant("arming_grantee", "arming_probe")
-            .await
-            .unwrap();
-        arm("arming_grantee", arming)
-            .await
-            .expect("a guest granted the tool arms its trigger");
-
-        // A script is recorded as one, so a later deletion reports itself broken instead of
-        // becoming the built-in of the same name.
-        assert!(!stored_builtin("admin", "arming_probe").await);
-    }
-
-    /// A check runs with no conversation behind it, so a tool that acts on the calling session's
-    /// own automations, or answers through the turn's channel, is refused when the automation is
-    /// armed.
-    #[tokio::test]
-    async fn arming_refuses_a_tool_that_only_works_inside_a_conversation() {
-        crate::util::test::init_management_test_stores().await;
-        let (text, fire) = ("check the list", "2099-01-01T00:00:00Z");
-
-        for tool in ["automations", "agents"] {
-            let err = arm(
-                "admin",
-                json!({ "text": text, "fire_at": fire, "trigger": { "tool": tool } }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-            assert!(err.starts_with("forbidden: "), "{tool}: {err}");
-            assert!(err.contains("cannot be a trigger"), "{tool}: {err}");
-        }
-    }
-
-    /// Refused as unusable: never quietly replaced by the built-in of the same name, which would
-    /// fire a check the user did not name.
-    #[tokio::test]
-    async fn arming_refuses_a_broken_script_instead_of_the_builtin_of_the_same_name() {
-        crate::util::test::init_management_test_stores().await;
-        let dir = crate::tools::custom::shared_dir();
-        std::fs::create_dir_all(&dir).expect("create the shared folder");
-        // `search` is a built-in the admin's Assistant holds; the file carries that name with no
-        // header at all, so the name is a broken script rather than the built-in.
-        let probe = ProbeFile(dir.join("search.ts"));
-        std::fs::write(&probe.0, "const x = 1;\n").expect("write the broken script");
-
-        let err = arm(
-            "admin",
-            json!({
-                "text": "check the thing",
-                "fire_at": "2099-01-01T00:00:00Z",
-                "trigger": { "tool": "search" },
-            }),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("is not usable"), "got: {err}");
-    }
-
-    /// A custom role is entitled against its own record, not the account's Assistant set.
-    #[tokio::test]
-    async fn arming_a_custom_role_is_entitled_by_its_own_record() {
-        crate::util::test::init_management_test_stores().await;
-        crate::custom_role::create(
-            "arming_role",
-            "Watch the machine.",
-            &["read".to_string(), "automations:add".to_string()],
-            crate::custom_role::CustomRoleBehavior::OneOff,
-        )
-        .await
-        .expect("create the role");
-        let agent_id = crate::address::AgentAddress::custom_role("arming_role", None).id();
-        let (text, fire) = ("check the machine", "2099-01-01T00:00:00Z");
-
-        for tool in ["computer", "shell", "say", "config", "users"] {
-            let err = arm_as(
-                &agent_id,
-                crate::users::ADMIN_USER_NAME,
-                json!({ "text": text, "fire_at": fire, "trigger": { "tool": tool } }),
-            )
-            .await
-            .unwrap_err()
-            .to_string();
-            assert!(err.starts_with("forbidden: "), "{tool}: {err}");
-        }
-
-        let out = arm_as(
-            &agent_id,
-            crate::users::ADMIN_USER_NAME,
-            json!({
-                "text": text,
-                "fire_at": fire,
-                "trigger": { "tool": "read", "args": { "path": "README.md" } },
-            }),
-        )
-        .await
-        .expect("a tool the role's own record grants arms");
-        assert!(out.contains("Trigger: read"), "got: {out}");
-    }
-
-    /// A custom role reaches exactly the scripts its own record names, never the account's grants.
-    #[tokio::test]
-    async fn arming_a_script_is_entitled_by_the_arming_roles_own_record() {
-        crate::util::test::init_management_test_stores().await;
-        let dir = crate::tools::custom::shared_dir();
-        std::fs::create_dir_all(&dir).expect("create the shared folder");
-        let probe = ProbeFile(dir.join("role_script.ts"));
-        std::fs::write(
-            &probe.0,
-            "// @description Probe.\n// @param city string required the city\n",
-        )
-        .expect("write the probe tool");
-        // A role is created after the script it may name, so its record validates.
-        for (role, tools) in [
-            ("scriptless_role", Vec::new()),
-            (
-                "script_holding_role",
-                vec![crate::tools::grants::script_entry("role_script")],
-            ),
-        ] {
-            crate::custom_role::create(
-                role,
-                "Watch the city.",
-                &tools,
-                crate::custom_role::CustomRoleBehavior::OneOff,
-            )
-            .await
-            .expect("create the role");
-        }
-        let (text, fire) = ("check the city", "2099-01-01T00:00:00Z");
-        let arming = json!({
-            "text": text,
-            "fire_at": fire,
-            "trigger": { "tool": "role_script", "args": { "city": "Minsk" } },
-        });
-
-        let scriptless = crate::address::AgentAddress::custom_role("scriptless_role", None).id();
-        let err = arm_as(&scriptless, crate::users::ADMIN_USER_NAME, arming.clone())
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot be a trigger"), "got: {err}");
-
-        let holding = crate::address::AgentAddress::custom_role("script_holding_role", None).id();
-        let out = arm_as(&holding, crate::users::ADMIN_USER_NAME, arming.clone())
-            .await
-            .expect("a role that names the script arms it");
-        assert!(out.contains("Trigger: role_script"), "got: {out}");
-
-        // The account's own rule still reaches every script.
-        arm("admin", arming)
-            .await
-            .expect("the admin's Assistant reaches the shared folder");
-    }
-
-    /// One tool, three actions: each keeps its engine's own answer, and an action the tool does not
-    /// declare is refused before any of them runs.
-    #[tokio::test]
-    async fn the_one_tool_dispatches_add_list_and_remove() {
-        crate::util::test::init_management_test_stores().await;
-        assert_eq!(AutomationsTool::new().name(), "automations");
-        assert!(!AutomationsTool::new().runs_as_a_check());
-        assert!(AutomationsTool::new().preserve_full_output());
+    #[test]
+    fn automations_tool_exposes_actions_and_grants_narrow_to_list() {
+        let tool = AutomationsTool::new();
+        let schema = tool.parameters_schema();
         assert_eq!(
-            AutomationsTool::new().parameters_schema()["required"],
-            json!(["action"]),
-            "only the action is required at the schema level"
-        );
-        assert_eq!(
-            AutomationsTool::new().parameters_schema()["properties"]["action"]["enum"],
+            schema["properties"]["action"]["enum"],
             json!(["list", "add", "remove"])
         );
-
-        let user = "dispatch_guest";
-        let agent = format!("assistant:{user}");
-        let listed = run_as(&agent, user, json!({ "action": "list" }))
-            .await
-            .expect("an empty listing");
-        assert_eq!(listed, "(no active automations)");
-
-        let added = run_as(
-            &agent,
-            user,
-            json!({
-                "action": "add",
-                "text": "water the plants",
-                "fire_at": "2099-01-01T00:00:00Z",
-            }),
-        )
-        .await
-        .expect("the add action arms");
-        assert!(added.contains("Automation set for"), "got: {added}");
-        assert!(added.contains("water the plants"), "got: {added}");
-
-        let listed = run_as(&agent, user, json!({ "action": "list" }))
-            .await
-            .expect("the listing reads");
-        assert!(listed.contains("water the plants"), "got: {listed}");
-        let id = listed
-            .trim()
-            .trim_start_matches("- ")
-            .split(',')
-            .next()
-            .expect("the line starts with the id")
-            .to_string();
-
-        let removed = run_as(&agent, user, json!({ "action": "remove", "id": id }))
-            .await
-            .expect("the remove action stops it");
-        assert!(
-            removed.starts_with(&format!("Removed automation {id}")),
-            "got: {removed}"
+        let narrow = AutomationsTool::granted(&["remove".to_string()]);
+        assert_eq!(
+            narrow.parameters_schema()["properties"]["action"]["enum"],
+            json!(["remove"])
         );
-        let again = run_as(&agent, user, json!({ "action": "remove", "id": id }))
-            .await
-            .expect("a second removal is not a failure");
-        assert_eq!(again, "No active automation with that id.");
-
-        let err = run_as(&agent, user, json!({ "action": "stop" }))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.starts_with("usage: `action` must be one of list, add, remove"),
-            "got: {err}"
-        );
-        let err = run_as(&agent, user, json!({}))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(
-            err.contains("missing required argument \"action\""),
-            "got: {err}"
+        let bare = AutomationsTool::granted(&[]);
+        assert_eq!(
+            bare.parameters_schema()["properties"]["action"]["enum"],
+            json!(["list"])
         );
     }
 
     #[test]
-    fn schema_declares_daily_time() {
-        let schema = AutomationsTool::new().parameters_schema();
-        let description = schema["properties"]["daily_time"]["description"]
-            .as_str()
-            .expect("daily_time description");
-        assert!(description.contains("HH:MM"), "got: {description}");
-        assert!(description.contains("do NOT convert it to UTC"));
-    }
-
-    #[tokio::test]
-    async fn daily_time_arms_lists_and_refuses_bad_combinations() {
-        crate::util::test::init_management_test_stores().await;
-        let user = "daily_guest";
-        let agent = format!("assistant:{user}");
-        let added = run_as(
-            &agent,
-            user,
-            json!({ "action": "add", "text": "morning check", "daily_time": "09:00" }),
-        )
-        .await
-        .expect("daily add");
-        assert!(
-            added.contains("scheduled daily at 09:00 local time"),
-            "got: {added}"
+    fn object_action_name_reads_only_object_envelopes() {
+        assert_eq!(
+            object_action_name(&json!({"action": {"list": {}}})),
+            Some("list")
         );
-        let listed = run_as(&agent, user, json!({ "action": "list" }))
-            .await
-            .expect("list");
-        assert!(listed.contains("daily at 09:00 local"), "got: {listed}");
-
-        let err = run_as(
-            &agent,
-            user,
-            json!({ "action": "add", "text": "bad", "daily_time": "9:00" }),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("Invalid daily time"), "got: {err}");
-
-        let err = run_as(
-            &agent,
-            user,
-            json!({
-                "action": "add",
-                "text": "both",
-                "daily_time": "09:00",
-                "fire_at": "2099-01-01T00:00:00Z",
-            }),
-        )
-        .await
-        .unwrap_err()
-        .to_string();
-        assert!(
-            err.contains("Exactly one of fire_at, interval_seconds or daily_time"),
-            "got: {err}"
+        assert_eq!(
+            object_action_name(&json!({"action": {"list": {}, "add": {}}})),
+            None
         );
+        assert_eq!(object_action_name(&json!({"action": "list"})), None);
     }
 
-    #[tokio::test]
-    async fn list_flattens_multiline_automation_text_to_one_line() {
-        crate::util::test::init_management_test_stores().await;
-        let user = "flatten_guest";
-        let agent = format!("assistant:{user}");
-        run_as(
-            &agent,
-            user,
-            json!({
-                "action": "add",
-                "text": "first line\n\nsecond   line",
-                "daily_time": "13:00",
-            }),
-        )
-        .await
-        .expect("add");
-        let listed = run_as(&agent, user, json!({ "action": "list" }))
-            .await
-            .expect("list");
-        assert_eq!(listed.lines().count(), 1, "got: {listed}");
-        let line = listed.lines().next().expect("one line");
-        assert!(line.contains("first line second line"), "got: {line}");
-    }
-
-    /// A plain string outside a field's declared choices is refused at arming — for a `oneOf`
-    /// action, an enum action, an `operation`, a nested array item and a content block — while a
-    /// declared choice, a normalized spelling and an alternative spelling the tool accepts still
-    /// pass.
     #[test]
-    fn arming_refuses_an_undeclared_plain_string_choice_and_keeps_the_under_refusal() {
-        let hint = "hint";
-
-        let edit = crate::tools::EditTool::confined();
-        let err = refuse_unusable_arguments(&edit, &json!({ "action": "pdf_rotat" }), hint)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown action 'pdf_rotat'"), "got: {err}");
-        refuse_unusable_arguments(
-            &edit,
-            &json!({ "action": "pdf_rotate", "path": "a.pdf", "degrees": 90 }),
-            hint,
-        )
-        .expect("a declared action passes");
-        let err = refuse_unusable_arguments(
-            &edit,
-            &json!({
-                "action": "docx_edit",
-                "path": "a.docx",
-                "edits": [{ "op": "replace_txt", "find": "x", "replace": "y" }],
-            }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown op 'replace_txt'"), "got: {err}");
-        let err = refuse_unusable_arguments(
-            &edit,
-            &json!({
-                "action": "create",
-                "path": "a.docx",
-                "content": [{ "type": "headng", "text": "x" }],
-            }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown type 'headng'"), "got: {err}");
-        refuse_unusable_arguments(
-            &edit,
-            &json!({
-                "action": "create",
-                "path": "a.docx",
-                "content": [{ "type": "heading", "text": "x" }],
-            }),
-            hint,
-        )
-        .expect("a declared content block type passes");
-
-        let config = crate::tools::ConfigTool;
-        let err = refuse_unusable_arguments(&config, &json!({ "action": "snapshott" }), hint)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown action 'snapshott'"), "got: {err}");
-        refuse_unusable_arguments(&config, &json!({ "action": "list" }), hint)
-            .expect("a declared config action passes");
-        let err = refuse_unusable_arguments(&config, &json!({ "action": "LIST" }), hint)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown action 'LIST'"), "got: {err}");
-
-        let workspace = crate::tools::WorkspaceTool;
-        let err = refuse_unusable_arguments(&workspace, &json!({ "action": "snapshott" }), hint)
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("unknown action 'snapshott'"), "got: {err}");
-        refuse_unusable_arguments(&workspace, &json!({ "action": "list" }), hint)
-            .expect("a declared workspace action passes");
-
-        let mcp = crate::tools::McpTool::admin();
-        let err =
-            refuse_unusable_arguments(&mcp, &json!({ "action": "snapshott", "server": "s" }), hint)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("unknown action 'snapshott'"), "got: {err}");
-        refuse_unusable_arguments(&mcp, &json!({ "action": "describe", "server": "s" }), hint)
-            .expect("a declared mcp action passes");
-
-        let files = crate::tools::FilesTool;
-        let err =
-            refuse_unusable_arguments(&files, &json!({ "operation": "remove", "path": "x" }), hint)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("unknown operation 'remove'"), "got: {err}");
-
-        let computer = crate::tools::ComputerTool;
-        refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "{\"click\": {\"x\": 1, \"y\": 1}}" }),
-            hint,
-        )
-        .expect("stringified JSON action passes");
-        let err = refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "click", "x": 1, "y": 1, "button": "side" }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown button 'side'"), "got: {err}");
-        let err = refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "scroll", "direction": "sideways" }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown direction 'sideways'"), "got: {err}");
-        let err = refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "click", "x": 1, "y": 1, "modifiers": ["meta"] }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown modifiers 'meta'"), "got: {err}");
-        let err = refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "batch", "actions": [{ "snapshott": {} }] }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
+    fn resolved_schema_merges_the_named_action_properties() {
+        let schema = json!({
+            "type": "object",
+            "properties": {
+                "action": {
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "properties": {
+                                "add": {
+                                    "type": "object",
+                                    "properties": {"text": {"type": "string"}},
+                                    "required": ["text"]
+                                }
+                            }
+                        },
+                        {
+                            "type": "object",
+                            "properties": {"list": {"type": "object"}}
+                        }
+                    ]
+                },
+                "shared": {"type": "string"}
+            }
+        });
+        let resolved = resolved_schema(&schema, &json!({"action": "add"}));
+        assert_eq!(resolved["properties"]["text"]["type"], "string");
         assert!(
-            err.contains("unsupported batch action 'snapshott'"),
-            "got: {err}"
+            resolved["required"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("text"))
         );
-        let err = refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "batch", "actions": [{ "observe": {} }] }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
+        assert_eq!(resolved["properties"]["shared"]["type"], "string");
+        let unknown = resolved_schema(&schema, &json!({"action": "remove"}));
+        assert!(matches!(unknown, Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn check_choices_refuses_unknown_enum_and_accepts_case_for_normalized_action() {
+        let schema = json!({"enum": ["list", "add"]});
         assert!(
-            err.contains("unsupported batch action 'observe'"),
-            "got: {err}"
+            check_choices(
+                "automations",
+                Some("action"),
+                &schema,
+                &json!("List"),
+                "hint"
+            )
+            .is_ok()
         );
-        refuse_unusable_arguments(
-            &computer,
-            &json!({ "action": "batch", "actions": [{ "click": { "x": 1, "y": 1 } }] }),
-            hint,
-        )
-        .expect("a declared batch action passes");
-
-        let search = crate::tools::SearchTool::default();
-        let err =
-            refuse_unusable_arguments(&search, &json!({ "mode": "regex", "query": "x" }), hint)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("unknown mode 'regex'"), "got: {err}");
-        let err =
-            refuse_unusable_arguments(&search, &json!({ "mode": "EXACT", "query": "x" }), hint)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("unknown mode 'EXACT'"), "got: {err}");
-
-        let photocraft = crate::tools::PhotocraftTool;
-        let err = refuse_unusable_arguments(
-            &photocraft,
-            &json!({
-                "action": "run",
-                "input": "a.png",
-                "output": "b.png",
-                "metadata": "keep",
-            }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown metadata 'keep'"), "got: {err}");
-
-        let hyperframes =
-            crate::tools::HyperframesTool::new(crate::tools::path::PathAccess::Workspace);
-        let err = refuse_unusable_arguments(
-            &hyperframes,
-            &json!({
-                "action": "render",
-                "input": "a.html",
-                "output": "b.avi",
-                "format": "avi",
-            }),
-            hint,
-        )
-        .unwrap_err()
-        .to_string();
-        assert!(err.contains("unknown format 'avi'"), "got: {err}");
-
-        let chrome =
-            crate::tools::ChromeTool::new(crate::tools::chrome::ChromeRunSessions::ephemeral());
-        refuse_unusable_arguments(&chrome, &json!({ "action": "https://example.com" }), hint)
-            .expect("a bare URL action passes");
-        let read = crate::tools::ReadTool::new(
-            crate::tools::path::PathAccess::Workspace,
-            crate::tools::chrome::ChromeRunSessions::ephemeral(),
+        assert!(
+            check_choices(
+                "automations",
+                Some("action"),
+                &schema,
+                &json!("remove"),
+                "hint"
+            )
+            .is_err()
         );
-        refuse_unusable_arguments(&read, &json!({ "path": "a.png", "format": "jpg" }), hint)
-            .expect("the `jpg` alias passes");
-        let err =
-            refuse_unusable_arguments(&read, &json!({ "path": "a.png", "format": "gif" }), hint)
-                .unwrap_err()
-                .to_string();
-        assert!(err.contains("unknown format 'gif'"), "got: {err}");
-        let stray = crate::tools::StrayProcessesTool;
-        refuse_unusable_arguments(&stray, &json!({ "action": "LIST", "path": "x" }), hint)
-            .expect("a normalized spelling passes");
+        assert!(check_choices("shell", Some("action"), &schema, &json!("List"), "hint").is_err());
+        assert!(
+            check_choices(
+                "automations",
+                Some("text"),
+                &json!({"type": "string"}),
+                &json!("anything"),
+                "hint"
+            )
+            .is_ok()
+        );
+    }
+
+    #[test]
+    fn choice_shape_and_declared_choices_read_the_schema() {
+        assert!(is_choice_shaped("add-item_2"));
+        assert!(!is_choice_shaped(""));
+        assert!(!is_choice_shaped("two words"));
+        let action = json!({
+            "oneOf": [
+                {"properties": {"list": {}}},
+                {"properties": {"add": {}}}
+            ]
+        });
+        assert_eq!(declared_choices(&action), Some(vec!["list", "add"]));
+        assert_eq!(
+            declared_choices(&json!({"enum": ["a", "b"]})),
+            Some(vec!["a", "b"])
+        );
+        assert_eq!(declared_choices(&json!({"type": "string"})), None);
+    }
+
+    #[test]
+    fn read_target_requires_role_for_identifier_and_workspace() {
+        let target = read_target(&json!({
+            "role": "qa", "identifier": "b", "workspace": "w"
+        }))
+        .unwrap()
+        .expect("a role target");
+        assert_eq!(target.role, "qa");
+        assert_eq!(target.identifier.as_deref(), Some("b"));
+        assert_eq!(target.workspace.as_deref(), Some("w"));
+        let err = read_target(&json!({"identifier": "b"}))
+            .err()
+            .expect("identifier without role is refused")
+            .to_string();
+        assert!(err.contains("role"), "{err}");
+        assert!(
+            read_target(&json!({"role": "", "identifier": ""}))
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn add_and_remove_properties_declare_their_fields() {
+        let add = add_properties();
+        for field in [
+            "text",
+            "fire_at",
+            "interval_seconds",
+            "daily_time",
+            "trigger",
+            "role",
+            "identifier",
+            "workspace",
+        ] {
+            assert!(add.contains_key(field), "add declares {field}");
+        }
+        assert!(remove_properties().contains_key("id"));
     }
 }

@@ -526,11 +526,4 @@ pub(crate) mod video {
     pub(crate) async fn get_catalog() -> Option<Arc<VideoCatalog>> {
         CATALOG.get(crate::config::DEFAULT_PROVIDER_ENDPOINT).await
     }
-
-    /// Test-only, no network.
-    #[cfg(test)]
-    pub(crate) fn seed_cache(catalog: Option<Arc<VideoCatalog>>) {
-        let endpoint = crate::providers::ensure_base_url(crate::config::DEFAULT_PROVIDER_ENDPOINT);
-        CATALOG.seed(&endpoint, catalog);
-    }
 }

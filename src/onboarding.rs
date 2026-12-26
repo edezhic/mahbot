@@ -1,31 +1,32 @@
 //! Onboarding: the provider picker's choices and the Assistant kickoff that follows them.
 //!
-//! [`apply_provider_choice`] settles a confirmed choice; [`kickoff_onboarding`] persists `Finished`
-//! and routes one "hi mah bot" message through the pipeline, whose session gets the guide over the
-//! pending-guide bridge.
+//! [`apply_provider_choice`] settles a confirmed choice; [`kickoff_onboarding`] settles `Finished`,
+//! arms the guide bridge and routes one "hi mah bot" message through the pipeline in one
+//! transaction, whose session gets the guide over the pending-guide bridge.
 //!
 //! The terminal setup closes the state through [`finish_onboarding`] with no greeting.
 
 use crate::config::CONFIG_KEY_ONBOARDING_STATE;
 use crate::config::OnboardingState;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-/// CAS guard: one `kickoff_onboarding` per process, reset on a persist failure; the persisted
-/// `Finished` is the durable guard.
-static KICKOFF_FIRED: AtomicBool = AtomicBool::new(false);
-
-/// Bridge over the greeting race: `Finished` is persisted before the pipeline builds the greeting
-/// session, so the guide rides this flag into the next admin Assistant session.
-static GREETING_GUIDE_PENDING: AtomicBool = AtomicBool::new(false);
-
-/// Arm the bridge (see [`GREETING_GUIDE_PENDING`]).
-pub fn mark_greeting_guide_pending() {
-    GREETING_GUIDE_PENDING.store(true, Ordering::SeqCst);
-}
+/// The durable config key arming the onboarding guide for the next admin Assistant context build.
+const GREETING_GUIDE_PENDING_KV_KEY: &str = "onboarding_greeting_guide_pending";
 
 /// Consume it; true exactly once per kickoff.
-pub fn take_greeting_guide_pending() -> bool {
-    GREETING_GUIDE_PENDING.swap(false, Ordering::SeqCst)
+pub async fn take_greeting_guide_pending() -> bool {
+    let Some(store) = crate::config_db::CONFIG_STORE.get() else {
+        return false;
+    };
+    let armed = store
+        .get_kv(GREETING_GUIDE_PENDING_KV_KEY)
+        .await
+        .ok()
+        .flatten()
+        .is_some_and(|value| value == "1");
+    if armed {
+        let _ = store.delete_kv(GREETING_GUIDE_PENDING_KV_KEY).await;
+    }
+    armed
 }
 
 /// The three providers the picker offers.
@@ -101,9 +102,10 @@ pub async fn finish_onboarding() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Second step: with the state `Init` and a provider configured, persist `Finished` and auto-send
-/// one "hi mah bot" message through the GUI pipeline. One-shot: the `== Init` gate plus the
-/// `KICKOFF_FIRED` CAS make a re-trigger impossible.
+/// Second step: with the state `Init` and a provider configured, persist `Finished`, arm the guide
+/// bridge and place one greeting note (`sender = system`, `is_request = false`) into the admin
+/// Assistant's conversation, all in one transaction. The persisted `Finished` state is the durable
+/// one-shot guard.
 pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
     if crate::config::CONFIG.onboarding_stage() != OnboardingState::Init {
         return Ok(());
@@ -115,30 +117,51 @@ pub async fn kickoff_onboarding(user_name: &str) -> anyhow::Result<()> {
     if !crate::users::is_admin(user_name).await {
         return Ok(());
     }
-    // One attempt per process; reset on a persist failure so a later attempt retries.
-    if KICKOFF_FIRED.swap(true, Ordering::SeqCst) {
+    let conn = &crate::session::store().conn;
+    let account = user_name.to_string();
+    let conv_id = crate::db::write_tx(conn, move |tx| {
+        let account = account.clone();
+        Box::pin(async move {
+            // The durable state is the one-shot guard: re-check it under the write lock so two
+            // concurrent callers cannot both place the greeting.
+            let current = crate::config_db::get_kv_in_tx(tx, CONFIG_KEY_ONBOARDING_STATE).await?;
+            if OnboardingState::from_raw(current.as_deref()) != OnboardingState::Init {
+                return Ok::<Option<String>, anyhow::Error>(None);
+            }
+            crate::config_db::set_kv_in_tx(
+                tx,
+                CONFIG_KEY_ONBOARDING_STATE,
+                OnboardingState::Finished.as_str(),
+            )
+            .await?;
+            crate::config_db::set_kv_in_tx(tx, GREETING_GUIDE_PENDING_KV_KEY, "1").await?;
+            let assistant = crate::conversations::ensure_named_tx(
+                tx,
+                &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                    .account(account.as_str()),
+            )
+            .await?;
+            let message = crate::agent_messages::NewMessage::new(
+                assistant.id.clone(),
+                crate::agent_messages::SYSTEM,
+                "hi mah bot",
+            )
+            .request(false)
+            .workspace(assistant.folder())
+            .account(account.as_str());
+            crate::agent_messages::insert_tx(tx, &message).await?;
+            Ok(Some(assistant.id))
+        })
+    })
+    .await?;
+    let Some(conv_id) = conv_id else {
         return Ok(());
-    }
-    // Persist `Finished` first: on failure nothing was sent and the CAS is reset; on success the
-    // durable guard precedes any side effect.
-    if let Err(e) = finish_onboarding().await {
-        KICKOFF_FIRED.store(false, Ordering::SeqCst);
-        return Err(e);
-    }
-    // The greeting session is built hops later, so arm the bridge now to reach it.
-    mark_greeting_guide_pending();
-    let mut msg = crate::channels::ChannelMessage::new(user_name, "gui", "hi mah bot");
-    msg.reply_target = user_name.to_string();
-    msg.workspace = crate::users::personal_workspace_name(user_name);
-    if let Err(e) = crate::channels::inbound::accept(&mut msg).await {
-        tracing::warn!(%e, "kickoff: could not record the greeting message");
-    }
-    if let Some(tx) = crate::GUI_MESSAGE_TX.get()
-        && let Err(e) = tx.send(msg)
-    {
-        // Best-effort: the next admin Assistant session gets the guide instead.
-        tracing::error!("kickoff: failed to send 'hi mah bot' via GUI_MESSAGE_TX: {e}");
-    }
+    };
+    let _ = crate::config::CONFIG.set_string_field(
+        CONFIG_KEY_ONBOARDING_STATE,
+        OnboardingState::Finished.as_str(),
+    );
+    crate::agent_messages::wake(&conv_id);
     Ok(())
 }
 

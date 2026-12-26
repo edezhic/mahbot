@@ -506,13 +506,6 @@ pub(crate) fn is_store_lock_error(e: &anyhow::Error) -> bool {
     })
 }
 
-/// True when `e` or any cause beneath it is a store (Turso) failure — the database itself could not
-/// serve the operation, as opposed to a verdict about the data.
-pub(crate) fn is_store_error(e: &anyhow::Error) -> bool {
-    e.chain()
-        .any(|cause| cause.downcast_ref::<turso::Error>().is_some())
-}
-
 /// True when the engine reported a stale snapshot (`BusySnapshot`) that must be rolled back and
 /// retried.
 pub(crate) fn is_busy_snapshot_error(err: &turso::Error) -> bool {
@@ -3640,31 +3633,13 @@ fn quarantine_family(db_path: &Path, sources: &[(&Path, &str)]) -> bool {
     complete
 }
 
-/// Execute `work` within a transaction on `conn`, committing on success.
-///
-/// `action_label` is `&str` rather than `&'static str` so callers can include dynamic context;
-/// `ticket_id` and `action_label` feed the structured warn-level logging on failure. Thin adapter
-/// over [`with_tx_outcome`], committing whenever `work` returns `Ok`.
-pub(crate) async fn with_tx(
-    conn: &Connection,
-    ticket_id: &str,
-    action_label: &str,
-    work: impl AsyncFnOnce(&TxGuard<'_>) -> anyhow::Result<()>,
-) -> anyhow::Result<()> {
-    with_tx_outcome(conn, ticket_id, action_label, async |tx| {
-        work(tx).await?;
-        Ok(true)
-    })
-    .await
-    .map(|_| ())
-}
-
 /// Execute `work` within a transaction, letting the work choose the outcome via its return value.
 ///
 /// `Ok(true)` commits. `Ok(false)` rolls back **without** a warning: the work deliberately aborted
 /// and nothing must be written (the board layer's claim convention for expected no-ops, e.g. a CAS
 /// phase-guard miss). `Err(e)` rolls back and logs the standard warn-level messages, including
 /// `"{action_label}: transaction rolled back"`.
+#[cfg(test)]
 pub(crate) async fn with_tx_outcome(
     conn: &Connection,
     ticket_id: &str,
@@ -3742,12 +3717,9 @@ const BUSY_SNAPSHOT_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// explicitly — the engine leaves the transaction open on that error — so the deferred-rollback
 /// warning is never armed by a retry. Any other error returns immediately.
 ///
-/// `work` returns a boxed future because async closures cannot be higher-ranked over the
-/// transaction guard while remaining `Send`.
-pub(crate) async fn with_busy_snapshot_retry<T, F>(
-    conn: &Connection,
-    mut work: F,
-) -> anyhow::Result<T>
+/// `work` returns a boxed future (`|tx| Box::pin(async move { … })`): async closures cannot be
+/// higher-ranked over the transaction guard while remaining `Send` for a spawned caller.
+pub(crate) async fn write_tx<T, F>(conn: &Connection, mut work: F) -> anyhow::Result<T>
 where
     T: Send + 'static,
     F: for<'a, 'b> FnMut(
@@ -3795,6 +3767,19 @@ where
             Err(e) => return Err(e),
         }
     }
+}
+
+/// [`write_tx`] under its previous name (the test helper).
+#[cfg(test)]
+pub(crate) async fn with_busy_snapshot_retry<T, F>(conn: &Connection, work: F) -> anyhow::Result<T>
+where
+    T: Send + 'static,
+    F: for<'a, 'b> FnMut(
+        &'a TxGuard<'b>,
+    )
+        -> std::pin::Pin<Box<dyn Future<Output = anyhow::Result<T>> + Send + 'a>>,
+{
+    write_tx(conn, work).await
 }
 
 #[must_use]

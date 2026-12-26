@@ -1,5 +1,6 @@
 //! Ticket/board system — Turso-backed task management.
 
+use crate::agent_messages::{MAX_SLOT_ROWS, Status};
 use crate::db::{self, IntoParams, TxGuard, Value};
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
@@ -8,7 +9,7 @@ use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
-use tracing::{debug, info, warn};
+use tracing::{debug, error, info, warn};
 
 crate::define_store! {
     pub static BOARD: BoardStore,
@@ -40,6 +41,9 @@ pub async fn run_archive_cancelled_loop() {
 
 /// Stale-cancelled archival window (hours), used by [`run_archive_cancelled_loop`].
 const CANCELLED_ARCHIVE_HOURS: i64 = 1;
+
+/// Every [`BOUNCE_NOTICE_INTERVAL`]-th return to development the Manager gets a bounce warning.
+const BOUNCE_NOTICE_INTERVAL: i64 = 2;
 
 /// The acting identity for pipeline-driven phase transitions; stage finalizations, supersede
 /// cancels and the manual tool/GUI paths write role labels or `"user"` instead.
@@ -509,8 +513,7 @@ impl std::str::FromStr for TicketPhase {
 
 /// Bundles an `UPDATE tickets` statement with its bound parameters and the ticket id it targets.
 /// Phase transitions execute the SQL directly (their zero-row outcome needs its own explanation);
-/// the other producers go through [`PreparedUpdate::execute_no_cancel`],
-/// [`PreparedUpdate::execute_tx`] or [`PreparedUpdate::execute_and_cancel`], which use `ticket_id`
+/// the other producers go through [`PreparedUpdate::execute_and_cancel`], which uses `ticket_id`
 /// for the not-found check.
 struct PreparedUpdate {
     sql: String,
@@ -519,21 +522,6 @@ struct PreparedUpdate {
 }
 
 impl PreparedUpdate {
-    /// Execute within an existing transaction, verifying a row was affected. Does NOT cancel
-    /// agents.
-    async fn execute_tx(self, tx: &db::TxGuard<'_>) -> Result<()> {
-        let rows = tx.execute(&self.sql, self.params).await?;
-        BoardStore::ensure_ticket_found(rows, &self.ticket_id)?;
-        Ok(())
-    }
-
-    /// Execute without cancelling any agent — for post-agent operations.
-    async fn execute_no_cancel(self, conn: &db::Connection) -> Result<()> {
-        let rows = conn.execute(&self.sql, self.params).await?;
-        BoardStore::ensure_ticket_found(rows, &self.ticket_id)?;
-        Ok(())
-    }
-
     async fn execute_and_cancel(self, conn: &db::Connection) -> Result<()> {
         let rows = conn.execute(&self.sql, self.params).await?;
         BoardStore::ensure_ticket_found(rows, &self.ticket_id)?;
@@ -637,19 +625,16 @@ impl BoardStore {
         Ok(())
     }
 
-    /// Begin a transaction, generate a ticket ID, and validate prerequisites: the new id must not
+    /// Allocate the next ticket id and validate prerequisites inside `tx`: the new id must not
     /// appear in its own prerequisites, and every prerequisite must exist in the same workspace.
     ///
-    /// Callers must not call `self.conn` methods until the guard is dropped or committed —
-    /// `TxGuard` holds a tokio mutex, and that mutex plus the Turso transaction closes the TOCTOU
-    /// window. Validation runs inside the transaction through its own guard; see [`TxGuard::query`]
-    /// for why that is the only read the transaction's work may use.
-    async fn begin_tx_and_validate_prerequisites(
-        &self,
+    /// Validation runs inside the transaction through its own guard; see [`TxGuard::query`] for why
+    /// that is the only read the transaction's work may use.
+    async fn allocate_ticket_id_tx(
+        tx: &TxGuard<'_>,
         workspace_name: &str,
         prerequisites: &[String],
-    ) -> Result<(TxGuard<'_>, String)> {
-        let tx = self.conn.begin_tx().await?;
+    ) -> Result<String> {
         // Seed-then-bump, not the engine's unusable `ON CONFLICT ... DO UPDATE` form: the new id
         // has to be read back. A fresh workspace seeds `next_id` at 0, then the bump stores 1 and
         // returns `next_id - 1` — the first ticket is still `<workspace>-0`.
@@ -672,20 +657,23 @@ impl BoardStore {
             !prerequisites.contains(&id),
             "Ticket cannot depend on itself: {id}"
         );
-        // Validate prerequisites inside the transaction — see [`TxGuard::query`].
-        Self::validate_prerequisites(&tx, prerequisites, workspace_name).await?;
-        Ok((tx, id))
+        Self::validate_prerequisites(tx, prerequisites, workspace_name).await?;
+        Ok(id)
     }
 
     pub(crate) async fn create_ticket(&self, params: &TicketParams) -> Result<String> {
-        let (tx, id) = self
-            .begin_tx_and_validate_prerequisites(&params.workspace_name, &params.prerequisites)
-            .await?;
-
-        Self::insert_ticket_tx(&tx, &id, params, None).await?;
-
-        tx.commit().await?;
-        Ok(id)
+        let params = params.clone();
+        crate::db::write_tx(&self.conn, move |tx| {
+            let params = params.clone();
+            Box::pin(async move {
+                let id =
+                    Self::allocate_ticket_id_tx(tx, &params.workspace_name, &params.prerequisites)
+                        .await?;
+                Self::insert_ticket_tx(tx, &id, &params, None).await?;
+                Ok(id)
+            })
+        })
+        .await
     }
 
     pub(crate) async fn supersede_and_create(
@@ -698,64 +686,78 @@ impl BoardStore {
             !params.prerequisites.iter().any(|p| p == supersede_id),
             "Ticket cannot supersede and depend on the same ticket: {supersede_id}"
         );
+        let supersede_id = supersede_id.to_string();
+        let params = params.clone();
+        let actor = actor.to_string();
+        let cancel_id = supersede_id.clone();
+        let (new_id, stopped) = crate::db::write_tx(&self.conn, move |tx| {
+            let supersede_id = supersede_id.clone();
+            let params = params.clone();
+            let actor = actor.clone();
+            Box::pin(async move {
+                let new_id =
+                    Self::allocate_ticket_id_tx(tx, &params.workspace_name, &params.prerequisites)
+                        .await?;
 
-        let (tx, new_id) = self
-            .begin_tx_and_validate_prerequisites(&params.workspace_name, &params.prerequisites)
-            .await?;
+                // Verify the superseded ticket exists, is in the same workspace and is not
+                // finished.
+                let rows = tx
+                    .query(
+                        "SELECT workspace_name, phase FROM tickets WHERE id = ?1",
+                        db::params![supersede_id.as_str()],
+                    )
+                    .await?;
+                let row = rows.into_iter().next().ok_or_else(|| {
+                    anyhow::anyhow!("Superseded ticket not found: {supersede_id}")
+                })?;
+                let old_ws: String = row.get(0)?;
+                let old_phase: String = row.get(1)?;
+                anyhow::ensure!(
+                    old_ws == params.workspace_name,
+                    "Superseded ticket {supersede_id} belongs to workspace '{old_ws}', \
+                     not the current workspace '{}'. \
+                     Cross-workspace supersede is not allowed.",
+                    params.workspace_name,
+                );
+                if old_phase == TicketPhase::Done.as_ref() {
+                    return Err(Self::finished_ticket_error(&supersede_id, "superseded"));
+                }
 
-        // Verify the superseded ticket exists, is in the same workspace and is not finished.
-        let rows = tx
-            .query(
-                "SELECT workspace_name, phase FROM tickets WHERE id = ?1",
-                db::params![supersede_id],
-            )
-            .await?;
-        let row = rows
-            .into_iter()
-            .next()
-            .ok_or_else(|| anyhow::anyhow!("Superseded ticket not found: {supersede_id}"))?;
-        let old_ws: String = row.get(0)?;
-        let old_phase: String = row.get(1)?;
-        anyhow::ensure!(
-            old_ws == params.workspace_name,
-            "Superseded ticket {supersede_id} belongs to workspace '{old_ws}', \
-             not the current workspace '{}'. \
-             Cross-workspace supersede is not allowed.",
-            params.workspace_name,
-        );
-        if old_phase == TicketPhase::Done.as_ref() {
-            return Err(Self::finished_ticket_error(supersede_id, "superseded"));
-        }
+                let now = db::now();
+                let cancelled_rows = tx
+                    .execute(
+                        "UPDATE tickets SET phase = ?1, updated_at = ?2, \
+                         superseded_by = ?4, is_archived = 1, \
+                         last_transition_actor = ?5 \
+                         WHERE id = ?3 AND phase <> 'done'",
+                        db::params![
+                            TicketPhase::Cancelled.as_ref(),
+                            now,
+                            supersede_id.as_str(),
+                            new_id.as_str(),
+                            actor.as_str(),
+                        ],
+                    )
+                    .await?;
+                Self::ensure_ticket_found(cancelled_rows, &supersede_id)?;
+                let stopped = stop_ticket_stage_tx(tx, &supersede_id).await?;
 
-        let now = db::now();
-        let cancelled_rows = tx
-            .execute(
-                "UPDATE tickets SET phase = ?1, updated_at = ?2, \
-                 superseded_by = ?4, is_archived = 1, \
-                 last_transition_actor = ?5 \
-                 WHERE id = ?3 AND phase <> 'done'",
-                db::params![
-                    TicketPhase::Cancelled.as_ref(),
-                    now,
-                    supersede_id,
-                    new_id.as_str(),
-                    actor,
-                ],
-            )
-            .await?;
-        Self::ensure_ticket_found(cancelled_rows, supersede_id)?;
+                Self::insert_ticket_tx(tx, &new_id, &params, Some(&supersede_id)).await?;
 
-        Self::insert_ticket_tx(&tx, &new_id, params, Some(supersede_id)).await?;
+                Self::rewire_dependents_tx(tx, &supersede_id, &new_id, &params.workspace_name)
+                    .await?;
 
-        Self::rewire_dependents_tx(&tx, supersede_id, &new_id, &params.workspace_name).await?;
-
-        // Cancel agents BEFORE the commit: a crash between commit and cancellation would leave a
-        // Cancelled ticket with agents still running.
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(supersede_id);
-
-        // No chronicle push: supersede is only reachable through agent tools, which are silent.
-        tx.commit().await?;
-
+                // No chronicle push: supersede is only reachable through agent tools, which are
+                // silent.
+                Ok((new_id, stopped))
+            })
+        })
+        .await?;
+        // The stage rows are already stopped in the transaction; cancel the ticket's live agents
+        // after it commits (never inside a retried transaction).
+        crate::agent_messages::signal_stopped(&stopped);
+        crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&cancel_id);
+        crate::agent_messages::settle_cleanups().await;
         Ok(new_id)
     }
 
@@ -1078,16 +1080,26 @@ impl BoardStore {
         }
     }
 
-    /// Update ticket phase. Always cancels running agents.
+    /// Update ticket phase. Stops the ticket's stage inside the transition transaction and cancels
+    /// its live agents after commit; the pipeline's own transitions notify the workspace Manager
+    /// separately.
     pub async fn transition_to(
         &self,
         ticket_id: &str,
         target_phase: TicketPhase,
         actor: &str,
     ) -> Result<()> {
-        let prepared = Self::build_transition_sql(ticket_id, None, target_phase, actor);
-        let rows = self.conn.execute(&prepared.sql, prepared.params).await?;
-        if rows == 0 {
+        let ticket_id_owned = ticket_id.to_string();
+        let actor_owned = actor.to_string();
+        let stopped = crate::db::write_tx(&self.conn, move |tx| {
+            let ticket_id = ticket_id_owned.clone();
+            let actor = actor_owned.clone();
+            Box::pin(async move {
+                Self::transition_to_tx(tx, &ticket_id, None, target_phase, &actor).await
+            })
+        })
+        .await?;
+        let Some(stopped) = stopped else {
             let current = self.get_ticket_phase(ticket_id).await?;
             if Self::is_finished_phase_refusal(current, target_phase) {
                 return Err(Self::finished_transition_error(ticket_id, target_phase));
@@ -1100,26 +1112,53 @@ impl BoardStore {
                 ),
                 None => anyhow::anyhow!("Ticket {ticket_id} not found"),
             });
-        }
-        crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(ticket_id);
-        // A move ends the ticket's stages: a terminal transition completes its phase jobs
-        // (idempotent), so a manual Done/Cancelled leaves no lingering 'launched' job. Any move
-        // also drops a wait suspended by a pause — its rounds and queued result would be consumed
-        // as findings by a later run.
-        if let Some(session) = crate::session::SESSIONS.get() {
-            if target_phase.is_terminal() {
-                let _ = crate::jobs::complete_ticket_phase_jobs(&session.conn, ticket_id).await;
-            } else if let Err(e) = crate::jobs::end_ticket_stages(&session.conn, ticket_id).await {
-                warn!(ticket = %ticket_id, error = %e, "Failed to end a moved ticket's stages");
-            }
-        }
+        };
+        crate::agent_messages::signal_stopped(&stopped);
+        finish_transition(ticket_id).await;
         Ok(())
     }
 
-    /// Transactional variant of [`transition_to`](Self::transition_to). Does NOT cancel registered
-    /// agents — the caller cancels them before `tx.commit()`.
+    /// Record the commit a sanitation pass produced. Not a phase change, so no transition actor.
+    pub(crate) async fn set_commit_info(
+        &self,
+        ticket_id: &str,
+        hash: &str,
+        lines_added: i64,
+        lines_removed: i64,
+    ) -> Result<()> {
+        self.conn
+            .execute(
+                "UPDATE tickets SET commit_hash = ?1, lines_added = ?2, lines_removed = ?3, \
+                 updated_at = ?4 WHERE id = ?5",
+                db::params![hash, lines_added, lines_removed, db::now(), ticket_id],
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Record the reviewed content base — what the code reviewers were handed, read before the
+    /// round's participants ran. `None` clears it, making the ticket never-reviewed.
+    pub(crate) async fn set_reviewed_base(
+        &self,
+        ticket_id: &str,
+        head: Option<&str>,
+        tree: Option<&str>,
+    ) -> Result<()> {
+        let prepared = Self::build_ticket_update_with_updated_at(
+            "reviewed_head = ?, reviewed_tree = ?",
+            vec![Value::from(head), Value::from(tree)],
+            ticket_id,
+        );
+        let rows = self.conn.execute(&prepared.sql, prepared.params).await?;
+        Self::ensure_ticket_found(rows, ticket_id)
+    }
+
+    /// Transactional variant of [`transition_to`](Self::transition_to). Stops the ticket's stage
+    /// rows in the transaction and returns the conversations whose rows were stopped (the caller
+    /// signals their live turns after commit); it does NOT cancel registered agents inside the
+    /// transaction.
     ///
-    /// `Ok(true)` when the guard matched and the row was updated; `Ok(false)` when no row matched,
+    /// `Some(stopped)` when the guard matched and the row was updated; `None` when no row matched,
     /// the board layer's expected no-op. A `done` ticket asked to move elsewhere is the exception:
     /// it returns the finished-ticket refusal as an error.
     pub(crate) async fn transition_to_tx(
@@ -1128,10 +1167,10 @@ impl BoardStore {
         expected_phase: Option<TicketPhase>,
         target_phase: TicketPhase,
         actor: &str,
-    ) -> Result<bool> {
+    ) -> Result<Option<Vec<String>>> {
         let prepared = Self::build_transition_sql(ticket_id, expected_phase, target_phase, actor);
         if tx.execute(&prepared.sql, prepared.params).await? > 0 {
-            return Ok(true);
+            return Ok(Some(stop_ticket_stage_tx(tx, ticket_id).await?));
         }
         let current = tx
             .query_map_strict(
@@ -1148,7 +1187,7 @@ impl BoardStore {
         if Self::is_finished_phase_refusal(current, target_phase) {
             return Err(Self::finished_transition_error(ticket_id, target_phase));
         }
-        Ok(false)
+        Ok(None)
     }
 
     /// Whether a zero-row phase write was refused by the finished-ticket rule: the ticket is `done`
@@ -1178,49 +1217,6 @@ impl BoardStore {
         Ok(())
     }
 
-    pub(crate) async fn set_commit_info_tx(
-        tx: &TxGuard<'_>,
-        ticket_id: &str,
-        hash: &str,
-        lines_added: i64,
-        lines_removed: i64,
-    ) -> Result<()> {
-        debug_assert!(
-            lines_added >= 0,
-            "lines_added must be non-negative: {lines_added}"
-        );
-        debug_assert!(
-            lines_removed >= 0,
-            "lines_removed must be non-negative: {lines_removed}"
-        );
-        let prepared = Self::build_ticket_update_with_updated_at(
-            "commit_hash = ?, lines_added = ?, lines_removed = ?",
-            vec![
-                Value::from(hash),
-                Value::from(lines_added),
-                Value::from(lines_removed),
-            ],
-            ticket_id,
-        );
-        prepared.execute_tx(tx).await
-    }
-
-    /// Record the reviewed content base — what the code reviewers were handed, read before the
-    /// round's participants ran. `None` clears it, making the ticket never-reviewed.
-    pub(crate) async fn set_reviewed_base(
-        &self,
-        ticket_id: &str,
-        head: Option<&str>,
-        tree: Option<&str>,
-    ) -> Result<()> {
-        let prepared = Self::build_ticket_update_with_updated_at(
-            "reviewed_head = ?, reviewed_tree = ?",
-            vec![Value::from(head), Value::from(tree)],
-            ticket_id,
-        );
-        prepared.execute_no_cancel(&self.conn).await
-    }
-
     /// Increment the return-to-development counter atomically with the bounce-back transition.
     /// Returns the post-increment count.
     pub(crate) async fn increment_bounce_count_tx(
@@ -1244,10 +1240,10 @@ impl BoardStore {
 
     /// Add a comment to a ticket (append-only).
     ///
-    /// After persisting it, the comment is routed to any running agents on this ticket as a SOFT
-    /// DEFERRED message consumed at the start of the agent's next tool round — it never cancels the
-    /// agent. With no agent registered, the next one working the ticket surfaces it: a resumed
-    /// deterministic stage session injects outstanding comments at the empty-message resume point.
+    /// A comment from a user, Manager, Assistant or system is delivered as a note row to every
+    /// live stage-slot conversation; a stage's own comment is marked delivered immediately. With
+    /// no live slot, the comment waits until a slot's first row renders the ticket snapshot, or is
+    /// marked immediately when no stage pass is active.
     pub async fn add_comment(
         &self,
         ticket_id: &str,
@@ -1255,110 +1251,54 @@ impl BoardStore {
         role_name: Option<&str>,
         content: &str,
     ) -> Result<()> {
-        // Masked once, here: the same text is persisted AND routed into the context of every
-        // running agent on the ticket.
-        let content = crate::util::control_token::neutralize(content);
-        crate::db::with_tx(&self.conn, ticket_id, "add comment", async |tx| {
-            Self::add_comment_tx(tx, ticket_id, role, role_name, content.as_ref()).await
+        let conn = &self.conn;
+        let ticket_id = ticket_id.to_string();
+        let role = role.to_string();
+        let role_name = role_name.map(str::to_string);
+        let content = content.to_string();
+        let slots = crate::db::write_tx(conn, move |tx| {
+            let ticket_id = ticket_id.clone();
+            let role = role.clone();
+            let role_name = role_name.clone();
+            let content = content.clone();
+            Box::pin(async move {
+                Self::add_comment_tx(tx, &ticket_id, &role, role_name.as_deref(), &content).await
+            })
         })
         .await?;
-
-        self.route_comment_to_agents(ticket_id, role, content.as_ref())
-            .await;
-
+        for slot in slots {
+            crate::agent_messages::wake(&slot);
+        }
         Ok(())
     }
 
-    /// Route a newly-persisted comment to any running agents assigned to the ticket, through the
-    /// message router. Best-effort — failures are logged.
-    async fn route_comment_to_agents(&self, ticket_id: &str, role: &str, content: &str) {
-        // Best-effort: with no sessions store (e.g. a board-only test) there are no agents to route
-        // to.
-        let Some(sessions) = crate::session::SESSIONS.get() else {
-            return;
-        };
-        let ticket = match self.get_ticket(ticket_id).await {
-            Ok(Some(t)) => t,
-            Ok(None) => {
-                warn!(ticket = %ticket_id, "Comment routing: ticket not found");
-                return;
-            }
-            Err(e) => {
-                warn!(ticket = %ticket_id, error = %e, "Comment routing: failed to fetch ticket");
-                return;
-            }
-        };
-
-        let active =
-            match crate::jobs::list_running_agents_for_ticket(&sessions.conn, ticket_id).await {
-                Ok(agents) if !agents.is_empty() => agents,
-                Ok(_) => return, // No running agents
-                Err(e) => {
-                    warn!(
-                        ticket = %ticket_id,
-                        error = %e,
-                        "Comment routing: failed to read running agents",
-                    );
-                    return;
-                }
-            };
-
-        for agent_id in active {
-            if agent_id.is_empty() {
-                continue;
-            }
-
-            // The commenter's role, falling back to Manager when it does not parse as a standard
-            // Role (e.g. "engineer_1" from parallel verdicts) — pipeline agents get comments by
-            // direct inbox delivery, so `AgentJob.role` never matters.
-            let commenter_role = role.parse::<crate::Role>().unwrap_or(crate::Role::Manager);
-
-            let job = crate::agent::message_router::AgentJob::new(
-                content.to_string(),
-                ticket.workspace_name.clone(),
-                role.to_string(),
-                String::new(),
-                crate::agent::message_router::MessageKind::TicketComment,
-                commenter_role,
-            );
-
-            if crate::agent::message_router::try_route(&agent_id, job) {
-                debug!(
-                    ticket = %ticket_id,
-                    agent = %agent_id,
-                    "Routed comment to running agent",
-                );
-            }
-        }
-    }
-
-    /// Transactional [`add_comment`](Self::add_comment): masks `content` and inserts the comment,
-    /// without committing, routing or rollback. It does NOT route to running agents — every current
-    /// caller is a post-agent phase; a mid-execution caller must use `add_comment` or call
-    /// [`route_comment_to_agents`](Self::route_comment_to_agents) after the commit.
-    ///
-    /// Masking here is the write half of the ticket-comment rule: a comment is read back into other
-    /// agents' prompts and the GUI.
+    /// Transactional [`add_comment`](Self::add_comment): masks `content`, inserts the comment, and
+    /// delivers it to every live stage-slot conversation in the same transaction. Returns the slot
+    /// conversations that received a note row so the caller can wake them after commit.
     pub(crate) async fn add_comment_tx(
         tx: &TxGuard<'_>,
         ticket_id: &str,
         role: &str,
         role_name: Option<&str>,
         content: &str,
-    ) -> Result<()> {
+    ) -> Result<Vec<String>> {
         let content = crate::util::control_token::neutralize(content);
         let comment_id = crate::generate_id();
         let now = db::now();
+        let stage_comment = is_stage_comment_role(role);
+        let delivered_at: Option<&str> = stage_comment.then_some(now.as_str());
         tx.execute(
-            "INSERT INTO ticket_comments (id, ticket_id, role, role_name, content, created_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            "INSERT INTO ticket_comments \
+             (id, ticket_id, role, role_name, content, created_at, delivered_at) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             db::params![
-                comment_id,
+                comment_id.as_str(),
                 ticket_id,
                 role,
                 role_name,
                 content.as_ref(),
-                now.as_str()
+                now.as_str(),
+                delivered_at
             ],
         )
         .await?;
@@ -1367,7 +1307,51 @@ impl BoardStore {
             db::params![now.as_str(), ticket_id],
         )
         .await?;
-        Ok(())
+
+        if stage_comment {
+            return Ok(Vec::new());
+        }
+        let slots = live_slot_conversations_tx(tx, ticket_id).await?;
+        if slots.is_empty() {
+            // With no live slot a comment waits for the pass's first slot (a fresh slot
+            // conversation renders the whole ticket); once the stage finished there is no more
+            // slot to wait for.
+            if active_stage_row_tx(tx, ticket_id).await?.is_none() {
+                mark_comment_delivered_tx(tx, &comment_id).await?;
+            }
+            return Ok(Vec::new());
+        }
+        let workspace: String = tx
+            .query(
+                "SELECT workspace_name FROM tickets WHERE id = ?1",
+                db::params![ticket_id],
+            )
+            .await?
+            .first()
+            .and_then(|row| row.get::<String>(0).ok())
+            .unwrap_or_default();
+        let sender = if role.starts_with("user:") {
+            role.to_string()
+        } else {
+            crate::agent_messages::SYSTEM.to_string()
+        };
+        for slot in &slots {
+            let note = crate::agent_messages::NewMessage::new(
+                slot.clone(),
+                sender.clone(),
+                content.as_ref(),
+            )
+            .request(false)
+            .workspace(workspace.clone())
+            .work(Some(comment_work(&comment_id)));
+            crate::agent_messages::insert_tx(tx, &note).await?;
+        }
+        // A slot conversation between rows receives the comment with its next row; only when none
+        // is waiting is this the last delivery.
+        if !awaiting_slot_conversations_tx(tx, ticket_id).await? {
+            mark_comment_delivered_tx(tx, &comment_id).await?;
+        }
+        Ok(slots)
     }
 
     /// Every comment on a ticket, oldest first, with control tokens masked on READ too: a comment
@@ -1888,6 +1872,446 @@ pub(crate) fn archive_reply(result: Result<u64>) -> String {
             if n == 1 { "" } else { "s" }
         ),
         Err(e) => format!("Failed to archive tickets: {e}"),
+    }
+}
+
+/// Whether a comment's author is the stage itself (anything other than a user, Manager,
+/// Assistant or the system): a stage's own comment is marked delivered immediately and never
+/// routed back into its own live slots.
+fn is_stage_comment_role(role: &str) -> bool {
+    !role.starts_with("user:")
+        && role != crate::Role::Manager.as_str()
+        && role != crate::Role::Assistant.as_str()
+        && role != crate::agent::role::SYSTEM_ROLE
+}
+
+/// Mark one comment delivered inside the caller's transaction.
+async fn mark_comment_delivered_tx(tx: &TxGuard<'_>, comment_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE ticket_comments SET delivered_at = ?1 WHERE id = ?2 AND delivered_at IS NULL",
+        db::params![db::now(), comment_id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The `work` JSON a comment note carries: the comment it delivers, so a retry row placed in the
+/// same slot conversation does not deliver the same comment twice.
+#[must_use]
+pub(crate) fn comment_work(comment_id: &str) -> serde_json::Value {
+    serde_json::json!({ "comment_id": comment_id })
+}
+
+/// The undelivered comments of a ticket, oldest first, as `(comment id, content)`. Called when a
+/// slot row is placed: a fresh slot conversation renders the whole ticket in its snapshot, and a
+/// retry row carries the comments the slot conversation has not seen yet.
+pub(crate) async fn undelivered_comments_tx(
+    tx: &TxGuard<'_>,
+    ticket_id: &str,
+) -> Result<Vec<(String, String)>> {
+    let rows = tx
+        .query(
+            "SELECT id, content FROM ticket_comments \
+             WHERE ticket_id = ?1 AND delivered_at IS NULL ORDER BY created_at ASC",
+            db::params![ticket_id],
+        )
+        .await?;
+    let mut out = Vec::with_capacity(rows.len());
+    for row in &rows {
+        out.push((
+            row.get::<String>(0)?,
+            crate::util::control_token::neutralize_owned(row.get::<String>(1)?),
+        ));
+    }
+    Ok(out)
+}
+
+/// Whether a comment note already went to `slot`: a live slot received the comment as a note row
+/// when it was added, so its retry row must not deliver it again.
+pub(crate) async fn comment_noted_to_tx(
+    tx: &TxGuard<'_>,
+    slot: &str,
+    comment_id: &str,
+) -> Result<bool> {
+    let rows = tx
+        .query(
+            "SELECT work FROM agent_messages WHERE addressee = ?1 AND work IS NOT NULL",
+            db::params![slot],
+        )
+        .await?;
+    for row in &rows {
+        let raw: Option<String> = row.get(0).ok().flatten();
+        let Some(work) = raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        else {
+            continue;
+        };
+        if work.get("comment_id").and_then(serde_json::Value::as_str) == Some(comment_id) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub(crate) async fn mark_comments_delivered_tx(tx: &TxGuard<'_>, ticket_id: &str) -> Result<()> {
+    tx.execute(
+        "UPDATE ticket_comments SET delivered_at = ?1 \
+         WHERE ticket_id = ?2 AND delivered_at IS NULL",
+        db::params![db::now(), ticket_id],
+    )
+    .await?;
+    Ok(())
+}
+
+/// The ticket's active stage row: the unfinished top-level row of its stage conversation.
+pub(crate) async fn active_stage_row_tx(tx: &TxGuard<'_>, ticket_id: &str) -> Result<Option<i64>> {
+    let rows = tx
+        .query(
+            "SELECT m.id FROM agent_messages m \
+             JOIN conversations c ON c.id = m.addressee \
+             WHERE c.kind = 'stage' AND c.ticket = ?1 AND m.parent IS NULL \
+               AND m.status IN ('queued', 'running') ORDER BY m.id DESC LIMIT 1",
+            db::params![ticket_id],
+        )
+        .await?;
+    Ok(rows.first().and_then(|row| row.get::<i64>(0).ok()))
+}
+
+/// The active pass's live slot conversations: the slot conversations of the ticket's active stage
+/// row that have an unfinished (`queued`/`running`) row. A slot conversation carries the ticket
+/// through `(parent, step)`, not its own `ticket` column.
+async fn live_slot_conversations_tx(tx: &TxGuard<'_>, ticket_id: &str) -> Result<Vec<String>> {
+    let Some(stage_row_id) = active_stage_row_tx(tx, ticket_id).await? else {
+        return Ok(Vec::new());
+    };
+    let rows = tx
+        .query(
+            "SELECT DISTINCT s.addressee FROM agent_messages s \
+             JOIN conversations c ON c.id = s.addressee \
+             WHERE s.parent = ?1 AND c.kind = 'stage-slot' \
+               AND EXISTS (SELECT 1 FROM agent_messages m \
+                           WHERE m.addressee = s.addressee \
+                             AND m.status IN ('queued', 'running'))",
+            db::params![stage_row_id],
+        )
+        .await?;
+    let mut slots = Vec::with_capacity(rows.len());
+    for row in &rows {
+        slots.push(row.get::<String>(0)?);
+    }
+    Ok(slots)
+}
+
+/// Whether the ticket's active stage pass has an existing slot conversation that is between rows
+/// and will receive another row: its latest row failed or its answer did not parse, and the slot
+/// still has rows left. Such a slot receives an undelivered comment with its next row, so the
+/// comment must not be marked delivered yet. A settled slot, a slot of an earlier pass and a
+/// stopped slot do not count.
+pub(crate) async fn awaiting_slot_conversations_tx(
+    tx: &TxGuard<'_>,
+    ticket_id: &str,
+) -> Result<bool> {
+    let Some(stage_row_id) = active_stage_row_tx(tx, ticket_id).await? else {
+        return Ok(false);
+    };
+    let Some(phase) = stage_row_phase_tx(tx, stage_row_id).await? else {
+        return Ok(false);
+    };
+    let rows = tx
+        .query(
+            "SELECT step, status, answer FROM agent_messages \
+             WHERE parent = ?1 AND step IS NOT NULL ORDER BY id DESC",
+            db::params![stage_row_id],
+        )
+        .await?;
+    let mut per_step: std::collections::HashMap<i64, (i64, Status, Option<String>)> =
+        std::collections::HashMap::new();
+    for row in &rows {
+        let step: i64 = row.get(0)?;
+        let status_raw: String = row.get(1)?;
+        let Some(status) = Status::parse(&status_raw) else {
+            continue;
+        };
+        let entry = per_step.entry(step).or_insert((0, status, None));
+        entry.0 += 1;
+        if entry.0 == 1 {
+            entry.1 = status;
+            entry.2 = row.get::<Option<String>>(2).ok().flatten();
+        }
+    }
+    Ok(per_step.values().any(|(count, status, answer)| {
+        if status.is_unfinished() || *count >= i64::try_from(MAX_SLOT_ROWS).unwrap_or(i64::MAX) {
+            return false;
+        }
+        match status {
+            Status::Failed => true,
+            Status::Done => !crate::pipeline::stage_engine::slot_answer_parses(
+                phase,
+                answer.as_deref().unwrap_or_default(),
+            ),
+            _ => false,
+        }
+    }))
+}
+
+/// The phase a stage row's `work` plan names.
+async fn stage_row_phase_tx(tx: &TxGuard<'_>, row_id: i64) -> Result<Option<TicketPhase>> {
+    let rows = tx
+        .query(
+            "SELECT work FROM agent_messages WHERE id = ?1",
+            db::params![row_id],
+        )
+        .await?;
+    Ok(rows
+        .first()
+        .and_then(|row| row.get::<Option<String>>(0).ok().flatten())
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|work| {
+            work.get("phase")
+                .and_then(serde_json::Value::as_str)
+                .and_then(|phase| phase.parse().ok())
+        }))
+}
+
+/// Stop a ticket's stage conversations inside the caller's transaction: every unfinished row
+/// addressed to a `stage` conversation of the ticket is stopped.
+async fn stop_ticket_stage_tx(tx: &TxGuard<'_>, ticket_id: &str) -> Result<Vec<String>> {
+    let rows = tx
+        .query(
+            "SELECT id FROM conversations WHERE kind = 'stage' AND ticket = ?1",
+            db::params![ticket_id],
+        )
+        .await?;
+    let mut stopped = Vec::new();
+    for row in &rows {
+        let stage_id: String = row.get(0)?;
+        for conv in
+            crate::agent_messages::stop_for_addressee_tx(tx, &stage_id, Some("the ticket moved"))
+                .await?
+        {
+            crate::agent_messages::push_distinct(&mut stopped, conv);
+        }
+    }
+    Ok(stopped)
+}
+
+/// The post-transition side effects: cancel the ticket's live agents after the transition
+/// committed. The ticket's stage rows are stopped in the transition transaction itself.
+pub(crate) async fn finish_transition(ticket_id: &str) {
+    crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(ticket_id);
+    crate::agent_messages::settle_cleanups().await;
+}
+
+/// Run a transition's post-commit side effects: cancel the ticket's live agents, then wake the
+/// slot conversations and the Manager conversation that received notes.
+pub(crate) async fn after_transition(ticket_id: &str, slots: &[String], manager_id: Option<&str>) {
+    finish_transition(ticket_id).await;
+    for slot in slots {
+        crate::agent_messages::wake(slot);
+    }
+    if let Some(manager_id) = manager_id {
+        crate::agent_messages::wake(manager_id);
+    }
+}
+
+/// Apply a ticket transition, its comments, the optional bounce increment and the Manager's note
+/// (whose context `blocks` were read before the transaction) inside the caller's transaction.
+/// Returns `Some((stopped, slots, manager))` when the transition applied: the conversations whose
+/// rows the transition stopped (to signal after commit), the live slot conversations that received
+/// a comment note and the Manager conversation that received a note (both to wake after commit via
+/// [`after_transition`]). `None` when the guard matched no row.
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn transition_with_notice_tx(
+    tx: &TxGuard<'_>,
+    ticket: &Ticket,
+    source: Option<TicketPhase>,
+    target: TicketPhase,
+    actor: &str,
+    comments: &[(&str, Option<&str>, &str)],
+    increment_bounce: bool,
+    blocks: &[String],
+) -> Result<Option<(Vec<String>, Vec<String>, Option<String>)>> {
+    let Some(stopped) = BoardStore::transition_to_tx(tx, &ticket.id, source, target, actor).await?
+    else {
+        return Ok(None);
+    };
+    if increment_bounce {
+        BoardStore::increment_bounce_count_tx(tx, &ticket.id).await?;
+    }
+    let mut slots = Vec::new();
+    for (role, role_name, content) in comments {
+        slots.extend(BoardStore::add_comment_tx(tx, &ticket.id, role, *role_name, content).await?);
+    }
+    let manager_id = notify_transition_tx(tx, ticket, source, target, actor, blocks).await?;
+    Ok(Some((stopped, slots, manager_id)))
+}
+
+/// The context blocks a transition's Manager note carries, read BEFORE the transition
+/// transaction: the chronicle's `<ticket-updates>` block (CDC flushed first) and, for a `Failed`
+/// target, the failure notification with the failure details and workspace status. A bounce that
+/// lands on the notice grid carries the Manager's bounce warning.
+pub(crate) async fn transition_blocks(
+    ticket: &Ticket,
+    target: TicketPhase,
+    increment_bounce: bool,
+    failure_comment: Option<&str>,
+) -> Vec<String> {
+    if crate::session::SESSIONS.get().is_none() {
+        return Vec::new();
+    }
+    let Ok(Some(ws)) = crate::workspace::store()
+        .get_by_name(&ticket.workspace_name)
+        .await
+    else {
+        error!(
+            ticket = %ticket.id,
+            workspace_name = %ticket.workspace_name,
+            "Workspace resolution failed — notification skipped"
+        );
+        return Vec::new();
+    };
+    if let Err(e) = crate::db::cdc::drain_once(&store().conn).await {
+        warn!(
+            ticket = %ticket.id,
+            error = %e,
+            "CDC flush before Manager notification failed",
+        );
+    }
+    let drained = crate::pipeline::chronicle::drain(&ws.name).await;
+    let mut blocks = vec![drained];
+    if target == TicketPhase::Failed {
+        let failure_details = match failure_comment {
+            Some(comment) if !comment.is_empty() => comment.to_string(),
+            _ => last_comment_as_failure_details(&ticket.id).await,
+        };
+        let workspace_status = pause_status_sentence(ws.paused);
+        blocks.push(crate::prompt::substitute(
+            &crate::prompt::load_prompt("pipeline/failure_notification.md"),
+            &[
+                ("{{failure_details}}", &failure_details),
+                ("{{workspace_status}}", &workspace_status),
+            ],
+        ));
+    }
+    // `bounce_count` is the count before this bounce's increment, so matching on the new count
+    // exactly (never `>=`) keeps each warning once per ticket.
+    if increment_bounce {
+        let next = ticket.bounce_count + 1;
+        if next % BOUNCE_NOTICE_INTERVAL == 0 {
+            blocks.push(crate::prompt::substitute(
+                &crate::prompt::load_prompt("pipeline/bounce_warning.md"),
+                &[
+                    ("{{ticket_id}}", &ticket.id),
+                    ("{{bounce_count}}", &next.to_string()),
+                ],
+            ));
+        }
+    }
+    blocks
+}
+
+/// Hand the workspace Manager a note row about a ticket transition inside the caller's
+/// transaction, with the transition digest and the pre-read context blocks. Returns the Manager
+/// conversation id to wake after commit.
+async fn notify_transition_tx(
+    tx: &TxGuard<'_>,
+    ticket: &Ticket,
+    source: Option<TicketPhase>,
+    target: TicketPhase,
+    actor: &str,
+    blocks: &[String],
+) -> Result<Option<String>> {
+    if crate::session::SESSIONS.get().is_none() {
+        return Ok(None);
+    }
+    let transition_log = match source {
+        Some(source) => format!(
+            "[{actor}] {}: {} → {}",
+            ticket.id,
+            source.as_ref(),
+            target.as_ref(),
+        ),
+        None => format!("[{actor}] {}: → {}", ticket.id, target.as_ref()),
+    };
+    let template = if carries_header(target) {
+        "pipeline/notification.md"
+    } else {
+        "pipeline/notification_no_header.md"
+    };
+    let message = crate::prompt::substitute(
+        &crate::prompt::load_prompt(template),
+        &[
+            ("{{ticket_id}}", &ticket.id),
+            ("{{ticket_title}}", &ticket.title),
+            ("{{ticket_phase}}", target.as_ref()),
+            ("{{transition_log}}", &transition_log),
+            ("{{body}}", &envelope_body(blocks)),
+        ],
+    );
+    let admin = crate::users::ADMIN_USER_NAME;
+    let manager = crate::conversations::ensure_named_tx(
+        tx,
+        &crate::conversations::NewConversation::new(crate::conversations::Kind::Manager)
+            .scope(ticket.workspace_name.clone())
+            .workspace(ticket.workspace_name.clone())
+            .account(admin),
+    )
+    .await?;
+    let note = crate::agent_messages::NewMessage::new(
+        manager.id.clone(),
+        crate::agent_messages::SYSTEM,
+        message,
+    )
+    .request(false)
+    .workspace(ticket.workspace_name.clone())
+    .account(admin);
+    crate::agent_messages::insert_tx(tx, &note).await?;
+    Ok(Some(manager.id))
+}
+
+async fn last_comment_as_failure_details(ticket_id: &str) -> String {
+    match store().get_comments(ticket_id).await {
+        Ok(comments) => comments.last().map_or_else(
+            || {
+                crate::prompt::load_prompt("pipeline/unknown_failure_reason.md")
+                    .trim()
+                    .to_string()
+            },
+            |c| c.content.clone(),
+        ),
+        Err(_) => crate::prompt::load_prompt("pipeline/unknown_failure_reason.md")
+            .trim()
+            .to_string(),
+    }
+}
+
+fn envelope_body(blocks: &[String]) -> String {
+    blocks
+        .iter()
+        .map(|block| block.trim())
+        .filter(|block| !block.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Whether a transition's notification carries the ticket header — the transition line, separator
+/// and the ticket's id, title and new phase. Keyed on the target phase.
+fn carries_header(target: TicketPhase) -> bool {
+    matches!(
+        target,
+        TicketPhase::Planning | TicketPhase::Done | TicketPhase::Failed
+    )
+}
+
+/// The `{{workspace_status}}` fragment of the failed-ticket notice: whether the workspace is
+/// paused.
+fn pause_status_sentence(paused: bool) -> String {
+    if paused {
+        "The workspace is paused — every round on a ticket stops and no pipeline stage advances          until the workspace is resumed."
+            .to_string()
+    } else {
+        "The workspace was not paused.".to_string()
     }
 }
 

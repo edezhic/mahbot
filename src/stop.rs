@@ -2,19 +2,12 @@
 //! workspace pause are one [`Stop`]; drain and shutdown are process facts read from
 //! [`crate::shutdown`], never duplicated.
 //!
-//! The registry holds every live run's [`Stop`], for the rounds that are not an [`crate::Agent`]
-//! and have no stop to hand to an outside caller.
-//!
 //! The invariant: the reason is a *function* of the signals, never stored beside them, so the
 //! classifier, the failure reason and the cut-short gate cannot disagree about one run.
 
-use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
-use std::sync::{Arc, LazyLock, Mutex};
 
 use tokio_util::sync::CancellationToken;
-
-use crate::util::UnwrapPoison;
 
 /// No cancel cause recorded yet.
 const CANCEL_NONE: u8 = 0;
@@ -106,6 +99,19 @@ impl Stop {
         self.cancel.cancel();
     }
 
+    /// Whether the cancel token fired because the process force-cancelled the run (the drain cap
+    /// or a forced shutdown) rather than by a deliberate per-run cancel. A deliberate per-run
+    /// cancel stays non-forced even during a process force-cancel; without a recorded cause the
+    /// process fact decides.
+    #[must_use]
+    pub(crate) fn forced_cut(&self) -> bool {
+        match self.cancel_cause.load(Ordering::SeqCst) {
+            CANCEL_FORCED => true,
+            CANCEL_DELIBERATE => false,
+            _ => crate::shutdown::forced(),
+        }
+    }
+
     /// Whether this stop has fired. A pause answers from the obeyed record, so a resumed workspace
     /// cannot un-stop a bailed run.
     #[must_use]
@@ -158,134 +164,6 @@ impl Stop {
     pub(crate) fn obey_pause(&self) {
         self.pause_obeyed.store(true, Ordering::SeqCst);
     }
-}
-
-/// How many unregistered-cancel marks are kept.
-const FIRED_MARKS: usize = 32;
-
-/// Every live run's [`Stop`], keyed by the id a cancel addresses.
-static RUNS: LazyLock<RunRegistry> = LazyLock::new(RunRegistry::default);
-
-#[derive(Default)]
-struct RunRegistry {
-    inner: Mutex<RunState>,
-}
-
-#[derive(Default)]
-struct RunState {
-    runs: HashMap<String, Entry>,
-    /// Ids a cancel fired for while nothing was registered — a boot resume registers after the scan
-    /// that picked its run. The registration that follows starts pre-fired; marks nothing claims
-    /// expire by cap.
-    fired: VecDeque<String>,
-}
-
-struct Entry {
-    stop: Arc<Stop>,
-}
-
-impl RunRegistry {
-    fn register(&self, job_id: &str) -> RunGuard {
-        let mut state = self.inner.lock().unwrap_poison();
-        // A cancel fired while this id had no entry: the run starts pre-fired.
-        let pre_fired = match state.fired.iter().position(|id| id == job_id) {
-            Some(at) => {
-                state.fired.remove(at);
-                true
-            }
-            None => false,
-        };
-        let stop = Arc::new(Stop::default());
-        if pre_fired {
-            stop.fire(StopReason::Cancelled);
-        }
-        state.runs.insert(job_id.to_string(), Entry { stop });
-        RunGuard {
-            job_id: job_id.to_string(),
-        }
-    }
-
-    /// Fire a run's cancel through its own [`Stop`]; the entry stays. An id with no entry leaves a
-    /// mark for a racing registration.
-    fn fire(&self, job_id: &str) -> bool {
-        let mut state = self.inner.lock().unwrap_poison();
-        if let Some(entry) = state.runs.get(job_id) {
-            return entry.stop.fire(StopReason::Cancelled);
-        }
-        if !state.fired.iter().any(|id| id == job_id) {
-            if state.fired.len() == FIRED_MARKS {
-                let _ = state.fired.pop_front();
-            }
-            state.fired.push_back(job_id.to_string());
-        }
-        false
-    }
-
-    fn cancelled(&self, job_id: &str) -> bool {
-        self.inner
-            .lock()
-            .unwrap_poison()
-            .runs
-            .get(job_id)
-            .is_some_and(|entry| entry.stop.is_fired(StopReason::Cancelled))
-    }
-
-    fn cancel_token(&self, job_id: &str) -> Option<CancellationToken> {
-        self.inner
-            .lock()
-            .unwrap_poison()
-            .runs
-            .get(job_id)
-            .map(|entry| entry.stop.cancel.clone())
-    }
-
-    fn is_registered(&self, job_id: &str) -> bool {
-        self.inner.lock().unwrap_poison().runs.contains_key(job_id)
-    }
-
-    fn unregister(&self, job_id: &str) {
-        self.inner.lock().unwrap_poison().runs.remove(job_id);
-    }
-}
-
-/// RAII guard: removes the run's entry when the invocation exits, panics included.
-pub(crate) struct RunGuard {
-    job_id: String,
-}
-
-impl Drop for RunGuard {
-    fn drop(&mut self) {
-        RUNS.unregister(&self.job_id);
-    }
-}
-
-/// Register the run's [`Stop`]; the caller holds the guard for the whole invocation.
-pub(crate) fn register(job_id: &str) -> RunGuard {
-    RUNS.register(job_id)
-}
-
-/// Fire the run's cancel through its [`Stop`], reporting whether this call changed it. Must be
-/// called BEFORE any row deletion so the invocation observes it at its next boundary. An id not yet
-/// registered is marked, so the registration that follows starts cancelled.
-pub(crate) fn fire(job_id: &str) -> bool {
-    RUNS.fire(job_id)
-}
-
-pub(crate) fn cancelled(job_id: &str) -> bool {
-    RUNS.cancelled(job_id)
-}
-
-/// Resolve when the run's cancel fires. Never resolves for an unregistered id: it is marked, not
-/// signalled.
-pub(crate) async fn await_cancel(job_id: &str) {
-    match RUNS.cancel_token(job_id) {
-        Some(token) => token.cancelled().await,
-        None => std::future::pending::<()>().await,
-    }
-}
-
-pub(crate) fn is_registered(job_id: &str) -> bool {
-    RUNS.is_registered(job_id)
 }
 
 #[cfg(test)]
@@ -365,62 +243,6 @@ mod tests {
             raced.reason(),
             Some(StopReason::Cancelled),
             "a deliberate cancel fired after a force-cancel still wins"
-        );
-    }
-
-    /// The run's lifecycle: an unregistered id reports no signal, a registered one reports it until
-    /// its guard drops. A cancel of an unregistered id is not lost — the registration racing it
-    /// starts pre-fired.
-    #[tokio::test]
-    async fn cancel_fires_the_registered_stop_and_the_guard_removes_the_entry_on_drop() {
-        // Unregistered id: the cancel leaves a mark for a racing registration, and `cancelled`
-        // stays false.
-        assert!(!fire("stop_unregistered_run"));
-        assert!(!cancelled("stop_unregistered_run"));
-        assert!(
-            !is_registered("stop_caller_run"),
-            "nothing is running for an unregistered id"
-        );
-
-        let guard = register("stop_caller_run");
-        assert!(
-            is_registered("stop_caller_run"),
-            "a registered invocation is visible"
-        );
-        drop(guard);
-        assert!(
-            !is_registered("stop_caller_run"),
-            "guard drop removes the entry"
-        );
-
-        let guard = register("stop_signal_run");
-        assert!(!cancelled("stop_signal_run"));
-        assert!(fire("stop_signal_run"), "the first cancel changes the stop");
-        assert!(cancelled("stop_signal_run"), "fired signal stays visible");
-        assert!(
-            !fire("stop_signal_run"),
-            "a second cancel changes nothing, but the entry stays so the signal stays visible"
-        );
-        assert!(cancelled("stop_signal_run"));
-        drop(guard);
-        assert!(
-            !cancelled("stop_signal_run"),
-            "guard drop removes the entry"
-        );
-
-        // A cancel of an unregistered id is not lost: the racing registration starts pre-fired, so
-        // the run cannot run and deliver to a caller already answered as stopped.
-        assert!(!is_registered("stop_late_register"));
-        fire("stop_late_register");
-        let late = register("stop_late_register");
-        assert!(
-            cancelled("stop_late_register"),
-            "a registration racing a cancel starts pre-fired"
-        );
-        drop(late);
-        assert!(
-            !cancelled("stop_late_register"),
-            "the mark is consumed by the registration it was waiting for"
         );
     }
 }

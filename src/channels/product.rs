@@ -317,31 +317,18 @@ impl Operations for ProductOperations {
     }
 
     async fn clear_session(&self, message: &ChannelMessage) {
-        let (role, workspace) = crate::users::resolve_session_target(&message.user_name);
-        let reply = match crate::session::clear_session(
-            &message.user_name,
-            role.as_str(),
-            &workspace.name,
-        )
-        .await
-        {
+        let reply = match crate::session::clear_session(&message.user_name).await {
             Ok(reply) => reply,
             Err(e) => {
                 tracing::warn!(user = %message.user_name, error = %e, "/clear failed — session kept");
                 format!("Failed to clear the session: {e:#}")
             }
         };
-        let mut job = crate::agent::message_router::AgentJob::new(
-            reply.clone(),
-            workspace.name,
-            message.user_name.clone(),
-            message.channel.clone(),
-            crate::agent::message_router::MessageKind::UserMessage,
-            role,
-        );
-        job.reply_target = Some(message.reply_target.clone());
-        crate::agent::message_router::deliver_unregistered_user_response(&reply, &job, &role, &[])
-            .await;
+        if let Err(e) =
+            crate::channels::send_text(&message.channel, &message.reply_target, reply).await
+        {
+            tracing::warn!(user = %message.user_name, error = %e, "/clear reply could not be sent");
+        }
     }
 
     fn unreadable_notice(&self) -> &'static str {
@@ -349,10 +336,14 @@ impl Operations for ProductOperations {
     }
 
     async fn note_unreadable(&self, user_name: &str, kind: &'static str) {
-        let (role, workspace) = crate::users::resolve_session_target(user_name);
-        let agent_id =
-            crate::agent::message_router::user_message_agent_id(user_name, role, &workspace.name);
-        crate::session::unreadable::record(&agent_id, user_name, kind);
+        if let Ok(conv) = crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(user_name),
+        )
+        .await
+        {
+            crate::session::unreadable::record(&conv.id, user_name, kind);
+        }
     }
 
     async fn request_update(&self, message: &ChannelMessage) {
@@ -567,8 +558,20 @@ mod tests {
 
         let guest_ws = crate::workspace::test_ws_named("ws_agents_guest", "ws_agents_guest");
         let other_ws = crate::workspace::test_ws_named("ws_agents_other", "ws_agents_other");
-        let guest_agent = crate::address::AgentAddress::assistant(guest).id();
-        let other_agent = crate::address::AgentAddress::assistant(other).id();
+        let guest_agent = crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(guest),
+        )
+        .await
+        .expect("the guest's assistant conversation")
+        .id;
+        let other_agent = crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(other),
+        )
+        .await
+        .expect("the other account's assistant conversation")
+        .id;
         let _guest_run = crate::util::test::RunningAgent::register(
             &guest_agent,
             crate::Role::Assistant,
@@ -581,21 +584,47 @@ mod tests {
             &other_ws,
             crate::work_unit::WorkUnit::Turn,
         );
-        let admin_list = ProductOperations.agents_listing(admin).await;
-        for expected in [
-            "ws_agents_guest".to_string(),
-            "ws_agents_other".to_string(),
-            format!("({guest})"),
-            format!("({other})"),
+        // A live turn's visibility comes from its rows: one running row addressed to each assistant
+        // conversation, sent by that account.
+        let conn = &crate::session::store().conn;
+        let mut row_ids = Vec::new();
+        for (account, conv_id, ws_name) in [
+            (guest, guest_agent.as_str(), guest_ws.name.as_str()),
+            (other, other_agent.as_str(), other_ws.name.as_str()),
         ] {
+            let msg = crate::agent_messages::NewMessage::new(
+                conv_id,
+                crate::agent_messages::user_sender(account),
+                "work",
+            )
+            .request(true)
+            .workspace(ws_name)
+            .account(account);
+            let id = crate::db::write_tx(conn, move |tx| {
+                let msg = msg.clone();
+                Box::pin(async move { crate::agent_messages::insert_tx(tx, &msg).await })
+            })
+            .await
+            .expect("insert the live row")
+            .expect("row id");
+            conn.execute(
+                "UPDATE agent_messages SET status = 'running' WHERE id = ?1",
+                crate::db::params![id],
+            )
+            .await
+            .expect("mark the row running");
+            row_ids.push(id);
+        }
+        let admin_list = ProductOperations.agents_listing(admin).await;
+        for expected in ["ws_agents_guest", "ws_agents_other"] {
             assert!(
-                admin_list.contains(&expected),
+                admin_list.contains(expected),
                 "the admin sees every account's work: {admin_list}"
             );
         }
-        for hidden in ["personal:assistant"] {
+        for hidden in [&guest_agent, &other_agent] {
             assert!(
-                !admin_list.contains(hidden),
+                !admin_list.contains(hidden.as_str()),
                 "the Telegram reply carries no internal id: {admin_list}"
             );
         }
@@ -609,5 +638,13 @@ mod tests {
             !guest_list.contains("ws_agents_other"),
             "another account's work must not appear: {guest_list}"
         );
+        for id in row_ids {
+            conn.execute(
+                "DELETE FROM agent_messages WHERE id = ?1",
+                crate::db::params![id],
+            )
+            .await
+            .expect("clean up the live row");
+        }
     }
 }

@@ -39,10 +39,9 @@ mod tests {
     /// A single-failure trail of the given class.
     fn trail(class: FailureClass) -> RetryExhausted {
         let inner = anyhow::anyhow!("the provider refused this request");
-        RetryExhausted::with_last_raw(
+        RetryExhausted::new(
             vec![RetryFailureRecord::new_simple(class, &inner, None)],
             class,
-            None,
         )
     }
 

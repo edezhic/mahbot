@@ -35,6 +35,9 @@ use tracing::info;
 
 static GLOBAL_SHUTDOWN: OnceLock<CancellationToken> = OnceLock::new();
 
+/// Whether the token was fired by a force-cancel (the drain cap or a forced shutdown).
+static FORCED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn global_shutdown() -> &'static CancellationToken {
     GLOBAL_SHUTDOWN.get_or_init(CancellationToken::new)
 }
@@ -80,7 +83,15 @@ pub fn aborting() -> bool {
 }
 /// Fire the global token at once; the normal exit path (checkpoint + join + exit) then runs.
 pub fn force_cancel() {
+    FORCED.store(true, std::sync::atomic::Ordering::SeqCst);
     global_shutdown().cancel();
+}
+
+/// Whether the process force-cancelled (the drain cap or a forced shutdown) rather than draining
+/// gracefully: a force-cut turn spends an attempt, a graceful drain does not.
+#[must_use]
+pub fn forced() -> bool {
+    FORCED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
 /// Production never clears it (drains are one-way); tests restore isolation with it.
@@ -813,7 +824,7 @@ mod macos_quit {
     /// The last-resort bound on a quit's exit: the drain cap plus an allowance for the closing
     /// steps.
     const EXIT_BOUND: Duration =
-        Duration::from_secs(crate::jobs::DRAIN_CAP_SECS + crate::jobs::CLOSING_ALLOWANCE_SECS);
+        Duration::from_secs(crate::agent::DRAIN_CAP_SECS + crate::agent::CLOSING_ALLOWANCE_SECS);
 
     /// On a thread of its own, never joined: a failure is reported and never fatal.
     pub(super) fn install(tx: tokio::sync::mpsc::UnboundedSender<()>) {

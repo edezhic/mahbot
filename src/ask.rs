@@ -250,10 +250,7 @@ async fn messages_in(
         let message = ChatMessage {
             role: turn.role,
             content,
-            turn_id: None,
-            pending_job_id: None,
-            round_job_id: None,
-            note: false,
+            message_id: None,
         };
         if turn.role != ChatRole::User && has_media_marker(&message.content, MediaMarkerKind::Image)
         {

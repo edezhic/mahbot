@@ -15,7 +15,6 @@
 //! An unconfirmed profile stops the pipeline; a confirmed one this build cannot read never does.
 
 use crate::Workspace;
-use crate::pipeline::board::TicketPhase;
 use crate::util::UnwrapPoison;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -64,17 +63,9 @@ impl Slot {
     /// The staffable stage words as a refusal spells them.
     #[must_use]
     pub(crate) fn staffable_words() -> String {
-        let words: Vec<&str> = Self::ALL.iter().map(|slot| slot.token()).collect();
+        let words: Vec<&str> = Self::ALL.iter().copied().map(Slot::token).collect();
         let (last, rest) = words.split_last().expect("a profile has slots");
         format!("{} or {last}", rest.join(", "))
-    }
-
-    #[must_use]
-    pub(crate) const fn stage(self) -> TicketPhase {
-        match self {
-            Self::InDevelopment => TicketPhase::InDevelopment,
-            Self::Reviewer | Self::Tester => TicketPhase::Verification,
-        }
     }
 
     /// The role the slot runs when the owner staffs it with nothing.
@@ -463,20 +454,6 @@ impl Profile {
         profile
     }
 
-    /// The profile as a stored document; a shipped role is written as [`BUILTIN`], which reads back
-    /// as absent.
-    fn stored(&self) -> StoredProfile {
-        let mut document = StoredProfile::default();
-        for slot in Slot::ALL {
-            document.roles.insert(
-                slot.token().to_string(),
-                serde_json::Value::String(self.staffing(slot).token().to_string()),
-            );
-            document.set_criteria(slot, self.criteria(slot));
-        }
-        document
-    }
-
     /// Who staffs `slot`, as stored.
     #[must_use]
     pub(crate) fn staffing(&self, slot: Slot) -> Staffing {
@@ -558,15 +535,6 @@ impl Profile {
                 source: CriteriaSource::Dropped,
             },
         }
-    }
-
-    #[must_use]
-    pub(crate) fn to_json(&self) -> String {
-        self.stored().to_json()
-    }
-
-    pub(crate) fn from_json(json: &str) -> Result<Self, ProfileError> {
-        Ok(Self::over(&StoredProfile::parse(json)?))
     }
 }
 
@@ -670,15 +638,6 @@ impl SlotRole {
             Self::Dropped => Runs::Dropped,
         }
     }
-
-    /// The role that runs the slot, or `None` when it runs nothing.
-    #[must_use]
-    pub(crate) fn run(self) -> Option<Staffed> {
-        match self {
-            Self::Run(staffed) => Some(staffed),
-            Self::Waiting(_) | Self::Dropped => None,
-        }
-    }
 }
 
 /// The role that runs a slot: the shipped role, or a custom role in its place; a deleted role keeps
@@ -751,36 +710,6 @@ impl Staffed {
             StaffedKind::Deleted(name) => Some(name),
             StaffedKind::Builtin | StaffedKind::Custom(_) => None,
         }
-    }
-    /// The run a custom role's stage needs: its own instructions and tools.
-    #[must_use]
-    pub(crate) fn run_as(&self, agent_id: &str, workspace_name: &str) -> Option<crate::Launch> {
-        let StaffedKind::Custom(role) = &self.kind else {
-            return None;
-        };
-        Some(crate::Launch {
-            // A staffed stage is internal pipeline work, not a durable launch: it has no record id.
-            id: None,
-            role: crate::Role::Custom,
-            name: role.name.clone(),
-            identifier: None,
-            prompt: role.prompt.clone(),
-            tools: role.tools.clone(),
-            agent_id: agent_id.to_string(),
-            reply_to: None,
-            chain: None,
-            extract: None,
-            workspace_name: workspace_name.to_string(),
-            user_name: String::new(),
-            channel: String::new(),
-            suppressed: false,
-        })
-    }
-
-    /// The agent-id role token: the shipped name, or that name suffixed with the custom role's.
-    #[must_use]
-    pub(crate) fn stage_role_token(&self) -> String {
-        crate::address::stage_role_token(self.role, self.name())
     }
 }
 
@@ -881,54 +810,38 @@ mod tests {
         })
     }
 
-    /// The deletion notice names every slot the role staffed; the stage falls back to its shipped
-    /// role.
-    #[tokio::test]
-    #[serial_test::serial]
-    async fn a_deleted_role_says_which_workspace_stages_it_staffed() {
-        let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let name = format!("gone_{}", crate::generate_suffix());
-        let folder = crate::util::test::test_root().join("deleted_role_ws");
-        let ws = crate::util::test::create_test_workspace(
-            folder.to_string_lossy().as_ref(),
-            "deleted_role_ws",
-        )
-        .await;
-        crate::workspace::store()
-            .set_profile(
-                &ws.name,
-                Some(&format!(
-                    r#"{{"roles":{{"reviewer":"{name}"}},"criteria":{{}}}}"#
-                )),
-            )
-            .await
-            .expect("staff the reviewer slot with the role");
-
+    #[test]
+    fn slot_metadata_is_the_shipped_default() {
         assert_eq!(
-            staffed_stage_sentences(&name).await,
-            format!(
-                "\nWorkspace '{}' staffed its reviewer with it; that stage runs the shipped role \
-                 again.",
-                ws.name
-            ),
-            "one sentence per staffed slot, naming the stage"
+            Slot::ALL.into_iter().map(Slot::token).collect::<Vec<_>>(),
+            ["in_development", "reviewer", "tester"]
         );
+        for slot in Slot::ALL {
+            assert_eq!(Slot::parse(slot.token()), Some(slot));
+        }
+        assert_eq!(Slot::parse(" reviewer "), Some(Slot::Reviewer));
+        assert_eq!(Slot::parse("unknown"), None);
+
+        assert_eq!(Slot::InDevelopment.builtin(), crate::Role::Engineer);
+        assert_eq!(Slot::Reviewer.builtin(), crate::Role::Reviewer);
+        assert_eq!(Slot::Tester.builtin(), crate::Role::Qa);
+        assert!(!Slot::InDevelopment.droppable());
+        assert!(Slot::Reviewer.droppable());
+        assert!(!Slot::Tester.droppable());
+        assert!(!Slot::InDevelopment.judges_by_criteria());
+        assert!(Slot::Reviewer.judges_by_criteria());
+        assert!(Slot::Tester.judges_by_criteria());
+        assert_eq!(Slot::InDevelopment.criteria_asset(), None);
+        assert_eq!(Slot::Reviewer.criteria_asset(), Some("review_criteria.md"));
+        assert_eq!(Slot::Tester.criteria_asset(), Some("qa_criteria.md"));
+        assert!(Slot::staffable_words().contains("in_development"));
     }
 
-    /// An unreadable assignment waits and never runs the shipped role.
     #[test]
-    fn an_unreadable_assignment_waits_and_never_runs_the_shipped_role() {
-        let waiting = SlotRole::Waiting("mine".to_string());
-        assert!(
-            waiting.clone().run().is_none(),
-            "the shipped role is not a stand-in the owner asked for"
-        );
-    }
-
-    #[test]
-    fn an_edited_slot_is_pinned_while_the_rest_follow_the_default() {
+    fn profile_resolution_validates_the_stored_document_and_pins_slots() {
         let profile = Profile::resolve(Some(
-            r#"{"roles":{"in_development":"myengineer","reviewer":"none"},"criteria":{}}"#,
+            r#"{"roles":{"in_development":"myengineer","reviewer":"none"},
+                "criteria":{"reviewer":" only the diff "}}"#,
         ))
         .expect("a legal profile");
         assert_eq!(
@@ -937,111 +850,190 @@ mod tests {
         );
         assert_eq!(profile.staffing(Slot::Reviewer), Staffing::Dropped);
         assert_eq!(profile.staffing(Slot::Tester), Staffing::Builtin);
-    }
+        assert_eq!(profile.criteria(Slot::Reviewer), Some("only the diff"));
+        assert_eq!(profile.criteria(Slot::Tester), None);
 
-    /// A document with entries this build does not know is not read.
-    #[test]
-    fn a_document_this_build_cannot_represent_is_refused() {
+        for invalid in [
+            r#"{"roles":{"tester":"none"},"criteria":{}}"#,
+            r#"{"roles":{"unknown":"x"},"criteria":{}}"#,
+            r#"{"roles":{" reviewer ":"none"},"criteria":{}}"#,
+            r#"{"roles":{"in_development":1},"criteria":{}}"#,
+            r#"{"roles":{},"criteria":{"in_development":"not a judging slot"}}"#,
+            r#"{"roles":{},"criteria":{"reviewer":1}}"#,
+            r#"{"roles":{},"criteria":{},"surprise":true}"#,
+            "not json",
+        ] {
+            assert!(
+                Profile::resolve(Some(invalid)).is_err(),
+                "must refuse: {invalid}"
+            );
+        }
         assert!(
-            Profile::resolve(Some(
-                r#"{"stages":{"planning":["manager"]},"pass_threshold":7,"require_all_checks":false,
-                    "roles":{"planning":"myplanner","tester":"none","analysis":"myanalyst",
-                             "in_sanitation":"mysanitation","in_development":"myengineer"},
-                    "surprise":{"future":true}}"#,
-            ))
-            .is_err(),
-            "retired settings and slots are not read"
+            Profile::resolve(Some("   ")).is_ok(),
+            "empty is the default"
+        );
+        let oversized = format!(
+            r#"{{"roles":{{}},"criteria":{{"reviewer":"{}"}}}}"#,
+            "x".repeat(MAX_STORED_PROFILE_BYTES)
+        );
+        assert!(
+            Profile::resolve(Some(&oversized)).is_err(),
+            "a profile over the stored cap is refused"
         );
     }
 
-    /// Criteria that belong to no judging slot are refused, not accepted and ignored.
     #[test]
-    fn criteria_on_a_slot_that_does_not_judge_by_criteria_are_refused() {
-        assert!(
-            Profile::resolve(Some(
-                r#"{"roles":{},"criteria":{"in_development":"not a judging slot"}}"#,
-            ))
-            .is_err(),
-            "a non-judging criteria slot is refused"
-        );
-    }
-
-    /// A round records the profile it started on and reads it back unchanged, so a mid-round
-    /// default change cannot reach it.
-    #[test]
-    fn a_recorded_profile_reads_back_as_the_round_started_with_it() {
-        let profile = Profile::resolve(Some(
-            r#"{"roles":{"reviewer":"myreviewer","tester":"mytester"},
-                "criteria":{"reviewer":"only the diff","tester":"the ticket"}}"#,
-        ))
-        .expect("a legal profile");
-        let recorded = profile.to_json();
+    fn staffing_tokens_round_trip_and_edits_normalise() {
+        assert_eq!(Staffing::parse("builtin"), Staffing::Builtin);
+        assert_eq!(Staffing::parse("none"), Staffing::Dropped);
         assert_eq!(
-            Profile::from_json(&recorded).expect("the round's own record reads back"),
-            profile
+            Staffing::parse(" myrole "),
+            Staffing::Custom("myrole".to_string())
         );
-        let oversized = " ".repeat(MAX_STORED_PROFILE_BYTES + 1);
+
+        let mut stored = StoredProfile::default();
+        stored.set_role(Slot::InDevelopment, &Staffing::Custom("myrole".to_string()));
+        stored.set_role(Slot::Reviewer, &Staffing::Dropped);
+        stored.set_criteria(Slot::Tester, Some("  the ticket  "));
+        assert_eq!(
+            stored.to_json(),
+            r#"{"roles":{"in_development":"myrole","reviewer":"none"},"criteria":{"tester":"the ticket"}}"#
+        );
+        stored.set_role(Slot::InDevelopment, &Staffing::Builtin);
+        stored.set_criteria(Slot::Tester, Some("   "));
+        assert_eq!(
+            stored.to_json(),
+            r#"{"roles":{"reviewer":"none"},"criteria":{}}"#
+        );
+        assert!(stored.to_checked_json().is_ok());
+    }
+
+    #[test]
+    fn criteria_judge_by_owner_shipped_or_own_instructions() {
+        let profile = Profile::resolve(Some(
+            r#"{"roles":{},"criteria":{"reviewer":"only the diff"}}"#,
+        ))
+        .expect("legal profile");
+        let builtin = Staffed::builtin(Slot::Reviewer);
+        assert!(matches!(
+            profile.judged_by(Slot::Reviewer, &builtin),
+            Some(JudgedBy::Owner(text)) if text == "only the diff"
+        ));
+        assert!(matches!(
+            profile.judged_by(Slot::Tester, &Staffed::builtin(Slot::Tester)),
+            Some(JudgedBy::Shipped(_))
+        ));
+        let custom = Staffed::custom(Slot::Tester, custom("reader", &["read"]));
         assert!(
-            Profile::from_json(&oversized).is_err(),
-            "a record larger than a profile may be is refused, not parsed"
+            profile.judged_by(Slot::Tester, &custom).is_none(),
+            "a custom role brings its own instructions unless the owner set a list"
+        );
+        assert_eq!(
+            profile.criteria_read(Slot::Reviewer, &SlotRole::Run(builtin)),
+            CriteriaRead {
+                text: "only the diff".to_string(),
+                source: CriteriaSource::Owner,
+            }
+        );
+        assert_eq!(
+            profile.criteria_read(Slot::Tester, &SlotRole::Run(custom)),
+            CriteriaRead {
+                text: String::new(),
+                source: CriteriaSource::OwnInstructions,
+            }
+        );
+        assert_eq!(
+            profile.criteria_read(Slot::Reviewer, &SlotRole::Dropped),
+            CriteriaRead {
+                text: "only the diff".to_string(),
+                source: CriteriaSource::Dropped,
+            }
+        );
+        assert_eq!(
+            profile.criteria_read(Slot::Reviewer, &SlotRole::Waiting("mine".to_string())),
+            CriteriaRead {
+                text: "only the diff".to_string(),
+                source: CriteriaSource::Waiting("mine".to_string()),
+            }
+        );
+        assert_eq!(
+            SlotRole::Waiting("mine".to_string()).runs(),
+            Runs::Waiting("mine")
         );
     }
 
-    /// A custom role brings its own instructions and tools.
     #[test]
     fn a_staffed_custom_role_is_named_and_launched_as_itself() {
         let staffed = Staffed::custom(Slot::InDevelopment, custom("myengineer", &["read", "edit"]));
         assert_eq!(staffed.role(), crate::Role::Custom);
         assert_eq!(staffed.name(), Some("myengineer"));
-        assert_eq!(staffed.stage_role_token(), "engineer~myengineer");
-        let run = staffed
-            .run_as("ticket_1_engineer~myengineer", "staffed_ws")
-            .expect("a custom role runs under its own launch");
-        assert_eq!(run.role, crate::Role::Custom);
-        assert_eq!(run.prompt, "your own instructions");
-        assert!(run.id.is_none(), "a stage launch carries no durable id");
-        assert!(
-            crate::Asker::of(&run, "staffed_ws").launch_id.is_none(),
-            "a staffed stage's asker resolves by address, not a durable launch"
-        );
-        assert_eq!(run.workspace_name, "staffed_ws");
-
-        let reader = Staffed::custom(Slot::Reviewer, custom("reader", &["read", "search"]));
-        assert_eq!(reader.stage_role_token(), "reviewer~reader");
-
         let builtin = Staffed::builtin(Slot::InDevelopment);
         assert_eq!(builtin.role(), crate::Role::Engineer);
         assert_eq!(builtin.name(), None);
-        assert_eq!(builtin.stage_role_token(), "engineer");
-        assert!(
-            builtin.run_as("ticket_1_engineer", "staffed_ws").is_none(),
-            "a shipped role carries neither a launch nor a stage"
-        );
+        assert_eq!(builtin.deleted_name(), None);
+        let deleted = Staffed::deleted(Slot::Reviewer, "gone".to_string());
+        assert_eq!(deleted.role(), crate::Role::Reviewer);
+        assert_eq!(deleted.name(), None);
+        assert_eq!(deleted.deleted_name(), Some("gone"));
     }
 
-    /// The stage role token is read out of a ticket address that splits on its last `_`, so a role
-    /// name's own `_` must not move it.
-    #[test]
-    fn a_stage_role_token_survives_an_underscore_in_the_role_name() {
-        let staffed = Staffed::custom(Slot::InDevelopment, custom("my_role", &["edit"]));
-        let token = staffed.stage_role_token();
-        assert!(
-            !token.contains('_'),
-            "the stage role token carries no split: {token}"
-        );
-        let address = crate::address::AgentAddress::ticket("t1", token.clone()).id();
+    #[tokio::test]
+    async fn staffed_resolves_custom_deleted_and_builtin_roles() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = format!("staffrole{}", crate::generate_id());
+        crate::custom_role::create(
+            &name,
+            "own instructions",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create custom role");
+        let stored = StoredProfile {
+            roles: BTreeMap::from([(
+                Slot::InDevelopment.token().to_string(),
+                serde_json::Value::String(name.clone()),
+            )]),
+            criteria: BTreeMap::new(),
+        };
+        let profile = Profile::over(&stored);
+        let role = profile.staffed(Slot::InDevelopment).await;
+        assert!(matches!(role.runs(), Runs::Custom(n) if n == name));
+        let SlotRole::Run(staffed) = &role else {
+            panic!("the custom role must run");
+        };
+        assert_eq!(staffed.role(), crate::Role::Custom);
+        assert_eq!(staffed.name(), Some(name.as_str()));
+
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                crate::db::params![name.clone()],
+            )
+            .await
+            .expect("delete custom role row");
+        let role = profile.staffed(Slot::InDevelopment).await;
+        assert_eq!(role.runs(), Runs::Deleted(name.as_str()));
+        let SlotRole::Run(staffed) = &role else {
+            panic!("a deleted custom role runs the shipped role");
+        };
+        assert_eq!(staffed.role(), crate::Role::Engineer);
+        assert_eq!(staffed.name(), None);
+        assert_eq!(staffed.deleted_name(), Some(name.as_str()));
+
         assert_eq!(
-            crate::address::AgentAddress::parse(&address),
-            Some(crate::address::AgentAddress::Ticket {
-                ticket: "t1".to_string(),
-                role: token,
-            }),
-            "the stage is read back out of its address"
+            Profile::default().staffed(Slot::Reviewer).await.runs(),
+            Runs::Builtin
         );
+        let dropped = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"},"criteria":{}}"#))
+            .expect("legal profile");
+        assert!(matches!(
+            dropped.staffed(Slot::Reviewer).await,
+            SlotRole::Dropped
+        ));
     }
 
-    /// A batch of edits is judged whole before any is applied, so a refusal leaves the document as
-    /// it was.
     #[tokio::test]
     async fn an_edit_batch_is_refused_whole() {
         let mut stored = StoredProfile::default();
@@ -1071,6 +1063,20 @@ mod tests {
             stored.is_empty(),
             "nothing was applied: {}",
             stored.to_json()
+        );
+
+        let refused = edit(
+            &mut stored,
+            vec![Edit::Criteria {
+                slot: Slot::InDevelopment,
+                text: "not a judging slot".to_string(),
+            }],
+        )
+        .await
+        .expect_err("only verification slots judge by criteria");
+        assert!(
+            refused.to_string().contains("judges by no criteria"),
+            "{refused}"
         );
 
         edit(
