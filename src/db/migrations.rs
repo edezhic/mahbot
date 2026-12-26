@@ -336,6 +336,8 @@ CREATE TABLE IF NOT EXISTS workspaces (
     diagnostics TEXT,
     diagnostics_generation INTEGER NOT NULL DEFAULT 0,
     last_analyzed_commit TEXT,
+    context_collected_at TEXT,
+    context_collected_commit TEXT,
     discovery_generation INTEGER NOT NULL DEFAULT 0,
     profile_confirmed INTEGER NOT NULL DEFAULT 0,
     profile TEXT
@@ -1039,6 +1041,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         target: TargetDb::Core,
         body: MigrationBody::Rust(migrate_chat_messages),
     },
+    Migration {
+        id: "121",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_context_provenance),
+    },
 ];
 
 /// Apply the catalog to `conn` for one physical database. Each SQL entry's schema change and
@@ -1219,6 +1226,18 @@ async fn run_add_jobs_target_agent_id(conn: &Connection) -> anyhow::Result<()> {
 async fn run_add_extract_columns(conn: &Connection) -> anyhow::Result<()> {
     add_column_if_missing(conn, "jobs", "extract", "TEXT").await?;
     add_column_if_missing(conn, "session_metadata", "extract", "TEXT").await
+}
+
+fn add_context_provenance(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_add_context_provenance(conn))
+}
+
+/// Entry `121`: when and on which commit the last successful discovery collected the workspace
+/// context, rendered as the `<workspace-context>` tag's attributes. NULL on rows that predate the
+/// columns until their next discovery pass.
+async fn run_add_context_provenance(conn: &Connection) -> anyhow::Result<()> {
+    add_column_if_missing(conn, "workspaces", "context_collected_at", "TEXT").await?;
+    add_column_if_missing(conn, "workspaces", "context_collected_commit", "TEXT").await
 }
 
 fn add_workspace_profile(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
@@ -6112,6 +6131,8 @@ mod tests {
                 "diagnostics",
                 "diagnostics_generation",
                 "last_analyzed_commit",
+                "context_collected_at",
+                "context_collected_commit",
                 "discovery_generation",
                 "profile_confirmed",
                 "profile",
@@ -6217,8 +6238,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "24", "79", "80", "81", "82", "83", "85", "87", "88",
-                "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "117", "118", "119", "120", "121", "24", "79", "80", "81", "82", "83", "85", "87",
+                "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

@@ -39,6 +39,8 @@ crate::columns! {
         MAINTAINER_LAST_RUN_AT  => "maintainer_last_run_at",
         DIAGNOSTICS           => "diagnostics",
         LAST_ANALYZED_COMMIT   => "last_analyzed_commit",
+        CONTEXT_COLLECTED_AT   => "context_collected_at",
+        CONTEXT_COLLECTED_COMMIT => "context_collected_commit",
         PROFILE_CONFIRMED      => "profile_confirmed",
         PROFILE                => "profile",
     }
@@ -78,10 +80,33 @@ async fn read_generation(
         })
 }
 
+/// When and on which commit a discovery pass started: captured as the pass places its rows, so a
+/// successful completion records what the pass actually read rather than what HEAD is at settle.
+#[derive(Clone)]
+struct PassProvenance {
+    collected_at: String,
+    collected_commit: Option<String>,
+}
+
+impl PassProvenance {
+    fn from_work(work: &serde_json::Value) -> Option<Self> {
+        let collected_at = work.get("collected_at")?.as_str()?.to_string();
+        let collected_commit = work
+            .get("collected_commit")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        Some(Self {
+            collected_at,
+            collected_commit,
+        })
+    }
+}
+
 /// Place one discovery row inside `tx` (`sender = system`, `is_request = false`) into the
 /// workspace's named discovery conversation and return the conversation id. `generation` guards the
 /// answer's write against the row's own column; `pass` is the discovery generation of the pass the
-/// row belongs to (absent for a standalone diagnostics refresh, which never moves the status).
+/// row belongs to (absent for a standalone diagnostics refresh, which never moves the status), and
+/// `provenance` the pass-start capture that completion records as the context's provenance.
 async fn place_discovery_row_tx(
     tx: &crate::db::TxGuard<'_>,
     workspace: &str,
@@ -89,6 +114,7 @@ async fn place_discovery_row_tx(
     prompt: &str,
     generation: i64,
     pass: Option<i64>,
+    provenance: Option<&PassProvenance>,
 ) -> Result<String> {
     let conversation = crate::conversations::ensure_named_tx(
         tx,
@@ -102,6 +128,12 @@ async fn place_discovery_row_tx(
     let mut work = serde_json::json!({ "generation": generation });
     if let Some(pass) = pass {
         work["pass"] = serde_json::json!(pass);
+    }
+    if let Some(provenance) = provenance {
+        work["collected_at"] = serde_json::json!(provenance.collected_at);
+        if let Some(commit) = &provenance.collected_commit {
+            work["collected_commit"] = serde_json::json!(commit);
+        }
     }
     if label == DIAGNOSTICS_ROLE {
         // The diagnostics answer is transformed into the commands JSON by the row's schema.
@@ -287,8 +319,8 @@ struct DiscoveryRow {
 /// nothing moves while a row of the pass is unfinished. Every `done` row's answer is stored into
 /// the workspace (idempotent; a DB error propagates so the minute sweep retries), an answer that
 /// cannot be stored fails its row, and the pass outcome then moves an `analyzing` workspace:
-/// `done` → `ready` with the analysed commit, a provider-class failure → `pending` with the pickup
-/// cooldown armed, a genuine failure → `failed`.
+/// `done` → `ready` with the analysed commit and the pass-start collection provenance, a
+/// provider-class failure → `pending` with the pickup cooldown armed, a genuine failure → `failed`.
 async fn settle_discovery_pass(
     storage: &WorkspaceStore,
     ws_name: &str,
@@ -299,7 +331,7 @@ async fn settle_discovery_pass(
     if current != pass {
         return Ok(());
     }
-    let mut rows = pass_rows(ws_name, pass).await?;
+    let (mut rows, provenance) = pass_rows(ws_name, pass).await?;
     if rows
         .iter()
         .any(|row| row.status == "queued" || row.status == "running")
@@ -319,15 +351,18 @@ async fn settle_discovery_pass(
         }
     }
     if let Some(outcome) = discovery_pass_outcome(&rows) {
-        apply_discovery_outcome(storage, ws_name, ws_path, outcome).await?;
+        apply_discovery_outcome(storage, ws_name, ws_path, outcome, provenance).await?;
     }
     Ok(())
 }
 
-/// The latest row of every discovery conversation of `ws_name` that belongs to `pass`. A row of
-/// another pass (or a standalone diagnostics refresh with no pass) never shadows the pass's own
-/// row.
-async fn pass_rows(ws_name: &str, pass: i64) -> Result<Vec<DiscoveryRow>> {
+/// The latest row of every discovery conversation of `ws_name` that belongs to `pass`, and the
+/// pass-start provenance its rows carry. A row of another pass (or a standalone diagnostics refresh
+/// with no pass) never shadows the pass's own row.
+async fn pass_rows(
+    ws_name: &str,
+    pass: i64,
+) -> Result<(Vec<DiscoveryRow>, Option<PassProvenance>)> {
     let rows = crate::session::store()
         .conn
         .query(
@@ -338,6 +373,7 @@ async fn pass_rows(ws_name: &str, pass: i64) -> Result<Vec<DiscoveryRow>> {
         )
         .await?;
     let mut latest: HashMap<String, DiscoveryRow> = HashMap::new();
+    let mut provenance: Option<PassProvenance> = None;
     for row in &rows {
         let work = row
             .get::<Option<String>>(5)
@@ -350,6 +386,9 @@ async fn pass_rows(ws_name: &str, pass: i64) -> Result<Vec<DiscoveryRow>> {
             .and_then(serde_json::Value::as_i64);
         if row_pass != Some(pass) {
             continue;
+        }
+        if provenance.is_none() {
+            provenance = work.as_ref().and_then(PassProvenance::from_work);
         }
         let transient = work
             .as_ref()
@@ -367,7 +406,7 @@ async fn pass_rows(ws_name: &str, pass: i64) -> Result<Vec<DiscoveryRow>> {
             },
         );
     }
-    Ok(latest.into_values().collect())
+    Ok((latest.into_values().collect(), provenance))
 }
 
 /// Move an `analyzing` workspace to the state `outcome` names.
@@ -376,6 +415,7 @@ async fn apply_discovery_outcome(
     ws_name: &str,
     ws_path: &str,
     outcome: DiscoveryPassOutcome,
+    provenance: Option<PassProvenance>,
 ) -> Result<()> {
     let Some(ws) = storage.get_by_name(ws_name).await? else {
         return Ok(());
@@ -388,14 +428,23 @@ async fn apply_discovery_outcome(
             let commit_hash = crate::git::commands::run_git_head(Path::new(ws_path))
                 .await
                 .ok();
+            // A pass whose rows predate the provenance capture falls back to the settle-time
+            // snapshot rather than leaving a previous pass's provenance on fresh context.
+            let (collected_at, collected_commit) = provenance.map_or_else(
+                || (db::now(), commit_hash.clone()),
+                |p| (p.collected_at, p.collected_commit),
+            );
             let changed = storage
                 .conn
                 .execute(
-                    "UPDATE workspaces SET status = ?, last_analyzed_commit = ?, updated_at = ? \
+                    "UPDATE workspaces SET status = ?, last_analyzed_commit = ?, \
+                     context_collected_at = ?, context_collected_commit = ?, updated_at = ? \
                      WHERE name = ? AND status = ?",
                     db::params![
                         WorkspaceStatus::Ready.to_string(),
                         commit_hash.as_deref(),
+                        collected_at,
+                        collected_commit.as_deref(),
                         db::now(),
                         ws_name,
                         WorkspaceStatus::Analyzing.to_string()
@@ -512,6 +561,7 @@ async fn run_workspace_diagnostics(ws: &Workspace, diagnostics_generation: i64) 
                 DIAGNOSTICS_ROLE,
                 &prompt,
                 diagnostics_generation,
+                None,
                 None,
             )
             .await
@@ -633,6 +683,12 @@ async fn place_discovery_pass(
             diag_generation,
         ));
     }
+    let provenance = PassProvenance {
+        collected_at: db::now(),
+        collected_commit: crate::git::commands::run_git_head(Path::new(&ws.path))
+            .await
+            .ok(),
+    };
     tracing::info!(
         workspace_name = %ws.name,
         rows = rows.len(),
@@ -642,6 +698,7 @@ async fn place_discovery_pass(
     let conversations = crate::db::write_tx(&crate::session::store().conn, move |tx| {
         let workspace = workspace.clone();
         let rows = rows.clone();
+        let provenance = provenance.clone();
         Box::pin(async move {
             let mut ids = Vec::with_capacity(rows.len());
             for (label, prompt, generation) in &rows {
@@ -653,6 +710,7 @@ async fn place_discovery_pass(
                         prompt,
                         *generation,
                         Some(discovery_generation),
+                        Some(&provenance),
                     )
                     .await?,
                 );
@@ -775,6 +833,8 @@ fn workspace_from_row(row: &db::Row) -> anyhow::Result<Workspace> {
         maintainer_last_run_at: row.get::<Option<String>>(COL_WS_MAINTAINER_LAST_RUN_AT)?,
         diagnostics: row.get::<Option<String>>(COL_WS_DIAGNOSTICS)?,
         last_analyzed_commit: row.get::<Option<String>>(COL_WS_LAST_ANALYZED_COMMIT)?,
+        context_collected_at: row.get::<Option<String>>(COL_WS_CONTEXT_COLLECTED_AT)?,
+        context_collected_commit: row.get::<Option<String>>(COL_WS_CONTEXT_COLLECTED_COMMIT)?,
         profile_confirmed: row.get::<bool>(COL_WS_PROFILE_CONFIRMED)?,
         profile: row.get::<Option<String>>(COL_WS_PROFILE)?,
     })
@@ -2291,5 +2351,139 @@ mod tests {
             )
             .await
             .unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_placed_pass_records_its_start_provenance_on_its_rows() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_prov_{}", crate::generate_id().replace('-', "_"));
+        let ws =
+            crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 1 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+
+        place_discovery_pass(&ws, 1, false)
+            .await
+            .expect("place the pass");
+        let rows = conn
+            .query(
+                "SELECT m.work FROM messages m JOIN conversations c ON c.id = m.addressee \
+                 WHERE c.kind = 'discovery' AND c.scope = ?1",
+                db::params![name.as_str()],
+            )
+            .await
+            .expect("read the pass rows");
+        assert!(!rows.is_empty(), "the pass placed its rows");
+        for row in &rows {
+            let raw = row
+                .get::<Option<String>>(0)
+                .unwrap()
+                .expect("every row carries work");
+            let work: serde_json::Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(work["pass"], 1);
+            assert!(
+                work["collected_at"]
+                    .as_str()
+                    .is_some_and(|ts| crate::db::parse_utc_timestamp(ts).is_ok()),
+                "the pass-start time is captured: {work}"
+            );
+            assert!(
+                work.get("collected_commit").is_none(),
+                "a non-git workspace records no commit: {work}"
+            );
+        }
+        let conv_ids: Vec<String> = conn
+            .query(
+                "SELECT id FROM conversations WHERE kind = 'discovery' AND scope = ?1",
+                db::params![name.as_str()],
+            )
+            .await
+            .expect("read the pass conversations")
+            .into_iter()
+            .map(|row| row.get::<String>(0).unwrap())
+            .collect();
+        cleanup_discovery(&name, &conv_ids).await;
+    }
+
+    #[tokio::test]
+    async fn a_done_pass_records_its_start_provenance_and_a_failed_pass_keeps_it() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_prov_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 11 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let (general_row, general_work) =
+            seed_discovery_row(&general.id, &name, 11, Some(11)).await;
+        conn.execute(
+            "UPDATE messages SET work = ?1 WHERE id = ?2",
+            db::params![
+                serde_json::json!({
+                    "generation": 11,
+                    "pass": 11,
+                    "collected_at": "2026-03-04T05:06:07Z",
+                    "collected_commit": "0123456789abcdef0123456789abcdef01234567"
+                })
+                .to_string(),
+                general_row
+            ],
+        )
+        .await
+        .expect("seed the pass provenance");
+        set_row_status(general_row, "done", Some("general context")).await;
+        persist_discovery_answer(
+            &general,
+            general_row,
+            Some("general context"),
+            Some(&general_work),
+        )
+        .await
+        .expect("persist the done pass");
+        let ws = store().get_by_name(&name).await.unwrap().unwrap();
+        assert_eq!(ws.status, WorkspaceStatus::Ready);
+        assert_eq!(
+            ws.context_collected_at.as_deref(),
+            Some("2026-03-04T05:06:07Z")
+        );
+        assert_eq!(
+            ws.context_collected_commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 12 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing again");
+        let (failed_row, failed_work) = seed_discovery_row(&general.id, &name, 12, Some(12)).await;
+        set_row_status(failed_row, "failed", None).await;
+        persist_discovery_answer(&general, failed_row, None, Some(&failed_work))
+            .await
+            .expect("persist the failed pass");
+        let ws = store().get_by_name(&name).await.unwrap().unwrap();
+        assert_eq!(ws.status, WorkspaceStatus::Failed);
+        assert_eq!(
+            ws.context_collected_at.as_deref(),
+            Some("2026-03-04T05:06:07Z"),
+            "a failed pass does not mark the context as freshly collected"
+        );
+        assert_eq!(
+            ws.context_collected_commit.as_deref(),
+            Some("0123456789abcdef0123456789abcdef01234567")
+        );
+        cleanup_discovery(&name, &[general.id]).await;
     }
 }

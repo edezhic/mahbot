@@ -138,12 +138,55 @@ pub(crate) async fn build_workspace_context(workspace: &Path, personal_memory: b
     out
 }
 
-pub(crate) fn wrap_workspace_context(content: &str) -> String {
+/// The `<workspace-context>` tag carrying the stored Discovery context. `provenance` is `Some` only
+/// when the tag includes that stored context, so a file-only render never carries a collection's
+/// attributes.
+pub(crate) fn wrap_workspace_context(
+    content: &str,
+    provenance: Option<&crate::Workspace>,
+) -> String {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return String::new();
     }
-    format!("\n<workspace-context>\n{trimmed}\n</workspace-context>\n")
+    let attributes = provenance.map_or_else(String::new, context_provenance_attributes);
+    format!("\n<workspace-context{attributes}>\n{trimmed}\n</workspace-context>\n")
+}
+
+/// ` collected-at-datetime="HH:MM:SS DD/MM/YY"` and, when the collection ran on a commit,
+/// ` collected-at-commit="short SHA"`; empty until Discovery has recorded a collection.
+fn context_provenance_attributes(ws: &crate::Workspace) -> String {
+    let Some(collected_at) = ws.context_collected_at.as_deref() else {
+        return String::new();
+    };
+    let mut attributes = format!(
+        " collected-at-datetime=\"{}\"",
+        format_local_collection_time(collected_at)
+    );
+    if let Some(commit) = ws
+        .context_collected_commit
+        .as_deref()
+        .map(str::trim)
+        .filter(|commit| !commit.is_empty())
+    {
+        let short: String = commit.chars().take(7).collect();
+        let _ = write!(attributes, " collected-at-commit=\"{short}\"");
+    }
+    attributes
+}
+
+fn format_local_collection_time(iso_str: &str) -> String {
+    crate::db::parse_utc_timestamp(iso_str).map_or_else(
+        |e| {
+            tracing::warn!(iso_str = %iso_str, error = %e, "Failed to parse collection timestamp, falling back to raw string");
+            iso_str.to_string()
+        },
+        |dt| {
+            dt.with_timezone(&chrono::Local)
+                .format("%H:%M:%S %d/%m/%y")
+                .to_string()
+        },
+    )
 }
 
 pub(crate) async fn stored_general_context(ws: &crate::Workspace) -> Option<String> {
@@ -162,11 +205,11 @@ pub(crate) async fn prepend_general_context(
     messages: &mut Vec<crate::ChatMessage>,
     ws: &crate::Workspace,
 ) {
-    let text = match stored_general_context(ws).await {
-        Some(summary) => summary,
-        None => build_workspace_context(ws.as_path(), false).await,
+    let (text, provenance) = match stored_general_context(ws).await {
+        Some(summary) => (summary, Some(ws)),
+        None => (build_workspace_context(ws.as_path(), false).await, None),
     };
-    let block = wrap_workspace_context(&text);
+    let block = wrap_workspace_context(&text, provenance);
     if !block.is_empty() {
         messages.insert(0, crate::ChatMessage::system(&block));
     }
@@ -399,5 +442,101 @@ mod tests {
             ctx.contains("truncated at 20000 chars"),
             "the marker names the memory's own ceiling: {ctx}"
         );
+    }
+
+    #[test]
+    fn workspace_context_tag_carries_collection_provenance() {
+        let iso = "2026-03-04T05:06:07Z";
+        let expected_time = crate::db::parse_utc_timestamp(iso)
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%H:%M:%S %d/%m/%y")
+            .to_string();
+        let mut ws = crate::Workspace::default();
+        ws.context_collected_at = Some(iso.to_string());
+        ws.context_collected_commit = Some("0123456789abcdef0123456789abcdef01234567".to_string());
+
+        let block = wrap_workspace_context("summary", Some(&ws));
+        assert!(
+            block.contains(&format!(
+                "<workspace-context collected-at-datetime=\"{expected_time}\" \
+                 collected-at-commit=\"0123456\">"
+            )),
+            "the tag carries local time and the 7-character commit: {block}"
+        );
+
+        ws.context_collected_commit = None;
+        let block = wrap_workspace_context("summary", Some(&ws));
+        assert!(
+            block.contains(&format!(
+                "<workspace-context collected-at-datetime=\"{expected_time}\">"
+            )),
+            "a commit-less collection still shows the time: {block}"
+        );
+        assert!(
+            !block.contains("collected-at-commit"),
+            "the commit attribute is omitted: {block}"
+        );
+
+        let block = wrap_workspace_context("files only", None);
+        assert!(
+            block.contains("<workspace-context>\nfiles only\n</workspace-context>"),
+            "a render without stored context carries no attributes: {block}"
+        );
+        assert!(!block.contains("collected-at"), "{block}");
+    }
+
+    #[tokio::test]
+    async fn prepend_general_context_carries_provenance_only_with_a_stored_summary() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(README_FILE), "READ-ME").unwrap();
+        let name = format!("ws_prompt_prov_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let store = crate::workspace::store();
+        store
+            .conn
+            .execute(
+                "UPDATE workspaces SET context_collected_at = ?1, context_collected_commit = ?2 \
+                 WHERE name = ?3",
+                crate::db::params![
+                    "2026-03-04T05:06:07Z",
+                    "abcdef0123456789abcdef0123456789abcdef01",
+                    name.as_str()
+                ],
+            )
+            .await
+            .unwrap();
+        let ws = store.get_by_name(&name).await.unwrap().unwrap();
+
+        let mut messages = Vec::new();
+        prepend_general_context(&mut messages, &ws).await;
+        assert!(
+            messages[0].content.contains("READ-ME")
+                && !messages[0].content.contains("collected-at"),
+            "the file-only fallback carries no attributes: {:?}",
+            messages[0].content
+        );
+
+        store.set_general_context(&name, "summary").await.unwrap();
+        let mut messages = Vec::new();
+        prepend_general_context(&mut messages, &ws).await;
+        assert!(
+            messages[0]
+                .content
+                .contains("collected-at-commit=\"abcdef0\"")
+                && messages[0].content.contains("collected-at-datetime=\""),
+            "the stored summary carries the provenance attributes: {:?}",
+            messages[0].content
+        );
+
+        store
+            .conn
+            .execute(
+                "DELETE FROM workspaces WHERE name = ?1",
+                crate::db::params![name.as_str()],
+            )
+            .await
+            .unwrap();
     }
 }

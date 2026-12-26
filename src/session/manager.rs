@@ -614,6 +614,9 @@ impl Session {
         let files =
             build_workspace_context(ws.as_path(), carries_personal_memory(ws, *role, user_name))
                 .await;
+        let has_stored_context = stored_context
+            .as_deref()
+            .is_some_and(|stored| !stored.trim().is_empty());
         let mut context = stored_context
             .as_deref()
             .filter(|stored| !stored.trim().is_empty())
@@ -625,7 +628,8 @@ impl Session {
             }
             context.push_str(&files);
         }
-        let workspace_context = crate::prompt::wrap_workspace_context(&context);
+        let workspace_context =
+            crate::prompt::wrap_workspace_context(&context, has_stored_context.then_some(ws));
 
         let workspace_boilerplate = substitute(
             &load_prompt("context/workspace.md"),

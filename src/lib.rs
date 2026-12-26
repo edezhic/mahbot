@@ -333,6 +333,12 @@ pub struct Workspace {
     /// The git HEAD captured after the last successful discovery, read by the nightly re-analysis
     /// check.
     pub last_analyzed_commit: Option<String>,
+    /// When the last successful discovery collected the workspace context (RFC 3339); `None` before
+    /// the first successful pass.
+    pub context_collected_at: Option<String>,
+    /// The full git HEAD the last successful collection pass started on; `None` when there was no
+    /// commit.
+    pub context_collected_commit: Option<String>,
     /// Whether the owner has accepted this workspace's profile. An unconfirmed profile stops the
     /// pipeline; the migration confirms every pre-existing workspace.
     pub profile_confirmed: bool,
@@ -351,6 +357,8 @@ impl Default for Workspace {
             maintainer_last_run_at: Option::default(),
             diagnostics: Option::default(),
             last_analyzed_commit: Option::default(),
+            context_collected_at: Option::default(),
+            context_collected_commit: Option::default(),
             profile_confirmed: bool::default(),
             profile: Option::default(),
         }
