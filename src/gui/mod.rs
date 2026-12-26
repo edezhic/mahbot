@@ -8,6 +8,7 @@
     clippy::collapsible_if
 )]
 
+pub(crate) mod agents;
 /// The dashboard's window.
 pub mod app_window;
 pub(crate) mod attachment;
@@ -28,12 +29,10 @@ pub(crate) mod menus;
 pub(crate) mod pasteboard;
 pub(crate) mod provider_picker;
 pub(crate) mod pulse;
-pub(crate) mod running;
 /// The desktop a window opens on.
 pub mod screen;
 pub(crate) mod selectable;
 pub(crate) mod session_view;
-pub(crate) mod sessions;
 pub(crate) mod settings;
 pub(crate) mod text_rendering;
 pub(crate) mod theme;
@@ -65,7 +64,7 @@ use iced_fonts::lucide;
 pub use theme::JETBRAINS_MONO;
 
 use std::borrow::Cow;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -133,22 +132,21 @@ pub fn init_recording_tx() {
 pub enum Page {
     /// The chat and the board's ticket column; Escape returns here.
     Home,
-    Sessions,
+    /// Running agents and in-flight non-agent LLM work above stored sessions, with the selected
+    /// transcript.
+    Agents,
     Logs,
     /// Reached from the floating corner group's Settings entry.
     Settings,
-    /// Live view of running agents and in-flight non-agent LLM work.
-    RunningAgents,
 }
 
 impl Page {
     const fn label(self) -> &'static str {
         match self {
             Page::Home => "Home",
-            Page::Sessions => "Sessions",
+            Page::Agents => "Agents",
             Page::Logs => "Logs",
             Page::Settings => "Settings",
-            Page::RunningAgents => "Running Agents",
         }
     }
 }
@@ -287,8 +285,8 @@ pub enum Message {
     FocusSearch,
     /// Cmd+L — open the Logs page.
     OpenLogs,
-    /// Cmd+K — open the Sessions page.
-    OpenSessions,
+    /// Cmd+K — open the Agents page.
+    OpenAgents,
     /// Escape — close what the page has open, then lead back to the chat.
     EscapePressed,
     UpdateBot,
@@ -311,8 +309,7 @@ pub enum Message {
     Home(home::HomeMessage),
     Logs(logs::LogMessage),
     Board(board::BoardMessage),
-    Sessions(sessions::SessionsMessage),
-    RunningAgents(running::RunningMessage),
+    Agents(agents::AgentsMessage),
     ProviderPicker(provider_picker::Message),
     ProviderCheck,
     /// Commit-diff modal overlay, not a page.
@@ -335,7 +332,7 @@ impl Message {
         match self {
             Message::Home(home::HomeMessage::Toast(tm))
             | Message::Board(board::BoardMessage::Toast(tm))
-            | Message::Sessions(sessions::SessionsMessage::Toast(tm))
+            | Message::Agents(agents::AgentsMessage::Toast(tm))
             | Message::Settings(
                 settings::SettingsMessage::WorkspaceMsg(workspaces::WorkspacesMessage::Toast(tm))
                 | settings::SettingsMessage::UserMsg(users::UsersMessage::Toast(tm)),
@@ -348,7 +345,7 @@ impl Message {
     fn as_link_url(&self) -> Option<&str> {
         match self {
             Message::Board(board::BoardMessage::LinkClicked(url))
-            | Message::Sessions(sessions::SessionsMessage::LinkClicked(url))
+            | Message::Agents(agents::AgentsMessage::LinkClicked(url))
             | Message::ProviderPicker(provider_picker::Message::LinkClicked(url)) => {
                 Some(url.as_str())
             }
@@ -368,7 +365,7 @@ impl Message {
             Message::Navigation(_)
                 | Message::FocusSearch
                 | Message::OpenLogs
-                | Message::OpenSessions
+                | Message::OpenAgents
                 | Message::EscapePressed
                 | Message::Settings(settings::SettingsMessage::ToggleWorkspaceState(..))
                 | Message::UpdateBot
@@ -459,7 +456,7 @@ pub(crate) enum DashboardShortcut {
     Escape,
     Search,
     Logs,
-    Sessions,
+    Agents,
 }
 
 /// The dashboard shortcut a key press stands for, resolved through the physical key so a non-Latin
@@ -478,7 +475,7 @@ pub(crate) fn dashboard_shortcut(
     }
     match key.to_latin(physical_key)? {
         'f' if !modifiers.shift() => Some(DashboardShortcut::Search),
-        'k' if !modifiers.shift() => Some(DashboardShortcut::Sessions),
+        'k' if !modifiers.shift() => Some(DashboardShortcut::Agents),
         'l' if !modifiers.shift() => Some(DashboardShortcut::Logs),
         _ => None,
     }
@@ -659,14 +656,9 @@ pub struct Dashboard {
     show_update_confirm: bool,
     /// The provider picker while it covers the window (`None` once a provider is configured).
     provider_picker: Option<provider_picker::State>,
-    pending_stop: Option<running::StopTarget>,
-    /// Expanded cards, keyed by (agent_id, generation) so a recycled id inherits no stale entry.
-    running_expanded: HashSet<(String, u64)>,
-    /// The active rows the running-agents page polls.
-    running_rows: Vec<running::ActiveRow>,
     logs_state: logs::LogsState,
     board_state: board::BoardState,
-    sessions_state: sessions::SessionsState,
+    agents_state: agents::AgentsState,
     diff_state: diff::DiffState,
     home_state: home::HomeState,
     settings_state: settings::SettingsState,
@@ -697,12 +689,9 @@ impl Dashboard {
             draining: false,
             show_update_confirm: false,
             provider_picker: None,
-            pending_stop: None,
-            running_expanded: HashSet::new(),
-            running_rows: Vec::new(),
             logs_state: logs::LogsState::new(),
             board_state: board::BoardState::new(),
-            sessions_state: sessions::SessionsState::new(),
+            agents_state: agents::AgentsState::new(),
             diff_state: diff::DiffState::new(),
             home_state: home::HomeState::new(),
             settings_state: settings::SettingsState::new(),
@@ -864,9 +853,8 @@ impl Dashboard {
     fn navigate_to(&mut self, page: Page) -> Task<Message> {
         self.page = page;
         match page {
-            // These two need no refresh on entry: Logs keeps its own state, and Running Agents
-            // reads the registries live and re-reads its active rows on its own clock.
-            Page::Logs | Page::RunningAgents => Task::none(),
+            // Logs keeps its own state and needs no refresh on entry.
+            Page::Logs => Task::none(),
             Page::Home => {
                 let snap = iced::widget::operation::snap_to_end::<Message>(home::CHAT_SCROLL_ID);
                 // The composer takes the keyboard once this page is on screen.
@@ -874,7 +862,10 @@ impl Dashboard {
                 let board_refresh = self.board_state.refresh().map(Message::Board);
                 Task::batch([snap, board_refresh])
             }
-            Page::Sessions => self.sessions_state.refresh().map(Message::Sessions),
+            Page::Agents => self
+                .agents_state
+                .enter(&self.workspaces)
+                .map(Message::Agents),
             Page::Settings => {
                 // The workspace list comes from the map; the other lists need a read.
                 self.sync_settings_workspaces_from_map();
@@ -996,15 +987,13 @@ impl Dashboard {
                 let (closed, task) = self.board_state.escape();
                 (closed, task.map(Message::Board))
             }
-            // Escape dismisses the pending stop confirmation (Keep), never confirms.
-            Page::RunningAgents => (self.pending_stop.take().is_some(), Task::none()),
             Page::Logs => {
                 let (closed, task) = self.logs_state.escape();
                 (closed, task.map(Message::Logs))
             }
-            Page::Sessions => {
-                let (closed, task) = self.sessions_state.escape();
-                (closed, task.map(Message::Sessions))
+            Page::Agents => {
+                let (closed, task) = self.agents_state.escape();
+                (closed, task.map(Message::Agents))
             }
             Page::Settings => {
                 let (closed, task) = self.settings_state.escape();
@@ -1038,76 +1027,6 @@ impl Dashboard {
             Task::batch([settings_task, self.reload_workspace_map()])
         } else {
             settings_task
-        }
-    }
-
-    /// The Running Agents manual-stop flow: button → confirmation → async stop → toast.
-    fn process_running_message(&mut self, msg: running::RunningMessage) -> Task<Message> {
-        match msg {
-            running::RunningMessage::StopRequest(target) => {
-                // Confirmation only; the target's key is never displayed.
-                self.pending_stop = Some(target);
-                Task::none()
-            }
-            running::RunningMessage::StopConfirmed => {
-                let Some(target) = self.pending_stop.take() else {
-                    return Task::none();
-                };
-                // Fire the run's signal and stop its row, silently: only the GUI gets a toast.
-                let key = target.key;
-                Task::perform(
-                    async move {
-                        match crate::cancel::cancel_research_run(&key).await {
-                            Ok(crate::cancel::CancelOutcome::Signalled) => Ok(
-                                "Stopped — agents signalled; the work is cancelled.".to_string(),
-                            ),
-                            Ok(crate::cancel::CancelOutcome::Swept) => {
-                                Ok("Stopped — the row is stopped.".to_string())
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    key = %key,
-                                    error = %e,
-                                    "Run cancel failed"
-                                );
-                                Err(format!("could not stop the work: {e}"))
-                            }
-                        }
-                    },
-                    |result| Message::RunningAgents(running::RunningMessage::StopFinished(result)),
-                )
-            }
-            running::RunningMessage::StopDismissed => {
-                self.pending_stop = None;
-                Task::none()
-            }
-            running::RunningMessage::StopFinished(result) => match result {
-                Ok(text) => self.push_toast_msg(&ToastMessage::SuccessMsg(text)),
-                Err(text) => self.push_toast_msg(&ToastMessage::Error(text)),
-            },
-            // The active rows are durable, not live registry entries: the page re-reads them on
-            // the same clock.
-            running::RunningMessage::Tick => Task::perform(running::active_rows(), |rows| {
-                Message::RunningAgents(running::RunningMessage::Rows(rows.unwrap_or_default()))
-            }),
-            running::RunningMessage::Rows(rows) => {
-                self.running_rows = rows;
-                Task::none()
-            }
-            running::RunningMessage::ToggleAgentExpanded {
-                agent_id,
-                generation,
-            } => {
-                if self
-                    .running_expanded
-                    .contains(&(agent_id.clone(), generation))
-                {
-                    self.running_expanded.remove(&(agent_id, generation));
-                } else {
-                    self.running_expanded.insert((agent_id, generation));
-                }
-                Task::none()
-            }
         }
     }
 
@@ -1275,15 +1194,11 @@ impl Dashboard {
                 Task::none()
             }
             Message::RuntimeChanged => {
-                running::prune_expanded(
-                    &mut self.running_expanded,
-                    &crate::agent::registry::AGENT_REGISTRY.list(),
-                );
-                // The tick's Sessions work is only observable while the page is visible.
-                if self.page == Page::Sessions {
-                    self.sessions_state
-                        .update(sessions::SessionsMessage::RuntimeChanged, &self.workspaces)
-                        .map(Message::Sessions)
+                // The page's live work is only observable while it is visible.
+                if self.page == Page::Agents {
+                    self.agents_state
+                        .update(agents::AgentsMessage::RuntimeChanged, &self.workspaces)
+                        .map(Message::Agents)
                 } else {
                     Task::none()
                 }
@@ -1317,11 +1232,10 @@ impl Dashboard {
                 }
                 board
             }
-            Message::Sessions(msg) => self
-                .sessions_state
+            Message::Agents(msg) => self
+                .agents_state
                 .update(msg, &self.workspaces)
-                .map(Message::Sessions),
-            Message::RunningAgents(msg) => self.process_running_message(msg),
+                .map(Message::Agents),
             Message::DiffModal(msg) => self.diff_state.update(msg).map(Message::DiffModal),
             Message::Settings(msg) => self.process_settings_message(msg),
             Message::TicketCommitProjectResolved {
@@ -1353,9 +1267,7 @@ impl Dashboard {
             },
             // K and L are blocked by a dashboard overlay only.
             Message::OpenLogs => self.open_from_shortcut(Page::Logs, self.overlay_modal_open()),
-            Message::OpenSessions => {
-                self.open_from_shortcut(Page::Sessions, self.overlay_modal_open())
-            }
+            Message::OpenAgents => self.open_from_shortcut(Page::Agents, self.overlay_modal_open()),
             Message::EscapePressed => self.process_escape(),
             Message::UpdateBot => {
                 // Opens the confirmation modal only; availability comes from the shared cache.
@@ -1525,7 +1437,7 @@ impl Dashboard {
     }
 
     /// Whether a dashboard-level overlay modal is open; gates the dashboard's shortcuts. The board
-    /// ticket modal and `pending_stop` are not overlays here.
+    /// ticket modal and the Agents page's stop confirmation are not overlays here.
     fn overlay_modal_open(&self) -> bool {
         self.provider_picker_open() || self.show_diff_modal || self.show_update_confirm
     }
@@ -1595,7 +1507,6 @@ impl Dashboard {
         columns.into()
     }
 
-    #[expect(clippy::too_many_lines)]
     pub fn view(&self) -> Element<'_, Message> {
         if let Some(err) = &self.boot_error {
             return Self::window_chrome(
@@ -1652,20 +1563,14 @@ impl Dashboard {
                 iced::widget::stack([self.home_page(), modal]).into()
             }
             Page::Logs => self.logs_state.view().map(Message::Logs),
-            Page::Sessions => self
-                .sessions_state
+            Page::Agents => self
+                .agents_state
                 .view(&self.workspaces)
-                .map(Message::Sessions),
+                .map(Message::Agents),
             Page::Settings => self
                 .settings_state
                 .view(self.workspaces_error.as_deref())
                 .map(Message::Settings),
-            Page::RunningAgents => running::view(
-                &self.workspaces,
-                self.pending_stop.as_ref(),
-                &self.running_expanded,
-                &self.running_rows,
-            ),
         };
 
         // Keep the Stack widget type stable across toast transitions: a type tag change makes Iced
@@ -1938,17 +1843,15 @@ impl Dashboard {
                     DashboardShortcut::Escape => Some(Message::EscapePressed),
                     DashboardShortcut::Search => Some(Message::FocusSearch),
                     DashboardShortcut::Logs => Some(Message::OpenLogs),
-                    DashboardShortcut::Sessions => Some(Message::OpenSessions),
+                    DashboardShortcut::Agents => Some(Message::OpenAgents),
                 }
             }),
             self.logs_state.subscription().map(Message::Logs),
             self.home_state.subscription().map(Message::Home),
             // The Settings custom-tools area re-reads while shown.
             match self.page {
-                // Active rows are durable, not live registry entries: the page re-reads
-                // them on the same clock.
-                Page::RunningAgents => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
-                    .map(|_| Message::RunningAgents(running::RunningMessage::Tick)),
+                Page::Agents => iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL)
+                    .map(|_| Message::Agents(agents::AgentsMessage::Tick)),
                 Page::Settings => {
                     iced::time::every(common::POLLED_LIST_REFRESH_INTERVAL).map(|_| {
                         Message::Settings(settings::SettingsMessage::CustomToolsMsg(
@@ -2430,7 +2333,7 @@ impl Dashboard {
         widgets::icon_tooltip_button(
             container(content).padding([0.0, theme::PAD_3]),
             role.display_label(),
-            Some(Message::Navigation(Page::RunningAgents)),
+            Some(Message::Navigation(Page::Agents)),
             0,
             theme::button_text,
             tooltip::Position::Bottom,
@@ -3057,7 +2960,7 @@ mod tests {
         for message in [
             Message::Navigation(Page::Logs),
             Message::OpenLogs,
-            Message::OpenSessions,
+            Message::OpenAgents,
             Message::FocusSearch,
             Message::EscapePressed,
         ] {
@@ -3081,12 +2984,7 @@ mod tests {
     fn escape_leads_back_to_the_chat() {
         let mut dash = ready_dashboard();
 
-        for page in [
-            Page::Settings,
-            Page::Sessions,
-            Page::Logs,
-            Page::RunningAgents,
-        ] {
+        for page in [Page::Settings, Page::Agents, Page::Logs] {
             dash.page = page;
             drop(dash.update(Message::EscapePressed));
             assert_eq!(dash.page, Page::Home, "{page:?} leaves for the chat");

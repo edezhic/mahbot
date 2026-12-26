@@ -1,5 +1,5 @@
-//! "Running Agents" dashboard page — a live view of every running agent and in-flight non-agent LLM
-//! work, grouped by WORKSPACE, then by DIRECT PARENT INVOCATION.
+//! Active section of the Agents page — a live view of every running agent and in-flight non-agent
+//! LLM work, grouped by WORKSPACE, then by DIRECT PARENT INVOCATION.
 //!
 //! Read-only: it reads the in-memory registries and live transcript snapshots at render time, so it
 //! reflects the unpersisted tail. The one durable input is the active `messages` list its
@@ -12,8 +12,8 @@
 //! over-approximation. The instrumentation is purely observational. Tool arguments are shown
 //! EXACTLY as passed, secrets included: the view is transient.
 //!
-//! The page renders no store query of its own: the only extra inputs are the managed-workspace map,
-//! for the "(external)" marker, and the active rows its caller polls.
+//! The section renders no store query of its own: the only extra inputs are the managed-workspace
+//! map, for the "(external)" marker, and the active rows its caller polls.
 
 use std::collections::HashMap;
 use std::collections::HashSet;
@@ -35,7 +35,9 @@ use iced::{Alignment, Element, Length};
 
 use iced_fonts::lucide;
 
-use super::Message;
+use super::AgentsMessage;
+use super::delete_menu;
+use super::label;
 
 use crate::Workspace;
 
@@ -70,7 +72,10 @@ pub(crate) struct ActiveRow {
     pub role: String,
     pub name: String,
     pub ticket: String,
+    pub account: String,
     pub work: Option<serde_json::Value>,
+    /// Whether the addressee exists as a conversation; only such rows are selectable.
+    pub has_conversation: bool,
     /// The sender conversation, when the row's sender is a conversation id.
     pub sender_conversation: Option<crate::conversations::Conversation>,
 }
@@ -85,7 +90,8 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
                 COALESCE(NULLIF(c.ticket, ''), (SELECT sc.ticket FROM messages p \
                     JOIN conversations sc ON sc.id = p.addressee WHERE p.id = m.parent), ''), \
                 m.work, COALESCE(s.kind, ''), COALESCE(s.role, ''), COALESCE(s.name, ''), \
-                COALESCE(s.workspace, ''), COALESCE(s.account, ''), COALESCE(s.ticket, '') \
+                COALESCE(s.workspace, ''), COALESCE(s.account, ''), COALESCE(s.ticket, ''), \
+                COALESCE(c.account, ''), CASE WHEN c.id IS NULL THEN 0 ELSE 1 END \
          FROM messages m LEFT JOIN conversations c ON c.id = m.addressee \
          LEFT JOIN conversations s ON s.id = m.sender \
          WHERE m.status IN ('queued', 'running') ORDER BY m.id",
@@ -128,6 +134,8 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
                 role: row.get(9)?,
                 name: row.get(10)?,
                 ticket: row.get(11)?,
+                account: row.get(19)?,
+                has_conversation: row.get::<i64>(20)? != 0,
                 work,
                 sender_conversation,
             })
@@ -137,34 +145,17 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
     .map_err(|e| format!("{e:#}"))
 }
 
-/// Messages the page emits; the pending confirmation lives on the [`Dashboard`](super::Dashboard).
-#[derive(Debug, Clone)]
-pub(crate) enum RunningMessage {
-    /// Stop pressed on a group header; the target's key is never rendered.
-    StopRequest(StopTarget),
-    /// The dialog's danger button — start the async stop.
-    StopConfirmed,
-    /// Keep/Dismiss (or Escape/backdrop) — close with no effect.
-    StopDismissed,
-    /// The async stop finished; carries the toast outcome.
-    StopFinished(Result<String, String>),
-    /// Toggle a card's expansion, keyed by (agent_id, generation) so a recycled id inherits
-    /// nothing.
-    ToggleAgentExpanded { agent_id: String, generation: u64 },
-    /// Re-read the active rows the page polls.
-    Tick,
-    /// The active rows the tick read.
-    Rows(Vec<ActiveRow>),
-}
-
-/// Render the live page. Its only self-emitted messages are the manual-stop flow and the card
-/// toggle. `workspaces` only marks sections outside it; `expanded` is only read.
-pub(crate) fn view(
+/// Render the Active section: workspace sections of running work, or the "Nothing is currently
+/// running." placeholder when `show_empty` allows it (the caller suppresses it while loading or
+/// after a failed read). `workspaces` only marks sections outside it.
+pub(crate) fn section(
     workspaces: &HashMap<String, Workspace>,
-    pending_stop: Option<&StopTarget>,
     expanded: &HashSet<(String, u64)>,
     rows: &[ActiveRow],
-) -> Element<'static, Message> {
+    selected: Option<&str>,
+    stored: &HashSet<String>,
+    show_empty: bool,
+) -> Element<'static, AgentsMessage> {
     let agents = crate::agent::registry::AGENT_REGISTRY.list();
     let mut calls = crate::agent::registry::NON_AGENT_CALLS.list();
     // The command line's own call is the caller itself, not an agent or a job; `agents list`
@@ -175,28 +166,25 @@ pub(crate) fn view(
     // alphabetically.
     let sections = build_sections(build_groups(&agents, &calls, rows), workspaces);
 
-    let body: Element<'_, RunningMessage> = if sections.is_empty() {
+    if sections.is_empty() {
+        if !show_empty {
+            return Column::new().into();
+        }
         // Shared empty-state pattern: large radar glyph + label, centered.
-        widgets::empty_state_placeholder(
+        return container(widgets::empty_state_placeholder(
             lucide::radar::<iced::Theme, iced::Renderer>(),
             "Nothing is currently running.",
             theme::TEXT_MUTED,
-        )
-    } else {
-        let mut content = Column::new().spacing(theme::SPACE_20);
-        for section in &sections {
-            content = content.push(render_section(section, expanded));
-        }
-        widgets::vscroll(content)
-    };
+        ))
+        .height(Length::Fixed(120.0))
+        .into();
+    }
 
-    // A type-stable placeholder while closed, so the page keeps its widget state.
-    let confirm_layer: Element<'_, RunningMessage> = if let Some(target) = pending_stop {
-        stop_confirm_dialog(target)
-    } else {
-        widgets::no_dialog()
-    };
-    widgets::page_with_dialog(body, confirm_layer).map(Message::RunningAgents)
+    let mut content = Column::new().spacing(theme::SPACE_16);
+    for section in &sections {
+        content = content.push(render_section(section, expanded, selected, stored));
+    }
+    content.into()
 }
 
 /// One running work item. The card is boxed because `AgentHandle` would dominate the enum.
@@ -211,8 +199,8 @@ enum DisplayItem {
 #[derive(Debug, Clone)]
 struct AgentCard {
     handle: AgentHandle,
-    /// The branch name of the conversation the agent is working in, when it is a branch.
-    branch: Option<String>,
+    role: crate::Role,
+    title: String,
 }
 
 /// One active message row with no live agent of its own.
@@ -250,6 +238,8 @@ struct DisplayGroup {
     items: Vec<DisplayItem>,
     /// True for a whole-run operation: a run or a chain.
     run_lifetime: bool,
+    /// The root row's conversation, when the group header represents it.
+    conversation: Option<String>,
 }
 
 /// One workspace section, keyed by the raw name and ordered by its resolved label.
@@ -271,57 +261,6 @@ impl DisplayGroup {
             GroupKind::Unattributed => 3,
         };
         (order, self.key.clone())
-    }
-}
-
-/// A group's header from its root row's conversation columns — never a job-kind label.
-fn row_group_label(row: &ActiveRow) -> String {
-    use crate::conversations::Kind;
-    let first = |parts: &[&str]| {
-        parts
-            .iter()
-            .copied()
-            .find(|part| !part.is_empty())
-            .map(str::to_string)
-            .unwrap_or_default()
-    };
-    let label = match Kind::parse(&row.kind) {
-        Some(Kind::Stage) => {
-            let phase = row
-                .work
-                .as_ref()
-                .and_then(|work| work.get("phase"))
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or("");
-            match (row.ticket.is_empty(), phase.is_empty()) {
-                (false, false) => format!("[{}] {phase}", row.ticket),
-                (false, true) => format!("[{}]", row.ticket),
-                (true, false) => phase.to_string(),
-                (true, true) => "Stage".to_string(),
-            }
-        }
-        Some(Kind::StageSlot | Kind::RunAgent) => first(&[&row.role, &row.name, &row.kind]),
-        Some(Kind::Run) => match crate::agent_messages::work_analysis(&row.work) {
-            Some("deep") => "Research".to_string(),
-            Some("quick") => "Analysis".to_string(),
-            _ => "Run".to_string(),
-        },
-        Some(Kind::RoleRun) => first(&[&row.role, &row.name, "Role run"]),
-        Some(Kind::Chain) => truncate_at_boundary(&row.text, MAX_GROUP_LABEL_CHARS),
-        Some(Kind::Branch) => first(&[&row.name, "Branch"]),
-        Some(Kind::RoleBranch) => first(&[&row.name, &row.role, "Role branch"]),
-        Some(Kind::Role) => first(&[&row.role, &row.name, "Role"]),
-        Some(Kind::Manager) => first(&[&row.workspace, "Manager"]),
-        Some(Kind::Assistant) => first(&[&row.name, "Assistant"]),
-        Some(Kind::Cleanup) => "Cleanup".to_string(),
-        Some(Kind::Maintainer) => first(&[&row.workspace, "Maintainer"]),
-        Some(Kind::Discovery) => "Discovery".to_string(),
-        None => first(&[&row.name, &row.role, &row.text, &row.kind]),
-    };
-    if label.is_empty() {
-        "Active work".to_string()
-    } else {
-        label
     }
 }
 
@@ -385,16 +324,25 @@ fn add_row_groups(rows: &[ActiveRow], groups: &mut Vec<DisplayGroup>) -> HashMap
         let idx = *root_group.entry(root).or_insert_with(|| {
             let root_row = by_id.get(&root).copied().unwrap_or(row);
             let kind = crate::conversations::Kind::parse(&root_row.kind);
+            let t = label::title(&label::ConversationRef::from_row(root_row));
+            let label = if t.is_empty() {
+                "Active work".to_string()
+            } else {
+                t
+            };
             groups.push(DisplayGroup {
                 kind: GroupKind::Row,
                 key: root.to_string(),
                 workspace: root_row.workspace.clone(),
-                label: Some(row_group_label(root_row)),
+                label: Some(label),
                 items: Vec::new(),
                 run_lifetime: matches!(
                     kind,
                     Some(crate::conversations::Kind::Run | crate::conversations::Kind::Chain)
                 ),
+                conversation: root_row
+                    .has_conversation
+                    .then(|| root_row.addressee.clone()),
             });
             groups.len() - 1
         });
@@ -417,18 +365,20 @@ fn add_agents(
             .iter()
             .filter(|row| row.addressee == agent.agent_id)
             .min_by_key(|row| (row.parent.is_some(), row.id));
-        let (idx, branch) = if let Some(row) = matched {
+        let handle_role = || {
+            agent
+                .role
+                .parse::<crate::Role>()
+                .unwrap_or(crate::Role::Engineer)
+        };
+        let (idx, role, title) = if let Some(row) = matched {
             covered.insert(row.id);
-            let branch = if matches!(
-                crate::conversations::Kind::parse(&row.kind),
-                Some(crate::conversations::Kind::Branch | crate::conversations::Kind::RoleBranch)
-            ) && !row.name.is_empty()
-            {
-                Some(row.name.clone())
-            } else {
-                None
-            };
-            (row_group[&row.id], branch)
+            let conv = label::ConversationRef::from_row(row);
+            (
+                row_group[&row.id],
+                label::role(&conv).unwrap_or_else(handle_role),
+                label::card_title(&conv),
+            )
         } else {
             groups.push(DisplayGroup {
                 kind: GroupKind::Singleton,
@@ -437,27 +387,35 @@ fn add_agents(
                 label: None,
                 items: Vec::new(),
                 run_lifetime: false,
+                conversation: None,
             });
-            (groups.len() - 1, None)
+            let role = handle_role();
+            let title = agent
+                .role_name
+                .clone()
+                .unwrap_or_else(|| role.display_label().to_string());
+            (groups.len() - 1, role, title)
         };
         groups[idx]
             .items
             .push(DisplayItem::Agent(Box::new(AgentCard {
                 handle: agent.clone(),
-                branch,
+                role,
+                title,
             })));
     }
     for row in rows {
         if covered.contains(&row.id) {
             continue;
         }
-        // A code kind's root row is the group's own header; only model-loop rows are shown.
+        let idx = row_group[&row.id];
+        // A code kind's root row is the group's own (selectable) header; only model-loop rows are
+        // shown as items.
         let code = crate::conversations::Kind::parse(&row.kind)
             .is_some_and(crate::conversations::Kind::is_code);
-        if code {
+        if code && groups[idx].key == row.id.to_string() {
             continue;
         }
-        let idx = row_group[&row.id];
         groups[idx]
             .items
             .push(DisplayItem::Row(RowItem { row: row.clone() }));
@@ -510,6 +468,7 @@ fn find_group(
         label: None,
         items: Vec::new(),
         run_lifetime: false,
+        conversation: None,
     });
     groups.len() - 1
 }
@@ -553,10 +512,12 @@ fn build_sections(
 fn render_section(
     section: &WorkspaceSection,
     expanded: &HashSet<(String, u64)>,
-) -> Element<'static, RunningMessage> {
+    selected: Option<&str>,
+    stored: &HashSet<String>,
+) -> Element<'static, AgentsMessage> {
     let mut groups = Column::new().spacing(theme::SPACE_10);
     for group in &section.groups {
-        groups = groups.push(render_group(group, expanded));
+        groups = groups.push(render_group(group, expanded, selected, stored));
     }
     groups.into()
 }
@@ -598,19 +559,42 @@ fn group_stop(group: &DisplayGroup) -> Option<(&'static str, StopTarget)> {
 fn render_group(
     group: &DisplayGroup,
     expanded: &HashSet<(String, u64)>,
-) -> Element<'static, RunningMessage> {
+    selected: Option<&str>,
+    stored: &HashSet<String>,
+) -> Element<'static, AgentsMessage> {
     let title = group_title(group);
-    let mut header_parts: Vec<Element<'_, RunningMessage>> = Vec::new();
-    header_parts.push(widgets::secondary_text(title, theme::TEXT_12).into());
+    let mut header_parts: Vec<Element<'_, AgentsMessage>> = Vec::new();
+    let title_color = if group
+        .conversation
+        .as_deref()
+        .is_some_and(|conv| selected == Some(conv))
+    {
+        theme::ACCENT
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let title_el: Element<'_, AgentsMessage> = container(
+        widgets::secondary_text(title, theme::TEXT_12)
+            .color(title_color)
+            .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+    )
+    .width(Length::Fill)
+    .into();
+    let title_el: Element<'_, AgentsMessage> = match &group.conversation {
+        Some(conv) => mouse_area(title_el)
+            .on_press(AgentsMessage::SelectSession(conv.clone()))
+            .into(),
+        None => title_el,
+    };
+    header_parts.push(title_el);
     if group.run_lifetime {
         header_parts.push(widgets::secondary_text("run active", theme::TEXT_11).into());
     }
     if let Some((label, target)) = group_stop(group) {
-        header_parts.push(Space::new().width(Length::Fill).into());
         header_parts.push(
             button(text(label).size(theme::TEXT_11))
                 .style(theme::button_danger)
-                .on_press(RunningMessage::StopRequest(target))
+                .on_press(AgentsMessage::StopRequest(target))
                 .into(),
         );
     }
@@ -621,10 +605,12 @@ fn render_group(
             DisplayItem::Agent(card) => {
                 let is_expanded =
                     expanded.contains(&(card.handle.agent_id.clone(), card.handle.generation));
-                items = items.push(render_agent_card(card, is_expanded));
+                let is_selected = selected == Some(card.handle.agent_id.as_str());
+                items = items.push(render_agent_card(card, is_expanded, is_selected, stored));
             }
             DisplayItem::Row(item) => {
-                items = items.push(render_row_item(item));
+                let is_selected = selected == Some(item.row.addressee.as_str());
+                items = items.push(render_row_item(item, is_selected, stored));
             }
             DisplayItem::Call(call) => {
                 items = items.push(render_call_row(call));
@@ -644,7 +630,7 @@ fn render_group(
 
 /// Build the manual-stop confirmation dialog, mirroring the board's ticket-cancel pattern. The
 /// target's key is never displayed.
-fn stop_confirm_dialog(_target: &StopTarget) -> Element<'static, RunningMessage> {
+pub(crate) fn stop_confirm_dialog(_target: &StopTarget) -> Element<'static, AgentsMessage> {
     let title = "Stop this work?";
     let body = [
         "Confirming will:",
@@ -660,11 +646,11 @@ fn stop_confirm_dialog(_target: &StopTarget) -> Element<'static, RunningMessage>
             dialog::dialog_title(title),
             dialog::dialog_body(body.iter().copied()),
             [
-                dialog::DialogAction::secondary(keep, RunningMessage::StopDismissed),
-                dialog::DialogAction::danger(confirm, RunningMessage::StopConfirmed),
+                dialog::DialogAction::secondary(keep, AgentsMessage::StopDismissed),
+                dialog::DialogAction::danger(confirm, AgentsMessage::StopConfirmed),
             ],
         ),
-        RunningMessage::StopDismissed,
+        AgentsMessage::StopDismissed,
         0.5,
     )
 }
@@ -683,24 +669,17 @@ fn workspace_label_for(
     }
 }
 
-/// Render one agent card: the role icon and metrics inline in the first row, then the current
-/// turn's trace groups. Each group renders one line; a newer group's line is never repeated, and
-/// the placeholder appears only while the card has none. The current group plus up to
-/// [`MAX_PREVIOUS_GROUPS`] show when expanded.
-fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, RunningMessage> {
+/// Render one agent card: the role icon, title and disclosure control in the first row, then the
+/// metrics on their own row and the current turn's trace groups. Each group renders one line; a
+/// newer group's line is never repeated, and the placeholder appears only while the card has none.
+/// The current group plus up to [`MAX_PREVIOUS_GROUPS`] show when expanded.
+fn render_agent_card(
+    card: &AgentCard,
+    expanded: bool,
+    selected: bool,
+    stored: &HashSet<String>,
+) -> Element<'static, AgentsMessage> {
     let h = &card.handle;
-    // Colour via the canonical string helper; the icon needs a typed Role with the same fallback.
-    let (fg, _bg) = theme::role_badge_color(&h.role);
-    let role: crate::Role = h.role.parse().unwrap_or(crate::Role::Engineer);
-    let icon = theme::role_icon(&role).size(theme::TEXT_24).color(fg);
-    // A custom role's own name, which its `custom` token cannot say.
-    let role_name = h
-        .role_name
-        .as_ref()
-        .map(|name| text(name.clone()).size(theme::TEXT_13).color(fg));
-    // The branch this run continues, which neither the role token nor the custom name says: taken
-    // from the conversation its active row names.
-    let branch = card.branch.as_deref();
     let elapsed = format_elapsed(h.started_at);
 
     // The live snapshot feeds the trace groups; the groups borrow the ledger, which outlives them
@@ -718,21 +697,60 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         .spacing(theme::SPACE_6)
         .align_x(Alignment::Start)
         .width(Length::Fill);
-    // The first row: role icon, custom name, token/elapsed metrics at the left edge.
-    let mut first_row = Row::new()
-        .spacing(theme::SPACE_12)
+    // The first row: role icon, title, and the disclosure control when earlier steps exist.
+    let title_color = if selected {
+        theme::ACCENT
+    } else {
+        theme::TEXT_PRIMARY
+    };
+    let mut title_row = Row::new()
+        .spacing(theme::SPACE_8)
         .align_y(Alignment::Center)
-        .push(icon);
-    if let Some(role_name) = role_name {
-        first_row = first_row.push(role_name);
-    }
-    if let Some(branch) = branch {
-        first_row = first_row.push(widgets::secondary_text(
-            format!("· {branch}"),
-            theme::TEXT_13,
+        .width(Length::Fill);
+    title_row = title_row.push(
+        theme::role_icon(&card.role)
+            .size(theme::TEXT_24)
+            .color(theme::role_badge_color_for(&card.role).0),
+    );
+    title_row = title_row.push(
+        container(
+            text(card.title.clone())
+                .size(theme::TEXT_13)
+                .color(title_color)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .width(Length::Fill),
+    );
+    if groups.len() > 1 {
+        let (glyph, tip) = if expanded {
+            (
+                lucide::chevron_up::<iced::Theme, iced::Renderer>()
+                    .size(theme::TEXT_12)
+                    .color(theme::TEXT_SECONDARY),
+                "Collapse",
+            )
+        } else {
+            (
+                lucide::chevron_down::<iced::Theme, iced::Renderer>()
+                    .size(theme::TEXT_12)
+                    .color(theme::TEXT_SECONDARY),
+                "Show earlier steps",
+            )
+        };
+        title_row = title_row.push(widgets::icon_tooltip_button(
+            glyph,
+            tip,
+            Some(AgentsMessage::ToggleAgentExpanded {
+                agent_id: h.agent_id.clone(),
+                generation: h.generation,
+            }),
+            theme::PAD_2,
+            theme::button_text,
+            tooltip::Position::Bottom,
         ));
     }
-    content = content.push(first_row.push(render_metrics(token_count, &elapsed)));
+    content = content.push(title_row);
+    content = content.push(render_metrics(token_count, &elapsed));
     // The line each visible group renders, and the card-level placeholder while none has one.
     let lines = visible_lines(&groups, expanded);
     if !lines.iter().any(|line| matches!(line, GroupLine::Line(_))) {
@@ -752,20 +770,21 @@ fn render_agent_card(card: &AgentCard, expanded: bool) -> Element<'static, Runni
         );
     }
 
-    let on_press = RunningMessage::ToggleAgentExpanded {
-        agent_id: h.agent_id.clone(),
-        generation: h.generation,
-    };
-    // The whole card is a click target, but stays a `container` under a transparent `mouse_area` so
-    // inner tooltips work.
-    mouse_area(
+    // The whole card selects its conversation, but stays a `container` under a transparent
+    // `mouse_area` so inner tooltips work.
+    let card_el: Element<'static, AgentsMessage> = mouse_area(
         container(content)
             .width(Length::Fill)
             .padding(theme::PAD_8)
             .style(theme::surface_card_style),
     )
-    .on_press(on_press)
-    .into()
+    .on_press(AgentsMessage::SelectSession(h.agent_id.clone()))
+    .into();
+    if stored.contains(&h.agent_id) {
+        delete_menu(card_el, h.agent_id.clone())
+    } else {
+        card_el
+    }
 }
 
 /// The typography of a trace group's line: italic, wrapping within the row.
@@ -783,7 +802,7 @@ fn clanking_placeholder() -> iced::widget::Text<'static, iced::Theme, iced::Rend
 
 /// Render the card's metrics: session-token count and elapsed run time, as compact labeled
 /// tooltips.
-fn render_metrics(token_count: Option<u64>, elapsed: &str) -> Element<'static, RunningMessage> {
+fn render_metrics(token_count: Option<u64>, elapsed: &str) -> Element<'static, AgentsMessage> {
     let mut metrics = Row::new()
         .spacing(theme::SPACE_12)
         .align_y(Alignment::Center);
@@ -823,7 +842,7 @@ enum GroupLine<'a> {
 fn render_visible_groups<'a>(
     groups: &'a [TraceGroup<'a>],
     lines: Vec<GroupLine<'a>>,
-) -> Vec<Element<'static, RunningMessage>> {
+) -> Vec<Element<'static, AgentsMessage>> {
     let start = groups.len() - lines.len();
     let current = groups.len().saturating_sub(1);
     groups[start..]
@@ -893,7 +912,7 @@ fn render_trace_group<'a>(
     group: &TraceGroup<'a>,
     expand_current: bool,
     line: GroupLine<'a>,
-) -> Element<'static, RunningMessage> {
+) -> Element<'static, AgentsMessage> {
     let mut column = Column::new()
         .spacing(theme::SPACE_4)
         .align_x(Alignment::Start);
@@ -933,14 +952,14 @@ fn render_trace_group<'a>(
 }
 
 /// A single expanded tool-call row; an in-flight call gains the pulsing dot.
-fn tool_row(entry: &ToolCallEntry) -> Element<'static, RunningMessage> {
+fn tool_row(entry: &ToolCallEntry) -> Element<'static, AgentsMessage> {
     let block = tool_block(&entry.tool, ToolBlockView::Compact);
     if entry.result.is_none() {
         Row::new()
             .spacing(theme::SPACE_6)
             .align_y(Alignment::Center)
             .push(block)
-            .push(super::activity_dot())
+            .push(crate::gui::activity_dot())
             .into()
     } else {
         block
@@ -951,12 +970,12 @@ fn tool_row(entry: &ToolCallEntry) -> Element<'static, RunningMessage> {
 /// already read (the whole block is tens of kilobytes).
 fn reasoning_tooltip<'a>(
     reasoning: Option<&str>,
-    line: Element<'a, RunningMessage>,
-) -> Element<'a, RunningMessage> {
+    line: Element<'a, AgentsMessage>,
+) -> Element<'a, AgentsMessage> {
     let Some(reasoning) = reasoning else {
         return line;
     };
-    let tooltip_content: Element<'static, RunningMessage> = container(
+    let tooltip_content: Element<'static, AgentsMessage> = container(
         widgets::secondary_text(reasoning.to_string(), theme::TEXT_11)
             .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
     )
@@ -1072,7 +1091,7 @@ fn derive_trace_groups(entries: &[SessionEntry]) -> Vec<TraceGroup<'_>> {
 }
 
 /// Render a one-line metric tooltip body: the label plus, where useful, the precise value.
-fn render_metric_tooltip(label: String) -> Element<'static, RunningMessage> {
+fn render_metric_tooltip(label: String) -> Element<'static, AgentsMessage> {
     container(
         text(label)
             .size(theme::TEXT_11)
@@ -1099,33 +1118,56 @@ fn sender_label(row: &ActiveRow) -> String {
 }
 
 /// Render a compact active-row line: status (and step), its text, and who sent it.
-fn render_row_item(item: &RowItem) -> Element<'static, RunningMessage> {
+fn render_row_item(
+    item: &RowItem,
+    selected: bool,
+    stored: &HashSet<String>,
+) -> Element<'static, AgentsMessage> {
     let active = &item.row;
     let mut status = active.status.clone();
     if let Some(step) = active.step {
         status = format!("{status} · step {step}");
     }
     let sender = sender_label(active);
-    row![
+    let text_color = if selected {
+        theme::ACCENT
+    } else {
+        theme::TEXT_SECONDARY
+    };
+    let row_el: Element<'static, AgentsMessage> = row![
         lucide::zap::<iced::Theme, iced::Renderer>()
             .size(theme::TEXT_16)
             .color(theme::ACCENT),
         widgets::secondary_text(status, theme::TEXT_11),
-        widgets::secondary_text(
-            truncate_at_boundary(&active.text, MAX_GROUP_LABEL_CHARS),
-            theme::TEXT_12,
-        ),
-        Space::new().width(Length::Fill),
+        container(
+            text(truncate_at_boundary(&active.text, MAX_GROUP_LABEL_CHARS))
+                .size(theme::TEXT_12)
+                .color(text_color)
+                .wrapping(iced::widget::text::Wrapping::WordOrGlyph),
+        )
+        .width(Length::Fill),
         widgets::secondary_text(sender, theme::TEXT_11),
     ]
     .spacing(theme::SPACE_6)
     .align_y(Alignment::Center)
-    .into()
+    .into();
+    let row_el: Element<'static, AgentsMessage> = if active.has_conversation {
+        mouse_area(row_el)
+            .on_press(AgentsMessage::SelectSession(active.addressee.clone()))
+            .into()
+    } else {
+        row_el
+    };
+    if stored.contains(&active.addressee) {
+        delete_menu(row_el, active.addressee.clone())
+    } else {
+        row_el
+    }
 }
 
 /// Render a compact non-agent call row: zap marker + purpose + elapsed; no workspace name, never a
 /// raw kind name.
-fn render_call_row(call: &CallRow) -> Element<'static, RunningMessage> {
+fn render_call_row(call: &CallRow) -> Element<'static, AgentsMessage> {
     let h = &call.handle;
     let elapsed = format_elapsed(h.started_at);
     let purpose = crate::agent::registry::call_kind_label(h.kind);
@@ -1261,7 +1303,9 @@ mod tests {
             role: String::new(),
             name: name.to_string(),
             ticket: String::new(),
+            account: String::new(),
             work: None,
+            has_conversation: true,
             sender_conversation: None,
         }
     }
@@ -1295,7 +1339,7 @@ mod tests {
         let group = &groups[0];
         assert_eq!(group.kind, GroupKind::Row);
         assert_eq!(group.key, "1");
-        assert_eq!(group.label.as_deref(), Some("draft it"));
+        assert_eq!(group.label.as_deref(), Some("Chain"));
         assert!(
             group.run_lifetime,
             "a running chain carries the active mark"
@@ -1306,7 +1350,7 @@ mod tests {
             "the live step is the group's only item"
         );
         assert!(matches!(group.items[0], DisplayItem::Agent(_)));
-        assert_eq!(group_title(group), "draft it");
+        assert_eq!(group_title(group), "Chain");
         assert_eq!(
             group_stop(group),
             Some((
@@ -1351,9 +1395,14 @@ mod tests {
         let group = &groups[0];
         assert_eq!(group.kind, GroupKind::Row);
         assert_eq!(group.key, "2");
-        assert_eq!(group.label.as_deref(), Some("wait for the step"));
+        assert_eq!(group.label.as_deref(), Some("Chain"));
         assert!(group.run_lifetime);
         assert!(group.items.is_empty());
+        assert_eq!(
+            group.conversation.as_deref(),
+            Some("conv-2"),
+            "the header selects the root row's conversation"
+        );
     }
 
     /// A run is labelled by its analysis mode, and a stage by its ticket and phase.

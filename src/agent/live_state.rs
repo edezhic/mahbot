@@ -1,5 +1,5 @@
 //! What a running agent is doing now: its live activity label, else the newest tool step of its
-//! current turn from the in-memory transcript snapshot — the source the Running Agents page reads.
+//! current turn from the in-memory transcript snapshot — the source the Agents page reads.
 
 use chrono::{DateTime, Utc};
 

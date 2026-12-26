@@ -1,4 +1,4 @@
-//! Shared agent-session rendering layer — components for the Sessions and Running Agents pages.
+//! Shared agent-session rendering layer — components for the Agents page.
 
 use iced::widget::markdown;
 

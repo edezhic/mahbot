@@ -1,6 +1,6 @@
 //! Session transcript message collapse measurement.
 //!
-//! The sessions page collapses messages rendering more than [`MAX_PREVIEW_LINES`] wrapped lines
+//! The Agents page collapses messages rendering more than [`MAX_PREVIEW_LINES`] wrapped lines
 //! into a short plain-text preview with a toggle; this measures that — a flat wrapped-line count of
 //! the display text at body metrics and the actual content width.
 //!

@@ -55,7 +55,7 @@ pub(crate) fn record(agent_id: &str, person: &str, kind: &'static str) {
     }
 }
 
-/// What the conversation is owed and no turn has written yet, oldest first; the Sessions page shows
+/// What the conversation is owed and no turn has written yet, oldest first; the Agents page shows
 /// them.
 pub(crate) fn pending_lines(agent_id: &str) -> Vec<crate::ChatMessage> {
     PENDING

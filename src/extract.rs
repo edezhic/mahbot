@@ -168,7 +168,7 @@ pub(crate) struct StepContext<'a> {
     pub workspace: &'a str,
     /// The conversation that produced the answer: its provider and model run the call.
     pub conversation: Option<&'a str>,
-    /// The Running Agents group this call appears under.
+    /// The active group on the Agents page this call appears under.
     pub parent: Option<WorkUnit>,
 }
 
@@ -179,7 +179,7 @@ pub(crate) async fn transform(
     step: &StepContext<'_>,
     answer: &str,
 ) -> Result<String> {
-    // Visible for the whole call, so Running Agents shows it under its purpose.
+    // Visible for the whole call, so the Agents page shows it under its purpose.
     let _visible = crate::agent::registry::NON_AGENT_CALLS.register(
         PURPOSE,
         step.workspace,

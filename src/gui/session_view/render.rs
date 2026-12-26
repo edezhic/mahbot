@@ -139,8 +139,8 @@ fn tool_tooltip<Message: 'static>(tool: &RunningTool) -> Element<'static, Messag
     container(content).max_width(MAX_TOOL_TOOLTIP_WIDTH).into()
 }
 
-/// Which surface renders a block: `Compact` the Running Agents card line, `Full` the transcript
-/// bubble.
+/// Which surface renders a block: `Compact` the active card line on the Agents page, `Full` the
+/// transcript bubble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ToolBlockView {
     Compact,

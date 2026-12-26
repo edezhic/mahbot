@@ -221,7 +221,6 @@ pub const SPACE_8: f32 = 8.0;
 pub const SPACE_10: f32 = 10.0;
 pub const SPACE_12: f32 = 12.0;
 pub const SPACE_16: f32 = 16.0;
-pub const SPACE_20: f32 = 20.0;
 
 pub const PAD_1: f32 = 1.0;
 pub const PAD_2: f32 = 2.0;

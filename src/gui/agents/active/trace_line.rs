@@ -1,6 +1,7 @@
-//! One line about what a Running Agents card's agent is doing now, from its newest step's narration
-//! else its reasoning, as whole sentences within the card's budget. Markdown is stripped first, but
-//! code characters — an underscore inside an identifier or a `__dunder__` name — stay.
+//! One line about what an active card's agent on the Agents page is doing now, from its newest
+//! step's narration else its reasoning, as whole sentences within the card's budget. Markdown is
+//! stripped first, but code characters — an underscore inside an identifier or a `__dunder__` name
+//! — stay.
 
 use crate::util::markdown::iced_markdown_options;
 
@@ -267,7 +268,7 @@ mod tests {
     const DRIFT: &str = "The parser struct is missing the offset field.";
     const FIELD: &str = "The parser needs the field.";
     const EDITING: &str = "Now editing the parser";
-    const SPLIT_HEAD: &str = "I edited src/gui/running/mod.rs and left e.g. the parser.";
+    const SPLIT_HEAD: &str = "I edited src/gui/agents/active/mod.rs and left e.g. the parser.";
     const TAIL: &str = "Then I ran 0.5 of the tests.";
 
     fn line(narration: &str, reasoning: Option<&str>) -> String {
@@ -306,8 +307,8 @@ mod tests {
             (
                 "file name ends a sentence",
                 "",
-                Some("All good. See src/gui/running/label.rs."),
-                "See src/gui/running/label.rs.",
+                Some("All good. See src/gui/agents/label.rs."),
+                "See src/gui/agents/label.rs.",
             ),
         ];
         for &(name, narration, reasoning, expected) in cases {

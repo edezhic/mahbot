@@ -66,7 +66,7 @@ pub(crate) fn build_ledger(messages: &[ChatMessage]) -> Vec<SessionEntry> {
 /// `sources` is NOT the identity.
 ///
 /// Contract: `sources` is strictly increasing, and cutting stored rows from `sources[i]` on removes
-/// exactly the entries `i..` — the Sessions page's truncate relies on both.
+/// exactly the entries `i..` — the Agents page's truncate relies on both.
 pub(crate) fn build_ledger_with_sources(
     messages: &[ChatMessage],
 ) -> (Vec<SessionEntry>, Vec<usize>) {

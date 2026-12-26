@@ -1,4 +1,4 @@
-//! What one agent invocation works for: the single descriptor the Running Agents view reads.
+//! What one agent invocation works for: the single descriptor the Agents page's active section reads.
 //!
 //! [`WorkUnit::Ticket`] carries the board row snapshot when the dispatcher holds it (its phase is
 //! load-bearing), and the id and title alone otherwise. [`WorkUnit::Turn`] is a workspace singleton.

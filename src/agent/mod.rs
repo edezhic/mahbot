@@ -161,7 +161,7 @@ tokio::task_local! {
     /// values a call carries, since other executors carry the same ones.
     pub(crate) static CURRENT_TOOL_COMMAND_LINE: bool;
     /// The caller's work — the DIRECT PARENT INVOCATION, with its label and ticket snapshot — so
-    /// tools that spawn sub-agents (`agents`) land in the caller's Running Agents group.
+    /// tools that spawn sub-agents (`agents`) land in the caller's active group on the Agents page.
     pub(crate) static CURRENT_TOOL_WORK: crate::work_unit::WorkUnit;
     /// The caller's background shell session registry, so the shell tool (Full roles only)
     /// registers sessions that are force-killed when the agent drops. `None` outside an agent run.
@@ -417,7 +417,7 @@ impl Agent {
             Arc::clone(&pause_wake),
         );
 
-        // A fresh live-transcript snapshot holder for this run, so the Running Agents GUI reads the
+        // A fresh live-transcript snapshot holder for this run, so the Agents page reads the
         // in-memory conversation.
         let mut session = Session::default();
         session.attach_transcript(transcript);

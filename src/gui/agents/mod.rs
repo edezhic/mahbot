@@ -1,8 +1,8 @@
-//! Sessions dashboard page — view and manage conversation sessions. The dashboard's Cmd+K shortcut
-//! is the only way in.
+//! Agents page — the one page for every running agent and every stored conversation session.
 //!
-//! The list is a live projection of the registry: a session whose agent is running is pinned to the
-//! top for as long as it runs, and rows are re-read on every runtime tick ([`session_rows`]).
+//! Two columns: the left lists the Active section (live running work, re-read on its own clock)
+//! above the Sessions list (stored sessions, newest first), and the right shows the selected
+//! conversation's transcript. Cmd/Ctrl+K and the corner running indicator are the ways in.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -30,6 +30,9 @@ use super::session_view::{self, ParsedBody, SessionEntry, ToolCallEntry};
 use super::theme;
 use super::widgets::{self, BubbleSide, align_bubble, selectable_text};
 
+mod active;
+mod label;
+
 /// Fraction of the transcript row width a chat bubble occupies (FillPortion 3 of a 3:1 row).
 const BUBBLE_BODY_RATIO: f32 = 0.75;
 
@@ -37,12 +40,6 @@ const BUBBLE_BODY_RATIO: f32 = 0.75;
 /// margin.
 const COLLAPSE_COMMIT_DELAY: Duration =
     widgets::DOUBLE_CLICK_WINDOW.saturating_add(Duration::from_millis(50));
-
-/// Max characters for the card title before an ellipsis.
-const CARD_TITLE_MAX_CHARS: usize = 32;
-
-/// Max characters of the branch identifier inside a custom-role card title (half the title budget).
-const CARD_TITLE_BRANCH_MAX_CHARS: usize = CARD_TITLE_MAX_CHARS / 2;
 
 struct TranscriptCtx<'a> {
     entries: &'a [SessionEntry],
@@ -56,7 +53,7 @@ struct TranscriptCtx<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub(crate) enum SessionsMessage {
+pub(crate) enum AgentsMessage {
     Settled(Result<Vec<SessionMetadata>, String>),
     SelectSession(String),
     SessionMessages(String, Vec<ChatMessage>),
@@ -98,236 +95,65 @@ pub(crate) enum SessionsMessage {
         deleted: usize,
     },
 
+    /// Stop pressed on an active group header; the target's key is never rendered.
+    StopRequest(active::StopTarget),
+    /// The stop dialog's danger button — start the async stop.
+    StopConfirmed,
+    /// Keep/Dismiss (or Escape/backdrop) — close with no effect.
+    StopDismissed,
+    /// The async stop finished; carries the toast outcome.
+    StopFinished(Result<String, String>),
+    /// Toggle a card's expansion, keyed by (agent_id, generation) so a recycled id inherits
+    /// nothing.
+    ToggleAgentExpanded {
+        agent_id: String,
+        generation: u64,
+    },
+    /// Re-read the session list and the active rows.
+    Tick,
+    /// The active rows the tick read.
+    ActiveRows(Result<Vec<active::ActiveRow>, String>),
     RuntimeChanged,
 }
 
 #[derive(Debug, Clone)]
 struct CachedSessionItem {
     agent_id: String,
-    /// Agent role parsed from the metadata role string (`None` renders the fallback).
     role: Option<crate::Role>,
     title: String,
-    workspace_name: Option<String>,
-    custom_role: Option<String>,
-    custom_identifier: Option<String>,
-    /// Pre-formatted message count, `None` for a running agent whose first message is not stored
-    /// yet.
-    msg_count_label: Option<String>,
+    msg_count_label: String,
     token_label: Option<String>,
-    last_activity: chrono::DateTime<chrono::Utc>,
     timestamp_label: String,
-    activity: SessionActivity,
 }
 
-/// What a session's agent is doing right now.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionActivity {
-    Idle,
-    Working,
-}
-
-impl CachedSessionItem {
-    /// The row's title as the list shows it: a custom-role session by its role and branch, a worker
-    /// branch as `Worker · <branch>`, a managed workspace's manager or maintainer by its managed
-    /// name.
-    fn display_title(&self, workspaces: &HashMap<String, Workspace>) -> String {
-        match (self.role, self.custom_role.as_deref()) {
-            (Some(crate::Role::Custom), Some(name)) => {
-                custom_role_title(name, self.custom_identifier.as_deref())
-            }
-            (Some(crate::Role::Worker), None) => match self.custom_identifier.as_deref() {
-                Some(branch) => format!("Worker{}", branch_suffix(branch)),
-                None => self.title.clone(),
-            },
-            (Some(role @ (crate::Role::Manager | crate::Role::Maintainer)), _) => self
-                .workspace_name
-                .as_deref()
-                .and_then(|name| workspaces.get(name))
-                .map_or_else(
-                    || role.display_label().to_string(),
-                    |ws| crate::util::truncate(&ws.name, CARD_TITLE_MAX_CHARS),
-                ),
-            _ => self.title.clone(),
-        }
-    }
-}
-
-fn branch_suffix(identifier: &str) -> String {
-    format!(
-        " · {}",
-        crate::util::truncate(identifier, CARD_TITLE_BRANCH_MAX_CHARS)
-    )
-}
-
-/// Card title for a custom-role row: the compact `name · branch` spelling under the title budget.
-fn custom_role_title(name: &str, identifier: Option<&str>) -> String {
-    let Some(identifier) = identifier else {
-        return crate::util::truncate(name, CARD_TITLE_MAX_CHARS);
-    };
-    let suffix = branch_suffix(identifier);
-    let room = CARD_TITLE_MAX_CHARS - suffix.chars().count();
-    format!("{}{suffix}", crate::util::truncate(name, room))
-}
-
-/// The display labels a conversation's columns give a session row.
-struct SessionLabels {
-    role: Option<crate::Role>,
-    title: String,
-    workspace_name: Option<String>,
-    custom_role: Option<String>,
-    custom_identifier: Option<String>,
-}
-
-/// How a conversation's columns become the session list's display labels.
-fn session_labels(session: &SessionMetadata) -> SessionLabels {
-    use crate::conversations::Kind;
-    let kind = Kind::parse(&session.kind);
-    let role = kind
-        .and_then(|kind| kind.derived_role(&session.role))
-        .or_else(|| session.role.parse::<crate::Role>().ok());
-    let workspace_name = if kind == Some(Kind::Assistant) {
-        if session.account.is_empty() {
-            None
-        } else {
-            Some(format!("personal:{}", session.account))
-        }
-    } else {
-        Some(session.workspace.clone()).filter(|name| !name.is_empty())
-    };
-    let custom_role = if matches!(kind, Some(Kind::Role | Kind::RoleBranch | Kind::RoleRun))
-        && !session.role.is_empty()
-    {
-        Some(session.role.clone())
-    } else {
-        None
-    };
-    let custom_identifier =
-        if matches!(kind, Some(Kind::Branch | Kind::RoleBranch)) && !session.name.is_empty() {
-            Some(session.name.clone())
-        } else {
-            None
-        };
-    let title = match kind {
-        Some(Kind::Assistant) => {
-            if session.account.is_empty() {
-                "Assistant".to_string()
-            } else {
-                session.account.clone()
-            }
-        }
-        Some(Kind::Manager | Kind::Maintainer) => {
-            if session.workspace.is_empty() {
-                "Manager".to_string()
-            } else {
-                session.workspace.clone()
-            }
-        }
-        Some(Kind::Branch) => session.name.clone(),
-        Some(Kind::Role | Kind::RoleBranch) => {
-            if session.role.is_empty() {
-                session.name.clone()
-            } else {
-                session.role.clone()
-            }
-        }
-        Some(Kind::Stage) => {
-            if session.ticket.is_empty() {
-                "Stage".to_string()
-            } else {
-                session.ticket.clone()
-            }
-        }
-        Some(Kind::Chain) => "Chain".to_string(),
-        Some(Kind::Cleanup) => "Cleanup".to_string(),
-        Some(Kind::Discovery) => "Discovery".to_string(),
-        _ => [
-            session.name.as_str(),
-            session.role.as_str(),
-            session.workspace.as_str(),
-            session.account.as_str(),
-            session.kind.as_str(),
-        ]
-        .into_iter()
-        .find(|value| !value.is_empty())
-        .unwrap_or_default()
-        .to_string(),
-    };
-    SessionLabels {
-        role,
-        title,
-        workspace_name,
-        custom_role,
-        custom_identifier,
-    }
-}
-
-/// The session list's rows, in display order: working agents pinned into a leading block, both
-/// blocks ordered by last activity, with the agent id breaking ties. A registered agent whose first
-/// message is not stored yet gets a synthesised row from what the registry knows.
+/// The session list's rows, newest activity first, with the agent id breaking ties.
 fn session_rows(
     sessions: &[SessionMetadata],
-    agents: &[crate::agent::registry::AgentHandle],
     now: chrono::DateTime<chrono::Local>,
 ) -> Vec<CachedSessionItem> {
-    let mut live: HashMap<&str, &crate::agent::registry::AgentHandle> = agents
-        .iter()
-        .map(|handle| (handle.agent_id.as_str(), handle))
-        .collect();
-    let mut rows: Vec<CachedSessionItem> = Vec::with_capacity(sessions.len() + agents.len());
-    for session in sessions {
-        let handle = live.remove(session.agent_id.as_str());
-        let activity = session_activity(handle);
-        let labels = session_labels(session);
-        rows.push(CachedSessionItem {
-            agent_id: session.agent_id.clone(),
-            role: labels.role,
-            title: crate::util::truncate(&labels.title, CARD_TITLE_MAX_CHARS),
-            workspace_name: labels.workspace_name,
-            custom_role: labels.custom_role,
-            custom_identifier: labels.custom_identifier,
-            msg_count_label: Some(format!("{} msgs", session.message_count)),
-            token_label: session.token_length.map(theme::format_compact_tokens),
-            last_activity: session.last_activity,
-            timestamp_label: theme::format_relative_time(&session.last_activity.to_rfc3339(), now),
-            activity,
-        });
-    }
-    for handle in live.into_values() {
-        let activity = session_activity(Some(handle));
-        let workspace_name = Some(handle.workspace_name.clone()).filter(|n| !n.is_empty());
-        let title = workspace_name
-            .as_deref()
-            .and_then(crate::users::personal_user_name)
-            .unwrap_or(handle.workspace_name.as_str());
-        rows.push(CachedSessionItem {
-            agent_id: handle.agent_id.clone(),
-            role: handle.role.parse::<crate::Role>().ok(),
-            title: crate::util::truncate(title, CARD_TITLE_MAX_CHARS),
-            workspace_name,
-            custom_role: handle.role_name.clone(),
-            custom_identifier: None,
-            msg_count_label: None,
-            token_label: None,
-            last_activity: handle.started_at,
-            timestamp_label: theme::format_relative_time(&handle.started_at.to_rfc3339(), now),
-            activity,
-        });
-    }
-    let pinned = |row: &CachedSessionItem| row.activity == SessionActivity::Working;
-    rows.sort_by(|a, b| {
-        pinned(b)
-            .cmp(&pinned(a))
-            .then_with(|| b.last_activity.cmp(&a.last_activity))
+    let mut ordered: Vec<&SessionMetadata> = sessions.iter().collect();
+    ordered.sort_by(|a, b| {
+        b.last_activity
+            .cmp(&a.last_activity)
             .then_with(|| a.agent_id.cmp(&b.agent_id))
     });
-    rows
-}
-
-fn session_activity(handle: Option<&crate::agent::registry::AgentHandle>) -> SessionActivity {
-    match handle {
-        Some(_) => SessionActivity::Working,
-        None => SessionActivity::Idle,
-    }
+    ordered
+        .into_iter()
+        .map(|session| {
+            let conv = label::ConversationRef::from_session(session);
+            CachedSessionItem {
+                agent_id: session.agent_id.clone(),
+                role: label::role(&conv),
+                title: label::card_title(&conv),
+                msg_count_label: format!("{} msgs", session.message_count),
+                token_label: session.token_length.map(theme::format_compact_tokens),
+                timestamp_label: theme::format_relative_time(
+                    &session.last_activity.to_rfc3339(),
+                    now,
+                ),
+            }
+        })
+        .collect()
 }
 
 /// The root a transcript's relative `[FILE:…]` markers resolve against.
@@ -341,8 +167,41 @@ fn workspace_root_for(name: &str, workspaces: &HashMap<String, Workspace>) -> Op
         .or_else(|| Path::new(name).is_absolute().then(|| PathBuf::from(name)))
 }
 
-pub(crate) struct SessionsState {
+/// Wrap `content` in a right-click Delete menu for its stored session.
+fn delete_menu<'a>(
+    content: impl Into<Element<'a, AgentsMessage>>,
+    agent_id: String,
+) -> Element<'a, AgentsMessage> {
+    ContextMenu::new(
+        content,
+        vec![MenuItem::with_icon(
+            iced_fonts::lucide::advanced_text::trash,
+            "Delete".into(),
+            AgentsMessage::DeleteSession(agent_id),
+        )],
+    )
+    .into()
+}
+
+/// The Sessions list: stored sessions minus those already shown in the Active section.
+fn listed_sessions<'a>(
+    items: &'a [CachedSessionItem],
+    active_ids: &HashSet<String>,
+) -> Vec<&'a CachedSessionItem> {
+    items
+        .iter()
+        .filter(|item| !active_ids.contains(&item.agent_id))
+        .collect()
+}
+
+pub(crate) struct AgentsState {
     sessions: super::common::PolledList<SessionMetadata>,
+    active_rows: super::common::PolledList<active::ActiveRow>,
+    /// The active-work stop awaiting confirmation; its key is never rendered.
+    pending_stop: Option<active::StopTarget>,
+    /// Expanded active cards, keyed by (agent_id, generation) so a recycled id inherits no stale
+    /// entry.
+    running_expanded: HashSet<(String, u64)>,
     selected_session: Option<String>,
     entries: Vec<SessionEntry>,
     entry_md: Vec<Option<ParsedBody>>,
@@ -374,10 +233,13 @@ pub(crate) struct SessionsState {
     auto_scroll_enabled: bool,
 }
 
-impl SessionsState {
+impl AgentsState {
     pub(crate) fn new() -> Self {
         Self {
             sessions: super::common::PolledList::new(),
+            active_rows: super::common::PolledList::new(),
+            pending_stop: None,
+            running_expanded: HashSet::new(),
             selected_session: None,
             entries: Vec::new(),
             entry_md: Vec::new(),
@@ -395,12 +257,14 @@ impl SessionsState {
         }
     }
 
-    /// Re-read the session list: entering the page, every runtime tick, and after a delete or
-    /// truncation. A read already in flight queues one more, so the last change of a burst is never
-    /// lost.
-    pub(crate) fn refresh(&mut self) -> Task<SessionsMessage> {
+    /// Re-read the session list. A read already in flight queues one more when `requeue` (a
+    /// change landed), so the last change of a burst is never lost; a poll passes `false` so a slow
+    /// read is never re-issued back to back.
+    fn refresh_sessions(&mut self, requeue: bool) -> Task<AgentsMessage> {
         if !self.sessions.begin() {
-            self.refresh_pending = true;
+            if requeue {
+                self.refresh_pending = true;
+            }
             return Task::none();
         }
         Task::perform(
@@ -410,12 +274,55 @@ impl SessionsState {
                     .await
                     .map_err(|e| e.to_string())
             },
-            SessionsMessage::Settled,
+            AgentsMessage::Settled,
         )
     }
 
-    /// Escape: drop the open session. `true` when one was open.
-    pub(crate) fn escape(&mut self) -> (bool, Task<SessionsMessage>) {
+    /// Re-read the active rows on the page's clock.
+    fn refresh_active(&mut self) -> Task<AgentsMessage> {
+        if !self.active_rows.begin() {
+            return Task::none();
+        }
+        Task::perform(active::active_rows(), AgentsMessage::ActiveRows)
+    }
+
+    /// Re-read both lists: entering the page, and after a delete, truncation or runtime change.
+    fn refresh(&mut self) -> Task<AgentsMessage> {
+        Task::batch([self.refresh_sessions(true), self.refresh_active()])
+    }
+
+    /// Poll both lists on the page's clock; a read already in flight is left to finish.
+    fn poll(&mut self) -> Task<AgentsMessage> {
+        Task::batch([self.refresh_sessions(false), self.refresh_active()])
+    }
+
+    /// The Active empty placeholder shows only after a successful read, never while loading or
+    /// after a failure.
+    fn active_placeholder_allowed(&self) -> bool {
+        self.active_rows.loaded() && self.active_rows.error().is_none()
+    }
+
+    /// The Sessions empty placeholder shows only after a successful read, never after a failure.
+    fn sessions_placeholder_allowed(&self) -> bool {
+        self.sessions.loaded() && self.sessions.error().is_none()
+    }
+
+    /// Entering the page: drop expansion state for agents that exited meanwhile, merge the
+    /// selected live transcript and refresh both lists.
+    pub(crate) fn enter(&mut self, workspaces: &HashMap<String, Workspace>) -> Task<AgentsMessage> {
+        active::prune_expanded(
+            &mut self.running_expanded,
+            &crate::agent::registry::AGENT_REGISTRY.list(),
+        );
+        Task::batch([self.merge_selected_transcript(workspaces), self.refresh()])
+    }
+
+    /// Escape: dismiss the pending stop confirmation first, then drop the open session. `true`
+    /// when something was closed.
+    pub(crate) fn escape(&mut self) -> (bool, Task<AgentsMessage>) {
+        if self.pending_stop.take().is_some() {
+            return (true, Task::none());
+        }
         let open = self.selected_session.is_some();
         self.clear_selection();
         (open, Task::none())
@@ -427,11 +334,11 @@ impl SessionsState {
     )]
     pub(crate) fn update(
         &mut self,
-        msg: SessionsMessage,
+        msg: AgentsMessage,
         workspaces: &HashMap<String, Workspace>,
-    ) -> Task<SessionsMessage> {
+    ) -> Task<AgentsMessage> {
         match msg {
-            SessionsMessage::Settled(result) => {
+            AgentsMessage::Settled(result) => {
                 self.sessions.settle(result);
                 if self.adopt_workspace_root(workspaces) {
                     self.entry_md = session_view::parse_entry_bodies(
@@ -442,11 +349,11 @@ impl SessionsState {
                 self.rebuild_session_cache();
                 // Changes that landed while this read was in flight are older than the reply.
                 if std::mem::take(&mut self.refresh_pending) {
-                    return self.refresh();
+                    return self.refresh_sessions(true);
                 }
                 Task::none()
             }
-            SessionsMessage::SelectSession(key) => {
+            AgentsMessage::SelectSession(key) => {
                 self.selected_session = Some(key.clone());
                 self.selected_loading = true;
                 self.selected_error = None;
@@ -463,12 +370,12 @@ impl SessionsState {
                         }
                     },
                     |res| match res {
-                        Ok((key, messages)) => SessionsMessage::SessionMessages(key, messages),
-                        Err((key, error)) => SessionsMessage::SessionError { key, error },
+                        Ok((key, messages)) => AgentsMessage::SessionMessages(key, messages),
+                        Err((key, error)) => AgentsMessage::SessionError { key, error },
                     },
                 )
             }
-            SessionsMessage::SessionMessages(key, messages) => {
+            AgentsMessage::SessionMessages(key, messages) => {
                 if self.selected_session.as_deref() == Some(&key) {
                     let (mut entries, mut rows) =
                         session_view::build_ledger_with_sources(&messages);
@@ -491,48 +398,53 @@ impl SessionsState {
                     self.pending_collapses.clear();
                     self.selected_loading = false;
                     self.selected_error = None;
-                    return iced::widget::operation::snap_to_end(self.scrollable_id.clone());
+                    let snap = iced::widget::operation::snap_to_end(self.scrollable_id.clone());
+                    // A live agent with no stored messages shows its live transcript right away.
+                    if crate::agent::registry::AGENT_REGISTRY.contains(&key) {
+                        return Task::batch([self.merge_selected_transcript(workspaces), snap]);
+                    }
+                    return snap;
                 }
                 Task::none()
             }
-            SessionsMessage::SessionError { key, error } => {
+            AgentsMessage::SessionError { key, error } => {
                 if self.selected_session.as_deref() == Some(&key) {
                     self.selected_error = Some(error);
                     self.selected_loading = false;
                 }
                 Task::none()
             }
-            SessionsMessage::ScrollChanged(viewport) => {
+            AgentsMessage::ScrollChanged(viewport) => {
                 // The fit check must stay first: `relative_offset` divides by the content height.
                 self.auto_scroll_enabled = viewport.content_bounds().height
                     <= viewport.bounds().height
                     || viewport.relative_offset().y >= 0.99;
                 Task::none()
             }
-            SessionsMessage::ToggleExpand(i, j) => self.handle_toggle_expand(i, j),
-            SessionsMessage::ToggleCancel(i, j) => {
+            AgentsMessage::ToggleExpand(i, j) => self.handle_toggle_expand(i, j),
+            AgentsMessage::ToggleCancel(i, j) => {
                 // Double-click word/line selection: the scheduled collapse is canceled.
                 self.pending_collapses.remove(&(i, j));
                 Task::none()
             }
-            SessionsMessage::ToggleCommit(i, j) => {
+            AgentsMessage::ToggleCommit(i, j) => {
                 if self.pending_collapses.remove(&(i, j)) {
                     self.expanded.remove(&(i, j));
                 }
                 Task::none()
             }
-            SessionsMessage::DeleteSession(key) => Task::perform(
+            AgentsMessage::DeleteSession(key) => Task::perform(
                 async move {
                     let store = crate::session::store();
                     let deleted = store.delete(&key).await.map_err(|e| e.to_string())?;
                     Ok::<_, String>((key, deleted))
                 },
                 |res| match res {
-                    Ok((key, deleted)) => SessionsMessage::SessionDeleted(key, deleted),
-                    Err(e) => SessionsMessage::Toast(ToastMessage::Error(e)),
+                    Ok((key, deleted)) => AgentsMessage::SessionDeleted(key, deleted),
+                    Err(e) => AgentsMessage::Toast(ToastMessage::Error(e)),
                 },
             ),
-            SessionsMessage::SessionDeleted(key, deleted) => {
+            AgentsMessage::SessionDeleted(key, deleted) => {
                 self.sessions.entries_mut().retain(|s| s.agent_id != key);
                 self.rebuild_session_cache();
                 if self.selected_session.as_deref() == Some(&key) {
@@ -542,13 +454,13 @@ impl SessionsState {
                 let refresh = self.refresh();
                 // Only claim a "Deleted" success when a real row removal happened.
                 let toast = if deleted {
-                    Task::done(SessionsMessage::Toast(ToastMessage::Deleted))
+                    Task::done(AgentsMessage::Toast(ToastMessage::Deleted))
                 } else {
                     Task::none()
                 };
                 Task::batch([refresh, toast])
             }
-            SessionsMessage::TruncateSession(entry) => {
+            AgentsMessage::TruncateSession(entry) => {
                 let Some(key) = self.selected_session.clone() else {
                     return Task::none();
                 };
@@ -569,16 +481,16 @@ impl SessionsState {
                         Ok::<_, String>((key, entry, deleted))
                     },
                     |res| match res {
-                        Ok((key, entry, deleted)) => SessionsMessage::SessionTruncated {
+                        Ok((key, entry, deleted)) => AgentsMessage::SessionTruncated {
                             key,
                             entry,
                             deleted,
                         },
-                        Err(e) => SessionsMessage::Toast(ToastMessage::Error(e)),
+                        Err(e) => AgentsMessage::Toast(ToastMessage::Error(e)),
                     },
                 )
             }
-            SessionsMessage::SessionTruncated {
+            AgentsMessage::SessionTruncated {
                 key,
                 entry,
                 deleted,
@@ -614,28 +526,95 @@ impl SessionsState {
                 }
                 self.refresh()
             }
-            SessionsMessage::RuntimeChanged => self.on_runtime_changed(workspaces),
-            SessionsMessage::Toast(_) | SessionsMessage::LinkClicked(_) => Task::none(),
-            SessionsMessage::RevealFile { target, workspace } => Task::perform(
+            AgentsMessage::RuntimeChanged => {
+                active::prune_expanded(
+                    &mut self.running_expanded,
+                    &crate::agent::registry::AGENT_REGISTRY.list(),
+                );
+                self.rebuild_session_cache();
+                Task::batch([self.merge_selected_transcript(workspaces), self.refresh()])
+            }
+            AgentsMessage::StopRequest(target) => {
+                // Confirmation only; the target's key is never displayed.
+                self.pending_stop = Some(target);
+                Task::none()
+            }
+            AgentsMessage::StopConfirmed => {
+                let Some(target) = self.pending_stop.take() else {
+                    return Task::none();
+                };
+                // Fire the run's signal and stop its row, silently: only the GUI gets a toast.
+                let key = target.key;
+                Task::perform(
+                    async move {
+                        match crate::cancel::cancel_research_run(&key).await {
+                            Ok(crate::cancel::CancelOutcome::Signalled) => Ok(
+                                "Stopped — agents signalled; the work is cancelled.".to_string(),
+                            ),
+                            Ok(crate::cancel::CancelOutcome::Swept) => {
+                                Ok("Stopped — the row is stopped.".to_string())
+                            }
+                            Err(e) => {
+                                tracing::warn!(
+                                    key = %key,
+                                    error = %e,
+                                    "Run cancel failed"
+                                );
+                                Err(format!("could not stop the work: {e}"))
+                            }
+                        }
+                    },
+                    AgentsMessage::StopFinished,
+                )
+            }
+            AgentsMessage::StopDismissed => {
+                self.pending_stop = None;
+                Task::none()
+            }
+            AgentsMessage::StopFinished(result) => match result {
+                Ok(text) => Task::done(AgentsMessage::Toast(ToastMessage::SuccessMsg(text))),
+                Err(text) => Task::done(AgentsMessage::Toast(ToastMessage::Error(text))),
+            },
+            AgentsMessage::ToggleAgentExpanded {
+                agent_id,
+                generation,
+            } => {
+                if self
+                    .running_expanded
+                    .contains(&(agent_id.clone(), generation))
+                {
+                    self.running_expanded.remove(&(agent_id, generation));
+                } else {
+                    self.running_expanded.insert((agent_id, generation));
+                }
+                Task::none()
+            }
+            AgentsMessage::Tick => self.poll(),
+            AgentsMessage::ActiveRows(result) => {
+                self.active_rows.settle(result);
+                Task::none()
+            }
+            AgentsMessage::Toast(_) | AgentsMessage::LinkClicked(_) => Task::none(),
+            AgentsMessage::RevealFile { target, workspace } => Task::perform(
                 // The reveal stats and spawns a launcher: keep it out of the update thread.
                 async move { media_markers::reveal_file_marker(&target, workspace.as_deref()) },
-                SessionsMessage::FileRevealed,
+                AgentsMessage::FileRevealed,
             ),
-            SessionsMessage::FileRevealed(result) => match result {
+            AgentsMessage::FileRevealed(result) => match result {
                 Ok(()) => Task::none(),
-                Err(error) => Task::done(SessionsMessage::Toast(ToastMessage::Error(error))),
+                Err(error) => Task::done(AgentsMessage::Toast(ToastMessage::Error(error))),
             },
         }
     }
 
     // Expanding applies immediately, collapsing waits out the double-click window.
-    fn handle_toggle_expand(&mut self, i: usize, j: usize) -> Task<SessionsMessage> {
+    fn handle_toggle_expand(&mut self, i: usize, j: usize) -> Task<AgentsMessage> {
         let key = (i, j);
         if self.expanded.contains(&key) {
             self.pending_collapses.insert(key);
             Task::perform(
                 async { tokio::time::sleep(COLLAPSE_COMMIT_DELAY).await },
-                move |()| SessionsMessage::ToggleCommit(i, j),
+                move |()| AgentsMessage::ToggleCommit(i, j),
             )
         } else {
             self.expanded.insert(key);
@@ -658,31 +637,24 @@ impl SessionsState {
     }
 
     fn rebuild_session_cache(&mut self) {
-        let items = session_rows(
-            self.sessions.entries(),
-            &crate::agent::registry::AGENT_REGISTRY.list(),
-            chrono::Local::now(),
-        );
-        self.cached_session_items = items;
-    }
-
-    fn on_runtime_changed(
-        &mut self,
-        workspaces: &HashMap<String, Workspace>,
-    ) -> Task<SessionsMessage> {
-        self.rebuild_session_cache();
-        Task::batch([self.merge_selected_transcript(workspaces), self.refresh()])
+        self.cached_session_items = session_rows(self.sessions.entries(), chrono::Local::now());
     }
 
     fn selected_workspace_root(&self, workspaces: &HashMap<String, Workspace>) -> Option<PathBuf> {
-        self.selected_session
-            .as_deref()
-            .and_then(|key| {
-                self.sessions
-                    .entries()
-                    .iter()
-                    .find(|session| session.agent_id == key)
-            })
+        let key = self.selected_session.as_deref()?;
+        // A live agent knows its workspace before its first message is stored.
+        if let Some(handle) = crate::agent::registry::AGENT_REGISTRY
+            .list()
+            .into_iter()
+            .find(|handle| handle.agent_id == key)
+            && !handle.workspace_path.is_empty()
+        {
+            return Some(PathBuf::from(handle.workspace_path));
+        }
+        self.sessions
+            .entries()
+            .iter()
+            .find(|session| session.agent_id == key)
             .map(|session| {
                 if session.kind == crate::conversations::Kind::Assistant.as_str() {
                     format!("personal:{}", session.account)
@@ -711,7 +683,7 @@ impl SessionsState {
     fn merge_selected_transcript(
         &mut self,
         workspaces: &HashMap<String, Workspace>,
-    ) -> Task<SessionsMessage> {
+    ) -> Task<AgentsMessage> {
         let Some(ref key) = self.selected_session else {
             return Task::none();
         };
@@ -761,208 +733,204 @@ impl SessionsState {
     pub(crate) fn view(
         &self,
         workspaces: &HashMap<String, Workspace>,
-    ) -> Element<'_, SessionsMessage> {
-        let mut content = column![];
+    ) -> Element<'_, AgentsMessage> {
+        let stored: HashSet<String> = self
+            .sessions
+            .entries()
+            .iter()
+            .map(|session| session.agent_id.clone())
+            .collect();
+        let mut active_ids: HashSet<String> = crate::agent::registry::AGENT_REGISTRY
+            .list()
+            .into_iter()
+            .map(|handle| handle.agent_id)
+            .collect();
+        active_ids.extend(
+            self.active_rows
+                .entries()
+                .iter()
+                .map(|row| row.addressee.clone()),
+        );
 
-        content = widgets::push_error_banner_inset(content, self.sessions.error());
-
+        // Left column: the Active section above the Sessions list.
+        let mut left = Column::new().spacing(theme::SPACE_8);
+        left = left.push(widgets::secondary_text("Active", theme::TEXT_11));
+        left = widgets::push_error_banner(left, self.active_rows.error());
+        left = left.push(active::section(
+            workspaces,
+            &self.running_expanded,
+            self.active_rows.entries(),
+            self.selected_session.as_deref(),
+            &stored,
+            self.active_placeholder_allowed(),
+        ));
+        // Live registry work renders immediately; the loading line only covers an empty first read.
+        if !self.active_rows.loaded()
+            && crate::agent::registry::AGENT_REGISTRY.list().is_empty()
+            && crate::agent::registry::NON_AGENT_CALLS.list().is_empty()
+        {
+            left = left.push(widgets::scroll_h_inset(widgets::loading_text()));
+        }
+        left = left.push(Space::new().height(theme::SPACE_12));
+        left = left.push(widgets::secondary_text("Sessions", theme::TEXT_11));
+        left = widgets::push_error_banner(left, self.sessions.error());
         if !self.sessions.loaded() {
-            content = content.push(widgets::scroll_h_inset(widgets::loading_text()));
-        } else if !self.cached_session_items.is_empty() {
-            let mut session_list = Column::new().spacing(theme::SPACE_4);
-            for item in &self.cached_session_items {
-                let is_selected = self.selected_session.as_deref() == Some(&item.agent_id);
-
-                let mut title_row = iced::widget::Row::new()
-                    .width(Length::Fill)
-                    .spacing(theme::SPACE_6)
-                    .align_y(Alignment::Center);
-                if let Some(role) = item.role {
-                    title_row = title_row.push(
-                        theme::role_icon(&role)
-                            .size(theme::TEXT_14)
-                            .color(theme::role_badge_color_for(&role).0),
+            left = left.push(widgets::scroll_h_inset(widgets::loading_text()));
+        } else {
+            let items = listed_sessions(&self.cached_session_items, &active_ids);
+            if items.is_empty() {
+                if self.sessions_placeholder_allowed() {
+                    left = left.push(
+                        container(widgets::empty_state_placeholder(
+                            lucide::layout_dashboard::<iced::Theme, iced::Renderer>(),
+                            "No sessions",
+                            theme::TEXT_MUTED,
+                        ))
+                        .height(Length::Fixed(120.0)),
                     );
                 }
-                let title_color = if is_selected {
-                    theme::ACCENT
-                } else {
-                    theme::TEXT_PRIMARY
-                };
-                title_row = title_row.push(
-                    text(item.display_title(workspaces))
-                        .size(theme::TEXT_13)
-                        .color(title_color),
-                );
-                match item.activity {
-                    SessionActivity::Working => {
-                        title_row = title_row
-                            .push(Space::new().width(Length::Fill))
-                            .push(super::activity_dot());
-                    }
-                    SessionActivity::Idle => {}
-                }
-
-                // A synthesised row (a run whose first message is not stored yet) has no stored
-                // session.
-                let count_label = item
-                    .msg_count_label
-                    .as_deref()
-                    .or((item.activity == SessionActivity::Working).then_some("working"));
-
-                let card = container(
-                    column![
-                        row![
-                            button(
-                                container(
-                                    column![
-                                        title_row,
-                                        {
-                                            // Meta row: messages left / tokens center / timestamp
-                                            // right.
-                                            let mut meta_row =
-                                                iced::widget::Row::new().width(Length::Fill);
-                                            if let Some(count) = count_label {
-                                                meta_row = meta_row.push(widgets::secondary_text(
-                                                    count,
-                                                    theme::TEXT_11,
-                                                ));
-                                            }
-                                            meta_row =
-                                                meta_row.push(Space::new().width(Length::Fill));
-                                            if let Some(token) = &item.token_label {
-                                                meta_row = meta_row.push(widgets::secondary_text(
-                                                    token,
-                                                    theme::TEXT_11,
-                                                ));
-                                            }
-                                            meta_row.push(Space::new().width(Length::Fill)).push(
-                                                widgets::secondary_text(
-                                                    &item.timestamp_label,
-                                                    theme::TEXT_11,
-                                                ),
-                                            )
-                                        },
-                                        text(&item.agent_id)
-                                            .size(theme::TEXT_11)
-                                            .color(theme::TEXT_MUTED),
-                                    ]
-                                    .width(Length::Fill)
-                                    .spacing(theme::SPACE_2),
-                                )
-                                .padding(theme::PAD_6)
-                                .width(Length::Fill),
-                            )
-                            .width(Length::Fill)
-                            .style(theme::button_text)
-                            .on_press(SessionsMessage::SelectSession(item.agent_id.clone())),
-                        ]
-                        .width(Length::Fill)
-                        .align_y(Alignment::Center),
-                    ]
-                    .spacing(theme::SPACE_2),
-                )
-                .style(theme::surface_card_style);
-
-                let sess_row: Element<'_, SessionsMessage> = if item.msg_count_label.is_some() {
-                    ContextMenu::new(
-                        card,
-                        vec![MenuItem::with_icon(
-                            iced_fonts::lucide::advanced_text::trash,
-                            "Delete".into(),
-                            SessionsMessage::DeleteSession(item.agent_id.clone()),
-                        )],
-                    )
-                    .into()
-                } else {
-                    card.into()
-                };
-
-                session_list = session_list.push(sess_row);
-            }
-
-            let session_scroll =
-                widgets::vscroll_sized(session_list, Length::Fixed(350.0), Length::Shrink);
-
-            // Transcript on the right side, wrapped in `responsive` so the bubble width is
-            // measured.
-            let workspace_root = self.workspace_root.as_deref();
-            let transcript: iced::Element<'_, SessionsMessage> = if self.selected_loading {
-                iced::widget::container(widgets::loading_text())
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(theme::PAD_16)
-                    .into()
-            } else if let Some(err) = self.selected_error.as_deref() {
-                container(widgets::error_banner_fill(err))
-                    .width(Length::Fill)
-                    .height(Length::Fill)
-                    .padding(theme::PAD_16)
-                    .into()
-            } else if self.selected_session.is_some() {
-                // Truncate targets stored rows and is offered only on an idle session.
-                let truncatable = self.entry_rows.is_some()
-                    && self
-                        .selected_session
-                        .as_deref()
-                        .is_some_and(|key| !crate::agent::registry::AGENT_REGISTRY.contains(key));
-                let entries = &self.entries;
-                let entry_md = &self.entry_md;
-                let expanded = &self.expanded;
-                let measure_cache = &self.measure_cache;
-                let scrollable_id = self.scrollable_id.clone();
-                responsive(move |size| {
-                    // The transcript scrollable wrapper adds 8px padding per side, so the content
-                    // width is narrower.
-                    let text_width = ((size.width - 16.0) * BUBBLE_BODY_RATIO - 24.0).max(0.0);
-                    let ctx = TranscriptCtx {
-                        entries,
-                        entry_md,
-                        workspace_root,
-                        expanded,
-                        measure_cache,
-                        text_width,
-                        truncatable,
-                    };
-                    container(render_transcript(&ctx, &scrollable_id))
-                        .width(Length::Fill)
-                        .height(Length::Fill)
-                        .padding([theme::PAD_8, 0.0])
-                        .into()
-                })
-                .into()
             } else {
-                container(
-                    text("Select a session to view transcript.")
-                        .size(theme::TEXT_13)
-                        .color(theme::TEXT_MUTED),
-                )
+                let mut session_list = Column::new().spacing(theme::SPACE_4);
+                for item in items {
+                    let is_selected =
+                        self.selected_session.as_deref() == Some(item.agent_id.as_str());
+                    let mut title_row = iced::widget::Row::new()
+                        .width(Length::Fill)
+                        .spacing(theme::SPACE_6)
+                        .align_y(Alignment::Center);
+                    if let Some(role) = item.role {
+                        title_row = title_row.push(
+                            theme::role_icon(&role)
+                                .size(theme::TEXT_14)
+                                .color(theme::role_badge_color_for(&role).0),
+                        );
+                    }
+                    let title_color = if is_selected {
+                        theme::ACCENT
+                    } else {
+                        theme::TEXT_PRIMARY
+                    };
+                    title_row = title_row.push(
+                        text(item.title.clone())
+                            .size(theme::TEXT_13)
+                            .color(title_color),
+                    );
+                    // Meta row: messages left / tokens center / timestamp right.
+                    let mut meta_row = iced::widget::Row::new().width(Length::Fill);
+                    meta_row = meta_row.push(widgets::secondary_text(
+                        item.msg_count_label.clone(),
+                        theme::TEXT_11,
+                    ));
+                    meta_row = meta_row.push(Space::new().width(Length::Fill));
+                    if let Some(token) = &item.token_label {
+                        meta_row =
+                            meta_row.push(widgets::secondary_text(token.clone(), theme::TEXT_11));
+                    }
+                    meta_row = meta_row.push(Space::new().width(Length::Fill)).push(
+                        widgets::secondary_text(item.timestamp_label.clone(), theme::TEXT_11),
+                    );
+
+                    let card = container(
+                        button(
+                            container(
+                                column![
+                                    title_row,
+                                    meta_row,
+                                    text(item.agent_id.clone())
+                                        .size(theme::TEXT_11)
+                                        .color(theme::TEXT_MUTED),
+                                ]
+                                .width(Length::Fill)
+                                .spacing(theme::SPACE_2),
+                            )
+                            .padding(theme::PAD_6)
+                            .width(Length::Fill),
+                        )
+                        .width(Length::Fill)
+                        .style(theme::button_text)
+                        .on_press(AgentsMessage::SelectSession(item.agent_id.clone())),
+                    )
+                    .style(theme::surface_card_style);
+                    // Every listed row is a stored session, so Delete is always offered.
+                    let sess_row: Element<'_, AgentsMessage> =
+                        delete_menu(card, item.agent_id.clone());
+                    session_list = session_list.push(sess_row);
+                }
+                left = left.push(session_list);
+            }
+        }
+        let left_scroll = widgets::vscroll_sized(left, Length::Fixed(350.0), Length::Shrink);
+
+        // Transcript on the right side, wrapped in `responsive` so the bubble width is measured.
+        let workspace_root = self.workspace_root.as_deref();
+        let transcript: iced::Element<'_, AgentsMessage> = if self.selected_loading {
+            iced::widget::container(widgets::loading_text())
                 .width(Length::Fill)
                 .height(Length::Fill)
                 .padding(theme::PAD_16)
-                .center_x(Length::Fill)
-                .center_y(Length::Fill)
                 .into()
-            };
+        } else if let Some(err) = self.selected_error.as_deref() {
+            container(widgets::error_banner_fill(err))
+                .width(Length::Fill)
+                .height(Length::Fill)
+                .padding(theme::PAD_16)
+                .into()
+        } else if self.selected_session.is_some() {
+            // Truncate targets stored rows and is offered only on an idle session.
+            let truncatable = self.entry_rows.is_some()
+                && self
+                    .selected_session
+                    .as_deref()
+                    .is_some_and(|key| !crate::agent::registry::AGENT_REGISTRY.contains(key));
+            let entries = &self.entries;
+            let entry_md = &self.entry_md;
+            let expanded = &self.expanded;
+            let measure_cache = &self.measure_cache;
+            let scrollable_id = self.scrollable_id.clone();
+            responsive(move |size| {
+                // The transcript scrollable wrapper adds 8px padding per side, so the content
+                // width is narrower.
+                let text_width = ((size.width - 16.0) * BUBBLE_BODY_RATIO - 24.0).max(0.0);
+                let ctx = TranscriptCtx {
+                    entries,
+                    entry_md,
+                    workspace_root,
+                    expanded,
+                    measure_cache,
+                    text_width,
+                    truncatable,
+                };
+                container(render_transcript(&ctx, &scrollable_id))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding([theme::PAD_8, 0.0])
+                    .into()
+            })
+            .into()
+        } else {
+            container(
+                text("Select a session to view transcript.")
+                    .size(theme::TEXT_13)
+                    .color(theme::TEXT_MUTED),
+            )
+            .width(Length::Fill)
+            .height(Length::Fill)
+            .padding(theme::PAD_16)
+            .center_x(Length::Fill)
+            .center_y(Length::Fill)
+            .into()
+        };
 
-            content = content.push(
-                row![
-                    session_scroll,
-                    Space::new().width(theme::SPACE_12),
-                    transcript
-                ]
-                .height(Length::Fill),
-            );
-        } else if self.sessions.error().is_none() {
-            // A failed read must not masquerade as a legitimately empty list.
-            content = content.push(widgets::empty_state_placeholder(
-                lucide::layout_dashboard::<iced::Theme, iced::Renderer>(),
-                "No sessions",
-                theme::TEXT_MUTED,
-            ));
-        }
-
-        widgets::page_with_dialog(content, widgets::no_dialog())
+        let content: Element<'_, AgentsMessage> =
+            row![left_scroll, Space::new().width(theme::SPACE_12), transcript]
+                .height(Length::Fill)
+                .into();
+        let confirm_layer = if let Some(target) = self.pending_stop.as_ref() {
+            active::stop_confirm_dialog(target)
+        } else {
+            widgets::no_dialog()
+        };
+        widgets::page_with_dialog(content, confirm_layer)
     }
 }
 
@@ -970,7 +938,7 @@ fn common_entry_prefix(old: &[SessionEntry], new: &[SessionEntry]) -> usize {
     old.iter().zip(new).take_while(|(a, b)| a == b).count()
 }
 
-fn author_label<'a>(role: crate::ChatRole) -> Option<Element<'a, SessionsMessage>> {
+fn author_label<'a>(role: crate::ChatRole) -> Option<Element<'a, AgentsMessage>> {
     let name = match role {
         crate::ChatRole::System => "System",
         crate::ChatRole::User => "User",
@@ -983,21 +951,21 @@ fn author_label<'a>(role: crate::ChatRole) -> Option<Element<'a, SessionsMessage
 
 fn bubble_row(
     role: crate::ChatRole,
-    body: Column<'_, SessionsMessage>,
-    menu: Option<MenuItem<SessionsMessage>>,
-) -> Element<'_, SessionsMessage> {
+    body: Column<'_, AgentsMessage>,
+    menu: Option<MenuItem<AgentsMessage>>,
+) -> Element<'_, AgentsMessage> {
     let assistant = matches!(role, crate::ChatRole::Assistant);
     let side = if assistant {
         BubbleSide::Right
     } else {
         BubbleSide::Left
     };
-    let bubble: Element<'_, SessionsMessage> = container(body)
+    let bubble: Element<'_, AgentsMessage> = container(body)
         .padding(theme::PAD_10)
         .style(theme::chat_bubble_style(assistant))
         .width(Length::FillPortion(3))
         .into();
-    let bubble: Element<'_, SessionsMessage> = match menu {
+    let bubble: Element<'_, AgentsMessage> = match menu {
         Some(item) => ContextMenu::new(bubble, vec![item]).into(),
         None => bubble,
     };
@@ -1056,8 +1024,8 @@ fn collapsible_text_block(
     color: iced::Color,
     size: f32,
     font: iced::Font,
-    expanded: Element<'_, SessionsMessage>,
-) -> Element<'_, SessionsMessage> {
+    expanded: Element<'_, AgentsMessage>,
+) -> Element<'_, AgentsMessage> {
     if !collapses || is_expanded {
         return expanded;
     }
@@ -1078,13 +1046,13 @@ fn collapsible_text_block(
 fn click_toggle(
     key: (usize, usize),
     active: bool,
-    el: Element<'_, SessionsMessage>,
-) -> Element<'_, SessionsMessage> {
+    el: Element<'_, AgentsMessage>,
+) -> Element<'_, AgentsMessage> {
     if active {
         widgets::click_to_toggle(
             el,
-            SessionsMessage::ToggleExpand(key.0, key.1),
-            SessionsMessage::ToggleCancel(key.0, key.1),
+            AgentsMessage::ToggleExpand(key.0, key.1),
+            AgentsMessage::ToggleCancel(key.0, key.1),
         )
     } else {
         el
@@ -1117,7 +1085,7 @@ fn thinking_block<'a>(
     ctx: &TranscriptCtx<'a>,
     key: (usize, usize),
     content: &'a str,
-) -> Element<'a, SessionsMessage> {
+) -> Element<'a, AgentsMessage> {
     let (is_expanded, collapses, preview) = collapse_state(
         ctx,
         key,
@@ -1146,7 +1114,7 @@ fn thinking_block<'a>(
             .size(theme::TEXT_11)
             .into(),
     );
-    let whole: Element<'a, SessionsMessage> = column![header, body].spacing(theme::SPACE_4).into();
+    let whole: Element<'a, AgentsMessage> = column![header, body].spacing(theme::SPACE_4).into();
     click_toggle(key, collapses, whole)
 }
 
@@ -1157,7 +1125,7 @@ fn body_block<'a>(
     content: &'a str,
     md: Option<&'a ParsedBody>,
     is_narration: bool,
-) -> Element<'a, SessionsMessage> {
+) -> Element<'a, AgentsMessage> {
     let size = if is_narration {
         theme::NARRATION_TEXT_SIZE
     } else {
@@ -1181,7 +1149,7 @@ fn body_block<'a>(
             .font(font)
             .into()
     };
-    let expanded: Element<'a, SessionsMessage> = if let Some(parsed) = md {
+    let expanded: Element<'a, AgentsMessage> = if let Some(parsed) = md {
         let settings = if is_narration {
             theme::narration_markdown_settings()
         } else {
@@ -1189,11 +1157,11 @@ fn body_block<'a>(
         };
         let workspace = ctx.workspace_root;
         let link_message = move |url: String| match media_markers::file_link_target(&url) {
-            Some(target) => SessionsMessage::RevealFile {
+            Some(target) => AgentsMessage::RevealFile {
                 target: target.to_string(),
                 workspace: workspace.map(Path::to_path_buf),
             },
-            None => SessionsMessage::LinkClicked(url),
+            None => AgentsMessage::LinkClicked(url),
         };
         media_markers::body(
             &parsed.attachments,
@@ -1223,7 +1191,7 @@ fn render_tool_round<'a>(
     narration: Option<&'a str>,
     reasoning: Option<&'a str>,
     calls: &'a [ToolCallEntry],
-) -> Element<'a, SessionsMessage> {
+) -> Element<'a, AgentsMessage> {
     let md = ctx.entry_md.get(i).and_then(|m| m.as_ref());
     let mut bubble_col = Column::new().spacing(theme::SPACE_4);
 
@@ -1299,7 +1267,7 @@ fn render_tool_round<'a>(
     bubble_row(crate::ChatRole::Assistant, bubble_col, None)
 }
 
-fn render_entry<'a>(ctx: &TranscriptCtx<'a>, i: usize) -> Option<Element<'a, SessionsMessage>> {
+fn render_entry<'a>(ctx: &TranscriptCtx<'a>, i: usize) -> Option<Element<'a, AgentsMessage>> {
     let entry = &ctx.entries[i];
     match entry {
         SessionEntry::Message {
@@ -1320,7 +1288,7 @@ fn render_entry<'a>(ctx: &TranscriptCtx<'a>, i: usize) -> Option<Element<'a, Ses
                 bubble_col = bubble_col.push(body_block(ctx, (i, 0), content, md, false));
             }
             let menu = (ctx.truncatable && matches!(role, crate::ChatRole::User))
-                .then(|| MenuItem::new("Truncate".into(), SessionsMessage::TruncateSession(i)));
+                .then(|| MenuItem::new("Truncate".into(), AgentsMessage::TruncateSession(i)));
             Some(bubble_row(*role, bubble_col, menu))
         }
         SessionEntry::ToolRound {
@@ -1340,7 +1308,7 @@ fn render_entry<'a>(ctx: &TranscriptCtx<'a>, i: usize) -> Option<Element<'a, Ses
 fn render_transcript<'a>(
     ctx: &TranscriptCtx<'a>,
     scrollable_id: &Id,
-) -> Element<'a, SessionsMessage> {
+) -> Element<'a, AgentsMessage> {
     if ctx.entries.is_empty() {
         return text("No messages in this session.")
             .size(theme::TEXT_13)
@@ -1358,7 +1326,7 @@ fn render_transcript<'a>(
         Length::Fill,
         Length::Fill,
         scrollable_id.clone(),
-        SessionsMessage::ScrollChanged,
+        AgentsMessage::ScrollChanged,
     )
 }
 
@@ -1454,8 +1422,8 @@ mod tests {
         }
     }
 
-    fn selected_state(entry_rows: Option<Vec<usize>>) -> SessionsState {
-        let mut state = SessionsState::new();
+    fn selected_state(entry_rows: Option<Vec<usize>>) -> AgentsState {
+        let mut state = AgentsState::new();
         state.sessions.settle(Ok(vec![session_meta("agent-a", 3)]));
         state.selected_session = Some("agent-a".to_string());
         state.entries = vec![
@@ -1474,7 +1442,7 @@ mod tests {
     fn a_truncate_with_stored_rows_cuts_the_ledger_at_the_entry() {
         let mut state = selected_state(Some(vec![0, 1, 2]));
         let _ = state.update(
-            SessionsMessage::SessionTruncated {
+            AgentsMessage::SessionTruncated {
                 key: "agent-a".to_string(),
                 entry: 1,
                 deleted: 2,
@@ -1486,17 +1454,14 @@ mod tests {
         assert_eq!(state.entry_rows.as_deref(), Some(&[0][..]));
         assert!(state.expanded.is_empty());
         assert_eq!(state.sessions.entries()[0].message_count, 1);
-        assert_eq!(
-            state.cached_session_items[0].msg_count_label.as_deref(),
-            Some("1 msgs")
-        );
+        assert_eq!(state.cached_session_items[0].msg_count_label, "1 msgs");
     }
 
     #[test]
     fn a_truncate_after_a_live_merge_leaves_the_live_transcript_alone() {
         let mut state = selected_state(None);
         let _ = state.update(
-            SessionsMessage::SessionTruncated {
+            AgentsMessage::SessionTruncated {
                 key: "agent-a".to_string(),
                 entry: 1,
                 deleted: 2,
@@ -1507,107 +1472,74 @@ mod tests {
         assert_eq!(state.entry_md.len(), 3);
         assert!(state.expanded.contains(&(2, 0)));
         assert_eq!(state.sessions.entries()[0].message_count, 1);
-        assert_eq!(
-            state.cached_session_items[0].msg_count_label.as_deref(),
-            Some("1 msgs")
-        );
+        assert_eq!(state.cached_session_items[0].msg_count_label, "1 msgs");
     }
-
-    fn label_meta(
-        kind: &str,
-        role: &str,
-        name: &str,
-        workspace: &str,
-        account: &str,
-        ticket: &str,
-    ) -> SessionMetadata {
-        SessionMetadata {
-            agent_id: "agent-label".to_string(),
-            last_activity: chrono::Utc::now(),
-            message_count: 1,
-            token_length: None,
-            kind: kind.to_string(),
-            role: role.to_string(),
-            name: name.to_string(),
-            workspace: workspace.to_string(),
-            account: account.to_string(),
-            ticket: ticket.to_string(),
-        }
-    }
-
     #[test]
-    fn session_labels_come_from_the_conversation_columns() {
-        let assistant = session_labels(&label_meta("assistant", "", "", "", "alice", ""));
-        assert_eq!(assistant.role, Some(crate::Role::Assistant));
-        assert_eq!(assistant.title, "alice");
-        assert_eq!(assistant.workspace_name.as_deref(), Some("personal:alice"));
-        assert!(assistant.custom_role.is_none());
-        assert!(assistant.custom_identifier.is_none());
-
-        let nameless_assistant = session_labels(&label_meta("assistant", "", "", "", "", ""));
-        assert_eq!(nameless_assistant.title, "Assistant");
-        assert!(nameless_assistant.workspace_name.is_none());
-
-        let manager = session_labels(&label_meta("manager", "", "", "project", "admin", ""));
-        assert_eq!(manager.role, Some(crate::Role::Manager));
-        assert_eq!(manager.title, "project");
-        assert_eq!(manager.workspace_name.as_deref(), Some("project"));
-
-        let empty_manager = session_labels(&label_meta("manager", "", "", "", "admin", ""));
-        assert_eq!(empty_manager.title, "Manager");
-        assert!(empty_manager.workspace_name.is_none());
-
-        let branch = session_labels(&label_meta("branch", "", "fix_bug", "project", "admin", ""));
-        assert_eq!(branch.role, Some(crate::Role::Worker));
-        assert_eq!(branch.title, "fix_bug");
-        assert_eq!(branch.custom_identifier.as_deref(), Some("fix_bug"));
-
-        let role_branch = session_labels(&label_meta(
-            "role-branch",
-            "writer",
-            "draft",
-            "project",
-            "admin",
-            "",
-        ));
-        assert_eq!(role_branch.role, Some(crate::Role::Custom));
-        assert_eq!(role_branch.title, "writer");
-        assert_eq!(role_branch.custom_role.as_deref(), Some("writer"));
-        assert_eq!(role_branch.custom_identifier.as_deref(), Some("draft"));
-
-        let role = session_labels(&label_meta(
-            "role", "writer", "record", "project", "admin", "",
-        ));
-        assert_eq!(role.title, "writer");
-        assert_eq!(role.custom_role.as_deref(), Some("writer"));
-        assert!(role.custom_identifier.is_none());
-
-        let stage = session_labels(&label_meta(
-            "stage", "engineer", "", "project", "admin", "t-7",
-        ));
-        assert_eq!(stage.role, Some(crate::Role::Engineer));
-        assert_eq!(stage.title, "t-7");
-
-        let chain = session_labels(&label_meta("chain", "", "", "project", "admin", ""));
-        assert_eq!(chain.role, None);
-        assert_eq!(chain.title, "Chain");
-
-        let cleanup = session_labels(&label_meta("cleanup", "", "", "project", "admin", ""));
-        assert_eq!(cleanup.role, Some(crate::Role::Sanitation));
-        assert_eq!(cleanup.title, "Cleanup");
-
-        let discovery = session_labels(&label_meta("discovery", "", "", "project", "admin", ""));
-        assert_eq!(discovery.role, Some(crate::Role::Discovery));
-        assert_eq!(discovery.title, "Discovery");
-
-        let run = session_labels(&label_meta(
-            "run", "analyst", "question", "project", "admin", "",
-        ));
-        assert_eq!(run.role, Some(crate::Role::Analyst));
-        assert_eq!(run.title, "question");
-        assert_eq!(run.workspace_name.as_deref(), Some("project"));
-
-        let unknown = session_labels(&label_meta("future-kind", "", "", "", "", ""));
-        assert_eq!(unknown.title, "future-kind");
+    fn escape_closes_the_stop_confirmation_then_the_selection() {
+        let mut state = selected_state(Some(vec![0, 1, 2]));
+        state.pending_stop = Some(active::StopTarget {
+            key: "row-1".to_string(),
+        });
+        let (closed, _) = state.escape();
+        assert!(closed);
+        assert!(
+            state.pending_stop.is_none(),
+            "stop confirmation closes first"
+        );
+        assert_eq!(
+            state.selected_session.as_deref(),
+            Some("agent-a"),
+            "the selection stays until the next Escape"
+        );
+        let (closed, _) = state.escape();
+        assert!(closed);
+        assert!(
+            state.selected_session.is_none(),
+            "the selection clears next"
+        );
+        let (closed, _) = state.escape();
+        assert!(!closed, "nothing left to close");
+    }
+    #[test]
+    fn the_sessions_list_excludes_sessions_shown_in_active() {
+        let mut state = AgentsState::new();
+        state.sessions.settle(Ok(vec![
+            session_meta("agent-a", 3),
+            session_meta("agent-b", 2),
+        ]));
+        state.rebuild_session_cache();
+        let active: HashSet<String> = ["agent-a".to_string()].into_iter().collect();
+        let listed = listed_sessions(&state.cached_session_items, &active);
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].agent_id, "agent-b");
+    }
+    #[test]
+    fn a_failed_read_surfaces_its_error_and_suppresses_the_empty_state() {
+        let mut state = AgentsState::new();
+        assert!(!state.active_placeholder_allowed(), "not loaded yet");
+        assert!(!state.sessions_placeholder_allowed(), "not loaded yet");
+        state
+            .active_rows
+            .settle(Err("active read failed".to_string()));
+        state
+            .sessions
+            .settle(Err("session read failed".to_string()));
+        assert_eq!(state.active_rows.error(), Some("active read failed"));
+        assert_eq!(state.sessions.error(), Some("session read failed"));
+        assert!(!state.active_placeholder_allowed());
+        assert!(!state.sessions_placeholder_allowed());
+        state.active_rows.settle(Ok(Vec::new()));
+        state.sessions.settle(Ok(Vec::new()));
+        assert!(state.active_placeholder_allowed());
+        assert!(state.sessions_placeholder_allowed());
+    }
+    #[test]
+    fn a_poll_does_not_requeue_an_in_flight_sessions_read() {
+        let mut state = AgentsState::new();
+        assert!(state.sessions.begin());
+        let _ = state.poll();
+        assert!(!state.refresh_pending, "a tick never loops a slow read");
+        let _ = state.refresh();
+        assert!(state.refresh_pending, "a real change queues one more read");
     }
 }
