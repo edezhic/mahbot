@@ -41,6 +41,6 @@ Every analysis call returns immediately without findings: the run is one `run` c
 
 ## `list`, `stop`, `result`
 
-- `list` — every active agent and queued/running message the holder may see: its role, branch name, workspace, status, latest activity and ticket, its message row id and its conversation id. A child row (a run slot or chain step) is shown under its parent.
+- `list` — every agent working right now that the holder may see, one line per live agent: its role, branch name, workspace, how long it has been working, latest activity and ticket, its newest running message row id and its conversation id. Queued work with no live agent and engine-driven `stage`/`run`/`chain` drivers are not listed.
 - `stop` — `agent` (a branch or custom role name) or `job_id`. By name it stops the conversation's unfinished work — rows addressed to it and rows it sent (a one-off role run is stopped by id only); a caller stops only the rows it may see and stop, the admin assistant all of them. By `job_id` it withdraws that row if it is unfinished; a finished row cannot be stopped. Stopping sets `status = stopped` for good, and a new send works at once.
 - `result` — `job_id` reads any message row by id (analysis and research runs included): its status, and its answer or failure reason once finished. `agent` reads the last finished row of a branch or custom role. An answer stays readable after completion; a row someone else's or nonexistent is one "not found".

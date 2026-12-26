@@ -915,8 +915,8 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "list",
-                "List every active agent and queued or running message with its latest \
-                 action",
+                "List the agents working right now with how long they have been working and \
+                 their latest action",
                 &[],
             ),
             operation(

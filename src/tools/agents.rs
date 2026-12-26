@@ -23,7 +23,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 /// The tool's own name.
@@ -259,8 +259,8 @@ impl AgentsTool {
         Self::from_kinds(kinds)
     }
 
-    /// The Telegram `/agents` reply for a control-plane caller: the admin sees every active agent,
-    /// a guest only its own account's work. The rows carry no internal ids.
+    /// The Telegram `/agents` reply for a control-plane caller: the admin sees every agent working
+    /// right now, a guest only its own account's work. The rows carry no internal ids.
     pub async fn telegram_listing_for_account(user_name: &str, is_admin: bool) -> Result<String> {
         let viewer = crate::targets::resolve(&crate::targets::Target::Assistant {
             account: user_name.to_string(),
@@ -374,126 +374,70 @@ impl AgentsTool {
         crate::targets::resolve(&crate::targets::Target::Assistant { account }).await
     }
 
-    /// `list` — every active agent and queued/running message this viewer may see.
+    /// `list` — every agent working right now that this viewer may see.
     async fn list(&self) -> Result<String> {
         let viewer = self.viewer().await?;
         let listing = self.active_listing(&viewer).await?;
         Ok(render_tool_listing(&listing, Utc::now()))
     }
 
-    /// The active rows and live agents this viewer may see, as one flat list (children carry their
-    /// depth under their parent).
-    #[expect(clippy::too_many_lines)] // one listing over rows and live handles
+    /// The live agents this viewer may see, one entry per live agent handle. Engine-driven code
+    /// conversations (`stage`, `run`, `chain`) are not agents, and queued work with no live handle
+    /// is not working, so neither is listed. Each entry carries the newest running row of its
+    /// conversation as its representative message id.
     async fn active_listing(&self, viewer: &Conversation) -> Result<Vec<ListingEntry>> {
         let conn = &crate::session::store().conn;
-        let handles: HashMap<String, crate::agent::registry::AgentHandle> = AGENT_REGISTRY
-            .list()
-            .into_iter()
-            .map(|handle| (handle.agent_id.clone(), handle))
-            .collect();
-        let ids = conn
+        let mut running_rows: HashMap<String, i64> = HashMap::new();
+        let rows = conn
             .query(
-                "SELECT id FROM messages WHERE status IN ('queued', 'running') ORDER BY id",
+                "SELECT id, addressee FROM messages WHERE status = 'running' ORDER BY id",
                 params![],
             )
             .await?;
-        let mut entries: Vec<ListingEntry> = Vec::new();
-        let mut covered: HashSet<String> = HashSet::new();
-        for row in ids {
+        for row in rows {
             let id: i64 = row.get(0)?;
-            let Some(msg) = agent_messages::get(conn, id).await? else {
-                continue;
-            };
-            if !agent_messages::visible_to(conn, viewer, &msg).await? {
-                continue;
-            }
-            let conversation = conversations::get(conn, &msg.addressee).await?;
-            let role = row_role(conn, conversation.as_ref(), msg.parent).await;
-            let branch = conversation.as_ref().and_then(branch_of);
-            let workspace = if msg.workspace.is_empty() {
-                conversation
-                    .as_ref()
-                    .map(|c| c.workspace.clone())
-                    .unwrap_or_default()
-            } else {
-                msg.workspace.clone()
-            };
-            let ticket = conversation
-                .as_ref()
-                .and_then(|c| (!c.ticket.is_empty()).then(|| c.ticket.clone()));
-            let ticket = match ticket {
-                Some(ticket) => Some(ticket),
-                None => parent_ticket(conn, msg.parent).await,
-            };
-            let (activity, activity_at) = match handles.get(&msg.addressee) {
-                Some(handle) => {
-                    let state = crate::agent::live_state::live_state(handle);
-                    (state.action, state.at)
-                }
-                None => (
-                    String::new(),
-                    crate::db::parse_utc_timestamp(&msg.updated_at).ok(),
-                ),
-            };
-            covered.insert(msg.addressee.clone());
-            entries.push(ListingEntry {
-                row_id: Some(msg.id),
-                conversation_id: msg.addressee.clone(),
-                role,
-                branch,
-                workspace,
-                status: msg.status.as_str().to_string(),
-                activity,
-                activity_at,
-                ticket,
-                parent: msg.parent,
-                depth: 0,
-            });
+            let addressee: String = row.get(1)?;
+            running_rows.insert(addressee, id);
         }
-        for handle in handles.values() {
-            if covered.contains(&handle.agent_id) {
+        let mut entries: Vec<ListingEntry> = Vec::new();
+        for handle in AGENT_REGISTRY.list() {
+            let conversation = conversations::get(conn, &handle.agent_id).await?;
+            if conversation
+                .as_ref()
+                .is_some_and(|conversation| conversation.kind.is_code())
+            {
                 continue;
             }
             if !agent_messages::any_row_visible(conn, viewer, &handle.agent_id).await? {
                 continue;
             }
-            let conversation = conversations::get(conn, &handle.agent_id).await?;
-            let role = if let Some(name) = handle.role_name.clone() {
-                name
-            } else if !handle.role.is_empty() {
-                handle.role.clone()
-            } else {
-                row_role(conn, conversation.as_ref(), None).await
-            };
-            let state = crate::agent::live_state::live_state(handle);
+            let ticket = conversation
+                .as_ref()
+                .map(|conversation| conversation.ticket.as_str())
+                .filter(|ticket| !ticket.is_empty())
+                .map(str::to_string)
+                .or_else(|| handle.work.ticket_id().map(str::to_string));
             entries.push(ListingEntry {
-                row_id: None,
+                row_id: running_rows.get(&handle.agent_id).copied(),
                 conversation_id: handle.agent_id.clone(),
-                role,
+                role: handle
+                    .role_name
+                    .as_deref()
+                    .unwrap_or(&handle.role)
+                    .to_string(),
                 branch: conversation.as_ref().and_then(branch_of),
                 workspace: handle.workspace_name.clone(),
-                status: "running".to_string(),
-                activity: state.action,
-                activity_at: state.at,
-                ticket: conversation
-                    .as_ref()
-                    .and_then(|c| (!c.ticket.is_empty()).then(|| c.ticket.clone())),
-                parent: None,
-                depth: 0,
+                activity: crate::agent::live_state::action_label(&handle),
+                started_at: handle.started_at,
+                ticket,
             });
         }
-        let by_id: HashMap<i64, i64> = entries
-            .iter()
-            .filter_map(|entry| match (entry.row_id, entry.parent) {
-                (Some(id), Some(parent)) => Some((id, parent)),
-                _ => None,
-            })
-            .collect();
-        for entry in &mut entries {
-            if let Some(id) = entry.row_id {
-                entry.depth = depth_of(id, &by_id);
-            }
-        }
+        entries.sort_by(|a, b| {
+            a.workspace
+                .cmp(&b.workspace)
+                .then_with(|| a.role.cmp(&b.role))
+                .then_with(|| a.conversation_id.cmp(&b.conversation_id))
+        });
         Ok(entries)
     }
 
@@ -1085,20 +1029,18 @@ fn describe_last(
     }
 }
 
-/// One row of the active listing — the tool's `list` text and the Telegram `/agents` reply render
-/// the same rows in their own ways.
+/// One live agent of the active listing — the tool's `list` text and the Telegram `/agents` reply
+/// render the same agents in their own ways.
 struct ListingEntry {
+    /// The newest running row of the agent's conversation, for `stop --job-id`.
     row_id: Option<i64>,
     conversation_id: String,
     role: String,
     branch: Option<String>,
     workspace: String,
-    status: String,
     activity: String,
-    activity_at: Option<DateTime<Utc>>,
+    started_at: DateTime<Utc>,
     ticket: Option<String>,
-    parent: Option<i64>,
-    depth: usize,
 }
 
 fn branch_of(conv: &Conversation) -> Option<String> {
@@ -1107,76 +1049,36 @@ fn branch_of(conv: &Conversation) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-async fn parent_ticket(conn: &Connection, parent: Option<i64>) -> Option<String> {
-    let parent = parent?;
-    let row = agent_messages::get(conn, parent).await.ok().flatten()?;
-    let conversation = conversations::get(conn, &row.addressee)
-        .await
-        .ok()
-        .flatten()?;
-    (!conversation.ticket.is_empty()).then_some(conversation.ticket)
-}
-
-async fn row_role(
-    conn: &Connection,
-    conversation: Option<&Conversation>,
-    parent: Option<i64>,
-) -> String {
-    let Some(conversation) = conversation else {
-        return "unknown".to_string();
-    };
-    if !conversation.role.is_empty() {
-        return conversation.role.clone();
-    }
-    if matches!(conversation.kind, Kind::StageSlot | Kind::RunAgent)
-        && let Some(parent) = parent
-        && let Some(parent_row) = agent_messages::get(conn, parent).await.ok().flatten()
-        && let Some(parent_conversation) = conversations::get(conn, &parent_row.addressee)
-            .await
-            .ok()
-            .flatten()
-    {
-        if !parent_conversation.role.is_empty() {
-            return parent_conversation.role.clone();
-        }
-        return parent_conversation.role().map_or_else(
-            || parent_conversation.kind.as_str().to_string(),
-            |role| role.as_str().to_string(),
-        );
-    }
-    conversation.role().map_or_else(
-        || conversation.kind.as_str().to_string(),
-        |role| role.as_str().to_string(),
-    )
-}
-
-fn depth_of(id: i64, by_id: &HashMap<i64, i64>) -> usize {
-    let mut depth = 0;
-    let mut current = id;
-    while let Some(parent) = by_id.get(&current).copied() {
-        depth += 1;
-        current = parent;
-        if depth >= 16 {
-            break;
-        }
-    }
-    depth
-}
-
-fn format_age(age: chrono::Duration) -> String {
-    let seconds = age.num_seconds().max(0);
-    if seconds < 60 {
-        format!("{seconds}s ago")
-    } else if seconds < 3600 {
-        let minutes = seconds / 60;
-        format!("{minutes}m ago")
-    } else if seconds < 86_400 {
-        let hours = seconds / 3600;
-        format!("{hours}h ago")
+/// How long a live agent has been working, in the desktop page's elapsed-run-time format.
+fn format_elapsed(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
+    let secs = now.signed_duration_since(since).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
     } else {
-        let days = seconds / 86_400;
-        format!("{days}d ago")
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
     }
+}
+
+/// The line both renderers share: identity, workspace, working time and current activity.
+fn render_agent_line(entry: &ListingEntry, now: DateTime<Utc>) -> String {
+    let mut line = format!("- {}", entry.role);
+    if let Some(branch) = &entry.branch {
+        let _ = write!(line, " [{branch}]");
+    }
+    let workspace = if entry.workspace.is_empty() {
+        "?"
+    } else {
+        entry.workspace.as_str()
+    };
+    let elapsed = format_elapsed(now, entry.started_at);
+    let _ = write!(line, " in {workspace} — running for {elapsed}");
+    let activity = entry.activity.trim();
+    if !activity.is_empty() {
+        let _ = write!(line, " ({activity})");
+    }
+    line
 }
 
 fn render_tool_listing(entries: &[ListingEntry], now: DateTime<Utc>) -> String {
@@ -1186,33 +1088,7 @@ fn render_tool_listing(entries: &[ListingEntry], now: DateTime<Utc>) -> String {
     let count = entries.len();
     let mut lines = vec![format!("Active agents ({count}):")];
     for entry in entries {
-        let indent = "  ".repeat(entry.depth);
-        let role = &entry.role;
-        let mut line = format!("- {indent}{role}");
-        if let Some(branch) = &entry.branch {
-            let _ = write!(line, " [{branch}]");
-        }
-        let workspace = if entry.workspace.is_empty() {
-            "?"
-        } else {
-            entry.workspace.as_str()
-        };
-        let status = &entry.status;
-        let _ = write!(line, " in {workspace} — {status}");
-        let activity = entry.activity.trim();
-        if !activity.is_empty() {
-            let _ = write!(line, " ({activity}");
-            if let Some(at) = entry.activity_at {
-                let _ = write!(line, ", {}", format_age(now.signed_duration_since(at)));
-            }
-            line.push(')');
-        } else if let Some(at) = entry.activity_at {
-            let _ = write!(
-                line,
-                " (updated {})",
-                format_age(now.signed_duration_since(at))
-            );
-        }
+        let mut line = render_agent_line(entry, now);
         if let Some(ticket) = &entry.ticket {
             let _ = write!(line, " [ticket {ticket}]");
         }
@@ -1233,21 +1109,7 @@ fn render_telegram_listing(entries: &[ListingEntry], now: DateTime<Utc>) -> Stri
     let count = entries.len();
     let mut lines = vec![format!("Active agents ({count}):")];
     for entry in entries {
-        let role = &entry.role;
-        let mut line = format!("- {role}");
-        if let Some(branch) = &entry.branch {
-            let _ = write!(line, " [{branch}]");
-        }
-        let workspace = &entry.workspace;
-        let status = &entry.status;
-        let _ = write!(line, " in {workspace} — {status}");
-        if !entry.activity.is_empty() {
-            let activity = &entry.activity;
-            let _ = write!(line, " ({activity})");
-        }
-        if let Some(at) = entry.activity_at {
-            let _ = write!(line, " · {}", format_age(now.signed_duration_since(at)));
-        }
+        let mut line = render_agent_line(entry, now);
         if let Some(ticket) = &entry.ticket {
             let _ = write!(line, " `{ticket}`");
         }
@@ -1289,8 +1151,9 @@ impl Tool for AgentsTool {
         let mut properties = serde_json::Map::new();
         let mut description = String::from(
             "`send` hands one message to an addressee (or starts an analysis run, or a chain); \
-             `list` shows every active agent and queued/running message; `stop` ends unfinished \
-             work; `result` reads a message's state and answer.",
+             `list` shows the agents working right now, one line per live agent with how long it \
+             has been working; `stop` ends unfinished work; `result` reads a message's state and \
+             answer.",
         );
         if self.manages_custom_roles() {
             description.push_str(
@@ -1490,9 +1353,10 @@ mod tests {
     use super::*;
     use crate::agent::CURRENT_TOOL_CONVERSATION;
     use crate::agent_messages::NewMessage;
-    use crate::conversations::{self, Kind};
+    use crate::conversations::{self, Kind, NewConversation};
     use crate::targets::{self, Target};
     use crate::util::test::temp_workspace;
+    use std::collections::HashSet;
 
     fn actions(tool: &AgentsTool) -> Vec<String> {
         tool.parameters_schema()["properties"]["action"]["enum"]
@@ -1528,6 +1392,17 @@ mod tests {
             .expect("the row is inserted");
         tx.commit().await.unwrap();
         id
+    }
+
+    async fn set_running(id: i64) {
+        crate::session::store()
+            .conn
+            .execute(
+                "UPDATE messages SET status = 'running' WHERE id = ?1",
+                params![id],
+            )
+            .await
+            .unwrap();
     }
 
     #[test]
@@ -2118,7 +1993,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_shows_an_active_row_with_its_branch_and_id() {
+    async fn list_shows_a_live_agent_once_with_its_branch_and_newest_row() {
         let _lock = crate::util::test::lock_and_init_test_stores().await;
         let (_dir, ws) = temp_workspace(&[]);
         let caller = assistant("admin").await;
@@ -2131,14 +2006,175 @@ mod tests {
         })
         .await
         .unwrap();
-        let id = seed_row(&branch.id, &caller.id, "work", &ws.name).await;
+        let _run = crate::util::test::RunningAgent::register(
+            &branch.id,
+            crate::Role::Worker,
+            &ws,
+            crate::work_unit::WorkUnit::Branch {
+                id: branch.id.clone(),
+                label: branch.name.clone(),
+            },
+        );
+        let first = seed_row(&branch.id, &caller.id, "first", &ws.name).await;
+        let second = seed_row(&branch.id, &caller.id, "second", &ws.name).await;
+        set_running(first).await;
+        set_running(second).await;
         let listing = run_as(&caller, tool.execute(&ws, json!({ "action": "list" })))
             .await
             .unwrap();
-        assert!(listing.contains("list-branch-probe"), "{listing}");
+        assert!(listing.contains("Active agents (1):"), "{listing}");
+        assert_eq!(listing.matches("list-branch-probe").count(), 1, "{listing}");
         assert!(listing.contains(&branch.id), "{listing}");
-        assert!(listing.contains(&format!("row {id}")), "{listing}");
-        assert!(listing.contains("queued"), "{listing}");
+        assert!(listing.contains(&format!("row {second}")), "{listing}");
+        assert!(!listing.contains(&format!("row {first}")), "{listing}");
+        assert!(listing.contains("running for"), "{listing}");
+    }
+
+    #[tokio::test]
+    async fn list_skips_queued_rows_stale_running_rows_and_engine_drivers() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (_dir, ws) = temp_workspace(&[]);
+        let caller = assistant("admin").await;
+        let tool = AgentsTool::admin();
+        // A queued row and a stale running row with no live agent are not working.
+        for (name, running) in [("queued-branch-probe", false), ("stale-branch-probe", true)] {
+            let branch = targets::resolve(&Target::Branch {
+                branch: name.to_string(),
+                workspace: ws.name.clone(),
+                account: "admin".to_string(),
+                generated: false,
+            })
+            .await
+            .unwrap();
+            let row = seed_row(&branch.id, &caller.id, "work", &ws.name).await;
+            if running {
+                set_running(row).await;
+            }
+        }
+        // A pipeline stage driver is a code-kind conversation, never an agent.
+        let stage = conversations::ensure_named(
+            &NewConversation::new(Kind::Stage)
+                .account("admin")
+                .workspace(&ws.name)
+                .ticket("stage-driver-probe"),
+        )
+        .await
+        .unwrap();
+        let _stage_run = crate::util::test::RunningAgent::register(
+            &stage.id,
+            crate::Role::Manager,
+            &ws,
+            crate::work_unit::WorkUnit::Ticket {
+                id: stage.ticket.clone(),
+                title: None,
+                board: None,
+            },
+        );
+        let stage_row = seed_row(&stage.id, &caller.id, "stage work", &ws.name).await;
+        set_running(stage_row).await;
+        let listing = run_as(&caller, tool.execute(&ws, json!({ "action": "list" })))
+            .await
+            .unwrap();
+        assert_eq!(listing, "No active agents.");
+    }
+
+    #[tokio::test]
+    async fn list_takes_the_ticket_from_live_work_and_keeps_parallel_agents() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (_dir, ws) = temp_workspace(&[]);
+        let caller = assistant("admin").await;
+        let tool = AgentsTool::admin();
+        let slot = conversations::ensure_named(
+            &NewConversation::new(Kind::StageSlot)
+                .role("analyst")
+                .account("admin")
+                .workspace(&ws.name),
+        )
+        .await
+        .unwrap();
+        assert!(slot.ticket.is_empty());
+        let _slot_run = crate::util::test::RunningAgent::register(
+            &slot.id,
+            crate::Role::Analyst,
+            &ws,
+            crate::work_unit::WorkUnit::Ticket {
+                id: "ticket-from-live-work".to_string(),
+                title: None,
+                board: None,
+            },
+        );
+        let mut _parallel_runs = Vec::new();
+        for name in ["parallel-probe-a", "parallel-probe-b"] {
+            let branch = targets::resolve(&Target::Branch {
+                branch: name.to_string(),
+                workspace: ws.name.clone(),
+                account: "admin".to_string(),
+                generated: false,
+            })
+            .await
+            .unwrap();
+            _parallel_runs.push(crate::util::test::RunningAgent::register(
+                &branch.id,
+                crate::Role::Worker,
+                &ws,
+                crate::work_unit::WorkUnit::Branch {
+                    id: branch.id.clone(),
+                    label: branch.name.clone(),
+                },
+            ));
+        }
+        let listing = run_as(&caller, tool.execute(&ws, json!({ "action": "list" })))
+            .await
+            .unwrap();
+        assert!(listing.contains("Active agents (3):"), "{listing}");
+        assert!(listing.contains("ticket-from-live-work"), "{listing}");
+        assert_eq!(listing.matches("parallel-probe-a").count(), 1, "{listing}");
+        assert_eq!(listing.matches("parallel-probe-b").count(), 1, "{listing}");
+        let analyst = listing.find("- analyst ").expect("the analyst line");
+        let worker = listing.find("- worker ").expect("a worker line");
+        assert!(analyst < worker, "the list is ordered: {listing}");
+    }
+
+    #[test]
+    fn listings_render_elapsed_working_time_and_the_tool_keeps_the_row_id() {
+        let now = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let entry = ListingEntry {
+            row_id: Some(7),
+            conversation_id: "conv-1".to_string(),
+            role: "manager".to_string(),
+            branch: None,
+            workspace: "jobsearch".to_string(),
+            activity: "shell".to_string(),
+            started_at: now - chrono::Duration::seconds(90),
+            ticket: Some("job-1".to_string()),
+        };
+        let telegram = render_telegram_listing(std::slice::from_ref(&entry), now);
+        assert_eq!(
+            telegram,
+            "Active agents (1):\n- manager in jobsearch — running for 1m 30s (shell) `job-1`"
+        );
+        let tool = render_tool_listing(std::slice::from_ref(&entry), now);
+        assert!(
+            tool.contains("running for 1m 30s")
+                && tool.contains("[ticket job-1]")
+                && tool.contains("row 7")
+                && tool.contains("id conv-1"),
+            "{tool}"
+        );
+        assert_eq!(
+            format_elapsed(now, now - chrono::Duration::seconds(5)),
+            "5s"
+        );
+        assert_eq!(
+            format_elapsed(now, now - chrono::Duration::seconds(3900)),
+            "1h 05m"
+        );
+        assert_eq!(
+            format_elapsed(now, now + chrono::Duration::seconds(5)),
+            "0s"
+        );
     }
 
     #[tokio::test]
