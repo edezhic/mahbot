@@ -1388,10 +1388,22 @@ pub(crate) struct Delivery {
     pub parent: Option<i64>,
     /// The row context the note carries.
     pub workspace: String,
+    /// Workspace-name keys whose folders anchor outbound media markers: the turn's folder first,
+    /// then every settled row's own workspace.
+    pub workspaces: Vec<String>,
     pub account: String,
     pub channel: String,
     /// The row written for a user-chat delivery (None for a conversation note).
     pub row_id: Option<i64>,
+}
+
+/// The workspace-key list for a delivery built from one row.
+fn one_workspace(workspace: &str) -> Vec<String> {
+    if workspace.is_empty() {
+        Vec::new()
+    } else {
+        vec![workspace.to_string()]
+    }
 }
 
 /// How a turn ended.
@@ -1749,6 +1761,22 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 );
             }
 
+            // The workspace keys whose folders anchor the turn's outbound media markers: the
+            // conversation's own folder first, then every settled row's workspace.
+            let mut turn_workspaces = Vec::new();
+            let folder = conv_ref.folder();
+            if !folder.is_empty() {
+                turn_workspaces.push(folder);
+            }
+            for settled_row in &settled_now {
+                let workspace = &settled_row.row.workspace;
+                if !workspace.is_empty() && !turn_workspaces.contains(workspace) {
+                    turn_workspaces.push(workspace.clone());
+                }
+            }
+            for delivery in &mut deliveries {
+                delivery.workspaces.clone_from(&turn_workspaces);
+            }
             // Note rows and rows to the user for the built deliveries, inside the same transaction.
             let mut written: Vec<Delivery> = Vec::with_capacity(deliveries.len());
             for delivery in deliveries {
@@ -1875,6 +1903,7 @@ fn push_delivery(
             role: Some(role.to_string()),
             parent: Some(source.id),
             workspace: source.workspace.clone(),
+            workspaces: Vec::new(),
             account: source.account.clone(),
             channel: source.channel.clone(),
             row_id: None,
@@ -1989,6 +2018,7 @@ pub(crate) async fn notify_failed_request_tx(
         role: Some(role_label.to_string()),
         parent: Some(row.id),
         workspace: row.workspace.clone(),
+        workspaces: one_workspace(&row.workspace),
         account: row.account.clone(),
         channel: row.channel.clone(),
         row_id: None,
@@ -2848,6 +2878,7 @@ async fn deliver_code_answer_tx(
         role: Some(role_label.to_string()),
         parent: Some(row.id),
         workspace: row.workspace.clone(),
+        workspaces: one_workspace(&row.workspace),
         account: row.account.clone(),
         channel: row.channel.clone(),
         row_id: None,
@@ -3292,6 +3323,73 @@ mod tests {
         assert_eq!(silent_row.channel, crate::chat::CHANNEL_AGENTS_API);
 
         remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_carries_turn_and_drained_row_workspaces_for_media_roots() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let personal = crate::users::personal_workspace_name(admin);
+        insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "first")
+                .request(true)
+                .workspace(personal.clone())
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "relayed")
+                .request(true)
+                .workspace("relay_ws")
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("the answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1, "one destination, one merged delivery");
+        assert_eq!(
+            deliveries[0].workspaces,
+            vec![personal, "relay_ws".to_string()],
+            "the turn's folder comes first, then every drained row's workspace"
+        );
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_guest_assistant_delivery_carries_the_guest_workspace() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let guest = format!("guest_media_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&guest)
+            .await
+            .expect("add guest");
+        let conv = create_conversation(Kind::Assistant, &guest, "").await;
+        let personal = crate::users::personal_workspace_name(&guest);
+        insert_message(
+            NewMessage::new(conv.id.clone(), user_sender(&guest), "hello")
+                .request(true)
+                .workspace(personal.clone())
+                .account(&guest)
+                .channel("telegram"),
+        )
+        .await;
+        drain(&conv.id).await.expect("drain");
+        let deliveries = complete_turn(&conv.id, TurnResult::answered("the answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].workspaces, vec![personal]);
+        remove_conversation(&conv.id).await;
     }
 
     #[tokio::test]

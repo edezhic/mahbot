@@ -589,6 +589,40 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     );
 }
 
+/// Relative `[IMAGE:…]` and `[FILE:…]` markers resolve inside the authorizing workspace root: the
+/// personal-workspace form an assistant reply writes.
+#[test]
+fn relative_image_and_file_markers_resolve_within_the_workspace_root() {
+    let dir = tempfile::tempdir().unwrap();
+    let work = dir.path().join("work").join("provence-kalka");
+    std::fs::create_dir_all(&work).unwrap();
+    let image = work.join("menu.jpg");
+    write_test_png(&image);
+    let patches = dir.path().join("patches");
+    std::fs::create_dir_all(&patches).unwrap();
+    let patch = patches.join("fix.patch");
+    std::fs::write(&patch, b"diff").unwrap();
+    let roots = vec![dir.path().to_path_buf()];
+
+    let (cleaned, att, refusals) = parse_attachment_markers(
+        test_operations(),
+        test_staging(),
+        "Here [IMAGE:work/provence-kalka/menu.jpg] and [FILE:patches/fix.patch]",
+        &roots,
+        TransferLimits::CLOUD,
+    );
+    assert_eq!(cleaned, "Here  and");
+    assert!(refusals.is_empty());
+    assert_eq!(att.len(), 2);
+    assert_eq!(att[0].kind, TelegramAttachmentKind::Image);
+    assert_eq!(att[0].target, image.to_string_lossy());
+    assert_eq!(att[1].kind, TelegramAttachmentKind::Document);
+    assert_eq!(
+        att[1].target,
+        canonical_without_verbatim_prefix(&patch).to_string_lossy()
+    );
+}
+
 /// A symlink inside the workspace pointing outside it is refused: containment is checked against
 /// the CANONICAL target, so the link cannot smuggle a file out.
 #[cfg(unix)]

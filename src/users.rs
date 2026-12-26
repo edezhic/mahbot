@@ -19,7 +19,7 @@ use crate::db::{self, TxGuard};
 use crate::util::UnwrapPoison;
 use anyhow::{Context as _, Result};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use tracing::{error, warn};
 
@@ -813,6 +813,52 @@ pub async fn managed_workspaces() -> Result<Vec<Workspace>> {
         .into_iter()
         .filter(|ws| !is_personal_workspace(&ws.name))
         .collect())
+}
+
+/// The folder a workspace key resolves to, or `None` when it names no workspace. A failed lookup
+/// is skipped, never turned into a literal relative path root.
+pub(crate) async fn workspace_root(workspace_name: &str) -> Option<PathBuf> {
+    if personal_user_name(workspace_name).is_some_and(|name| !is_valid_personal_user_name(name)) {
+        return None;
+    }
+    match resolve_workspace(workspace_name).await {
+        Ok(Some(ws)) => Some(PathBuf::from(ws.path)),
+        Ok(None) => {
+            tracing::debug!(
+                workspace = %workspace_name,
+                "workspace not found — marker root skipped"
+            );
+            None
+        }
+        Err(error) => {
+            tracing::debug!(
+                workspace = %workspace_name,
+                %error,
+                "workspace lookup failed — marker root skipped"
+            );
+            None
+        }
+    }
+}
+
+/// The filesystem roots outbound media markers resolve against for a delivery to `user`: the
+/// resolved folders of `workspaces` in order, then the user's own personal workspace.
+pub(crate) async fn delivery_file_roots(user: &str, workspaces: &[String]) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    for name in workspaces {
+        if let Some(root) = workspace_root(name).await {
+            push_unique_root(&mut roots, &root);
+        }
+    }
+    push_unique_root(&mut roots, &personal_workspace_path(user));
+    roots
+}
+
+fn push_unique_root(roots: &mut Vec<PathBuf>, root: &Path) {
+    let root = crate::stored_workspace_path(root);
+    if !roots.contains(&root) {
+        roots.push(root);
+    }
 }
 
 /// Synthesize a personal workspace (`personal:{user}`) for a name that is not a `workspaces` row:

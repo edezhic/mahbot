@@ -916,7 +916,7 @@ pub(crate) async fn send_to(args: &SendArgs) -> Result<SendOutcome> {
                 None,
                 None,
             );
-            let (arrived, lost, refs) = deliver_to_user_channels(&args.user, &args.text).await;
+            let (arrived, lost, refs) = deliver_to_user_channels(&args.user, &args.text, &[]).await;
             append_channel_refs(row_id, refs).await;
             crate::agent::conversation_loop::announce_media_failures(&args.user, arrived, lost)
                 .await;
@@ -927,12 +927,14 @@ pub(crate) async fn send_to(args: &SendArgs) -> Result<SendOutcome> {
     Ok(SendOutcome::Accepted { row_id })
 }
 
-/// Send `text` to every channel binding of `user`, best-effort. Returns the media markers the
-/// transport refused — those of replies that arrived (`arrived`) and those of replies whose send
-/// failed before the body reached the owner (`lost`) — and the delivered message ids.
+/// Send `text` to every channel binding of `user`, best-effort. Media markers resolve against the
+/// resolved folders of `workspaces` and the user's own personal workspace. Returns the media
+/// markers the transport refused — those of replies that arrived (`arrived`) and those of replies
+/// whose send failed before the body reached the owner (`lost`) — and the delivered message ids.
 pub(crate) async fn deliver_to_user_channels(
     user: &str,
     text: &str,
+    workspaces: &[String],
 ) -> (
     Vec<crate::channels::RefusedMarker>,
     Vec<crate::channels::RefusedMarker>,
@@ -947,6 +949,7 @@ pub(crate) async fn deliver_to_user_channels(
     let Ok(Some(record)) = store.find_by_name(user).await else {
         return (arrived, lost, refs);
     };
+    let file_roots = crate::users::delivery_file_roots(user, workspaces).await;
     for binding in record.channels {
         let Some(channel) = crate::channels::channel_registry().get(&binding.channel) else {
             continue;
@@ -959,7 +962,7 @@ pub(crate) async fn deliver_to_user_channels(
         };
         match crate::channels::deliver(
             channel.as_ref(),
-            &crate::channels::SendMessage::new(text, recipient),
+            &crate::channels::SendMessage::new(text, recipient).file_roots(file_roots.clone()),
         )
         .await
         {
@@ -1375,6 +1378,82 @@ mod tests {
         })
         .await;
         assert!(bad_reply.is_err(), "an unknown reply-to is refused");
+    }
+
+    #[tokio::test]
+    async fn assistant_delivery_passes_personal_and_relayed_workspace_roots() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let user = format!("media_roots_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&user)
+            .await
+            .expect("add user");
+        let (spy, sent) = crate::util::test::SpyChannel::new("spy_media_roots_flow");
+        crate::channels::CHANNEL_REGISTRY
+            .get_or_init(crate::channels::ChannelRegistry::default)
+            .register(std::sync::Arc::new(spy) as std::sync::Arc<dyn crate::channels::Channel>);
+        crate::users::store()
+            .bind_channel(&user, "spy_media_roots_flow", "chat-1")
+            .await
+            .expect("bind channel");
+        crate::users::store()
+            .update_channel_contact("spy_media_roots_flow", "chat-1", "chat-1")
+            .await
+            .expect("channel contact");
+
+        let relay_path =
+            crate::util::test::test_root().join(format!("relay_{}", crate::generate_id()));
+        let relay_name = format!("relay_ws_{}", crate::generate_id());
+        let relay = crate::util::test::create_test_workspace(
+            relay_path.to_string_lossy().as_ref(),
+            &relay_name,
+        )
+        .await;
+        let personal_name = crate::users::personal_workspace_name(&user);
+        let assistant = assistant_for(&user).await;
+        insert(
+            NewMessage::new(
+                assistant.id.clone(),
+                agent_messages::user_sender(&user),
+                "first",
+            )
+            .request(true)
+            .workspace(personal_name.clone())
+            .account(&user)
+            .channel("spy_media_roots_flow"),
+        )
+        .await;
+        insert(
+            NewMessage::new(
+                assistant.id.clone(),
+                agent_messages::user_sender(&user),
+                "relayed",
+            )
+            .request(true)
+            .workspace(relay_name.clone())
+            .account(&user)
+            .channel("spy_media_roots_flow"),
+        )
+        .await;
+        agent_messages::drain(&assistant.id).await.expect("drain");
+        let deliveries = agent_messages::complete_turn(
+            &assistant.id,
+            agent_messages::TurnResult::answered("[FILE:work/report.txt]"),
+        )
+        .await
+        .expect("complete turn");
+        crate::agent::conversation_loop::perform_deliveries(deliveries).await;
+
+        let sent = sent.lock().expect("spy sent");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0].file_roots,
+            vec![
+                crate::stored_workspace_path(&crate::users::personal_workspace_path(&user)),
+                std::path::PathBuf::from(relay.path),
+            ],
+            "the personal workspace and the relayed workspace both anchor the delivery"
+        );
     }
 
     #[tokio::test]

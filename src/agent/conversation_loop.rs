@@ -434,8 +434,12 @@ pub(crate) async fn perform_deliveries(deliveries: Vec<Delivery>) {
                     None,
                     &created_at,
                 );
-                let (arrived, lost, refs) =
-                    crate::chat::deliver_to_user_channels(user, &delivery.text).await;
+                let (arrived, lost, refs) = crate::chat::deliver_to_user_channels(
+                    user,
+                    &delivery.text,
+                    &delivery.workspaces,
+                )
+                .await;
                 crate::chat::append_channel_refs(row_id, refs).await;
                 announce_media_failures(user, arrived, lost).await;
             }

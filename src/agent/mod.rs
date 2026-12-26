@@ -437,7 +437,6 @@ impl Agent {
             tool_stats: std::sync::Mutex::new(Vec::new()),
             user_name,
             channel,
-            file_roots: Vec::new(),
             provider: crate::providers::selection::ProviderSelection::default(),
             round_ts: None,
             first_call_notify: None,
@@ -777,9 +776,6 @@ impl Agent {
         if fresh.is_empty() {
             return Ok(false);
         }
-        for row in &fresh {
-            self.remember_row_roots(row).await;
-        }
         let mut messages: Vec<ChatMessage> = Vec::with_capacity(fresh.len());
         for row in &fresh {
             let content = crate::agent::frame::format_for_model(&self.conversation, row).await;
@@ -800,21 +796,6 @@ impl Agent {
             .await?;
         self.turn_recorded = true;
         Ok(true)
-    }
-
-    /// Remember the workspace roots a drained message's media markers resolve from.
-    async fn remember_row_roots(&mut self, row: &crate::agent_messages::AgentMessage) {
-        if row.workspace.is_empty() {
-            return;
-        }
-        let root = if let Ok(Some(ws)) = crate::users::resolve_workspace(&row.workspace).await {
-            std::path::PathBuf::from(ws.path)
-        } else {
-            std::path::PathBuf::from(&row.workspace)
-        };
-        if !self.file_roots.contains(&root) {
-            self.file_roots.push(root);
-        }
     }
 
     /// A deliberate stop marks rows `stopped` (terminal); the live turn obeys it at the round
@@ -842,9 +823,6 @@ impl Agent {
     async fn drain_boundary(&mut self) -> anyhow::Result<bool> {
         self.check_row_stops().await?;
         let rows = crate::agent_messages::drain(&self.agent_id).await?;
-        for row in &rows {
-            self.remember_row_roots(row).await;
-        }
         self.running_rows.extend(rows);
         self.append_running_rows().await
     }

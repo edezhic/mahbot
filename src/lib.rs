@@ -613,9 +613,6 @@ pub struct Agent {
     pub(crate) custom_role: Option<crate::custom_role::CustomRole>,
     /// The `running` rows this turn absorbed; the turn settles them in one transaction.
     pub(crate) running_rows: Vec<crate::agent_messages::AgentMessage>,
-    /// Workspace roots of the messages this turn drained itself, so their media markers resolve
-    /// from their own origins.
-    pub(crate) file_roots: Vec<std::path::PathBuf>,
     /// Background shell sessions (Full shell roles only), force-killed on teardown ([`Drop`]).
     background_sessions: std::sync::Arc<crate::tools::shell::BackgroundSessions>,
 }
