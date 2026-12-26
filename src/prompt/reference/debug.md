@@ -5,7 +5,7 @@ One read-only SQL statement against mahbot's live databases, answered as pipe-de
 ## Arguments
 
 - `query` — the statement. Pass a single statement: with several separated by `;`, only the first runs and the rest are silently ignored.
-- `db` — the store to query: a logical store (`board`, `sessions`, `workspaces`, `users`, `config`, `chat_history`, `automations`, `custom_roles`, `telegram_intake`), `logs`, or `core` — the consolidated file and the default.
+- `db` — the store to query: a logical store (`board`, `sessions`, `workspaces`, `users`, `config`, `automations`, `custom_roles`, `telegram_intake`), `logs`, or `core` — the consolidated file and the default.
 
 ## Query rules
 

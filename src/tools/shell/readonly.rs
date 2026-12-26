@@ -831,6 +831,9 @@ const PRODUCT_READ_ONLY_UNIX: &[&[&str]] = &[
     &["agents", "list"],
     &["agents", "result"],
     &["agents", "list-custom-roles"],
+    // The owner's own chat: its visible history and its state, never sending.
+    &["chat", "history"],
+    &["chat", "state"],
 ];
 
 /// The words after a segment's command word, quotes kept.
@@ -859,6 +862,32 @@ fn words_without_redirects(segment: &str) -> Option<Vec<&str>> {
     Some(kept)
 }
 
+/// Refuse a `chat history`/`chat state` segment that names an account other than the owner's.
+fn chat_user_refusal(words: &[String]) -> Option<String> {
+    let chat_read = words.first().map(String::as_str) == Some("chat")
+        && matches!(words.get(1).map(String::as_str), Some("history" | "state"));
+    if !chat_read {
+        return None;
+    }
+    let mut iter = words.iter();
+    while let Some(word) = iter.next() {
+        let user = if word == "--user" {
+            iter.next().map(String::as_str)
+        } else {
+            word.strip_prefix("--user=")
+        };
+        if let Some(user) = user
+            && user != crate::users::ADMIN_USER_NAME
+        {
+            return Some(format!(
+                "`{PRODUCT_BINARY} chat` reads only the owner's chat — `--user` names an account \
+                 other than `admin`, and a read-only shell may read only the owner's chat."
+            ));
+        }
+    }
+    None
+}
+
 /// The verdict for the product's own binary: only its read-only forms run.
 ///
 /// Its other command lines start it, change it or drive it: the `config`/`users`/`workspace`
@@ -882,9 +911,13 @@ fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), S
         return Ok(());
     }
     // A family's request is answered the same way, but a help token a preceding flag would swallow
-    // is not a request (`--title --help`). Unix-only.
+    // is not a request (`--title --help`). `chat send` takes everything after the message's first
+    // token as text (`chat send as hi -h` sends `hi -h`), so `chat` is never a help request here —
+    // only the allowlist below decides. Unix-only.
+    let chat_family = rest.first().map(String::as_str) == Some("chat");
     let previous_is_flag = rest.len() >= 2 && rest[rest.len() - 2].starts_with('-');
     if state.ctx.platform == ShellPlatform::Unix
+        && !chat_family
         && !previous_is_flag
         && !rest.iter().any(|word| word == "--")
         && rest
@@ -904,6 +937,13 @@ fn check_product_segment(segment: &str, state: &ValidationState) -> Result<(), S
         &[]
     };
     if PRODUCT_READ_ONLY.iter().any(matches) || platform_reads.iter().any(matches) {
+        if let Some(reason) = chat_user_refusal(&rest) {
+            return reject(segment, &reason, "omit `--user` or use `--user admin`.");
+        }
+        return Ok(());
+    }
+    // `mahbot chat -h` prints the family's help and exits; its operations are the allowlist above.
+    if chat_family && rest.len() == 2 && HELP_VERSION_TOKENS.contains(&rest[1].as_str()) {
         return Ok(());
     }
     // The reader reaches any path and address with the owner's authority.
@@ -6365,6 +6405,12 @@ mod tests {
             ("mahbot read --path /tmp/x.txt", false),
             // `ask` buys a model request.
             ("mahbot ask --turn user:hi", false),
+            // `chat` sends as the user or to the user; only the owner's history and state read.
+            ("mahbot chat send as --user admin hi", false),
+            ("mahbot chat send to --user admin hi", false),
+            ("mahbot chat", false),
+            ("mahbot chat history --user bob", false),
+            ("mahbot chat state --user=bob", false),
             ("mahbot DEBUG", false), // no entry point by that word, not `debug`
             ("mahbot foo debug", false), // the verb's own next word is the one read
             ("mahbot -V", true),
@@ -6396,6 +6442,43 @@ mod tests {
         );
         assert!(reason.contains("`mahbot ask`"), "{reason}");
         ok("mahbot ask -h");
+    }
+
+    /// A read-only shell may read only the owner's chat, never another account's.
+    #[test]
+    fn chat_reads_only_the_owners_chat() {
+        let ctx = test_ctx();
+        ok("mahbot chat history");
+        ok("mahbot chat history --user admin");
+        ok("mahbot chat state --user=admin");
+        for cmd in [
+            "mahbot chat history --user bob",
+            "mahbot chat history --user=bob",
+            "mahbot chat state --user alice",
+            "mahbot chat state --user=alice",
+            "mahbot chat history --user admin --user bob",
+        ] {
+            let reason = check_command(cmd, &ctx).expect_err("another account's chat is refused");
+            assert!(reason.contains("only the owner's chat"), "{reason}");
+        }
+    }
+
+    /// `chat send` is refused even with a trailing help token, which its parser takes as text.
+    #[test]
+    fn chat_send_is_refused_even_with_a_trailing_help_token() {
+        for cmd in [
+            "mahbot chat send as hi -h",
+            "mahbot chat send as --user admin hi --help",
+            "mahbot chat send to probe -h",
+            "mahbot chat send as hi -V",
+            "mahbot chat send to hi --version",
+            "mahbot chat send as --user bob hi -h",
+        ] {
+            assert_rejected(cmd);
+        }
+        ok("mahbot chat -h");
+        ok("mahbot chat --help");
+        ok("mahbot chat history -h");
     }
 
     /// Every fixed heredoc pattern and its mutating sibling.
@@ -6929,6 +7012,16 @@ mod tests {
             ("mahbot agents list", true),
             ("mahbot agents result --job-id abc", true),
             ("mahbot agents result --agent w-1", true),
+            ("mahbot chat history", true),
+            ("mahbot chat history --user admin", true),
+            ("mahbot chat state", true),
+            ("mahbot chat state --user=admin", true),
+            ("mahbot chat history --user bob", false),
+            ("mahbot chat history --user=bob", false),
+            ("mahbot chat state --user bob", false),
+            ("mahbot chat send as --user admin hi", false),
+            ("mahbot chat send to hi", false),
+            ("mahbot chat", false),
             // The job reader is gone: `agents result` is how a dispatch is read now.
             ("mahbot jobs status --id abc", false),
             ("mahbot jobs reference", false),

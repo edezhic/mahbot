@@ -4,7 +4,7 @@
 //! Four actions. `send` hands one message to one addressee (or starts an analysis run, or a chain);
 //! `list` shows every active agent and queued/running message; `stop` ends unfinished work; `result`
 //! reads a message's state and answer without waiting. Every message and every piece of work is one
-//! `agent_messages` row.
+//! `messages` row.
 //!
 //! The admin Assistant's tool also manages custom roles: `create_custom_role`,
 //! `update_custom_role`, `list_custom_roles` and `delete_custom_role`. Those four are admin-only —
@@ -393,7 +393,7 @@ impl AgentsTool {
             .collect();
         let ids = conn
             .query(
-                "SELECT id FROM agent_messages WHERE status IN ('queued', 'running') ORDER BY id",
+                "SELECT id FROM messages WHERE status IN ('queued', 'running') ORDER BY id",
                 params![],
             )
             .await?;
@@ -882,7 +882,7 @@ async fn stop_named(viewer: &Conversation, name: &str) -> Result<String> {
             let admin = is_admin_viewer(&viewer);
             let ids = tx
                 .query(
-                    "SELECT id FROM agent_messages \
+                    "SELECT id FROM messages \
                      WHERE (addressee = ?1 OR sender = ?1) AND status IN ('queued', 'running') \
                      ORDER BY id",
                     params![id.as_str()],
@@ -1008,7 +1008,8 @@ fn describe_row(row: &AgentMessage) -> String {
             )
         }
         Status::Done => {
-            let answer = row.answer.as_deref().unwrap_or("").trim();
+            let answer = crate::chat::row_answer_text(row);
+            let answer = answer.trim();
             if answer.is_empty() {
                 format!(
                     "Message `{}` finished without an answer (settled {settled}).",
@@ -2003,7 +2004,7 @@ mod tests {
         let id = seed_row(&branch.id, &caller.id, "work", &ws.name).await;
         let tx = conn.begin_tx().await.unwrap();
         tx.execute(
-            "UPDATE agent_messages SET status = 'done', answer = 'the answer' WHERE id = ?1",
+            "UPDATE messages SET status = 'done', answer = 'the answer' WHERE id = ?1",
             params![id],
         )
         .await
@@ -2237,7 +2238,7 @@ mod tests {
             })
             .expect("the admin assistant receives a system note");
         // Remove the note from the shared admin conversation so no other test module sees it.
-        conn.execute("DELETE FROM agent_messages WHERE id = ?1", params![note.id])
+        conn.execute("DELETE FROM messages WHERE id = ?1", params![note.id])
             .await
             .unwrap();
     }
@@ -2383,6 +2384,7 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:01Z".into(),
             finished_at: Some("2026-01-01T00:00:01Z".into()),
+            reply_to: None,
         }
     }
 
@@ -2445,7 +2447,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "UPDATE agent_messages SET status = 'done', answer = 'secret answer' WHERE id = ?1",
+                "UPDATE messages SET status = 'done', answer = 'secret answer' WHERE id = ?1",
                 params![row_id],
             )
             .await

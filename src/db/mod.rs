@@ -69,7 +69,6 @@ const DOMAIN_STORE_NAMES: &[&str] = &[
     "workspaces",
     "users",
     "config",
-    "chat_history",
     "automations",
     "custom_roles",
     // Keeps its historical name, tables included: renaming would rewrite every install's store for
@@ -140,7 +139,6 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let session = crate::session::SessionStore { conn: conn.clone() };
     let workspace = crate::workspace::WorkspaceStore { conn: conn.clone() };
     let config = crate::config_db::ConfigStore { conn: conn.clone() };
-    let chat_history = crate::channels::chat_history::ChatHistoryStore { conn: conn.clone() };
     let intake_ledger = crate::intake_ledger::IntakeLedgerStore { conn: conn.clone() };
     let automations = crate::automations::AutomationStore { conn: conn.clone() };
     let custom_roles = crate::custom_role::CustomRoleStore { conn: conn.clone() };
@@ -157,11 +155,6 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     init_cell(&crate::workspace::WORKSPACES, workspace, "WORKSPACES")?;
     init_cell(&crate::users::USER_STORE, users, "USER_STORE")?;
     init_cell(&crate::config_db::CONFIG_STORE, config, "CONFIG_STORE")?;
-    init_cell(
-        &crate::channels::chat_history::CHAT_HISTORY,
-        chat_history,
-        "CHAT_HISTORY",
-    )?;
     init_cell(
         &crate::intake_ledger::INTAKE_LEDGER,
         intake_ledger,

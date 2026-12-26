@@ -2297,7 +2297,7 @@ exit 0
         .await
         .expect("insert a live conversation");
         conn.execute(
-            "INSERT INTO agent_messages \
+            "INSERT INTO messages \
              (addressee, sender, text, workspace, account, channel, is_request, status, \
               retry_count, created_at, updated_at) \
              VALUES (?1, 'system', 'live', 'ws', ?1, '', 0, 'queued', 0, ?2, ?2)",
@@ -2311,7 +2311,7 @@ exit 0
     async fn finish_live_conversation(agent_id: &str) {
         let conn = &crate::session::store().conn;
         conn.execute(
-            "UPDATE agent_messages SET status = 'done' WHERE addressee = ?1",
+            "UPDATE messages SET status = 'done' WHERE addressee = ?1",
             crate::db::params![agent_id],
         )
         .await

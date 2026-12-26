@@ -16,7 +16,6 @@ use std::time::Duration;
 use tokio::task::spawn;
 use tracing::{debug, error, info, warn};
 
-use std::borrow::Cow;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
@@ -281,13 +280,6 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
         &shutdown_token,
         "telegram-bot-api",
         mahbot::telegram_bot_api::run_supervisor(),
-    );
-
-    spawn_cancellable(
-        &mut tasks,
-        &shutdown_token,
-        "chat-history-cap",
-        mahbot::channels::run_cap_loop(),
     );
 
     spawn_cancellable(
@@ -823,6 +815,12 @@ fn main() -> Result<()> {
             std::process::exit(rt.block_on(mahbot::cli::run_ask(&command_line_args())));
         }
 
+        // The user's chat from the command line, carried out inside the running product.
+        EntryPoint::Chat => {
+            let rt = command_line_runtime()?;
+            std::process::exit(rt.block_on(mahbot::cli::run_chat(&command_line_args())));
+        }
+
         // Frontends onto the product's own tools: the operations run IN the instance.
         EntryPoint::Family(cli) => {
             let rt = command_line_runtime()?;
@@ -1262,7 +1260,7 @@ fn inbound_identity(
     ))
 }
 
-/// The raw typed text of each part, so `chat_history` stores what the user wrote, not the enriched
+/// The raw typed text of each part, so the message row stores what the user wrote, not the enriched
 /// form. A dictated message is named without its content: the transcript is not logged.
 fn log_originals(parts: &[ChannelMessage]) -> Vec<String> {
     let mut originals = Vec::with_capacity(parts.len());
@@ -1300,7 +1298,7 @@ async fn process_channel_message(msg: ChannelMessage) {
         msg.parts
     };
     // Every account routes to the single Assistant role, which always works in the user's personal
-    // workspace — resolved before enrichment, so uploads, broadcast, persist and chat_history
+    // workspace — resolved before enrichment, so uploads, broadcast, persist and the row
     // agree.
     let ws = mahbot::users::resolve_workspace_for_user_name(&user_name);
     let identity = inbound_identity(
@@ -1309,11 +1307,11 @@ async fn process_channel_message(msg: ChannelMessage) {
         &intake,
         inbound_id.as_deref(),
     );
-    // On every part, so downstream broadcasts and chat_history writes carry the effective one.
+    // On every part, so downstream broadcasts and row writes carry the effective one.
     for part in &mut parts {
         part.workspace.clone_from(&ws.name);
     }
-    // The raw typed text, so chat_history stores what the user wrote, not the enriched form.
+    // The raw typed text, so the row stores what the user wrote, not the enriched form.
     let originals = log_originals(&parts);
     // Enrichment happens before acceptance: images become native data-URI parts, videos a
     // workspace copy plus the clip's timeline, a recording a workspace copy plus its transcript.
@@ -1324,49 +1322,30 @@ async fn process_channel_message(msg: ChannelMessage) {
     )
     .await;
 
-    // Each part in send order, so the user's own messages keep their exact appearance while the
-    // assistant receives the whole burst as one request.
+    // Each part in send order: the row keeps the user's raw text (parts joined by the burst
+    // separator), the enrichment (model text and bubble display) lives in `work`, and the reply
+    // marker is assembled at context build.
     let mut links = mahbot::channels::LinkBudget::per_message();
     let mut incoming_parts = Vec::with_capacity(parts.len());
     let mut pending_notices: Vec<(ChannelMessage, String)> = Vec::new();
     for ((part, original_content), part_notices) in parts.iter_mut().zip(&originals).zip(notices) {
-        let display = part
+        let display_enriched = part
             .display_content
             .clone()
             .unwrap_or_else(|| part.content.clone());
-        let content_for_history = mahbot::channels::persist_content(original_content, &display);
+        let display = mahbot::channels::persist_content(original_content, &display_enriched);
         for notice in part_notices {
             pending_notices.push((part.clone(), notice));
         }
-
-        // After broadcast, so AI summaries don't appear in the user's own bubble.
-        let enriched = mahbot::channels::enrich_links(&part.content, &mut links).await;
-        if let Cow::Owned(s) = enriched {
-            tracing::info!(
-                channel = %part.channel,
-                user_name = %part.user_name,
-                "Link enricher: prepended URL summaries to message"
-            );
-            part.content = s;
-        }
-
-        // Prepend AFTER link enrichment (so URL summaries never see it) and BEFORE acceptance.
-        if let Some(reply) = part.reply_reference.clone() {
-            part.content = mahbot::channels::apply_reply_marker(&part.content, &reply);
-        }
-        incoming_parts.push(mahbot::channels::IncomingPart {
-            msg: part.clone(),
-            broadcast_content: display,
-            content_for_history,
-        });
+        incoming_parts.push(
+            mahbot::channels::prepare_part(part, original_content, display, &mut links).await,
+        );
     }
 
-    let content = mahbot::channels::compose_group_content(parts);
     match mahbot::channels::accept_user_message(
         &user_name,
         &ws.name,
         &channel,
-        content,
         identity,
         intake_account.as_deref(),
         &intake,
@@ -1374,12 +1353,13 @@ async fn process_channel_message(msg: ChannelMessage) {
     )
     .await
     {
-        Ok(true) => {
+        Ok(mahbot::channels::AcceptOutcome::Accepted(row_id)) => {
             for (part, notice) in pending_notices {
-                broadcast_and_persist_notice(&part, &notice).await;
+                broadcast_and_persist_notice(&part, &notice, Some(row_id)).await;
             }
         }
-        Ok(false) => {
+        Ok(mahbot::channels::AcceptOutcome::Duplicate) => {}
+        Ok(mahbot::channels::AcceptOutcome::UnknownAccount) => {
             if let Err(e) =
                 mahbot::channels::send_text(&channel, &reply_target, UNKNOWN_SENDER_REPLY).await
             {

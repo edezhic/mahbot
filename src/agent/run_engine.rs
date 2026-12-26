@@ -815,7 +815,7 @@ async fn save_research(
         let serialized = serialized.clone();
         Box::pin(async move {
             tx.execute(
-                "UPDATE agent_messages SET work = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE messages SET work = ?1, updated_at = ?2 WHERE id = ?3",
                 params![serialized.as_str(), crate::db::now().as_str(), row_id],
             )
             .await?;

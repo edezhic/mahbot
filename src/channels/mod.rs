@@ -3,10 +3,9 @@
 //! [`lifecycle`] builds and retires the configured transport, [`composition`] names it, and
 //! [`registry`] holds what is live; the Bot API server is a product service because it outlives
 //! every listener. Inbound acceptance is [`accept_user_message`], the single write path into
-//! `agent_messages`.
+//! `messages`.
 
 pub(crate) mod chat_draft;
-pub(crate) mod chat_history;
 pub mod composition;
 pub mod contract;
 mod enrichment;
@@ -16,13 +15,12 @@ pub mod product;
 pub mod registry;
 pub(crate) mod reply;
 pub(crate) mod telegram;
-pub use chat_history::run_cap_loop;
 pub use contract::{
     Accounts, BurstRecord, Capabilities, Channel, ChannelCredential, ChannelMessage,
-    ChannelServices, CredentialOwner, IntakeJournal, IntakeLedger, LocalRelay, MEDIA_MARKER_RE,
-    MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp, RefusedMarker, RelayMode,
-    ReplyReference, SendFailure, SendMessage, SendOutcome, SenderIdentity, Staging, WindDown,
-    has_media_marker, image_marker_targets, parse_media_marker,
+    ChannelServices, CredentialOwner, DeliveryRef, IntakeJournal, IntakeLedger, LocalRelay,
+    MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp,
+    RefusedMarker, RelayMode, ReplyReference, SendFailure, SendMessage, SendOutcome,
+    SenderIdentity, Staging, WindDown, has_media_marker, image_marker_targets, parse_media_marker,
 };
 pub(crate) use enrichment::marked_transcript;
 pub use enrichment::{LinkBudget, enrich_links, enrich_message};
@@ -30,24 +28,9 @@ pub use registry::{CHANNEL_REGISTRY, ChannelRegistry, channel_registry};
 pub use reply::apply_reply_marker;
 
 /// The boundary a collected burst's parts are joined with.
-pub(crate) const GROUP_PART_SEPARATOR: &str = "\n\n--- next message ---\n\n";
-
-/// The one request for a collected burst: the parts in send order, boundary-joined.
-#[must_use]
-pub fn compose_group_content(parts: Vec<ChannelMessage>) -> String {
-    match <[ChannelMessage; 1]>::try_from(parts) {
-        Ok([only]) => only.content,
-        Err(parts) => parts
-            .iter()
-            .map(|part| part.content.as_str())
-            .collect::<Vec<_>>()
-            .join(GROUP_PART_SEPARATOR),
-    }
-}
+pub const GROUP_PART_SEPARATOR: &str = "\n\n--- next message ---\n\n";
 
 use crate::ChatDirection;
-use crate::channels::chat_history::ChatHistoryInsert;
-use crate::db;
 use crate::util::UnwrapPoison;
 use async_trait::async_trait;
 use enrichment::has_inbound_temp_marker;
@@ -524,21 +507,23 @@ pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
     lifecycle::restart(owner.channel)
 }
 
-/// Mirror a message typed on a local surface (GUI, voice, command line) to the account's other
-/// channels as a quote, before enrichment, so the typed text is preserved.
+/// Mirror a message typed on a local surface (GUI, voice, chat API) to the account's other
+/// channels as a quote, before enrichment, so the typed text is preserved. Returns the deliveries
+/// the mirror performed, so the caller can record their message ids on the row.
 ///
 /// Only local sources mirror, so no echo loop. Empty messages are skipped, and so is a media-only
 /// one unless it carries a [`ReplyReference`], which leads as a `↩ {author}: {snippet}` line; media
 /// markers are stripped. `<blockquote>` is the quote form the product's own surfaces render.
-pub async fn mirror_to_user_channels(message: &ChannelMessage) {
+pub async fn mirror_to_user_channels(message: &ChannelMessage) -> Vec<DeliveryRef> {
+    let mut refs = Vec::new();
     if !matches!(message.channel.as_str(), "gui" | "voice")
-        && message.channel != crate::cli::CHANNEL
+        && message.channel != crate::chat::CHANNEL_CHAT_API
     {
-        return;
+        return refs;
     }
     let trimmed = message.content.trim();
     if trimmed.is_empty() {
-        return;
+        return refs;
     }
     let bindings = match crate::users::store()
         .get_user_channels(&message.user_name)
@@ -551,7 +536,7 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) {
                 %error,
                 "Failed to look up user channels for message mirror"
             );
-            return;
+            return refs;
         }
     };
 
@@ -565,7 +550,7 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) {
                 format!("<blockquote>\n{header}\n{content}\n</blockquote>")
             }
         }
-        None if content.is_empty() => return,
+        None if content.is_empty() => return refs,
         None => format!("<blockquote>\n{content}\n</blockquote>"),
     };
 
@@ -581,68 +566,86 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) {
         // The quote is marker-free, so an empty root list cannot turn the user's text into a
         // refusal.
         let quote = SendMessage::new(quoted.clone(), recipient.clone());
-        if let Err(error) = deliver(channel.as_ref(), &quote).await {
-            tracing::error!(
-                user = %message.user_name,
-                recipient = %recipient,
-                %error,
-                "Failed to mirror local message to another channel"
-            );
+        match deliver(channel.as_ref(), &quote).await {
+            Ok(outcome) => refs.extend(outcome.deliveries),
+            Err(error) => {
+                tracing::error!(
+                    user = %message.user_name,
+                    recipient = %recipient,
+                    %error,
+                    "Failed to mirror local message to another channel"
+                );
+                refs.extend(error.deliveries);
+            }
         }
     }
+    refs
 }
 
-/// Broadcast an agent response to CHAT_BROADCAST and persist it to chat_history — the canonical
-/// entry point for every agent response. Nothing speaks here: only the admin `say` tool does.
-/// Primitive fields so the per-agent loop can pass a `UserRecord`.
+/// Broadcast a notice to CHAT_BROADCAST and persist it as a row to the user from `system` — the
+/// voice and enrichment notices. `parent` is the request row the notice belongs to, when there is
+/// one. Silent channels write the row without a broadcast.
 pub(crate) async fn broadcast_and_persist_agent_response(
     user_name: &str,
     channel: &str,
     content: &str,
-    agent_role: String,
     workspace: &str,
+    parent: Option<i64>,
 ) {
-    let message_id = crate::generate_id();
-    let timestamp = db::now();
-
+    let message = crate::agent_messages::NewMessage::new(
+        crate::agent_messages::user_sender(user_name),
+        crate::agent_messages::SYSTEM,
+        content,
+    )
+    .parent(parent)
+    .request(false)
+    .workspace(crate::users::personal_workspace_name(user_name))
+    .account(user_name)
+    .channel(channel)
+    .terminal();
+    let row = match crate::agent_messages::send(message).await {
+        Ok(Some(id)) => crate::agent_messages::get(&crate::session::store().conn, id)
+            .await
+            .ok()
+            .flatten(),
+        _ => None,
+    };
+    let Some(row) = row else {
+        tracing::warn!(user = %user_name, "Failed to persist a notice row");
+        return;
+    };
+    if crate::chat::is_silent_channel(channel) {
+        return;
+    }
     broadcast_chat_event(
-        &message_id,
+        row.id,
         user_name,
         content,
-        ChatDirection::Agent,
+        ChatDirection::System,
         channel,
-        Some(agent_role.clone()),
+        None,
         workspace,
-        None, // agent messages must not carry one
-        None, // agent responses never carry a reply reference
-        &timestamp,
+        None,
+        row.reply_to,
+        &row.created_at,
     );
-
-    let store = crate::channels::chat_history::store();
-    let _ = store
-        .insert(&ChatHistoryInsert {
-            message_id,
-            user_name: user_name.to_string(),
-            direction: "agent".to_string(),
-            content: content.to_string(),
-            agent_role: Some(agent_role),
-            workspace: workspace.to_string(),
-            timestamp: Some(timestamp),
-            reply_reference: None,
-        })
-        .await;
 }
 
-/// Tell the user in the chat `msg` came from what became of the message, and keep the notice in
-/// that conversation's history. The history write completes first; delivery to the originating
-/// channel is spawned detached, and a failed send is logged, never fatal.
-pub async fn broadcast_and_persist_notice(msg: &ChannelMessage, content: &str) {
+/// Tell the user in the chat `msg` came from what became of the message, and keep the notice as a
+/// row to the user from `system`, belonging to the request row `parent`. The row write completes
+/// first; delivery to the originating channel is spawned detached, and a failed send is logged,
+/// never fatal.
+pub async fn broadcast_and_persist_notice(
+    msg: &ChannelMessage,
+    content: &str,
+    parent: Option<i64>,
+) {
     broadcast_and_persist_agent_response(
         &msg.user_name,
         &msg.channel,
         content,
-        "voice".to_string(),
         &msg.workspace,
+        parent,
     )
     .await;
     // The transport send runs on its own so a slow channel cannot hold the message that produced
@@ -662,35 +665,38 @@ pub async fn broadcast_and_persist_notice(msg: &ChannelMessage, content: &str) {
 }
 
 /// Send a [`ChatEvent::Message`] to the broadcast channel — the single entry point for every
-/// message broadcast. A caller that must correlate the broadcast with a persist generates a stable
-/// [`message_id`] and [`timestamp`].
+/// message broadcast. A silent channel (`agents_api`) is never broadcast. A caller that must
+/// correlate the broadcast with a persist passes the row id and its timestamp.
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn broadcast_chat_event(
-    message_id: &str,
+    message_id: i64,
     user_name: &str,
     content: &str,
     direction: ChatDirection,
     channel: &str,
-    agent_role: Option<String>,
+    role: Option<String>,
     workspace: &str,
-    optimistic_id: Option<String>,
-    reply_reference: Option<crate::channels::ReplyReference>,
+    optimistic_id: Option<i64>,
+    reply_to: Option<i64>,
     timestamp: &str,
 ) {
     use crate::ChatEvent;
 
+    if crate::chat::is_silent_channel(channel) {
+        return;
+    }
     if let Some(tx) = crate::CHAT_BROADCAST.get() {
         let _ = tx.send(ChatEvent::Message {
-            message_id: message_id.to_string(),
+            message_id,
             user_name: user_name.to_string(),
             content: content.to_string(),
             direction,
             timestamp: timestamp.to_string(),
             channel: channel.to_string(),
-            agent_role,
+            role,
             workspace: workspace.to_string(),
             optimistic_id,
-            reply_reference,
+            reply_to,
         });
     }
 }
@@ -707,162 +713,163 @@ pub fn persist_content(original: &str, enriched: &str) -> String {
     }
 }
 
-/// Broadcast an incoming user message to the GUI and persist it, mirroring it to the account's
-/// other channels. `content_for_history` is what is stored and mirrored (see [`persist_content`]);
-/// the GUI bubble goes out first. Forwards [`ChannelMessage::optimistic_id`].
-pub async fn broadcast_and_persist_incoming_message(
-    msg: &ChannelMessage,
-    broadcast_content: &str,
-    content_for_history: &str,
-) {
-    let message_id = crate::generate_id();
-    let timestamp = db::now();
-
-    broadcast_chat_event(
-        &message_id,
-        &msg.user_name,
-        broadcast_content,
-        ChatDirection::User,
-        &msg.channel,
-        None,
-        &msg.workspace,
-        msg.optimistic_id.clone(),
-        msg.reply_reference.clone(),
-        &timestamp,
-    );
-
-    tokio::join!(
-        async {
-            let store = crate::channels::chat_history::store();
-            let _ = store
-                .insert(&ChatHistoryInsert {
-                    message_id,
-                    user_name: msg.user_name.clone(),
-                    direction: "user".to_string(),
-                    content: content_for_history.to_string(),
-                    agent_role: None,
-                    workspace: msg.workspace.clone(),
-                    timestamp: Some(timestamp),
-                    reply_reference: msg.reply_reference.clone(),
-                })
-                .await;
-        },
-        async {
-            let mut mirror_msg = msg.clone();
-            mirror_msg.content = content_for_history.to_string();
-            mirror_to_user_channels(&mirror_msg).await;
-        },
-    );
-}
-
-/// One incoming user bubble prepared for the acceptance transaction: the `chat_history` row is
-/// inserted in the same transaction as the message row; the GUI broadcast and channel mirror happen
-/// after commit.
-pub(crate) struct IncomingBubble {
-    pub message_id: String,
-    pub timestamp: String,
-    pub msg: ChannelMessage,
-    pub broadcast_content: String,
-    pub content_for_history: String,
-}
-
-/// Prepare an incoming bubble: generate its ids and write its `chat_history` row inside `tx`.
-pub(crate) async fn insert_incoming_bubble_tx(
-    tx: &crate::db::TxGuard<'_>,
-    msg: &ChannelMessage,
-    broadcast_content: &str,
-    content_for_history: &str,
-) -> anyhow::Result<IncomingBubble> {
-    let message_id = crate::generate_id();
-    let timestamp = db::now();
-    crate::channels::chat_history::insert_tx(
-        tx,
-        &ChatHistoryInsert {
-            message_id: message_id.clone(),
-            user_name: msg.user_name.clone(),
-            direction: "user".to_string(),
-            content: content_for_history.to_string(),
-            agent_role: None,
-            workspace: msg.workspace.clone(),
-            timestamp: Some(timestamp.clone()),
-            reply_reference: msg.reply_reference.clone(),
-        },
-    )
-    .await?;
-    Ok(IncomingBubble {
-        message_id,
-        timestamp,
-        msg: msg.clone(),
-        broadcast_content: broadcast_content.to_string(),
-        content_for_history: content_for_history.to_string(),
-    })
-}
-
-/// Broadcast and mirror one incoming bubble after the acceptance transaction committed.
-pub(crate) async fn broadcast_incoming_bubble(bubble: IncomingBubble) {
-    broadcast_chat_event(
-        &bubble.message_id,
-        &bubble.msg.user_name,
-        &bubble.broadcast_content,
-        ChatDirection::User,
-        &bubble.msg.channel,
-        None,
-        &bubble.msg.workspace,
-        bubble.msg.optimistic_id.clone(),
-        bubble.msg.reply_reference.clone(),
-        &bubble.timestamp,
-    );
-    let mut mirror_msg = bubble.msg;
-    mirror_msg.content = bubble.content_for_history;
-    mirror_to_user_channels(&mirror_msg).await;
-}
-
 /// One enriched incoming part, ready for the acceptance transaction.
 #[derive(Clone)]
 pub struct IncomingPart {
     pub msg: ChannelMessage,
-    pub broadcast_content: String,
-    pub content_for_history: String,
+    /// The user's raw text for this part (the row's `text`).
+    pub raw: String,
+    /// The bubble display for this part: durable attachment paths, no service wrapping.
+    pub display: String,
+    /// The model-facing text for this part: enriched, link summaries included, no reply marker.
+    pub model: String,
+}
+
+/// Finish one enriched incoming part: its bubble display and its model-facing text (link summaries
+/// included, no reply marker). `display` is the bubble text — durable copies, no service wrapping.
+pub async fn prepare_part(
+    part: &mut ChannelMessage,
+    raw: &str,
+    display: String,
+    links: &mut LinkBudget,
+) -> IncomingPart {
+    let enriched = enrich_links(&part.content, links).await;
+    let model = if let std::borrow::Cow::Owned(summaries) = enriched {
+        tracing::info!(
+            channel = %part.channel,
+            user_name = %part.user_name,
+            "Link enricher: prepended URL summaries to message"
+        );
+        summaries
+    } else {
+        part.content.clone()
+    };
+    IncomingPart {
+        msg: part.clone(),
+        raw: raw.to_string(),
+        display,
+        model,
+    }
+}
+
+/// The enrichment `work` JSON of one incoming row: per-part model/display copies when they differ
+/// from the raw text, and each part's channel reply reference as the fallback when no row is found.
+pub(crate) fn incoming_work(parts: &[IncomingPart]) -> Option<serde_json::Value> {
+    let mut entries = Vec::with_capacity(parts.len());
+    let mut any = false;
+    for part in parts {
+        let mut entry = serde_json::Map::new();
+        if part.model != part.raw {
+            entry.insert(
+                "model".to_string(),
+                serde_json::Value::String(part.model.clone()),
+            );
+            any = true;
+        }
+        if part.display != part.raw {
+            entry.insert(
+                "display".to_string(),
+                serde_json::Value::String(part.display.clone()),
+            );
+            any = true;
+        }
+        if let Some(reply) = &part.msg.reply_reference {
+            entry.insert(
+                "reply".to_string(),
+                serde_json::json!({ "author": reply.author, "snippet": reply.snippet }),
+            );
+            any = true;
+        }
+        entries.push(serde_json::Value::Object(entry));
+    }
+    any.then(|| serde_json::json!({ "parts": entries }))
+}
+
+/// What [`accept_user_message`] did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AcceptOutcome {
+    /// The row written for the message.
+    Accepted(i64),
+    /// The same `inbound_id` was already accepted; nothing was written.
+    Duplicate,
+    /// The sender has no account (the caller replies on the channel without a row).
+    UnknownAccount,
 }
 
 /// Accept one user message into the Assistant's conversation: the single acceptance point.
 ///
-/// In ONE transaction it inserts the `agent_messages` row (with `inbound_id`, so a repeat is a
-/// silent "already accepted"), writes each part's `chat_history` bubble, settles the intake ledger
-/// and removes the `inbound_messages` row. Broadcast and channel mirror happen after commit. Returns
-/// `Ok(false)` when the sender has no account (the caller replies on the channel without a row).
-#[expect(clippy::too_many_arguments)]
+/// In ONE transaction it inserts the `messages` row (the user's raw text, with `inbound_id` so a
+/// repeat is a silent "already accepted", the enrichment in `work` and the resolved `reply_to`),
+/// settles the intake ledger and removes the `inbound_messages` row. Broadcast and channel mirror
+/// happen after commit, one event per row.
+#[expect(clippy::too_many_lines)]
 pub async fn accept_user_message(
     user_name: &str,
     workspace: &str,
     channel: &str,
-    content: String,
     inbound_id: Option<String>,
     intake_account: Option<&str>,
     intake: &[i64],
     parts: Vec<IncomingPart>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<AcceptOutcome> {
     if !crate::users::account_exists(user_name).await {
-        return Ok(false);
+        return Ok(AcceptOutcome::UnknownAccount);
     }
     let conn = &crate::session::store().conn;
-    let user_name = user_name.to_string();
-    let workspace = workspace.to_string();
-    let channel = channel.to_string();
-    let intake_account = intake_account.map(str::to_string);
-    let intake = intake.to_vec();
+    // A reply target a surface supplied must be a visible row of this user's chat; an unknown or
+    // foreign id is dropped rather than linked.
+    let reply_to_row = match parts.first().and_then(|part| part.msg.reply_to_row) {
+        Some(id) => match crate::chat::validate_reply_to(conn, user_name, Some(id)).await {
+            Ok(valid) => valid,
+            Err(error) => {
+                tracing::warn!(user = %user_name, id, %error, "Ignoring an invalid reply-to");
+                None
+            }
+        },
+        None => None,
+    };
+    // The row's text is the user's raw parts joined by the burst separator.
+    let content = parts
+        .iter()
+        .map(|part| part.raw.as_str())
+        .collect::<Vec<_>>()
+        .join(GROUP_PART_SEPARATOR);
+    let user_name_tx = user_name.to_string();
+    let workspace_tx = workspace.to_string();
+    let channel_tx = channel.to_string();
+    let content_tx = content.clone();
+    let inbound_id_tx = inbound_id.clone();
+    let intake_account_tx = intake_account.map(str::to_string);
+    let intake_tx = intake.to_vec();
+    let parts_tx = parts.clone();
     let accepted = crate::db::write_tx(conn, move |tx| {
-        let user_name = user_name.clone();
-        let workspace = workspace.clone();
-        let channel = channel.clone();
-        let content = content.clone();
-        let inbound_id = inbound_id.clone();
-        let intake_account = intake_account.clone();
-        let intake = intake.clone();
-        let parts = parts.clone();
+        let user_name = user_name_tx.clone();
+        let workspace = workspace_tx.clone();
+        let channel = channel_tx.clone();
+        let content = content_tx.clone();
+        let inbound_id = inbound_id_tx.clone();
+        let intake_account = intake_account_tx.clone();
+        let intake = intake_tx.clone();
+        let parts = parts_tx.clone();
         Box::pin(async move {
             let conversation =
                 crate::agent_messages::assistant_conversation_tx(tx, &user_name).await?;
+            let reply_to = match reply_to_row {
+                Some(row) => Some(row),
+                None => match parts.first() {
+                    Some(part) => match (part.msg.reply_to_message_id, part.msg.chat.as_deref()) {
+                        (Some(message_id), Some(chat)) => {
+                            crate::chat::row_for_channel_ref_tx(
+                                tx, &user_name, &channel, chat, message_id,
+                            )
+                            .await?
+                        }
+                        _ => None,
+                    },
+                    None => None,
+                },
+            };
+            let work = incoming_work(&parts);
             let message = crate::agent_messages::NewMessage::new(
                 conversation.id.clone(),
                 crate::agent_messages::user_sender(&user_name),
@@ -870,11 +877,12 @@ pub async fn accept_user_message(
             )
             .request(true)
             .workspace(workspace)
-            .account(user_name)
+            .account(user_name.clone())
             .channel(channel)
+            .reply_to(reply_to)
+            .work(work)
             .inbound_id(inbound_id.clone());
-            let row_id = crate::agent_messages::insert_tx(tx, &message).await?;
-            if row_id.is_none() {
+            let Some(row_id) = crate::agent_messages::insert_tx(tx, &message).await? else {
                 // Already accepted: settle the ledger in the same transaction without duplicating
                 // anything.
                 settle_ledger_tx(
@@ -885,19 +893,7 @@ pub async fn accept_user_message(
                 )
                 .await?;
                 return Ok(None);
-            }
-            let mut bubbles = Vec::with_capacity(parts.len());
-            for part in &parts {
-                bubbles.push(
-                    insert_incoming_bubble_tx(
-                        tx,
-                        &part.msg,
-                        &part.broadcast_content,
-                        &part.content_for_history,
-                    )
-                    .await?,
-                );
-            }
+            };
             settle_ledger_tx(
                 tx,
                 intake_account.as_deref(),
@@ -905,21 +901,36 @@ pub async fn accept_user_message(
                 inbound_id.as_deref(),
             )
             .await?;
-            Ok::<Option<(String, Vec<IncomingBubble>)>, anyhow::Error>(Some((
-                conversation.id,
-                bubbles,
-            )))
+            Ok::<Option<(String, i64)>, anyhow::Error>(Some((conversation.id, row_id)))
         })
     })
     .await?;
-    let Some((conv_id, bubbles)) = accepted else {
-        return Ok(true);
+    let Some((conv_id, row_id)) = accepted else {
+        return Ok(AcceptOutcome::Duplicate);
     };
-    for bubble in bubbles {
-        broadcast_incoming_bubble(bubble).await;
-    }
-    crate::agent_messages::wake(&conv_id);
-    Ok(true)
+    let display = parts
+        .iter()
+        .map(|part| part.display.as_str())
+        .collect::<Vec<_>>()
+        .join(GROUP_PART_SEPARATOR);
+    // Mirror one message per row to the account's other channels, recording the deliveries.
+    let mut mirror_msg = parts.first().map_or_else(
+        || ChannelMessage::new(user_name, channel, content.clone()),
+        |part| part.msg.clone(),
+    );
+    mirror_msg.content.clone_from(&content);
+    mirror_msg.workspace = workspace.to_string();
+    crate::chat::finish_accepted(
+        conn,
+        row_id,
+        &conv_id,
+        user_name,
+        &display,
+        &mirror_msg,
+        parts.first().and_then(|part| part.msg.optimistic_id),
+    )
+    .await;
+    Ok(AcceptOutcome::Accepted(row_id))
 }
 
 /// Settle the ledger rows and the inbound acceptance row inside the caller's transaction.

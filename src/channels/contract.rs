@@ -103,8 +103,10 @@ pub struct ChannelMessage {
     pub channel: String,
     pub workspace: String,
     /// Optimistic message id set by a surface that renders its own bubble first, so the confirmed
-    /// one replaces it; `None` for channels that do not.
-    pub optimistic_id: Option<String>,
+    /// one replaces it; `None` for channels that do not. A negative number in the surface's own
+    /// local range, so it never collides with a stored row id.
+    #[serde(default, deserialize_with = "deserialize_optimistic_id")]
+    pub optimistic_id: Option<i64>,
     pub reply_reference: Option<ReplyReference>,
     /// The staging directories this message may read, copy from and delete — nothing outside them.
     pub attachment_dirs: Vec<String>,
@@ -135,6 +137,37 @@ pub struct ChannelMessage {
     /// ledger).
     #[serde(skip)]
     pub inbound_id: Option<String>,
+    /// The platform chat this message came from, when the channel can name it: the key a delivery's
+    /// `chat` is matched by when a reply resolves its row. `None` when the channel cannot.
+    #[serde(default)]
+    pub chat: Option<String>,
+    /// The platform message id this message replies to, when the channel reports one; the product
+    /// looks the replied-to row up by it.
+    #[serde(default)]
+    pub reply_to_message_id: Option<i64>,
+    /// The row id this message replies to, when a local surface already knows it (the GUI log, the
+    /// chat CLI): the thread link, without a channel lookup.
+    #[serde(default)]
+    pub reply_to_row: Option<i64>,
+}
+
+/// Read an optimistic id as a number, or as a legacy string id (a numeric string parses; any
+/// other old surface id becomes `None`) so a message persisted before the numeric ids replays.
+fn deserialize_optimistic_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(serde::Deserialize)]
+    #[serde(untagged)]
+    enum Id {
+        Number(i64),
+        Text(String),
+    }
+    Ok(match Option::<Id>::deserialize(deserializer)? {
+        Some(Id::Number(id)) => Some(id),
+        Some(Id::Text(text)) => text.parse().ok(),
+        None => None,
+    })
 }
 
 impl ChannelMessage {
@@ -242,16 +275,60 @@ impl RefusedMarker {
     }
 }
 
+/// One message a channel actually delivered: the address it went to and the platform's own message
+/// id, which the product keeps in the message row's `channel_refs` so an incoming reply can find
+/// the row it answers.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+#[non_exhaustive]
+pub struct DeliveryRef {
+    pub channel: String,
+    /// The platform chat the message landed in (the recipient's chat id, without a topic).
+    pub chat: String,
+    /// The topic (forum thread) it landed in, when the recipient named one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub topic: Option<String>,
+    pub message_id: i64,
+}
+
+impl DeliveryRef {
+    #[must_use]
+    pub fn new(
+        channel: impl Into<String>,
+        chat: impl Into<String>,
+        topic: Option<String>,
+        message_id: i64,
+    ) -> Self {
+        Self {
+            channel: channel.into(),
+            chat: chat.into(),
+            topic,
+            message_id,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SendOutcome {
     pub refused: Vec<RefusedMarker>,
+    /// Every message the channel delivered, in send order.
+    pub deliveries: Vec<DeliveryRef>,
 }
 
 impl SendOutcome {
     #[must_use]
     pub fn refused(refused: Vec<RefusedMarker>) -> Self {
-        Self { refused }
+        Self {
+            refused,
+            deliveries: Vec::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn with_deliveries(mut self, deliveries: Vec<DeliveryRef>) -> Self {
+        self.deliveries = deliveries;
+        self
     }
 }
 
@@ -264,6 +341,8 @@ pub struct SendFailure {
     pub delivered: bool,
     /// The markers refused before the failure, in the order they were found.
     pub refused: Vec<RefusedMarker>,
+    /// The messages that did land before the failure.
+    pub deliveries: Vec<DeliveryRef>,
 }
 
 impl SendFailure {
@@ -273,6 +352,7 @@ impl SendFailure {
             error,
             delivered: false,
             refused: Vec::new(),
+            deliveries: Vec::new(),
         }
     }
 
@@ -285,6 +365,12 @@ impl SendFailure {
     #[must_use]
     pub fn refused(mut self, refused: Vec<RefusedMarker>) -> Self {
         self.refused = refused;
+        self
+    }
+
+    #[must_use]
+    pub fn with_deliveries(mut self, deliveries: Vec<DeliveryRef>) -> Self {
+        self.deliveries = deliveries;
         self
     }
 }
@@ -712,5 +798,18 @@ mod tests {
                     [FILE:/tmp/f.txt] [IMAGE:] [IMAGE:unclosed";
         let paths: Vec<&str> = image_marker_targets(text).collect();
         assert_eq!(paths, [" /tmp/a.png", "/tmp/b.png"]);
+    }
+
+    #[test]
+    fn a_persisted_optimistic_id_replays_from_a_number_or_a_legacy_string() {
+        let parse = |value: &str| -> Option<i64> {
+            serde_json::from_str::<ChannelMessage>(&format!(r#"{{"optimistic_id":{value}}}"#))
+                .expect("a persisted message still parses")
+                .optimistic_id
+        };
+        assert_eq!(parse("-7"), Some(-7));
+        assert_eq!(parse("\"42\""), Some(42));
+        assert_eq!(parse("\"V1StGXR8_Z5jdHi6B-myT\""), None);
+        assert_eq!(parse("null"), None);
     }
 }

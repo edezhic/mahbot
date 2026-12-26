@@ -1,7 +1,7 @@
 //! The `agents send` action: one message handed to one addressee, a run, or a chain.
 //!
 //! One vocabulary and one row: a send resolves its addressee to a conversation (creating it when
-//! absent), inserts one `agent_messages` row addressed to it, and returns the row id. `analysis`
+//! absent), inserts one `messages` row addressed to it, and returns the row id. `analysis`
 //! starts a `run` conversation instead and places the run's top-level row with `work.analysis`;
 //! `for` starts a `chain` conversation whose top-level row carries the plan in `work.chain`.
 //!

@@ -2,7 +2,7 @@
 //! work, grouped by WORKSPACE, then by DIRECT PARENT INVOCATION.
 //!
 //! Read-only: it reads the in-memory registries and live transcript snapshots at render time, so it
-//! reflects the unpersisted tail. The one durable input is the active `agent_messages` list its
+//! reflects the unpersisted tail. The one durable input is the active `messages` list its
 //! caller re-reads on its own clock, whose queued/running rows keep waiting work visible;
 //! re-renders otherwise follow coalesced runtime events.
 //!
@@ -55,7 +55,7 @@ pub(crate) struct StopTarget {
     pub key: String,
 }
 
-/// One active (`queued`/`running`) `agent_messages` row with its conversation's identity.
+/// One active (`queued`/`running`) `messages` row with its conversation's identity.
 #[derive(Debug, Clone)]
 pub(crate) struct ActiveRow {
     pub id: i64,
@@ -73,17 +73,17 @@ pub(crate) struct ActiveRow {
     pub work: Option<serde_json::Value>,
 }
 
-/// Read every queued or running `agent_messages` row, joined to its addressee conversation.
+/// Read every queued or running `messages` row, joined to its addressee conversation.
 pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
     let conn = &crate::session::store().conn;
     conn.query_map_strict(
         "SELECT m.id, m.parent, m.step, m.addressee, m.sender, m.text, \
                 CASE WHEN m.workspace <> '' THEN m.workspace ELSE COALESCE(c.workspace, '') END, \
                 m.status, COALESCE(c.kind, ''), COALESCE(c.role, ''), COALESCE(c.name, ''), \
-                COALESCE(NULLIF(c.ticket, ''), (SELECT sc.ticket FROM agent_messages p \
+                COALESCE(NULLIF(c.ticket, ''), (SELECT sc.ticket FROM messages p \
                     JOIN conversations sc ON sc.id = p.addressee WHERE p.id = m.parent), ''), \
                 m.work \
-         FROM agent_messages m LEFT JOIN conversations c ON c.id = m.addressee \
+         FROM messages m LEFT JOIN conversations c ON c.id = m.addressee \
          WHERE m.status IN ('queued', 'running') ORDER BY m.id",
         (),
         |row| -> anyhow::Result<ActiveRow> {
@@ -93,7 +93,7 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
                 .filter(|raw| !raw.is_empty())
                 .map(|raw| {
                     serde_json::from_str::<serde_json::Value>(raw)
-                        .map_err(|e| anyhow::anyhow!("agent_messages.work is not valid JSON: {e}"))
+                        .map_err(|e| anyhow::anyhow!("messages.work is not valid JSON: {e}"))
                 })
                 .transpose()?;
             Ok(ActiveRow {
@@ -208,7 +208,7 @@ struct CallRow {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GroupKind {
-    /// A group rooted at an active `agent_messages` row.
+    /// A group rooted at an active `messages` row.
     Row,
     /// Non-agent calls grouped by their work unit.
     Call,

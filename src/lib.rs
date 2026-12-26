@@ -18,6 +18,8 @@ pub mod agent;
 pub(crate) mod conversations;
 // One message record for every message and every piece of work addressed to a conversation.
 pub(crate) mod agent_messages;
+// The chat layer over that log: a user's visible log, its state, and sending.
+pub(crate) mod chat;
 // Resolving an addressee to a conversation: the one addressing scheme.
 pub(crate) mod targets;
 // Automations that outlive the process, and who is told when one fires.
@@ -448,24 +450,27 @@ pub(crate) fn is_generated_suffix(s: &str) -> bool {
 pub enum ChatDirection {
     User,
     Agent,
-    Divider,
+    System,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ChatEvent {
     Message {
-        message_id: String,
+        /// The row id in `messages` — the bubble's durable id.
+        message_id: i64,
         user_name: String,
         content: String,
         direction: ChatDirection,
         timestamp: String,
         channel: String,
-        agent_role: Option<String>,
+        /// The sender conversation's role (`Conversation::role()`), absent for user/system rows.
+        role: Option<String>,
         workspace: String,
-        /// Optional ID the GUI sender generated, so the Home page can replace its optimistic
-        /// message.
-        optimistic_id: Option<String>,
-        reply_reference: Option<crate::channels::ReplyReference>,
+        /// Optional local optimistic bubble id the GUI sender generated (a negative number in a
+        /// separate local range, so it never collides with a stored row id).
+        optimistic_id: Option<i64>,
+        /// The message being replied to (a thread link), if any.
+        reply_to: Option<i64>,
     },
     Typing {
         user_name: String,
@@ -1021,7 +1026,7 @@ pub(crate) enum ChatRole {
 pub(crate) struct ChatMessage {
     pub role: ChatRole,
     pub content: String,
-    /// The `agent_messages` row this user frame absorbed, when one did (dedup by row id).
+    /// The `messages` row this user frame absorbed, when one did (dedup by row id).
     #[serde(default, skip_serializing)]
     pub message_id: Option<i64>,
 }

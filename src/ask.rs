@@ -112,7 +112,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
     request.meta = Some(crate::ChatRequestMeta {
         purpose: OPERATION,
         agent_id: format!("ask_{}", crate::generate_suffix()),
-        role: crate::cli::CHANNEL.to_string(),
+        role: crate::cli::ROLE.to_string(),
         usage_role: None,
         usage_user: String::new(),
         workspace: ws.name.clone(),
@@ -149,7 +149,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
     };
     let step = crate::extract::StepContext {
         role: Role::Worker,
-        usage_role: Some(crate::cli::CHANNEL),
+        usage_role: Some(crate::cli::ROLE),
         usage_user: None,
         workspace: &ws.name,
         conversation: None,

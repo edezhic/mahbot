@@ -1,6 +1,5 @@
 //! Reply-marker formatting and author labels for the GUI and transports.
 
-use crate::Role;
 use crate::channels::ReplyReference;
 
 /// Prepended at the very front, ahead of any `[Forwarded from …]` prefix.
@@ -26,18 +25,6 @@ pub fn strip_agent_role_suffix(agent_role: &str) -> &str {
             }
         })
         .unwrap_or(agent_role)
-}
-
-/// `"Agent"` when the role is absent or unparseable.
-#[must_use]
-pub fn agent_author_label(agent_role: Option<&str>) -> String {
-    agent_role
-        .map(strip_agent_role_suffix)
-        .and_then(|stripped| stripped.parse::<Role>().ok())
-        .map_or_else(
-            || "Agent".to_string(),
-            |role| role.display_label().to_string(),
-        )
 }
 
 #[cfg(test)]

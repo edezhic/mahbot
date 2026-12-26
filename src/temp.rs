@@ -758,7 +758,7 @@ async fn sweep_orphan_run_folders(conn: &crate::db::Connection) {
     let cutoff = std::time::SystemTime::now() - std::time::Duration::from_hours(24);
     let active_cleanups = conn
         .query_map_strict(
-            "SELECT m.work FROM agent_messages m \
+            "SELECT m.work FROM messages m \
              JOIN conversations c ON c.id = m.addressee \
              WHERE c.kind = 'cleanup' AND m.status IN ('queued', 'running')",
             (),
@@ -781,7 +781,7 @@ async fn sweep_orphan_run_folders(conn: &crate::db::Connection) {
         let name = entry.file_name().to_string_lossy().to_string();
         let active_run = conn
             .query(
-                "SELECT 1 FROM agent_messages WHERE addressee = ?1 AND parent IS NULL \
+                "SELECT 1 FROM messages WHERE addressee = ?1 AND parent IS NULL \
                  AND status IN ('queued', 'running') LIMIT 1",
                 crate::db::params![name.as_str()],
             )
@@ -932,7 +932,7 @@ mod tests {
         let now = crate::db::now();
         let conn = &crate::session::store().conn;
         conn.execute(
-            "INSERT INTO agent_messages \
+            "INSERT INTO messages \
              (addressee, sender, text, workspace, status, created_at, updated_at) \
              VALUES (?1, 'user:admin', 'run', 'ws', 'queued', ?2, ?2)",
             crate::db::params![name.as_str(), now.as_str()],
@@ -942,7 +942,7 @@ mod tests {
         sweep_orphan_run_folders(conn).await;
         assert!(folder.exists(), "an active run row keeps its folder");
         conn.execute(
-            "DELETE FROM agent_messages WHERE addressee = ?1 AND text = 'run'",
+            "DELETE FROM messages WHERE addressee = ?1 AND text = 'run'",
             crate::db::params![name.as_str()],
         )
         .await
@@ -972,7 +972,7 @@ mod tests {
         .unwrap();
         let work = serde_json::json!({ "exec_dir": path_text }).to_string();
         conn.execute(
-            "INSERT INTO agent_messages \
+            "INSERT INTO messages \
              (addressee, sender, text, workspace, status, work, created_at, updated_at) \
              VALUES (?1, 'system', 'cleanup', 'temp', 'queued', ?2, ?3, ?3)",
             crate::db::params![conv_id.as_str(), work.as_str(), now.as_str()],
@@ -982,7 +982,7 @@ mod tests {
         sweep_orphan_run_folders(conn).await;
         assert!(folder.exists(), "an active cleanup row keeps its folder");
         conn.execute(
-            "DELETE FROM agent_messages WHERE addressee = ?1",
+            "DELETE FROM messages WHERE addressee = ?1",
             crate::db::params![conv_id.as_str()],
         )
         .await

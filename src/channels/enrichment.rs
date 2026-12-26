@@ -187,7 +187,11 @@ enum ImageAction {
     Keep,
     /// `delete_temp`: the source was consumed from this message's attachments.
     Replace {
+        /// The model's marker: `[IMAGE:data:…]`.
         replacement: String,
+        /// The bubble's marker: the durable workspace copy's path when the copy exists, so a
+        /// surface renders the picture without an unbounded data URI.
+        display_replacement: String,
         upload_annotation: Option<String>,
         delete_temp: bool,
     },
@@ -246,8 +250,10 @@ async fn handle_image(
     // Containment: only this message's own attachment may be touched.
     if !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(%path, "Image path outside this message's inbound attachments — annotating without copy");
+        let replacement = format!("[Image attached: {}]", file_name_or_path(path));
         return ImageAction::Replace {
-            replacement: format!("[Image attached: {}]", file_name_or_path(path)),
+            display_replacement: replacement.clone(),
+            replacement,
             upload_annotation: None,
             delete_temp: false,
         };
@@ -267,14 +273,18 @@ async fn handle_image(
             return ImageAction::Invalid { delete_temp: true };
         }
     };
+    let replacement = format!("[IMAGE:{data_uri}]");
     // The workspace copy waits until the image converts, so a dead file leaves no junk.
-    let saved = save_media_to_workspace(path_obj, uploads_dir, "image", Some("png"))
-        .await
-        .map(|saved| saved.annotation);
+    let saved = save_media_to_workspace(path_obj, uploads_dir, "image", Some("png")).await;
+    let display_replacement = saved.as_ref().map_or_else(
+        || replacement.clone(),
+        |saved| format!("[IMAGE:{}]", saved.dest.display()),
+    );
 
     ImageAction::Replace {
-        replacement: format!("[IMAGE:{data_uri}]"),
-        upload_annotation: saved,
+        replacement,
+        display_replacement,
+        upload_annotation: saved.map(|saved| saved.annotation),
         delete_temp: true,
     }
 }
@@ -554,11 +564,13 @@ async fn deliver_document_images(
             }
             ImageAction::Replace {
                 replacement,
+                display_replacement,
                 upload_annotation,
                 delete_temp,
             } => {
                 delivered.kept += 1;
                 batch.appended_markers.push(replacement);
+                batch.appended_display_markers.push(display_replacement);
                 if let Some(annotation) = upload_annotation {
                     batch.upload_annotations.push(annotation);
                 }
@@ -657,6 +669,8 @@ struct EnrichmentBatch {
     upload_annotations: Vec<String>,
     /// `[IMAGE:data:…]` parts a FILE extraction, appended after the loop snapshotted its source.
     appended_markers: Vec<String>,
+    /// The bubble's form of [`Self::appended_markers`]: the durable copy's marker.
+    appended_display_markers: Vec<String>,
     /// Only this message's own attachments are queued.
     files_to_delete: Vec<std::path::PathBuf>,
     /// Plain notices the user should be shown in the chat this message came from.
@@ -668,8 +682,14 @@ impl EnrichmentBatch {
         self.annotations.push(Annotation::shared(text));
     }
 
-    /// Delete the queued artifacts and staging directories, then assemble the content.
-    async fn finish(self, mut body: String, staging_dirs: &[String]) -> (String, Option<String>) {
+    /// Delete the queued artifacts and staging directories, then assemble the content: `body` is
+    /// the model's, `display_body` the bubble's (data URIs named by their durable copies).
+    async fn finish(
+        self,
+        mut body: String,
+        mut display_body: String,
+        staging_dirs: &[String],
+    ) -> (String, Option<String>) {
         for file_path in &self.files_to_delete {
             if let Err(e) = tokio::fs::remove_file(file_path).await
                 && e.kind() != std::io::ErrorKind::NotFound
@@ -694,6 +714,13 @@ impl EnrichmentBatch {
         if !self.appended_markers.is_empty() {
             let _ = write!(body, "\n\n{}", self.appended_markers.join("\n"));
         }
+        if !self.appended_display_markers.is_empty() {
+            let _ = write!(
+                display_body,
+                "\n\n{}",
+                self.appended_display_markers.join("\n")
+            );
+        }
         if !self.upload_annotations.is_empty() {
             let annotation_block = self.upload_annotations.join("\n");
             let _ = write!(body, "\n\n{annotation_block}");
@@ -702,25 +729,32 @@ impl EnrichmentBatch {
         // Strip the AUDIO and VIDEO markers left in the body: AUDIO is annotation-only and VIDEO
         // has its replacement elsewhere. FILE and IMAGE markers are left as they stand — replaced
         // when handled, or verbatim when out of scope (`[FILE:…]`) or kept (`[IMAGE:…]` URL).
-        let cleaned = MEDIA_MARKER_RE.replace_all(&body, |caps: &regex::Captures| {
-            if matches!(
-                parse_media_marker(caps).0,
-                MediaMarkerKind::Audio | MediaMarkerKind::Video
-            ) {
-                String::new()
-            } else {
-                caps.get_match().as_str().to_string()
-            }
-        });
+        let strip = |text: &str| {
+            MEDIA_MARKER_RE
+                .replace_all(text, |caps: &regex::Captures| {
+                    if matches!(
+                        parse_media_marker(caps).0,
+                        MediaMarkerKind::Audio | MediaMarkerKind::Video
+                    ) {
+                        String::new()
+                    } else {
+                        caps.get_match().as_str().to_string()
+                    }
+                })
+                .into_owned()
+        };
+        let cleaned = strip(&body);
+        let cleaned_display = strip(&display_body);
 
         // Prepend the descriptions, keeping marker-shaped text inside a document away from the
         // strip.
         let content = composed(&self.annotations, cleaned.trim(), Annotation::model);
-        let display = self
-            .annotations
-            .iter()
-            .any(|annotation| annotation.display.is_some())
-            .then(|| composed(&self.annotations, cleaned.trim(), Annotation::display));
+        let display_text = composed(
+            &self.annotations,
+            cleaned_display.trim(),
+            Annotation::display,
+        );
+        let display = (display_text != content).then_some(display_text);
         (content, display)
     }
 }
@@ -742,6 +776,9 @@ pub async fn enrich_message(
 ) -> Vec<String> {
     let mut batch = EnrichmentBatch::default();
     let mut result = msg.content.clone();
+    // The bubble's body in step with `result`: an image names its durable copy instead of a data
+    // URI.
+    let mut display_result = msg.content.clone();
     let uploads_dir = workspace_path.map(|p| p.join(crate::users::UPLOADS_DIR));
     let staging_dirs = msg.attachment_dirs.clone();
     // Automatic processing stops at the transport's bound for whole-file reads.
@@ -767,6 +804,7 @@ pub async fn enrich_message(
                 .await
                 {
                     result = result.replacen(whole.as_str(), &replacement, 1);
+                    display_result = display_result.replacen(whole.as_str(), &replacement, 1);
                 }
                 false
             }
@@ -781,13 +819,17 @@ pub async fn enrich_message(
                     ImageAction::Invalid { .. } => {
                         let replacement = format!("[Invalid image reference: {path}]");
                         result = result.replacen(whole.as_str(), &replacement, 1);
+                        display_result = display_result.replacen(whole.as_str(), &replacement, 1);
                     }
                     ImageAction::Replace {
                         replacement,
+                        display_replacement,
                         upload_annotation,
                         ..
                     } => {
                         result = result.replacen(whole.as_str(), &replacement, 1);
+                        display_result =
+                            display_result.replacen(whole.as_str(), &display_replacement, 1);
                         if let Some(ann) = upload_annotation {
                             batch.upload_annotations.push(ann);
                         }
@@ -821,6 +863,7 @@ pub async fn enrich_message(
                     timeline,
                 } = handle_video(path, path_obj, uploads_dir.as_deref(), &staging_dirs).await;
                 result = result.replacen(whole.as_str(), &replacement, 1);
+                display_result = display_result.replacen(whole.as_str(), &replacement, 1);
                 if let Some(timeline) = timeline {
                     batch.annotations.push(timeline);
                 }
@@ -834,7 +877,7 @@ pub async fn enrich_message(
     }
 
     let notices = std::mem::take(&mut batch.notices);
-    let (content, display) = batch.finish(result, &staging_dirs).await;
+    let (content, display) = batch.finish(result, display_result, &staging_dirs).await;
     msg.display_content = display;
     msg.content = content;
     notices
@@ -1128,6 +1171,15 @@ mod tests {
             msg.content.contains("[Saved image:"),
             "Upload annotation must be present, got: {}",
             msg.content
+        );
+        let display = msg.display_content.as_deref().expect("the bubble's copy");
+        assert!(
+            !display.contains("data:image/") && !display.contains("[Saved image:"),
+            "the bubble names the durable copy, not the data URI: {display}"
+        );
+        assert!(
+            display.contains(&ws_path.join("uploads").display().to_string()),
+            "the bubble's marker names the workspace copy: {display}"
         );
         assert!(
             !tmp_img.exists(),

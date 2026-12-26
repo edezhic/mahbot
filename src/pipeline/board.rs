@@ -1935,7 +1935,7 @@ pub(crate) async fn comment_noted_to_tx(
 ) -> Result<bool> {
     let rows = tx
         .query(
-            "SELECT work FROM agent_messages WHERE addressee = ?1 AND work IS NOT NULL",
+            "SELECT work FROM messages WHERE addressee = ?1 AND work IS NOT NULL",
             db::params![slot],
         )
         .await?;
@@ -1968,7 +1968,7 @@ pub(crate) async fn mark_comments_delivered_tx(tx: &TxGuard<'_>, ticket_id: &str
 pub(crate) async fn active_stage_row_tx(tx: &TxGuard<'_>, ticket_id: &str) -> Result<Option<i64>> {
     let rows = tx
         .query(
-            "SELECT m.id FROM agent_messages m \
+            "SELECT m.id FROM messages m \
              JOIN conversations c ON c.id = m.addressee \
              WHERE c.kind = 'stage' AND c.ticket = ?1 AND m.parent IS NULL \
                AND m.status IN ('queued', 'running') ORDER BY m.id DESC LIMIT 1",
@@ -1987,10 +1987,10 @@ async fn live_slot_conversations_tx(tx: &TxGuard<'_>, ticket_id: &str) -> Result
     };
     let rows = tx
         .query(
-            "SELECT DISTINCT s.addressee FROM agent_messages s \
+            "SELECT DISTINCT s.addressee FROM messages s \
              JOIN conversations c ON c.id = s.addressee \
              WHERE s.parent = ?1 AND c.kind = 'stage-slot' \
-               AND EXISTS (SELECT 1 FROM agent_messages m \
+               AND EXISTS (SELECT 1 FROM messages m \
                            WHERE m.addressee = s.addressee \
                              AND m.status IN ('queued', 'running'))",
             db::params![stage_row_id],
@@ -2020,7 +2020,7 @@ pub(crate) async fn awaiting_slot_conversations_tx(
     };
     let rows = tx
         .query(
-            "SELECT step, status, answer FROM agent_messages \
+            "SELECT step, status, answer FROM messages \
              WHERE parent = ?1 AND step IS NOT NULL ORDER BY id DESC",
             db::params![stage_row_id],
         )
@@ -2059,7 +2059,7 @@ pub(crate) async fn awaiting_slot_conversations_tx(
 async fn stage_row_phase_tx(tx: &TxGuard<'_>, row_id: i64) -> Result<Option<TicketPhase>> {
     let rows = tx
         .query(
-            "SELECT work FROM agent_messages WHERE id = ?1",
+            "SELECT work FROM messages WHERE id = ?1",
             db::params![row_id],
         )
         .await?;

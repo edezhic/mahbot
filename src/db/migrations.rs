@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`119`.
+//! `102`–`120`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`119` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`120` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -61,7 +61,9 @@
 //!   active-workspace picker; `119` replaces the legacy agent/session/job model with
 //!   `conversations` and `agent_messages`, migrating surviving conversations, sessions, metadata,
 //!   pending work and pause notices, rewriting custom-role grants and references, and dropping
-//!   the legacy job/launch tables. Next id: `120`.
+//!   the legacy job/launch tables; `120` renames `agent_messages` to `messages` (adding `reply_to`
+//!   and `channel_refs`), moves the GUI `chat_history` bubbles into it and drops `chat_history`,
+//!   and renames the old `cli` channel to `agents_api`. Next id: `121`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -838,6 +840,9 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `119` replaces the legacy agent/session/job model with `conversations` and `agent_messages`:
 ///   it migrates surviving conversations, sessions, metadata, pending work and pause notices,
 ///   rewrites custom-role grants and references, and drops the retired job/launch tables.
+/// - `120` renames `agent_messages` to `messages` (adding `reply_to` and `channel_refs`), moves
+///   the GUI `chat_history` bubbles into it and drops `chat_history`, and renames the old `cli`
+///   channel to `agents_api`.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1028,6 +1033,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "119",
         target: TargetDb::Core,
         body: MigrationBody::Rust(migrate_agent_messages),
+    },
+    Migration {
+        id: "120",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(migrate_chat_messages),
     },
 ];
 
@@ -1619,7 +1629,9 @@ fn migrate_agent_messages(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>
 }
 
 async fn run_migrate_agent_messages(conn: &Connection) -> anyhow::Result<()> {
-    if table_exists(conn, "agent_messages").await? && !table_exists(conn, "pending_jobs").await? {
+    if (table_exists(conn, "agent_messages").await? || table_exists(conn, "messages").await?)
+        && !table_exists(conn, "pending_jobs").await?
+    {
         return Ok(());
     }
     let tx = conn
@@ -1636,7 +1648,7 @@ async fn run_migrate_agent_messages(conn: &Connection) -> anyhow::Result<()> {
 async fn migrate_agent_messages_tx(tx: &TxGuard<'_>) -> anyhow::Result<()> {
     tx.execute_batch(CONVERSATIONS_AND_MESSAGES_SCHEMA)
         .await
-        .context("create conversations and agent_messages")?;
+        .context("create conversations and messages")?;
     tx_add_column_if_missing(tx, "ticket_comments", "delivered_at", "TEXT").await?;
     tx.execute(
         "UPDATE ticket_comments SET delivered_at = created_at WHERE delivered_at IS NULL",
@@ -2839,6 +2851,244 @@ async fn drop_legacy_schema(tx: &TxGuard<'_>) -> anyhow::Result<()> {
     .await
     .context("drop the legacy job/launch tables")?;
     Ok(())
+}
+
+/// The message table entry `120` installs: the old `agent_messages` indexes dropped before the
+/// new names are created (Turso keeps the old index names across a rename).
+const OLD_MESSAGE_INDEXES: &[&str] = &[
+    "idx_agent_messages_addressee_status_id",
+    "idx_agent_messages_parent",
+    "idx_agent_messages_inbound",
+    "idx_agent_messages_status_finished",
+];
+
+/// Entry `120`: rename `agent_messages` to `messages`, add the thread link (`reply_to`) and channel
+/// delivery list (`channel_refs`) columns, move the GUI's `chat_history` bubbles into the same
+/// table, drop `chat_history`, and rename the old `cli` channel to `agents_api`.
+///
+/// One transaction with a guard on the final state (`messages` exists, `chat_history` is gone):
+/// a retry after a recorded-but-uncommitted failure is a no-op, and a failure rolls the whole
+/// change back so the retry starts from the old shape.
+fn migrate_chat_messages(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_migrate_chat_messages(conn))
+}
+
+async fn run_migrate_chat_messages(conn: &Connection) -> anyhow::Result<()> {
+    if table_exists(conn, "messages").await?
+        && !table_exists(conn, "chat_history").await?
+        && column_exists(conn, "messages", "reply_to").await?
+        && column_exists(conn, "messages", "channel_refs").await?
+    {
+        return Ok(());
+    }
+    let tx = conn
+        .begin_tx()
+        .await
+        .context("Migration 120: failed to begin transaction")?;
+    migrate_chat_messages_tx(&tx).await?;
+    tx.commit()
+        .await
+        .context("Migration 120: failed to commit")?;
+    Ok(())
+}
+
+async fn migrate_chat_messages_tx(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    if tx_table_exists(tx, "agent_messages").await? && !tx_table_exists(tx, "messages").await? {
+        tx.execute("ALTER TABLE agent_messages RENAME TO messages", ())
+            .await
+            .context("rename agent_messages to messages")?;
+    }
+    if !tx_table_exists(tx, "messages").await? {
+        anyhow::bail!("Migration 120: neither agent_messages nor messages exists");
+    }
+    for &index in OLD_MESSAGE_INDEXES {
+        tx_drop_index_if_exists(tx, index).await?;
+    }
+    tx_add_column_if_missing(tx, "messages", "reply_to", "INTEGER").await?;
+    tx_add_column_if_missing(tx, "messages", "channel_refs", "TEXT").await?;
+    tx.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_messages_addressee_status_id ON messages(addressee, status, id);
+         CREATE INDEX IF NOT EXISTS idx_messages_parent ON messages(parent);
+         CREATE INDEX IF NOT EXISTS idx_messages_reply_to ON messages(reply_to);
+         CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_inbound ON messages(inbound_id);
+         CREATE INDEX IF NOT EXISTS idx_messages_status_finished ON messages(status, finished_at);
+         CREATE INDEX IF NOT EXISTS idx_messages_addressee_created ON messages(addressee, created_at);
+         CREATE INDEX IF NOT EXISTS idx_messages_sender_created ON messages(sender, created_at);",
+    )
+    .await
+    .context("create the messages indexes")?;
+
+    if tx_table_exists(tx, "chat_history").await? {
+        transfer_chat_history_tx(tx).await?;
+        tx.execute("DROP TABLE chat_history", ())
+            .await
+            .context("drop chat_history")?;
+    }
+    // The old CLI family's channel becomes the silent agents API.
+    tx.execute(
+        "UPDATE messages SET channel = 'agents_api' WHERE channel = 'cli'",
+        (),
+    )
+    .await
+    .context("rename the cli channel to agents_api")?;
+    Ok(())
+}
+
+/// Whether `table` exists inside the caller's transaction.
+async fn tx_table_exists(tx: &TxGuard<'_>, table: &str) -> anyhow::Result<bool> {
+    Ok(!tx
+        .query(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+            params![table],
+        )
+        .await
+        .with_context(|| format!("probe table {table}"))?
+        .is_empty())
+}
+
+/// One `chat_history` row as entry `120` reads it.
+struct ChatHistoryRow {
+    user_name: String,
+    direction: String,
+    content: String,
+    workspace: String,
+    timestamp: Option<String>,
+}
+
+/// Move the GUI's `chat_history` bubbles into `messages`: only personal chats of an existing
+/// account are transferred; a user row older than migration 119's `applied_at` (or without a
+/// readable time, or with no 119 record) is transferred as the user's request, a newer user row is
+/// skipped (its row is already in `messages`), and an answer row is transferred as a row to the
+/// user. Every NOT NULL column is written explicitly, and the migrated rows are terminal (`done`)
+/// with `finished_at` = the migration time so the 30-day sweep keeps them for a full window.
+async fn transfer_chat_history_tx(tx: &TxGuard<'_>) -> anyhow::Result<()> {
+    let boundary = tx
+        .query(
+            "SELECT applied_at FROM schema_migrations WHERE id = '119' LIMIT 1",
+            (),
+        )
+        .await
+        .context("read migration 119's applied_at")?
+        .first()
+        .and_then(|row| row.get::<String>(0).ok())
+        .and_then(|raw| chrono::DateTime::parse_from_rfc3339(&raw).ok())
+        .map(|t| t.with_timezone(&chrono::Utc));
+    let rows: Vec<ChatHistoryRow> = tx
+        .query(
+            "SELECT user_name, direction, content, workspace, timestamp \
+             FROM chat_history ORDER BY id ASC",
+            (),
+        )
+        .await
+        .context("read chat_history")?
+        .iter()
+        .map(|row| -> anyhow::Result<ChatHistoryRow> {
+            Ok(ChatHistoryRow {
+                user_name: row.get(0)?,
+                direction: row.get(1)?,
+                content: row.get(2)?,
+                workspace: row.get(3)?,
+                timestamp: row.get(4)?,
+            })
+        })
+        .collect::<anyhow::Result<_>>()?;
+    let now = crate::db::now();
+    for row in rows {
+        if row.direction == "divider" {
+            continue;
+        }
+        let is_user = match row.direction.as_str() {
+            "user" => true,
+            "agent" => false,
+            _ => continue,
+        };
+        // Only personal chats move; a managed workspace's rows are not part of a user's chat.
+        if row.workspace != format!("personal:{}", row.user_name) {
+            continue;
+        }
+        // A deleted account's rows are dropped: there is nobody to address.
+        let exists = tx
+            .query(
+                "SELECT 1 FROM users WHERE name = ?1 LIMIT 1",
+                params![row.user_name.as_str()],
+            )
+            .await
+            .context("probe the chat_history account")?;
+        if exists.is_empty() {
+            continue;
+        }
+        let parsed = row
+            .timestamp
+            .as_deref()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|t| t.with_timezone(&chrono::Utc));
+        let old = match (boundary, parsed) {
+            (Some(boundary), Some(ts)) => ts < boundary,
+            _ => true,
+        };
+        if is_user && !old {
+            continue;
+        }
+        let assistant = ensure_assistant_conversation_tx(tx, &row.user_name, &now).await?;
+        let user_addr = crate::agent_messages::user_sender(&row.user_name);
+        let (addressee, sender): (String, String) = if is_user {
+            (assistant.clone(), user_addr)
+        } else {
+            (user_addr, assistant)
+        };
+        let created_at = parsed.and(row.timestamp.as_deref()).unwrap_or(now.as_str());
+        tx.execute(
+            "INSERT INTO messages \
+             (parent, step, addressee, sender, text, workspace, account, channel, is_request, \
+              work, inbound_id, status, answer, reason, retry_count, created_at, updated_at, \
+              finished_at, reply_to, channel_refs) \
+             VALUES (NULL, NULL, ?1, ?2, ?3, ?4, ?5, 'gui', ?6, NULL, NULL, 'done', NULL, NULL, \
+                     0, ?7, ?8, ?8, NULL, NULL)",
+            params![
+                addressee.as_str(),
+                sender.as_str(),
+                row.content.as_str(),
+                row.workspace.as_str(),
+                row.user_name.as_str(),
+                i64::from(is_user),
+                created_at,
+                now.as_str(),
+            ],
+        )
+        .await
+        .context("transfer a chat_history row into messages")?;
+    }
+    Ok(())
+}
+
+/// Return `account`'s Assistant conversation id inside `tx`, creating it when absent.
+async fn ensure_assistant_conversation_tx(
+    tx: &TxGuard<'_>,
+    account: &str,
+    now: &str,
+) -> anyhow::Result<String> {
+    let existing = tx
+        .query(
+            "SELECT id FROM conversations \
+             WHERE kind = 'assistant' AND account = ?1 AND scope = '' AND name = '' \
+               AND role = '' AND ticket = '' LIMIT 1",
+            params![account],
+        )
+        .await
+        .context("look up the assistant conversation")?;
+    if let Some(row) = existing.first() {
+        return row.get::<String>(0).map_err(Into::into);
+    }
+    let id = crate::generate_id();
+    tx.execute(
+        "INSERT INTO conversations \
+         (id, kind, role, name, workspace, scope, account, ticket, activity_at) \
+         VALUES (?1, 'assistant', '', '', '', '', ?2, '', ?3)",
+        params![id.as_str(), account, now],
+    )
+    .await
+    .context("create the assistant conversation")?;
+    Ok(id)
 }
 
 /// Entry `109`: per-slot provider priority lists on the routing row — the manager-side and
@@ -5640,7 +5890,7 @@ mod tests {
     /// order-insensitively so an ALTER-produced shape equals the baseline's.
     const EXPECTED_CORE_TABLE_COLUMNS: &[(&str, &[&str])] = &[
         (
-            "agent_messages",
+            "messages",
             &[
                 "id",
                 "parent",
@@ -5661,6 +5911,8 @@ mod tests {
                 "created_at",
                 "updated_at",
                 "finished_at",
+                "reply_to",
+                "channel_refs",
             ],
         ),
         (
@@ -5682,21 +5934,6 @@ mod tests {
                 "workspace",
                 "retry_at",
                 "unfinished_attempts",
-            ],
-        ),
-        (
-            "chat_history",
-            &[
-                "id",
-                "message_id",
-                "user_name",
-                "direction",
-                "content",
-                "agent_role",
-                "workspace",
-                "timestamp",
-                "reply_author",
-                "reply_snippet",
             ],
         ),
         ("config_kv", &["key", "value"]),
@@ -5891,12 +6128,14 @@ mod tests {
         "conversations_named",
         "conversations_branch_names",
         "idx_conversations_kind",
-        "idx_agent_messages_addressee_status_id",
-        "idx_agent_messages_parent",
-        "idx_agent_messages_inbound",
-        "idx_agent_messages_status_finished",
+        "idx_messages_addressee_status_id",
+        "idx_messages_parent",
+        "idx_messages_reply_to",
+        "idx_messages_inbound",
+        "idx_messages_status_finished",
+        "idx_messages_addressee_created",
+        "idx_messages_sender_created",
         "workspace_contexts_null_role",
-        "idx_chat_history_user_ws_id",
         "idx_tickets_title_fts",
         "idx_tickets_board_active",
         "idx_ticket_chronicle_ws_id",
@@ -5978,8 +6217,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
-                "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "117", "118", "119", "120", "24", "79", "80", "81", "82", "83", "85", "87", "88",
+                "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -7035,10 +7274,11 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         )
         .await;
         conn.execute_batch(
-            "INSERT INTO workspaces (name, path, created_at, updated_at) \
+            "INSERT INTO users (name) VALUES ('user'); \
+             INSERT INTO workspaces (name, path, created_at, updated_at) \
                  VALUES ('ws', '/tmp/ws', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'); \
-             INSERT INTO chat_history (message_id, user_name, direction, content, workspace, broadcast_id) \
-                 VALUES ('m', 'user', 'user', 'hi', 'ws', 'b-1'); \
+             INSERT INTO chat_history (message_id, user_name, direction, content, workspace, timestamp, broadcast_id) \
+                 VALUES ('m', 'user', 'user', 'hi', 'personal:user', '2026-01-01T00:00:00Z', 'b-1'); \
              INSERT INTO custom_roles (name, prompt, tools, behavior, created_at) \
                  VALUES ('r', 'p', '[]', 'continuous', '2026-01-01T00:00:00Z'); \
              INSERT INTO workspace_contexts (workspace_name, role, content, created_at) \
@@ -7077,6 +7317,11 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
                 !column_exists(&conn, table, column).await.unwrap(),
                 "{table}.{column} is dropped"
             );
+            if *table == "chat_history" {
+                // Entry 120 moves the bubbles into `messages` and drops the table.
+                assert!(!table_exists(&conn, table).await.unwrap());
+                continue;
+            }
             let kept = conn
                 .query(&format!("SELECT COUNT(*) FROM {table}"), ())
                 .await
@@ -7085,6 +7330,22 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
                 .unwrap();
             assert_eq!(kept, 1, "{table} keeps its row");
         }
+        let migrated = conn
+            .query(
+                "SELECT sender, is_request, channel, status FROM messages WHERE text = 'hi'",
+                (),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            migrated.len(),
+            1,
+            "the chat_history bubble moved into messages"
+        );
+        assert_eq!(migrated[0].get::<String>(0).unwrap(), "user:user");
+        assert_eq!(migrated[0].get::<i64>(1).unwrap(), 1);
+        assert_eq!(migrated[0].get::<String>(2).unwrap(), "gui");
+        assert_eq!(migrated[0].get::<String>(3).unwrap(), "done");
 
         run_drop_write_only_columns(&conn)
             .await
@@ -7095,9 +7356,9 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .expect("fresh store");
         for table in [
             "session_metadata",
-            "chat_history",
             "custom_roles",
             "workspace_contexts",
+            "messages",
         ] {
             assert_eq!(
                 column_shapes(&conn, table).await,
@@ -9578,7 +9839,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         let branch_msgs = conn
             .query(
                 "SELECT id, addressee, sender, account, is_request, work, inbound_id \
-                 FROM agent_messages WHERE text = 'do the branch work'",
+                 FROM messages WHERE text = 'do the branch work'",
                 (),
             )
             .await
@@ -9600,7 +9861,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         let assistant_msgs = conn
             .query(
                 "SELECT id, sender, account, is_request, inbound_id \
-                 FROM agent_messages WHERE text = 'hello'",
+                 FROM messages WHERE text = 'hello'",
                 (),
             )
             .await
@@ -9615,7 +9876,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         );
         let manager_msgs = conn
             .query(
-                "SELECT sender, is_request, work FROM agent_messages \
+                "SELECT sender, is_request, work FROM messages \
                  WHERE text = 'manager update'",
                 (),
             )
@@ -9631,7 +9892,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         );
         let notices = conn
             .query(
-                "SELECT addressee, sender, is_request, text FROM agent_messages \
+                "SELECT addressee, sender, is_request, text FROM messages \
                  WHERE sender = 'system' AND is_request = 0",
                 (),
             )
@@ -9649,7 +9910,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "the seeded workspace is paused: {notice_text}"
         );
         let message_count: i64 = conn
-            .query("SELECT COUNT(*) FROM agent_messages", ())
+            .query("SELECT COUNT(*) FROM messages", ())
             .await
             .unwrap()[0]
             .get(0)
@@ -9660,7 +9921,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         );
         let transient_msgs: i64 = conn
             .query(
-                "SELECT COUNT(*) FROM agent_messages \
+                "SELECT COUNT(*) FROM messages \
                  WHERE text IN ('chain report', 'analyze step')",
                 (),
             )
@@ -9818,11 +10079,215 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .await
             .expect("a re-run is a no-op");
         let message_count_after: i64 = conn
-            .query("SELECT COUNT(*) FROM agent_messages", ())
+            .query("SELECT COUNT(*) FROM messages", ())
             .await
             .unwrap()[0]
             .get(0)
             .unwrap();
         assert_eq!(message_count_after, message_count);
+    }
+
+    /// Entry `120`: `agent_messages` becomes `messages` with the new columns and indexes, the GUI
+    /// `chat_history` bubbles move into it by the 119 boundary, `chat_history` is dropped and the
+    /// old `cli` channel becomes `agents_api`; a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_120_moves_chat_history_into_messages() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate120"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-120 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(120))
+            .await
+            .expect("seed the pre-120 catalog");
+        let boundary: String = conn
+            .query(
+                "SELECT applied_at FROM schema_migrations WHERE id = '119'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        let boundary_time =
+            chrono::DateTime::parse_from_rfc3339(&boundary).expect("boundary timestamp");
+        let old_time = (boundary_time - chrono::Duration::hours(2)).to_rfc3339();
+        let new_time = (boundary_time + chrono::Duration::hours(2)).to_rfc3339();
+        conn.execute_batch("INSERT INTO users (name) VALUES ('alice');")
+            .await
+            .unwrap();
+        for (user, direction, content, workspace, timestamp) in [
+            (
+                "alice",
+                "user",
+                "old question",
+                "personal:alice",
+                old_time.as_str(),
+            ),
+            (
+                "alice",
+                "agent",
+                "old answer",
+                "personal:alice",
+                old_time.as_str(),
+            ),
+            (
+                "alice",
+                "user",
+                "new question",
+                "personal:alice",
+                new_time.as_str(),
+            ),
+            (
+                "alice",
+                "agent",
+                "new answer",
+                "personal:alice",
+                new_time.as_str(),
+            ),
+            (
+                "alice",
+                "divider",
+                "divider",
+                "personal:alice",
+                old_time.as_str(),
+            ),
+            ("alice", "user", "managed row", "ws", old_time.as_str()),
+            (
+                "ghost",
+                "user",
+                "ghost row",
+                "personal:ghost",
+                old_time.as_str(),
+            ),
+        ] {
+            conn.execute(
+                "INSERT INTO chat_history \
+                 (message_id, user_name, direction, content, workspace, timestamp) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![
+                    crate::generate_id().as_str(),
+                    user,
+                    direction,
+                    content,
+                    workspace,
+                    timestamp
+                ],
+            )
+            .await
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO conversations (id, kind, account, activity_at) \
+             VALUES ('conv_branch', 'branch', 'alice', ?1)",
+            params![boundary.as_str()],
+        )
+        .await
+        .unwrap();
+        conn.execute(
+            "INSERT INTO agent_messages (addressee, sender, text, channel, created_at, updated_at) \
+             VALUES ('conv_branch', 'user:alice', 'old cli row', 'cli', ?1, ?1)",
+            params![old_time.as_str()],
+        )
+        .await
+        .unwrap();
+
+        run_migrations(&conn, TargetDb::Core)
+            .await
+            .expect("apply entry 120");
+
+        assert!(!table_exists(&conn, "chat_history").await.unwrap());
+        assert!(table_exists(&conn, "messages").await.unwrap());
+        assert!(column_exists(&conn, "messages", "reply_to").await.unwrap());
+        assert!(
+            column_exists(&conn, "messages", "channel_refs")
+                .await
+                .unwrap()
+        );
+        let indexes = index_defs(&conn).await;
+        assert!(
+            !indexes
+                .keys()
+                .any(|name| name.starts_with("idx_agent_messages_"))
+        );
+        assert!(indexes.contains_key("idx_messages_addressee_status_id"));
+
+        let assistant: String = conn
+            .query(
+                "SELECT id FROM conversations WHERE kind = 'assistant' AND account = 'alice'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        let rows = conn
+            .query(
+                "SELECT addressee, sender, is_request, status, channel, created_at, finished_at, \
+                        account, workspace, text \
+                 FROM messages WHERE text <> 'old cli row' ORDER BY id",
+                (),
+            )
+            .await
+            .unwrap();
+        let texts: Vec<String> = rows.iter().map(|row| row.get(9).unwrap()).collect();
+        assert_eq!(
+            texts,
+            ["old question", "old answer", "new answer"],
+            "old user and answer rows and a new answer move; a new user row, a divider, a managed \
+             row and a deleted account's row do not"
+        );
+        for row in &rows {
+            assert_eq!(row.get::<String>(3).unwrap(), "done");
+            assert_eq!(row.get::<String>(4).unwrap(), "gui");
+            assert_eq!(row.get::<String>(7).unwrap(), "alice");
+            assert_eq!(row.get::<String>(8).unwrap(), "personal:alice");
+            assert!(
+                row.get::<Option<String>>(6).unwrap().is_some(),
+                "finished_at is the migration time"
+            );
+        }
+        let question = &rows[0];
+        assert_eq!(question.get::<String>(0).unwrap(), assistant);
+        assert_eq!(question.get::<String>(1).unwrap(), "user:alice");
+        assert_eq!(question.get::<i64>(2).unwrap(), 1);
+        assert_eq!(question.get::<String>(5).unwrap(), old_time);
+        for answer in [&rows[1], &rows[2]] {
+            assert_eq!(answer.get::<String>(0).unwrap(), "user:alice");
+            assert_eq!(answer.get::<String>(1).unwrap(), assistant);
+            assert_eq!(answer.get::<i64>(2).unwrap(), 0);
+        }
+        let cli_channel: String = conn
+            .query(
+                "SELECT channel FROM messages WHERE text = 'old cli row'",
+                (),
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(cli_channel, "agents_api");
+
+        let count: i64 = conn
+            .query("SELECT COUNT(*) FROM messages", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        run_migrate_chat_messages(&conn)
+            .await
+            .expect("a re-run is a no-op");
+        let after: i64 = conn
+            .query("SELECT COUNT(*) FROM messages", ())
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(after, count, "a re-run duplicates nothing");
     }
 }

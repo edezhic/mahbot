@@ -21,13 +21,13 @@ use commands::is_control_message;
 use crate::channels::contract::media_target::{self, MarkerTarget, MediaTarget};
 use crate::channels::contract::{
     Accounts, Capabilities, Channel, ChannelMessage, ChannelServices, CredentialOwner,
-    DELIVERABLE_IMAGE_EXTENSIONS, IntakeJournal, MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand,
-    Operations, OutboundHttp, RECORDED_PATH_MAX_CHARS, RefusedMarker, RelayMode, ReplyReference,
-    SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage, SendOutcome, SenderIdentity, Staging,
-    UnwrapPoison, canonical_or_self, decode_html_entities, escape_html, has_extension, is_http_url,
-    is_video_extension, name_stem, neutralized_name, normalize_reply_text, parse_media_marker,
-    push_escaped, strip_verbatim_prefix, truncate, truncate_bytes, video_extension,
-    with_block_in_place,
+    DELIVERABLE_IMAGE_EXTENSIONS, DeliveryRef, IntakeJournal, MEDIA_MARKER_RE, MediaMarkerKind,
+    MenuCommand, Operations, OutboundHttp, RECORDED_PATH_MAX_CHARS, RefusedMarker, RelayMode,
+    ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage, SendOutcome, SenderIdentity,
+    Staging, UnwrapPoison, canonical_or_self, decode_html_entities, escape_html, has_extension,
+    is_http_url, is_video_extension, name_stem, neutralized_name, normalize_reply_text,
+    parse_media_marker, push_escaped, strip_verbatim_prefix, truncate, truncate_bytes,
+    video_extension, with_block_in_place,
 };
 use anyhow::Context;
 use async_trait::async_trait;
@@ -208,6 +208,7 @@ struct MessageContext {
     message_id: i64,
     reply_target: String,
     reply_reference: Option<ReplyReference>,
+    reply_to_message_id: Option<i64>,
     /// The `[Forwarded from …]` prefix, rendered once so every path keeps it.
     forward_prefix: Option<String>,
     /// The forwarded fact — the collector's longer window rests on it — apart from
@@ -224,7 +225,9 @@ impl MessageContext {
         };
         let mut message = ChannelMessage::new(self.user_name, NAME, content);
         message.reply_target = self.reply_target;
+        message.chat = Some(self.chat_id);
         message.reply_reference = self.reply_reference;
+        message.reply_to_message_id = self.reply_to_message_id;
         message.sent_at = self.update_date;
         message.forwarded = self.forwarded;
         // A file above the cloud's download limit came through the local server, so keep it.
@@ -1884,6 +1887,20 @@ struct Forward {
     prefix: Option<String>,
 }
 
+/// A chunked text send that failed after some chunks landed: the error plus what the platform
+/// accepted, so the caller can still record those deliveries.
+#[derive(Debug)]
+struct PartialSendFailure {
+    error: anyhow::Error,
+    deliveries: Vec<DeliveryRef>,
+}
+
+impl std::fmt::Display for PartialSendFailure {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.error, f)
+    }
+}
+
 impl TelegramChannel {
     #[must_use]
     fn new_with(
@@ -2053,6 +2070,7 @@ impl TelegramChannel {
             message_id,
             reply_target,
             reply_reference: None,
+            reply_to_message_id: None,
             forward_prefix: None,
             forwarded: false,
             update_date: None,
@@ -2092,6 +2110,10 @@ impl TelegramChannel {
             message_id,
             reply_target,
             reply_reference: build_reply_reference(message),
+            reply_to_message_id: message
+                .get("reply_to_message")
+                .and_then(|reply| reply.get("message_id"))
+                .and_then(serde_json::Value::as_i64),
             forward_prefix: forward.prefix,
             forwarded: forward.forwarded,
             update_date: message.get("date").and_then(serde_json::Value::as_i64),
@@ -2618,7 +2640,7 @@ impl TelegramChannel {
         thread_id: Option<&str>,
         text: &str,
         parse_mode: Option<&str>,
-    ) -> Result<(), (reqwest::StatusCode, String)> {
+    ) -> Result<Option<i64>, (reqwest::StatusCode, String)> {
         let mut body = serde_json::json!({
             "chat_id": chat_id,
             "text": text,
@@ -2630,9 +2652,15 @@ impl TelegramChannel {
         // Telegram attaches a web-page preview to the first URL unless disabled: Bot API 7.0
         // replaced `disable_web_page_preview` with `link_preview_options.is_disabled`.
         body["link_preview_options"] = serde_json::json!({ "is_disabled": true });
-        self.post_telegram_json("sendMessage", body, "sendMessage error")
-            .await
-            .map(|_| ())
+        let resp = self
+            .post_telegram_json("sendMessage", body, "sendMessage error")
+            .await?;
+        let body = resp.json::<serde_json::Value>().await.ok();
+        Ok(body
+            .as_ref()
+            .and_then(|body| body.get("result"))
+            .and_then(|result| result.get("message_id"))
+            .and_then(serde_json::Value::as_i64))
     }
 
     async fn send_text_chunks(
@@ -2640,7 +2668,7 @@ impl TelegramChannel {
         message: &str,
         chat_id: &str,
         thread_id: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<Vec<DeliveryRef>, PartialSendFailure> {
         // Convert Markdown to Telegram HTML once, then split.
         let html = to_telegram_html(message);
         self.send_chunks(&html, chat_id, thread_id, Some("HTML"))
@@ -2654,7 +2682,7 @@ impl TelegramChannel {
         message: &str,
         chat_id: &str,
         thread_id: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<Vec<DeliveryRef>, PartialSendFailure> {
         self.send_chunks(message, chat_id, thread_id, None).await
     }
 
@@ -2666,37 +2694,57 @@ impl TelegramChannel {
         chat_id: &str,
         thread_id: Option<&str>,
         parse_mode: Option<&str>,
-    ) -> anyhow::Result<()> {
+    ) -> Result<Vec<DeliveryRef>, PartialSendFailure> {
         let chunks = split_message_for_telegram(message);
+        let mut deliveries = Vec::new();
         for (index, chunk) in chunks.iter().enumerate() {
             let text = wrap_chunk(chunk, index, chunks.len());
-            if let Err((status, err)) = self
+            let message_id = match self
                 .send_single_message(chat_id, thread_id, &text, parse_mode)
                 .await
             {
-                let Some(mode) = parse_mode else {
-                    return Err(anyhow::anyhow!(
-                        "Telegram sendMessage failed ({status}: {err})"
-                    ));
-                };
-                tracing::info!(
-                    status = ?status,
-                    "Telegram sendMessage with {mode} parse_mode failed; retrying without parse_mode"
-                );
-                let clean_text = strip_html_tags(&text);
-                self.send_single_message(chat_id, thread_id, &clean_text, None)
-                    .await
-                    .map_err(|(plain_status, plain_err)| {
-                        anyhow::anyhow!(
-                            "Telegram sendMessage failed (html {status}: {err}; plain {plain_status}: {plain_err})"
-                        )
-                    })?;
+                Ok(message_id) => message_id,
+                Err((status, err)) => {
+                    let Some(mode) = parse_mode else {
+                        return Err(PartialSendFailure {
+                            error: anyhow::anyhow!("Telegram sendMessage failed ({status}: {err})"),
+                            deliveries,
+                        });
+                    };
+                    tracing::info!(
+                        status = ?status,
+                        "Telegram sendMessage with {mode} parse_mode failed; retrying without parse_mode"
+                    );
+                    let clean_text = strip_html_tags(&text);
+                    match self
+                        .send_single_message(chat_id, thread_id, &clean_text, None)
+                        .await
+                    {
+                        Ok(message_id) => message_id,
+                        Err((plain_status, plain_err)) => {
+                            return Err(PartialSendFailure {
+                                error: anyhow::anyhow!(
+                                    "Telegram sendMessage failed (html {status}: {err}; plain {plain_status}: {plain_err})"
+                                ),
+                                deliveries,
+                            });
+                        }
+                    }
+                }
+            };
+            if let Some(message_id) = message_id {
+                deliveries.push(DeliveryRef::new(
+                    NAME,
+                    chat_id,
+                    thread_id.map(str::to_string),
+                    message_id,
+                ));
             }
             if index < chunks.len() - 1 {
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
-        Ok(())
+        Ok(deliveries)
     }
 
     async fn send_attachment(
@@ -2704,25 +2752,31 @@ impl TelegramChannel {
         chat_id: &str,
         thread_id: Option<&str>,
         attachment: &TelegramAttachment,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<i64>> {
         let kind = attachment.kind;
         let target = attachment.target.trim();
         let route = attachment_route(kind, target);
 
         // A failure is returned, not papered over: the caller reports every failed attachment with
         // a reason. The delivery line is written once, on success only.
-        let (file, bytes, source_url) = match route {
+        let (file, bytes, source_url, message_id) = match route {
             AttachmentRoute::ByAddress => {
-                self.send_media_by_url(chat_id, thread_id, kind, target)
+                let message_id = self
+                    .send_media_by_url(chat_id, thread_id, kind, target)
                     .await?;
-                (address_file_name(target, "file"), None, Some(target))
+                (
+                    address_file_name(target, "file"),
+                    None,
+                    Some(target),
+                    message_id,
+                )
             }
             AttachmentRoute::FetchThenUpload => {
                 let fetched = self.fetch_remote_upload(target).await?;
-                let size = self
+                let (size, message_id) = self
                     .send_media_file(chat_id, thread_id, kind, &fetched.path)
                     .await?;
-                (fetched.name, Some(size), Some(target))
+                (fetched.name, Some(size), Some(target), message_id)
             }
             AttachmentRoute::LocalFile => {
                 let path = Path::new(target);
@@ -2731,38 +2785,45 @@ impl TelegramChannel {
                         "Telegram attachment target is not an existing regular file: {target}"
                     );
                 }
-                let size = self.send_media_file(chat_id, thread_id, kind, path).await?;
-                (target.to_string(), Some(size), None)
+                let (size, message_id) =
+                    self.send_media_file(chat_id, thread_id, kind, path).await?;
+                (target.to_string(), Some(size), None, message_id)
             }
         };
 
         record_attachment_delivery(chat_id, kind, route, &file, bytes, source_url);
-        Ok(())
+        Ok(message_id)
     }
 
     async fn send_media(
         &self,
         api_method: &'static str,
         request: reqwest::RequestBuilder,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<i64>> {
         let resp = request.send().await?;
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
             anyhow::bail!("Telegram {api_method} failed: {text}");
         }
-        Ok(())
+        let body: Option<serde_json::Value> = serde_json::from_str(&text).ok();
+        Ok(body
+            .as_ref()
+            .and_then(|body| body.get("result"))
+            .and_then(|result| result.get("message_id"))
+            .and_then(serde_json::Value::as_i64))
     }
 
-    /// Send a media file, returning the bytes uploaded. The body streams from disk with its own
-    /// length; an oversized file quotes the mode's upload limit.
+    /// Send a media file, returning the bytes uploaded and the platform message id when reported.
+    /// The body streams from disk with its own length; an oversized file quotes the mode's upload
+    /// limit.
     async fn send_media_file(
         &self,
         chat_id: &str,
         thread_id: Option<&str>,
         kind: TelegramAttachmentKind,
         file_path: &Path,
-    ) -> anyhow::Result<u64> {
+    ) -> anyhow::Result<(u64, Option<i64>)> {
         let meta = kind.file_meta();
         let limits = self.limits();
         let size = tokio::fs::metadata(file_path).await?.len();
@@ -2793,8 +2854,8 @@ impl TelegramChannel {
                 .multipart(form),
         );
 
-        self.send_media(meta.api_method, request).await?;
-        Ok(size)
+        let message_id = self.send_media(meta.api_method, request).await?;
+        Ok((size, message_id))
     }
 
     async fn send_media_by_url(
@@ -2803,7 +2864,7 @@ impl TelegramChannel {
         thread_id: Option<&str>,
         kind: TelegramAttachmentKind,
         url: &str,
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<Option<i64>> {
         let meta = kind.meta();
         let mut body = serde_json::json!({ "chat_id": chat_id });
         body[meta.form_field] = serde_json::Value::String(url.to_string());
@@ -3728,11 +3789,12 @@ impl Channel for TelegramChannel {
         self.spawn_menu_refresh(chat_id);
 
         if message.literal {
-            return self
-                .send_literal_chunks(content, chat_id, thread_id)
-                .await
-                .map(|()| SendOutcome::default())
-                .map_err(SendFailure::new);
+            return match self.send_literal_chunks(content, chat_id, thread_id).await {
+                Ok(deliveries) => Ok(SendOutcome::default().with_deliveries(deliveries)),
+                Err(PartialSendFailure { error, deliveries }) => Err(SendFailure::new(error)
+                    .delivered(!deliveries.is_empty())
+                    .with_deliveries(deliveries)),
+            };
         }
 
         let (text_without_markers, attachments, refusals) = with_block_in_place(|| {
@@ -3747,13 +3809,23 @@ impl Channel for TelegramChannel {
 
         // A refused marker leaves nothing in the delivered body — the conversation that wrote it is
         // told instead — so the owner gets no broken attachment.
+        let mut deliveries = Vec::new();
         let mut delivered = false;
         if !text_without_markers.is_empty() {
-            if let Err(error) = self
+            match self
                 .send_text_chunks(&text_without_markers, chat_id, thread_id)
                 .await
             {
-                return Err(SendFailure::new(error).refused(refusals));
+                Ok(chunk_deliveries) => deliveries.extend(chunk_deliveries),
+                Err(PartialSendFailure {
+                    error,
+                    deliveries: chunk_deliveries,
+                }) => {
+                    return Err(SendFailure::new(error)
+                        .delivered(!chunk_deliveries.is_empty())
+                        .refused(refusals)
+                        .with_deliveries(chunk_deliveries));
+                }
             }
             delivered = true;
         }
@@ -3762,37 +3834,53 @@ impl Channel for TelegramChannel {
         // in-chat.
         let mut first_error: Option<anyhow::Error> = None;
         for attachment in &attachments {
-            if let Err(e) = self.send_attachment(chat_id, thread_id, attachment).await {
-                tracing::warn!(
-                    error = %e,
-                    file = %attachment.target,
-                    "Telegram: attachment delivery failed"
-                );
-                // The notice names a bounded last path component, so a signed URL's credentials
-                // never come back into the chat.
-                let name = media_target::marker_name(&attachment.target);
-                let notice = match upload_too_large(&e) {
-                    Some(too_large) => media_target::marker_refusal(&name, &too_large.to_string()),
-                    None if is_http_url(&attachment.target) => {
-                        media_target::marker_refusal(&name, ATTACHMENT_FETCH_FAILED_REASON)
-                    }
-                    None => media_target::marker_refusal(&name, ATTACHMENT_UPLOAD_FAILED_REASON),
-                };
-                if let Err(notice_err) = self.send_text_chunks(&notice, chat_id, thread_id).await {
+            match self.send_attachment(chat_id, thread_id, attachment).await {
+                Ok(Some(message_id)) => deliveries.push(DeliveryRef::new(
+                    NAME,
+                    chat_id,
+                    thread_id.map(str::to_string),
+                    message_id,
+                )),
+                Ok(None) => {}
+                Err(e) => {
                     tracing::warn!(
-                        error = %notice_err,
-                        "Telegram: failed to report attachment failure to the user"
+                        error = %e,
+                        file = %attachment.target,
+                        "Telegram: attachment delivery failed"
                     );
+                    // The notice names a bounded last path component, so a signed URL's credentials
+                    // never come back into the chat.
+                    let name = media_target::marker_name(&attachment.target);
+                    let notice = match upload_too_large(&e) {
+                        Some(too_large) => {
+                            media_target::marker_refusal(&name, &too_large.to_string())
+                        }
+                        None if is_http_url(&attachment.target) => {
+                            media_target::marker_refusal(&name, ATTACHMENT_FETCH_FAILED_REASON)
+                        }
+                        None => {
+                            media_target::marker_refusal(&name, ATTACHMENT_UPLOAD_FAILED_REASON)
+                        }
+                    };
+                    if let Err(notice_err) =
+                        self.send_text_chunks(&notice, chat_id, thread_id).await
+                    {
+                        tracing::warn!(
+                            error = %notice_err,
+                            "Telegram: failed to report attachment failure to the user"
+                        );
+                    }
+                    first_error.get_or_insert(e);
                 }
-                first_error.get_or_insert(e);
             }
         }
 
         match first_error {
             Some(error) => Err(SendFailure::new(error)
-                .delivered(delivered)
-                .refused(refusals)),
-            None => Ok(SendOutcome::refused(refusals)),
+                .delivered(delivered || !deliveries.is_empty())
+                .refused(refusals)
+                .with_deliveries(deliveries)),
+            None => Ok(SendOutcome::refused(refusals).with_deliveries(deliveries)),
         }
     }
 

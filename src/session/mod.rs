@@ -1,7 +1,7 @@
 //! Session persistence — Turso-backed store + native history decoding, plus the live transcript
 //! snapshot ([`transcript`]) the GUI reads (unpersisted tail included).
 //!
-//! A session is transcript-only: its rows carry the absorbed `agent_messages` row id on the frame
+//! A session is transcript-only: its rows carry the absorbed `messages` row id on the frame
 //! (`sessions.message_id`) and its metadata carries the message count, the provider-reported token
 //! length and the cached context block version. Role, account, folder and channel come from the
 //! conversation and the active message row, never from session columns.

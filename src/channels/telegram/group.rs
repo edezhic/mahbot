@@ -789,7 +789,12 @@ mod tests {
         assert_eq!(group.intake, vec![11, 12]);
         assert_eq!(group.intake_account.as_deref(), Some("42"));
         assert_eq!(
-            crate::channels::compose_group_content(group.parts.clone()),
+            group
+                .parts
+                .iter()
+                .map(|part| part.content.as_str())
+                .collect::<Vec<_>>()
+                .join(crate::channels::GROUP_PART_SEPARATOR),
             format!(
                 "[Forwarded from @bob] one{}two",
                 crate::channels::GROUP_PART_SEPARATOR
@@ -969,5 +974,29 @@ mod tests {
             taken_at(0) <= taken_at(1),
             "the parts must be recorded in send order"
         );
+    }
+
+    /// Each part keeps the platform message id it replies to; the envelope carries none of its own.
+    #[test]
+    fn each_part_keeps_its_own_reply_target_message_id() {
+        let mut collector = Collector::default();
+        let t0 = Instant::now();
+        let mut first = part("alice", "chat", "one");
+        first.reply_to_message_id = Some(11);
+        let mut second = part("alice", "chat", "two");
+        second.reply_to_message_id = Some(22);
+        collector.push(first, t0);
+        collector.push(second, t0 + Duration::from_secs(1));
+
+        let released = collector.release_due(t0 + Duration::from_secs(1) + EXTENDED_WINDOW);
+        assert_eq!(released.len(), 1);
+        let group = released
+            .into_iter()
+            .next()
+            .expect("one released group")
+            .into_message();
+        assert_eq!(group.reply_to_message_id, None);
+        assert_eq!(group.parts[0].reply_to_message_id, Some(11));
+        assert_eq!(group.parts[1].reply_to_message_id, Some(22));
     }
 }

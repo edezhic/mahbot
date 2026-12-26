@@ -608,7 +608,7 @@ mod tests {
             .expect("insert the live row")
             .expect("row id");
             conn.execute(
-                "UPDATE agent_messages SET status = 'running' WHERE id = ?1",
+                "UPDATE messages SET status = 'running' WHERE id = ?1",
                 crate::db::params![id],
             )
             .await
@@ -639,12 +639,9 @@ mod tests {
             "another account's work must not appear: {guest_list}"
         );
         for id in row_ids {
-            conn.execute(
-                "DELETE FROM agent_messages WHERE id = ?1",
-                crate::db::params![id],
-            )
-            .await
-            .expect("clean up the live row");
+            conn.execute("DELETE FROM messages WHERE id = ?1", crate::db::params![id])
+                .await
+                .expect("clean up the live row");
         }
     }
 }

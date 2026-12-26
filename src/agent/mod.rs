@@ -779,16 +779,13 @@ impl Agent {
         for row in &fresh {
             self.remember_row_roots(row).await;
         }
-        let messages: Vec<ChatMessage> = fresh
-            .iter()
-            .map(|row| {
-                let content = crate::agent::frame::format_for_model(&self.conversation, row);
-                let mut message =
-                    crate::session::user_msg_with_ts(&content, self.round_ts.as_deref());
-                message.message_id = Some(row.id);
-                message
-            })
-            .collect();
+        let mut messages: Vec<ChatMessage> = Vec::with_capacity(fresh.len());
+        for row in &fresh {
+            let content = crate::agent::frame::format_for_model(&self.conversation, row).await;
+            let mut message = crate::session::user_msg_with_ts(&content, self.round_ts.as_deref());
+            message.message_id = Some(row.id);
+            messages.push(message);
+        }
         self.session
             .append_user_frames(
                 &self.agent_id,

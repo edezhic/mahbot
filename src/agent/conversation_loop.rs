@@ -1,4 +1,4 @@
-//! The one consumer: a conversation loop that drains `agent_messages` at round boundaries.
+//! The one consumer: a conversation loop that drains `messages` at round boundaries.
 //!
 //! One task per model-loop conversation, staying alive while idle. `wake` notifies a registered
 //! loop or starts one; the loop drains everything `queued` for its addressee, runs one turn at a
@@ -398,26 +398,40 @@ async fn finish_turn(conversation: &str, result: TurnResult) -> anyhow::Result<(
 }
 
 /// Perform the post-commit deliveries: wake conversation targets, and for a user chat broadcast the
-/// answer to the GUI and send it to the user's channels, best-effort.
+/// row to the GUI and send it to the user's channels, best-effort. A silent channel (`agents_api`)
+/// is not broadcast and not delivered — the row is all it gets.
 pub(crate) async fn perform_deliveries(deliveries: Vec<Delivery>) {
     for delivery in deliveries {
         match &delivery.destination {
             Destination::Conversation(target) => wake(target),
-            Destination::UserChat { user, workspace } => {
-                // GUI broadcast (chat_history was written in the completion transaction).
+            Destination::UserChat { user } => {
+                if crate::chat::is_silent_channel(&delivery.channel) {
+                    continue;
+                }
+                let Some(row_id) = delivery.row_id else {
+                    continue;
+                };
+                let workspace = crate::users::personal_workspace_name(user);
+                let created_at = crate::agent_messages::get(&crate::session::store().conn, row_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .map_or_else(crate::db::now, |row| row.created_at);
                 crate::channels::broadcast_chat_event(
-                    &delivery.message_id,
+                    row_id,
                     user,
                     &delivery.text,
                     crate::ChatDirection::Agent,
                     &delivery.channel,
                     delivery.role.clone(),
-                    workspace,
+                    &workspace,
                     None,
                     None,
-                    &crate::db::now(),
+                    &created_at,
                 );
-                let (arrived, lost) = deliver_to_channels(user, &delivery.text).await;
+                let (arrived, lost, refs) =
+                    crate::chat::deliver_to_user_channels(user, &delivery.text).await;
+                crate::chat::append_channel_refs(row_id, refs).await;
                 announce_media_failures(user, arrived, lost).await;
             }
         }
@@ -445,7 +459,8 @@ async fn fail_rows(conversation: &str, reason: &str) {
             let current = conversations::get_tx(tx, &conversation).await?;
             let role_label = current
                 .as_ref()
-                .map(Conversation::role_label)
+                .and_then(Conversation::role)
+                .map(|role| role.as_str().to_string())
                 .unwrap_or_default();
             let cleanup = current
                 .as_ref()
@@ -490,59 +505,6 @@ async fn fail_rows(conversation: &str, reason: &str) {
             );
         }
     }
-}
-
-/// Send the answer to every channel binding of `user`, best-effort. Returns the media markers the
-/// transport refused: those of replies that arrived (`arrived`) and those of replies whose send
-/// failed before the body reached the owner (`lost`).
-async fn deliver_to_channels(
-    user: &str,
-    text: &str,
-) -> (
-    Vec<crate::channels::RefusedMarker>,
-    Vec<crate::channels::RefusedMarker>,
-) {
-    let mut arrived = Vec::new();
-    let mut lost = Vec::new();
-    let Some(store) = crate::users::USER_STORE.get() else {
-        return (arrived, lost);
-    };
-    let Ok(Some(record)) = store.find_by_name(user).await else {
-        return (arrived, lost);
-    };
-    for binding in record.channels {
-        let Some(channel) = crate::channels::channel_registry().get(&binding.channel) else {
-            continue;
-        };
-        let Some(reply_target) = binding.reply_target.as_deref() else {
-            continue;
-        };
-        let Some(recipient) = channel.resolve_recipient(&record.name, reply_target) else {
-            continue;
-        };
-        match crate::channels::deliver(
-            channel.as_ref(),
-            &crate::channels::SendMessage::new(text, recipient),
-        )
-        .await
-        {
-            Ok(outcome) => arrived.extend(outcome.refused),
-            Err(failure) => {
-                tracing::warn!(
-                    user = %record.name,
-                    channel = %binding.channel,
-                    error = %failure,
-                    "Failed to deliver an answer to a channel"
-                );
-                if failure.delivered {
-                    arrived.extend(failure.refused);
-                } else {
-                    lost.extend(failure.refused);
-                }
-            }
-        }
-    }
-    (arrived, lost)
 }
 
 /// Media-failure markers already announced, per conversation: the in-memory dedup keeps a repeated
@@ -649,7 +611,7 @@ pub(crate) fn forget_media_failures(conversation: &str) {
 /// answers to the owner's chat and channels. Undelivered markers get the undelivered note and
 /// arrived markers the arrived note; both are deduplicated against the remembered set and recorded
 /// only after their note's send succeeded.
-async fn announce_media_failures(
+pub(crate) async fn announce_media_failures(
     user: &str,
     arrived: Vec<crate::channels::RefusedMarker>,
     lost: Vec<crate::channels::RefusedMarker>,
@@ -760,7 +722,7 @@ pub(crate) async fn wake_workspace(workspace: &str) {
     let Ok(ids) = conn
         .query_map_strict(
             "SELECT DISTINCT c.id FROM conversations c \
-             JOIN agent_messages m ON m.addressee = c.id \
+             JOIN messages m ON m.addressee = c.id \
              WHERE m.status IN ('queued', 'running') \
                AND (m.workspace = ?1 OR (m.workspace = '' AND c.workspace = ?1))",
             crate::db::params![workspace],
@@ -815,7 +777,7 @@ pub(crate) async fn requeue_paused_running() {
     for workspace in paused {
         let Ok(addressees) = conn
             .query_map_strict(
-                "SELECT DISTINCT m.addressee FROM agent_messages m \
+                "SELECT DISTINCT m.addressee FROM messages m \
                  JOIN conversations c ON c.id = m.addressee \
                  WHERE m.status = 'running' \
                    AND (m.workspace = ?1 OR (m.workspace = '' AND c.workspace = ?1))",

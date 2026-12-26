@@ -112,19 +112,43 @@ async fn media_keeping_session_ids(user_name: &str) -> anyhow::Result<Vec<(Strin
         .await
 }
 
-/// One media-keeping session's message content. A read failure must not masquerade as an empty
-/// session — nor may a silently dropped bad row: the session still counts as scanned, so coverage
-/// would complete without its mentions and its files would be deleted.
+/// One media-keeping session's message content: its transcript rows, plus — for the user's
+/// Assistant conversation — every visible `messages` row's `text` and `work`. A read failure must
+/// not masquerade as an empty session — nor may a silently dropped bad row: the session still
+/// counts as scanned, so coverage would complete without its mentions and its files would be
+/// deleted.
 async fn media_keeping_session_content(agent_id: &str) -> anyhow::Result<String> {
-    let contents = crate::session::store()
-        .conn
+    let conn = &crate::session::store().conn;
+    let mut parts = conn
         .query_map_strict(
             "SELECT content FROM sessions WHERE agent_id = ?1 ORDER BY id ASC",
             params![agent_id],
             |r| r.get::<String>(0),
         )
         .await?;
-    Ok(contents.join("\n"))
+    // Only the Assistant conversation holds the user's visible log; custom-role rows are not part
+    // of it (their delivered answers land as rows to the user, covered here).
+    let accounts = conn
+        .query_map_strict(
+            "SELECT account FROM conversations WHERE id = ?1 AND kind = 'assistant'",
+            params![agent_id],
+            |r| r.get::<String>(0),
+        )
+        .await?;
+    if let Some(account) = accounts.first() {
+        let rows = conn
+            .query_map_strict(
+                &format!(
+                    "SELECT text || COALESCE(work, '') FROM messages WHERE {} ORDER BY id ASC",
+                    crate::chat::visible_sql()
+                ),
+                params![crate::agent_messages::user_sender(account), agent_id],
+                |r| r.get::<String>(0),
+            )
+            .await?;
+        parts.extend(rows);
+    }
+    Ok(parts.join("\n"))
 }
 
 pub async fn sweep_media() -> Result<u64> {
@@ -750,6 +774,103 @@ mod tests {
                 "the cleared transcript contributes nothing"
             );
         }
+        cleanup_conversations(std::slice::from_ref(&conv.id)).await;
+        reset_media_cursors().await;
+    }
+
+    async fn insert_message(
+        account: &str,
+        addressee: &str,
+        sender: &str,
+        channel: &str,
+        is_request: bool,
+        text: &str,
+        work: Option<&str>,
+    ) {
+        let now = crate::db::now();
+        crate::session::store()
+            .conn
+            .execute(
+                "INSERT INTO messages \
+                 (account, addressee, sender, text, channel, is_request, work, status, \
+                  created_at, updated_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 'done', ?8, ?8)",
+                params![
+                    account.to_string(),
+                    addressee.to_string(),
+                    sender.to_string(),
+                    text.to_string(),
+                    channel.to_string(),
+                    i64::from(is_request),
+                    work.map(str::to_string),
+                    now,
+                ],
+            )
+            .await
+            .expect("insert message row");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(media_sweep)]
+    async fn sweep_keeps_files_mentioned_in_visible_messages_and_ignores_silent_rows() {
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("msg_user_{suffix}");
+        let userspaces = media_fixture(&user).await;
+        let text_kept = write_gen_file(userspaces.path(), &user, "text_kept.png").await;
+        let work_kept = write_gen_file(userspaces.path(), &user, "work_kept.png").await;
+        let silent = write_gen_file(userspaces.path(), &user, "silent.png").await;
+        let conv = assistant_conversation(&user).await;
+        let user_addr = format!("user:{user}");
+        let work =
+            serde_json::json!({"attachments": [work_kept.display().to_string()]}).to_string();
+        insert_message(
+            &user,
+            &conv.id,
+            &user_addr,
+            "gui",
+            true,
+            &format!("see {}", text_kept.display()),
+            None,
+        )
+        .await;
+        insert_message(
+            &user,
+            &user_addr,
+            "assistant",
+            "telegram",
+            false,
+            "attachment",
+            Some(&work),
+        )
+        .await;
+        insert_message(
+            &user,
+            &user_addr,
+            "assistant",
+            "agents_api",
+            false,
+            &format!("see {}", silent.display()),
+            None,
+        )
+        .await;
+        reset_media_cursors().await;
+        let deleted = sweep_media_at(userspaces.path()).await.expect("sweep");
+        assert_eq!(deleted, 1, "only the silent-channel-only file is deleted");
+        assert!(text_kept.exists(), "path in visible text keeps the file");
+        assert!(
+            work_kept.exists(),
+            "path in visible work JSON keeps the file"
+        );
+        assert!(!silent.exists(), "agents_api row is not visible");
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM messages WHERE account = ?1",
+                params![user.as_str()],
+            )
+            .await
+            .expect("clean up messages");
         cleanup_conversations(std::slice::from_ref(&conv.id)).await;
         reset_media_cursors().await;
     }

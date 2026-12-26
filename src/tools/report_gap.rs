@@ -258,7 +258,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "DELETE FROM agent_messages WHERE sender = ?1",
+                "DELETE FROM messages WHERE sender = ?1",
                 params![guest.id.as_str()],
             )
             .await

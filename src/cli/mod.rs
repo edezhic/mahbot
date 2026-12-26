@@ -78,6 +78,10 @@ Usage:
                          session, no agent, no tools; the turns are sent in the order
                          given, and --extract asks for the answer as JSON matching a
                          schema
+  mahbot chat <operation> [flags]
+                         Read or send the RUNNING product's chat — its history, its
+                         state, and sending a message as the user or to the user;
+                         'mahbot chat -h' lists every operation and flag
 
 Options:
   -h, --help             Print this help and exit
@@ -87,8 +91,19 @@ Environment:
   MAHBOT_HEADLESS=1      Run the service without a window, whatever the display
                          says (a graphical host with an unusable one)";
 
-/// The transport tag the command line's operations are attributed to: recorded as shell-sent.
-pub(crate) const CHANNEL: &str = "cli";
+/// The role the command line's own operations are attributed to in usage records.
+pub(crate) const ROLE: &str = "cli";
+
+/// The channel one CLI family's operation carries: `mahbot agents` writes the silent agents API
+/// channel; no other family writes a message row, so its channel is empty.
+#[must_use]
+pub(crate) fn channel_for_tool(tool: &str) -> &'static str {
+    if tool == "agents" {
+        crate::chat::CHANNEL_AGENTS_API
+    } else {
+        ""
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ServiceState {
@@ -1667,6 +1682,8 @@ pub enum EntryPoint {
     BenchOpenRouter,
     Chrome,
     Ask,
+    /// `mahbot chat` — the user's chat log, state and sending, served on its own branch.
+    Chat,
     Family(Cli),
 }
 
@@ -1704,6 +1721,7 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("bench-openrouter") => EntryPoint::BenchOpenRouter,
         Some("chrome") => EntryPoint::Chrome,
         Some(crate::ask::OPERATION) => EntryPoint::Ask,
+        Some("chat") => EntryPoint::Chat,
         Some(word) => EntryPoint::Family(family(word)?),
     })
 }
@@ -2745,6 +2763,252 @@ fn ask_help() -> String {
     out
 }
 
+enum ChatTail {
+    Help,
+    Call(serde_json::Value),
+}
+
+/// Run `mahbot chat`, returning the process exit code. It judges its own syntax ([`parse_chat`]).
+pub async fn run_chat(args: &[String]) -> i32 {
+    let parsed = match parse_chat(args) {
+        Ok(ChatTail::Help) => {
+            crate::util::print_stdout(&chat_help());
+            return Exit::Ok.code();
+        }
+        Ok(ChatTail::Call(args)) => args,
+        Err(reason) => return misuse("chat", &reason),
+    };
+    let root = match running_root("chat").await {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let call = CallRequest {
+        tool: "chat".to_string(),
+        args: parsed,
+        output_dir: None,
+    };
+    let decision = verdict(
+        "chat",
+        crate::db::ipc::ipc_call_with_wait(&root, &call).await,
+    );
+    report_verdict(decision)
+}
+
+/// Parse `mahbot chat`'s own command line: `history`, `state`, and `send as`/`send to`, each with
+/// its own flags and, for sending, the remaining tokens joined as the message text.
+fn parse_chat(tokens: &[String]) -> Result<ChatTail, String> {
+    let mut rest = tokens.iter();
+    let Some(operation) = rest.next() else {
+        return Err("no operation was given — one of: history, state, send".to_string());
+    };
+    if grammar::is_help(operation) {
+        return Ok(ChatTail::Help);
+    }
+    match operation.as_str() {
+        "history" => parse_chat_history(&mut rest),
+        "state" => parse_chat_state(&mut rest),
+        "send" => {
+            let Some(direction) = rest.next() else {
+                return Err("`send` needs a direction — 'as' or 'to'".to_string());
+            };
+            if grammar::is_help(direction) {
+                return Ok(ChatTail::Help);
+            }
+            let action = match direction.as_str() {
+                "as" => "send_as",
+                "to" => "send_to",
+                other => {
+                    return Err(format!(
+                        "unknown send direction '{other}' — use 'as' or 'to'"
+                    ));
+                }
+            };
+            parse_chat_send(action, &mut rest)
+        }
+        other => Err(format!(
+            "unknown operation '{other}' — the operations are history, state and send"
+        )),
+    }
+}
+
+fn parse_chat_history(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTail, String> {
+    let mut user = crate::users::ADMIN_USER_NAME.to_string();
+    let mut limit = None;
+    let mut before = None;
+    let mut after = None;
+    let mut thread = None;
+    while let Some(token) = rest.next() {
+        let (name, inline) = match grammar::read_token(token)? {
+            grammar::Token::Help => return Ok(ChatTail::Help),
+            grammar::Token::Flag { name, inline } => (name, inline),
+        };
+        let value = grammar::flag_value(name, inline, rest)?;
+        match name {
+            "user" => user = value,
+            "limit" => limit = Some(chat_number(name, &value, "rows")?),
+            "before" => before = Some(chat_number(name, &value, "ids")?),
+            "after" => after = Some(chat_number(name, &value, "ids")?),
+            "thread" => thread = Some(chat_number(name, &value, "ids")?),
+            other => return Err(grammar::unknown_flag(other, "chat history")),
+        }
+    }
+    let mut args = chat_args("history", &user);
+    if let Some(value) = limit {
+        args.insert("limit".to_string(), serde_json::json!(value));
+    }
+    if let Some(value) = before {
+        args.insert("before".to_string(), serde_json::json!(value));
+    }
+    if let Some(value) = after {
+        args.insert("after".to_string(), serde_json::json!(value));
+    }
+    if let Some(value) = thread {
+        args.insert("thread".to_string(), serde_json::json!(value));
+    }
+    Ok(ChatTail::Call(serde_json::Value::Object(args)))
+}
+
+fn parse_chat_state(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTail, String> {
+    let mut user = crate::users::ADMIN_USER_NAME.to_string();
+    while let Some(token) = rest.next() {
+        let (name, inline) = match grammar::read_token(token)? {
+            grammar::Token::Help => return Ok(ChatTail::Help),
+            grammar::Token::Flag { name, inline } => (name, inline),
+        };
+        let value = grammar::flag_value(name, inline, rest)?;
+        match name {
+            "user" => user = value,
+            other => return Err(grammar::unknown_flag(other, "chat state")),
+        }
+    }
+    Ok(ChatTail::Call(serde_json::Value::Object(chat_args(
+        "state", &user,
+    ))))
+}
+
+fn parse_chat_send(
+    action: &str,
+    rest: &mut std::slice::Iter<'_, String>,
+) -> Result<ChatTail, String> {
+    let mut user = crate::users::ADMIN_USER_NAME.to_string();
+    let mut reply_to = None;
+    let mut idempotency_key = None;
+    let mut text: Vec<String> = Vec::new();
+    while let Some(token) = rest.next() {
+        if grammar::is_help(token) {
+            return Ok(ChatTail::Help);
+        }
+        if token == "--" {
+            text.extend(rest.cloned());
+            break;
+        }
+        let Ok(grammar::Token::Flag { name, inline }) = grammar::read_token(token) else {
+            text.push(token.clone());
+            text.extend(rest.cloned());
+            break;
+        };
+        let value = grammar::flag_value(name, inline, rest)?;
+        match name {
+            "user" => user = value,
+            "reply-to" => reply_to = Some(chat_number(name, &value, "ids")?),
+            "idempotency-key" => idempotency_key = Some(value),
+            other => return Err(grammar::unknown_flag(other, "chat send")),
+        }
+    }
+    if text.is_empty() {
+        return Err(
+            "no message text was given — the message is one or more tokens after the flags"
+                .to_string(),
+        );
+    }
+    let mut args = chat_args(action, &user);
+    args.insert(
+        "text".to_string(),
+        serde_json::json!(resolve_chat_media_paths(&text.join(" "))),
+    );
+    if let Some(value) = reply_to {
+        args.insert("reply_to".to_string(), serde_json::json!(value));
+    }
+    if let Some(value) = idempotency_key {
+        args.insert("idempotency_key".to_string(), serde_json::json!(value));
+    }
+    Ok(ChatTail::Call(serde_json::Value::Object(args)))
+}
+
+fn chat_args(action: &str, user: &str) -> serde_json::Map<String, serde_json::Value> {
+    let mut args = serde_json::Map::new();
+    args.insert("action".to_string(), serde_json::json!(action));
+    args.insert("user".to_string(), serde_json::json!(user));
+    args
+}
+
+fn chat_number(flag: &str, value: &str, unit: &str) -> Result<i64, String> {
+    value
+        .parse::<i64>()
+        .map_err(|_| grammar::bad_number(flag, unit))
+}
+
+/// Resolve the relative local paths inside media markers in a message text against this command's
+/// directory, so the product reads them where the caller meant. URLs and absolute paths stay as
+/// written.
+fn resolve_chat_media_paths(text: &str) -> String {
+    crate::channels::MEDIA_MARKER_RE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            let (_, path) = crate::channels::parse_media_marker(caps);
+            if crate::util::http::address_of(path).is_some()
+                || std::path::Path::new(path).is_absolute()
+            {
+                return caps[0].to_string();
+            }
+            let kind = caps.name("kind").map_or("", |matched| matched.as_str());
+            format!("[{kind}:{}]", resolve_against_cwd(path))
+        })
+        .into_owned()
+}
+
+/// `mahbot chat -h`: the operations, their flags and the shared contract.
+fn chat_help() -> String {
+    let mut out =
+        String::from("mahbot chat — read and send the user's chat in the RUNNING product\n");
+    out.push_str(&running_contract_help(""));
+    out.push_str(
+        "\nUsage: mahbot chat history [--user <name>] [--limit N] [--before <id>] \
+         [--after <id>] [--thread <id>]\n       \
+         mahbot chat state [--user <name>]\n       \
+         mahbot chat send as [--user <name>] [--reply-to <id>] \
+         [--idempotency-key <key>] <text...>\n       \
+         mahbot chat send to [--user <name>] [--reply-to <id>] \
+         [--idempotency-key <key>] <text...>\n\n\
+         `history` reads the user's visible log, `state` reports whether a turn is running and \
+         what is active, and `send as` delivers a message from the user to their assistant while \
+         `send to` delivers one to the user from the system. `--user` defaults to `admin`.\n",
+    );
+    out.push_str(
+        "\nOperations:\n  \
+         history                  The user's visible log, oldest first; default the last 30\n  \
+         state                    The chat state: turn, active rows, live agents and counters\n  \
+         send as                  Send a message as the user to their assistant\n  \
+         send to                  Send a message to the user from the system\n",
+    );
+    out.push_str(
+        "\nFlags:\n  \
+         --user <name>            The account whose chat is read or sent to; default `admin`\n  \
+         --limit N                history: at most N rows, 1 to 1000; default 30\n  \
+         --before <id>            history: rows before the message with this id\n  \
+         --after <id>             history: rows after the message with this id\n  \
+         --thread <id>            history: one thread, any row of it\n  \
+         --reply-to <id>          send: answer the message with this id\n  \
+         --idempotency-key <key>  send: an accepted key makes a repeat a no-op\n  \
+         <text...>                send: the message text — the remaining tokens joined by a \
+         space; a leading `--` ends the flags; a relative path inside a media marker resolves \
+         where this command runs\n  \
+         -h, --help               Print this help and exit\n",
+    );
+    out.push_str(exit_class_help());
+    out.push_str(OUTPUT_HELP);
+    out
+}
+
 /// The directory this call's produced files go into, or `None` when it needs none.
 fn destination(flags: &[Flag], parsed: &Parsed) -> Result<Option<String>, String> {
     let writes_into_it = flags
@@ -2988,10 +3252,12 @@ mod tests {
             Some(EntryPoint::Chrome)
         ));
         assert!(matches!(entry_point(Some("ask")), Some(EntryPoint::Ask)));
+        assert!(matches!(entry_point(Some("chat")), Some(EntryPoint::Chat)));
         for word in [
             "paused",
             "chrome",
             "ask",
+            "chat",
             "debug",
             "trace",
             "bench-openrouter",
@@ -4086,5 +4352,135 @@ mod tests {
             Some(expected.to_string_lossy().as_ref()),
             "a relative `@` resolves where the command runs"
         );
+    }
+
+    fn chat_tokens(tokens: &[&str]) -> Vec<String> {
+        tokens.iter().map(ToString::to_string).collect()
+    }
+
+    /// The arguments one `chat` command line carries, read back as the instance reads them.
+    fn chat_call(tokens: &[&str]) -> serde_json::Value {
+        match parse_chat(&chat_tokens(tokens)) {
+            Ok(ChatTail::Call(args)) => args,
+            _ => panic!("{tokens:?} must parse into a call"),
+        }
+    }
+
+    #[test]
+    fn chat_parses_history_state_and_send_into_the_instance_arguments() {
+        let history = chat_call(&["history"]);
+        assert_eq!(history["action"], "history");
+        assert_eq!(history["user"], "admin");
+        assert!(history.get("limit").is_none());
+
+        let history = chat_call(&[
+            "history", "--user", "alice", "--limit", "5", "--before", "10", "--after", "2",
+            "--thread", "7",
+        ]);
+        assert_eq!(history["action"], "history");
+        assert_eq!(history["user"], "alice");
+        assert_eq!(history["limit"], 5);
+        assert_eq!(history["before"], 10);
+        assert_eq!(history["after"], 2);
+        assert_eq!(history["thread"], 7);
+
+        let state = chat_call(&["state", "--user=bob"]);
+        assert_eq!(state["action"], "state");
+        assert_eq!(state["user"], "bob");
+
+        let send_as = chat_call(&[
+            "send",
+            "as",
+            "--user",
+            "alice",
+            "--reply-to",
+            "3",
+            "--idempotency-key",
+            "k1",
+            "hello",
+            "world",
+        ]);
+        assert_eq!(send_as["action"], "send_as");
+        assert_eq!(send_as["user"], "alice");
+        assert_eq!(send_as["text"], "hello world");
+        assert_eq!(send_as["reply_to"], 3);
+        assert_eq!(send_as["idempotency_key"], "k1");
+
+        let send_to = chat_call(&["send", "to", "just", "this"]);
+        assert_eq!(send_to["action"], "send_to");
+        assert_eq!(send_to["user"], "admin");
+        assert_eq!(send_to["text"], "just this");
+        assert!(send_to.get("reply_to").is_none());
+        assert!(send_to.get("idempotency_key").is_none());
+
+        // The core judges the limit's range: the parser hands the number on.
+        let history = chat_call(&["history", "--limit", "0"]);
+        assert_eq!(history["limit"], 0);
+
+        // A leading `--` ends the flags, so a message may start with `--`.
+        let send_as = chat_call(&["send", "as", "--", "--not-a-flag", "hi"]);
+        assert_eq!(send_as["text"], "--not-a-flag hi");
+    }
+
+    #[test]
+    fn chat_refuses_misuse_and_answers_help_at_any_operation() {
+        for tokens in [
+            Vec::<&str>::new(),
+            vec!["bogus"],
+            vec!["history", "--limit", "x"],
+            vec!["history", "--before", "x"],
+            vec!["history", "--bogus", "x"],
+            vec!["state", "--limit", "5"],
+            vec!["send"],
+            vec!["send", "sideways", "hi"],
+            vec!["send", "as"],
+            vec!["send", "as", "--bogus", "hi"],
+            vec!["send", "as", "--reply-to", "x", "hi"],
+        ] {
+            let owned = chat_tokens(&tokens);
+            assert!(
+                matches!(parse_chat(&owned), Err(_)),
+                "{tokens:?} must be misuse"
+            );
+        }
+        for tokens in [
+            vec!["-h"],
+            vec!["--help"],
+            vec!["history", "-h"],
+            vec!["state", "--help"],
+            vec!["send", "-h"],
+            vec!["send", "as", "--help"],
+            vec!["send", "to", "-h"],
+        ] {
+            let owned = chat_tokens(&tokens);
+            assert!(
+                matches!(parse_chat(&owned), Ok(ChatTail::Help)),
+                "{tokens:?} must be help"
+            );
+        }
+    }
+
+    #[test]
+    fn chat_send_resolves_relative_media_marker_paths_and_leaves_urls_alone() {
+        let absolute = std::env::temp_dir().join("b.txt");
+        let absolute_marker = format!("[FILE:{}]", absolute.display());
+        let args = chat_call(&[
+            "send",
+            "as",
+            "look",
+            "[IMAGE:pics/a.png]",
+            absolute_marker.as_str(),
+            "[VIDEO:https://example.com/c.mp4]",
+        ]);
+        let expected = std::env::current_dir()
+            .expect("a working directory")
+            .join("pics/a.png");
+        let text = args["text"].as_str().expect("text");
+        assert!(
+            text.contains(&format!("[IMAGE:{}]", expected.to_string_lossy())),
+            "{text}"
+        );
+        assert!(text.contains(&absolute_marker), "{text}");
+        assert!(text.contains("[VIDEO:https://example.com/c.mp4]"), "{text}");
     }
 }

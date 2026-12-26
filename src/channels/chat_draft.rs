@@ -7,7 +7,6 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use serde::{Deserialize, Serialize};
 
-use crate::channels::ReplyReference;
 use crate::util::UnwrapPoison;
 
 const DRAFT_FILE_NAME: &str = "chat-draft.json";
@@ -17,7 +16,9 @@ const DRAFT_FILE_NAME: &str = "chat-draft.json";
 pub(crate) struct ChatDraft {
     #[serde(default)]
     pub(crate) text: String,
-    pub(crate) reply: Option<ReplyReference>,
+    /// The row id being replied to; an old draft holding a reply object fails to deserialize and
+    /// resets to no draft.
+    pub(crate) reply: Option<i64>,
 }
 
 impl ChatDraft {
@@ -72,7 +73,7 @@ impl DraftStore {
         Arc::new(DraftStore::load(path))
     }
 
-    pub(crate) fn set(&self, text: String, reply: Option<ReplyReference>) {
+    pub(crate) fn set(&self, text: String, reply: Option<i64>) {
         if self.path.is_none() {
             return;
         }
@@ -130,10 +131,6 @@ mod tests {
         (dir, store)
     }
 
-    fn reply(author: &str) -> ReplyReference {
-        ReplyReference::new(author, "snippet")
-    }
-
     #[test]
     fn legacy_per_workspace_file_loads_as_no_draft_and_is_removed() {
         let dir = tempfile::tempdir().unwrap();
@@ -166,12 +163,23 @@ mod tests {
     fn a_reply_without_text_is_a_draft() {
         let (dir, store) = temp_store();
         let path = dir.path().join(DRAFT_FILE_NAME);
-        store.set(String::new(), Some(reply("Assistant")));
+        store.set(String::new(), Some(7));
         store.persist();
         assert!(path.exists());
-        assert_eq!(
-            DraftStore::at(Some(path)).get().reply,
-            Some(reply("Assistant"))
-        );
+        assert_eq!(DraftStore::at(Some(path)).get().reply, Some(7));
+    }
+
+    #[test]
+    fn an_old_reply_reference_draft_resets_to_default_and_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(DRAFT_FILE_NAME);
+        std::fs::write(
+            &path,
+            r#"{"text":"hello","reply":{"author":"Assistant","snippet":"snippet"}}"#,
+        )
+        .unwrap();
+        let store = DraftStore::at(Some(path.clone()));
+        assert!(store.get().is_empty());
+        assert!(!path.exists(), "the incompatible draft must not linger");
     }
 }

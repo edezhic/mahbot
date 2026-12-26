@@ -1298,6 +1298,7 @@ async fn attachment_message_reply_carries_reference() {
         "chat": { "id": 100, "type": "private" },
         "photo": [{ "file_id": "x", "width": 1, "height": 1 }],
         "reply_to_message": {
+            "message_id": 5,
             "from": { "username": "bob" },
             "photo": [{ "file_id": "y", "width": 1, "height": 1 }]
         }
@@ -1312,6 +1313,45 @@ async fn attachment_message_reply_carries_reference() {
     assert_eq!(reply.snippet, "[Photo]");
     assert_eq!(ctx.chat_id, "100");
     assert_eq!(ctx.message_id, 7);
+    assert_eq!(ctx.reply_to_message_id, Some(5));
+}
+
+/// An inbound reply carries the platform id of the message it answers into the channel message.
+#[tokio::test]
+async fn inbound_reply_carries_the_platform_message_id() {
+    let ch = test_channel().await;
+    let message = serde_json::json!({
+        "message_id": 12,
+        "from": { "id": 1, "username": "alice" },
+        "chat": { "id": 100, "type": "private" },
+        "text": "yes",
+        "reply_to_message": {
+            "message_id": 7,
+            "from": { "username": "bot" },
+            "text": "are you sure?"
+        }
+    });
+    let ctx = ch
+        .extract_message_context(&message)
+        .await
+        .expect("resolve the context")
+        .expect("valid context");
+    assert_eq!(ctx.reply_to_message_id, Some(7));
+    let channel_message = ctx.into_channel_message("yes".to_string());
+    assert_eq!(channel_message.reply_to_message_id, Some(7));
+
+    let message = serde_json::json!({
+        "message_id": 13,
+        "from": { "id": 1, "username": "alice" },
+        "chat": { "id": 100, "type": "private" },
+        "text": "no reply"
+    });
+    let ctx = ch
+        .extract_message_context(&message)
+        .await
+        .expect("resolve the context")
+        .expect("valid context");
+    assert_eq!(ctx.reply_to_message_id, None);
 }
 
 #[test]
@@ -1683,6 +1723,8 @@ struct FakeState {
     files: Mutex<HashMap<String, FakeFile>>,
     transfers: Mutex<(usize, usize)>,
     menu_delay: Mutex<Duration>,
+    next_message_id: Mutex<i64>,
+    fail_send_message_after: Mutex<Option<usize>>,
 }
 
 struct ServedRequest {
@@ -1730,6 +1772,8 @@ impl FakeTelegram {
             files: Mutex::new(HashMap::new()),
             transfers: Mutex::new((0, 0)),
             menu_delay: Mutex::new(Duration::ZERO),
+            next_message_id: Mutex::new(100),
+            fail_send_message_after: Mutex::new(None),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let accept = std::thread::spawn({
@@ -1766,6 +1810,15 @@ impl FakeTelegram {
     }
     fn set_menu_delay(&self, delay: Duration) {
         *self.state.menu_delay.lock().expect("fake menu delay lock") = delay;
+    }
+
+    /// Let `successes` `sendMessage` calls through, then answer every later one with a failure.
+    fn fail_sends_after(&self, successes: usize) {
+        *self
+            .state
+            .fail_send_message_after
+            .lock()
+            .expect("fake send failure lock") = Some(successes);
     }
 
     pub(crate) fn push_batch(&self, token: &str, updates: Vec<serde_json::Value>) {
@@ -1938,13 +1991,16 @@ fn serve(mut stream: TcpStream, state: &FakeState) {
         ),
         "getUpdates" => serve_get_updates(&mut stream, state, token, &request),
         "sendMessage" => serve_send_message(&mut stream, state, &request),
-        "sendDocument" | "sendPhoto" | "sendAudio" => respond(
-            &mut stream,
-            &serde_json::json!({
-                "ok": true,
-                "result": { "message_id": 1, "chat": { "id": 5 }, "date": 0 },
-            }),
-        ),
+        "sendDocument" | "sendPhoto" | "sendAudio" => {
+            let message_id = next_message_id(state);
+            respond(
+                &mut stream,
+                &serde_json::json!({
+                    "ok": true,
+                    "result": { "message_id": message_id, "chat": { "id": 5 }, "date": 0 },
+                }),
+            );
+        }
         "getFile" => serve_get_file(&mut stream, state, &request),
         "setMessageReaction" | "answerCallbackQuery" | "sendChatAction" => {
             respond(
@@ -2067,7 +2123,36 @@ fn pop_batch(state: &FakeState, token: &str) -> Option<Vec<serde_json::Value>> {
         .and_then(VecDeque::pop_front)
 }
 
+fn next_message_id(state: &FakeState) -> i64 {
+    let mut id = state.next_message_id.lock().expect("fake message id lock");
+    *id += 1;
+    *id
+}
+
+fn send_message_should_fail(state: &FakeState) -> bool {
+    let mut remaining = state
+        .fail_send_message_after
+        .lock()
+        .expect("fake send failure lock");
+    match *remaining {
+        Some(0) => true,
+        Some(n) => {
+            *remaining = Some(n - 1);
+            false
+        }
+        None => false,
+    }
+}
+
 fn serve_send_message(stream: &mut TcpStream, state: &FakeState, request: &FakeRequest) {
+    if send_message_should_fail(state) {
+        respond_status(
+            stream,
+            "500 Internal Server Error",
+            &serde_json::json!({ "ok": false, "description": "boom" }),
+        );
+        return;
+    }
     let body = serde_json::from_slice::<serde_json::Value>(&request.body).ok();
     if let Some(text) = body
         .as_ref()
@@ -2091,11 +2176,12 @@ fn serve_send_message(stream: &mut TcpStream, state: &FakeState, request: &FakeR
             .expect("fake sendMessage targets")
             .push(target);
     }
+    let message_id = next_message_id(state);
     respond(
         stream,
         &serde_json::json!({
             "ok": true,
-            "result": { "message_id": 1, "chat": { "id": 5 }, "date": 0 },
+            "result": { "message_id": message_id, "chat": { "id": 5 }, "date": 0 },
         }),
     );
 }
@@ -2161,9 +2247,13 @@ fn read_body(stream: &mut TcpStream, head: FakeHead) -> Option<FakeRequest> {
 }
 
 fn respond(stream: &mut TcpStream, body: &serde_json::Value) {
+    respond_status(stream, "200 OK", body);
+}
+
+fn respond_status(stream: &mut TcpStream, status: &str, body: &serde_json::Value) {
     let text = body.to_string();
     let head = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         text.len()
     );
     let _ = stream.write_all(head.as_bytes());
@@ -3731,6 +3821,74 @@ async fn literal_send_delivers_text_verbatim_without_reading_markers() {
         .await
         .unwrap();
     assert_eq!(total, 0, "no refusal row: {rows:?}");
+}
+
+/// Every outbound message reports the platform ids it was delivered as, text and attachments in
+/// send order, with the recipient's chat and topic.
+#[tokio::test]
+async fn outbound_send_reports_the_platform_message_ids() {
+    crate::users::test_util::init_test_store().await;
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    let telegram = fake_channel(&fake);
+
+    let outcome = telegram
+        .send(&SendMessage::new("hello".to_string(), "42:99".to_string()))
+        .await
+        .expect("text is delivered");
+    assert_eq!(
+        outcome.deliveries,
+        vec![DeliveryRef::new(NAME, "42", Some("99".to_string()), 101)]
+    );
+
+    let dir = tempfile::tempdir().unwrap();
+    let clip = dir.path().join("clip.mov");
+    std::fs::write(&clip, b"fake-mov-bytes").unwrap();
+    let outcome = telegram
+        .send(&SendMessage::new(
+            format!("see [VIDEO:{}]", clip.display()),
+            "42".to_string(),
+        ))
+        .await
+        .expect("text and video are delivered");
+    assert_eq!(
+        outcome.deliveries,
+        vec![
+            DeliveryRef::new(NAME, "42", None, 102),
+            DeliveryRef::new(NAME, "42", None, 103),
+        ]
+    );
+
+    let outcome = telegram
+        .send(&SendMessage::new("verbatim".to_string(), "42".to_string()).literal())
+        .await
+        .expect("literal text is delivered");
+    assert_eq!(
+        outcome.deliveries,
+        vec![DeliveryRef::new(NAME, "42", None, 104)]
+    );
+}
+
+/// A text send that fails partway still reports the ids the platform accepted, so the reply that
+/// landed is not lost.
+#[tokio::test]
+async fn a_partial_text_send_failure_keeps_the_delivered_ids() {
+    crate::users::test_util::init_test_store().await;
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    let telegram = fake_channel(&fake);
+    fake.fail_sends_after(1);
+    let long = "a".repeat(TELEGRAM_MAX_MESSAGE_LENGTH + 100);
+
+    let failure = telegram
+        .send(&SendMessage::new(long, "42".to_string()))
+        .await
+        .expect_err("the second chunk fails");
+    assert_eq!(
+        failure.deliveries,
+        vec![DeliveryRef::new(NAME, "42", None, 101)]
+    );
+    assert!(failure.delivered);
+    assert!(failure.to_string().contains("sendMessage failed"));
+    assert_eq!(fake.sent_texts().len(), 1);
 }
 
 /// The channel answers its own control plane through the interface: a command is handled and

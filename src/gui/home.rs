@@ -3,9 +3,7 @@
 use crate::ChatDirection;
 use crate::Role;
 use crate::audio::voice::RecordingEvent;
-use crate::channels::ReplyReference;
-use crate::channels::chat_history::ChatHistoryEntry;
-use crate::channels::reply::agent_author_label;
+use crate::chat::ChatMessage;
 use crate::util::normalize_reply_text;
 use chrono::{DateTime, Utc};
 use futures_util::SinkExt;
@@ -34,84 +32,113 @@ const FOCUS_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 const TYPING_TICK: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// One history page: the default load and each "Load older" request.
+const HISTORY_PAGE: i64 = crate::chat::DEFAULT_LIMIT;
+
+/// The most rows the page loads in total before "Load older" goes away.
+const HISTORY_CEILING: i64 = crate::chat::MAX_LIMIT;
+
 pub(super) const CHAT_SCROLL_ID: Id = Id::new("home_chat_scroll");
 
 const CHAT_COMPOSER_ID: Id = Id::new("home_chat_composer");
 
+/// One burst part's parsed markdown and attachments.
 #[derive(Debug, Clone)]
-struct DisplayMessage {
-    /// Row id in storage, `None` for an on-screen-only entry; only the `Some` ones a load replaces.
-    pub id: Option<i64>,
-    pub message_id: String,
-    pub content: String,
-    pub direction: ChatDirection,
-    pub agent_role: Option<String>,
-    /// For the time label and reconciliation: the stored row's own, or the event's instant.
-    pub timestamp: Option<String>,
-    pub reply_reference: Option<ReplyReference>,
-    pub md_items: Vec<iced::widget::markdown::Item>,
-    pub attachments: Vec<super::media_markers::MediaAttachment>,
-    /// An optimistic placeholder the `ChatEvent::Message` handler replaces.
-    pub is_optimistic: bool,
+struct DisplayPart {
+    text: String,
+    md_items: Vec<iced::widget::markdown::Item>,
+    attachments: Vec<super::media_markers::MediaAttachment>,
 }
 
-/// Build a [`DisplayMessage`] from raw parts: media-preprocessed content and parsed markdown
-/// (skipped for divider rows). Markers resolve against the admin's personal workspace; a reference
-/// target, or a file that has gone, becomes an attachment.
+#[derive(Debug, Clone)]
+struct DisplayMessage {
+    /// Row id in `messages`; optimistic placeholders live in a negative local range.
+    pub id: i64,
+    /// The visible text: burst parts joined by their divider, never the service separator.
+    pub content: String,
+    pub direction: ChatDirection,
+    pub role: Option<String>,
+    /// For the time label and reconciliation: the stored row's own, or the event's instant.
+    pub timestamp: Option<String>,
+    pub reply_to: Option<i64>,
+    pub parts: Vec<DisplayPart>,
+    /// An optimistic placeholder the `ChatEvent::Message` handler replaces.
+    pub is_optimistic: bool,
+    /// Row status on user rows when non-empty (`done`, `queued`, `running`, …).
+    pub status: Option<String>,
+    /// The normalized snippet shown when this message is replied to.
+    pub text_for_quote: String,
+}
+
+/// Build a [`DisplayMessage`] from raw parts: each burst part is parsed on its own so the service
+/// separator line never reaches the view. Markers resolve against the admin's personal workspace;
+/// a reference target, or a file that has gone, becomes an attachment.
 #[expect(clippy::too_many_arguments)]
 fn display_message(
-    id: Option<i64>,
-    message_id: String,
-    content: String,
+    id: i64,
+    content: &str,
     direction: ChatDirection,
-    agent_role: Option<String>,
+    role: Option<String>,
     timestamp: Option<String>,
-    reply_reference: Option<ReplyReference>,
+    reply_to: Option<i64>,
+    status: Option<String>,
     is_optimistic: bool,
 ) -> DisplayMessage {
-    let (md_items, attachments) = if direction == ChatDirection::Divider {
-        (Vec::new(), Vec::new())
-    } else {
-        let workspace = HomeState::conversation_workspace_path();
-        super::media_markers::parse_body(&content, Some(&workspace))
-    };
+    let workspace = HomeState::conversation_workspace_path();
+    let parts = crate::chat::burst_parts(content)
+        .into_iter()
+        .map(|part| {
+            let (md_items, attachments) = super::media_markers::parse_body(part, Some(&workspace));
+            DisplayPart {
+                text: part.to_string(),
+                md_items,
+                attachments,
+            }
+        })
+        .collect();
+    let text_for_quote =
+        normalize_reply_text(&content.replace(crate::channels::GROUP_PART_SEPARATOR, "\n"));
     DisplayMessage {
         id,
-        message_id,
-        content,
+        content: crate::chat::human_text(content),
         direction,
-        agent_role,
+        role,
         timestamp,
-        reply_reference,
-        md_items,
-        attachments,
+        reply_to,
+        parts,
         is_optimistic,
+        status,
+        text_for_quote,
     }
 }
 
-impl From<ChatHistoryEntry> for DisplayMessage {
-    fn from(entry: ChatHistoryEntry) -> Self {
-        let ChatHistoryEntry {
-            id,
-            message_id,
-            content,
-            direction,
-            agent_role,
-            timestamp,
-            reply_reference,
-            ..
-        } = entry;
+impl From<ChatMessage> for DisplayMessage {
+    fn from(message: ChatMessage) -> Self {
+        let direction = if message.direction == crate::chat::DIRECTION_USER {
+            ChatDirection::User
+        } else if message.direction == crate::chat::DIRECTION_SYSTEM {
+            ChatDirection::System
+        } else {
+            ChatDirection::Agent
+        };
         display_message(
-            Some(id),
-            message_id,
-            content,
+            message.id,
+            &message.display,
             direction,
-            agent_role,
-            timestamp,
-            reply_reference,
+            message.role,
+            Some(message.created_at),
+            message.reply_to,
+            (!message.status.is_empty()).then_some(message.status),
             false,
         )
     }
+}
+
+/// The pending reply-to: the target row id and the snippet shown in the composer preview.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PendingReply {
+    id: i64,
+    snippet: String,
 }
 
 /// Whether `user_name`'s traffic in `workspace` belongs to the admin's own conversation: the admin,
@@ -158,40 +185,18 @@ async fn pick_attachment_files() -> Result<Option<Vec<std::path::PathBuf>>, Stri
         .map_err(|error| format!("The file chooser could not be opened: {error}"))
 }
 
-/// Derive the [`ReplyReference`] for a reply-to action: user messages resolve to the admin's name,
-/// agent messages use the shared author-label derivation. Author and snippet get angle brackets
-/// stripped.
-#[must_use]
-fn reply_reference_for(
-    direction: ChatDirection,
-    agent_role: Option<&str>,
-    content: &str,
-) -> ReplyReference {
-    let author = if direction == ChatDirection::User {
-        crate::users::ADMIN_USER_NAME.to_string()
-    } else {
-        agent_author_label(agent_role)
-    };
-    ReplyReference::new(
-        author.replace(['<', '>'], ""),
-        normalize_reply_text(content),
-    )
-}
-
-fn reply_lead_row(reply: &ReplyReference) -> iced::widget::Row<'_, HomeMessage> {
+fn reply_lead_row(snippet: &str) -> iced::widget::Row<'_, HomeMessage> {
     row![
         lucide::reply::<iced::Theme, iced::Renderer>()
             .size(theme::TEXT_12)
             .color(theme::ACCENT),
-        text(&reply.snippet)
-            .size(theme::TEXT_11)
-            .color(theme::TEXT_MUTED),
+        text(snippet).size(theme::TEXT_11).color(theme::TEXT_MUTED),
     ]
     .spacing(theme::SPACE_4)
     .align_y(Alignment::Center)
 }
 
-fn reply_preview(reply: &ReplyReference) -> Element<'_, HomeMessage> {
+fn reply_preview(reply: &PendingReply) -> Element<'_, HomeMessage> {
     let dismiss = button(
         lucide::x::<iced::Theme, iced::Renderer>()
             .size(theme::composer_icon(theme::TEXT_12))
@@ -201,7 +206,7 @@ fn reply_preview(reply: &ReplyReference) -> Element<'_, HomeMessage> {
     .style(theme::icon_button_style(false))
     .padding(theme::PAD_2);
     container(
-        reply_lead_row(reply)
+        reply_lead_row(&reply.snippet)
             .push(Space::new().width(Length::Fill))
             .push(dismiss),
     )
@@ -209,6 +214,16 @@ fn reply_preview(reply: &ReplyReference) -> Element<'_, HomeMessage> {
     .style(theme::surface_container_style)
     .width(Length::Fill)
     .into()
+}
+
+/// The thin muted rule drawn between a message's burst parts.
+fn divider_rule(_: &iced::Theme) -> rule::Style {
+    rule::Style {
+        color: theme::TEXT_MUTED,
+        radius: 0.0.into(),
+        fill_mode: rule::FillMode::Padded(0),
+        snap: true,
+    }
 }
 
 /// A composer toolbar icon button, muted and inert when `on_press` is `None`.
@@ -314,17 +329,27 @@ pub enum HomeMessage {
         generation: u64,
         text: String,
         attachments: Vec<super::attachment::Attachment>,
-        optimistic_id: Option<String>,
+        optimistic_id: Option<i64>,
         has_voice: bool,
         result: Result<(), String>,
     },
     /// The conversation loaded in one read. `generation` is the counter the read was issued under:
     /// a result whose generation is no longer current is dropped.
     HistoryLoaded {
-        entries: Vec<ChatHistoryEntry>,
+        entries: Vec<ChatMessage>,
         generation: u64,
     },
     HistoryLoadError {
+        generation: u64,
+        error: String,
+    },
+    /// Load one page older than the oldest loaded row.
+    LoadOlder,
+    OlderLoaded {
+        entries: Vec<ChatMessage>,
+        generation: u64,
+    },
+    OlderLoadError {
         generation: u64,
         error: String,
     },
@@ -335,12 +360,9 @@ pub enum HomeMessage {
     FileRevealed(Result<(), String>),
     ClearChat,
     CopyMessage(String),
-    /// Reply to a message: capture its author and snippet as the pending reference and focus the
-    /// composer. Carries only what derives them, not the parsed [`DisplayMessage`].
+    /// Reply to a message: remember its row id and normalized snippet and focus the composer.
     ReplyTo {
-        direction: ChatDirection,
-        agent_role: Option<String>,
-        content: String,
+        id: i64,
     },
     CancelReply,
     /// A draft debounce settled — persist it. `generation` was captured when the edit was staged; a
@@ -371,8 +393,17 @@ pub struct HomeState {
     /// Load counter: a superseded generation is dropped, so a slow load never overwrites a newer
     /// one.
     history_gen: u64,
+    /// Load-older counter: bumped by every older request, refresh and clear.
+    older_gen: u64,
+    older_loading: bool,
+    /// Whether an older page exists and the 1000-row ceiling is not reached.
+    older_has_more: bool,
+    /// Stored rows loaded in the current history window.
+    loaded_history_rows: i64,
     messages: Vec<DisplayMessage>,
-    seen_ids: HashSet<String>,
+    seen_ids: HashSet<i64>,
+    /// Next negative local optimistic id.
+    next_optimistic_id: i64,
     editor_content: super::editor_widget::EditorBuffer,
     /// Files and images for the next send; a draft is text and its reply only, never these.
     attachments: Vec<super::attachment::Attachment>,
@@ -386,9 +417,9 @@ pub struct HomeState {
     sending_gen: u64,
     auto_scroll_enabled: bool,
     undo_stack: super::common::UndoStack,
-    /// {author, snippet} being replied to; `Some` while the preview shows, cleared on send, cancel
-    /// or clear.
-    pending_reply: Option<ReplyReference>,
+    /// The row being replied to; `Some` while a reply is pending, cleared on send, cancel or
+    /// clear.
+    pending_reply: Option<PendingReply>,
     drafts: Arc<crate::channels::chat_draft::DraftStore>,
     draft_save: super::common::DebounceState,
     /// Failure of the last read, rendered in place of the empty-chat hint so it is never mistaken
@@ -458,8 +489,13 @@ impl HomeState {
     pub fn new() -> Self {
         Self {
             history_gen: 0,
+            older_gen: 0,
+            older_loading: false,
+            older_has_more: false,
+            loaded_history_rows: 0,
             messages: Vec::new(),
             seen_ids: HashSet::new(),
+            next_optimistic_id: 0,
             editor_content: super::editor_widget::EditorBuffer::with_text(
                 "",
                 Some(super::highlight::HighlightLanguage::Markdown),
@@ -507,18 +543,24 @@ impl HomeState {
         self.pending_focus = true;
     }
 
-    /// Load the conversation. One read carries all the cap keeps: nothing older exists.
+    /// Load the conversation's latest page.
     fn refresh_history(&mut self) -> Task<HomeMessage> {
         self.history_gen = self.history_gen.wrapping_add(1);
+        self.older_gen = self.older_gen.wrapping_add(1);
+        self.older_loading = false;
         let generation = self.history_gen;
-        let workspace = Self::conversation_workspace();
+        let user = crate::users::ADMIN_USER_NAME.to_string();
         Task::perform(
             async move {
-                let store = crate::channels::chat_history::store();
-                store
-                    .load_conversation(crate::users::ADMIN_USER_NAME, &workspace)
-                    .await
-                    .map_err(|e| e.to_string())
+                crate::chat::history(&crate::chat::HistoryQuery {
+                    user,
+                    limit: Some(HISTORY_PAGE),
+                    before: None,
+                    after: None,
+                    thread: None,
+                })
+                .await
+                .map_err(|e| e.to_string())
             },
             move |result| match result {
                 Ok(entries) => HomeMessage::HistoryLoaded {
@@ -533,24 +575,141 @@ impl HomeState {
         )
     }
 
+    /// Whether the "Load older" control should be shown: an older page exists and the ceiling is
+    /// not reached.
+    fn load_older_visible(&self) -> bool {
+        self.older_has_more && self.loaded_history_rows < HISTORY_CEILING
+    }
+
+    /// Request one page older than the oldest loaded row.
+    fn load_older(&mut self) -> Task<HomeMessage> {
+        if self.older_loading || !self.load_older_visible() {
+            return Task::none();
+        }
+        let Some(oldest) = self
+            .messages
+            .iter()
+            .find(|m| !m.is_optimistic)
+            .map(|m| m.id)
+        else {
+            return Task::none();
+        };
+        self.older_gen = self.older_gen.wrapping_add(1);
+        let generation = self.older_gen;
+        self.older_loading = true;
+        let user = crate::users::ADMIN_USER_NAME.to_string();
+        // Never request past the ceiling: the last page may be shorter than a full page.
+        let limit = HISTORY_PAGE.min(HISTORY_CEILING - self.loaded_history_rows);
+        Task::perform(
+            async move {
+                crate::chat::history(&crate::chat::HistoryQuery {
+                    user,
+                    limit: Some(limit),
+                    before: Some(oldest),
+                    after: None,
+                    thread: None,
+                })
+                .await
+                .map_err(|e| e.to_string())
+            },
+            move |result| match result {
+                Ok(entries) => HomeMessage::OlderLoaded {
+                    entries,
+                    generation,
+                },
+                Err(e) => HomeMessage::OlderLoadError {
+                    generation,
+                    error: e,
+                },
+            },
+        )
+    }
+
+    /// The "Load older" control, disabled while a page is in flight.
+    fn load_older_control(&self) -> Option<Element<'_, HomeMessage>> {
+        if !self.load_older_visible() {
+            return None;
+        }
+        let loading = self.older_loading;
+        let label = if loading { "Loading…" } else { "Load older" };
+        let on_press = (!loading).then_some(HomeMessage::LoadOlder);
+        Some(
+            container(
+                button(text(label).size(theme::TEXT_12).color(theme::TEXT_MUTED))
+                    .on_press_maybe(on_press)
+                    .style(theme::icon_button_style(loading))
+                    .padding(theme::PAD_4),
+            )
+            .width(Length::Fill)
+            .center_x(Length::Fill)
+            .into(),
+        )
+    }
+
+    /// Prepend one older history page, never duplicating a row already loaded.
+    fn prepend_older(&mut self, entries: Vec<ChatMessage>) {
+        let returned = i64::try_from(entries.len()).unwrap_or(i64::MAX);
+        let mut older: Vec<DisplayMessage> = entries
+            .into_iter()
+            .map(DisplayMessage::from)
+            .filter(|m| !self.seen_ids.contains(&m.id))
+            .collect();
+        let added = i64::try_from(older.len()).unwrap_or(i64::MAX);
+        self.seen_ids.extend(older.iter().map(|m| m.id));
+        older.append(&mut self.messages);
+        self.messages = older;
+        self.loaded_history_rows = self.loaded_history_rows.saturating_add(added);
+        self.older_has_more =
+            returned == HISTORY_PAGE && self.loaded_history_rows < HISTORY_CEILING;
+        self.older_loading = false;
+        self.refresh_pending_reply_snippet();
+    }
+
+    /// Keep the pending reply's snippet in step with the loaded rows: a target not loaded shows no
+    /// preview while its id stays for the send.
+    fn refresh_pending_reply_snippet(&mut self) {
+        let Some(id) = self.pending_reply.as_ref().map(|reply| reply.id) else {
+            return;
+        };
+        let snippet = self
+            .messages
+            .iter()
+            .find(|m| m.id == id)
+            .map(|m| m.text_for_quote.clone())
+            .unwrap_or_default();
+        if let Some(reply) = &mut self.pending_reply {
+            reply.snippet = snippet;
+        }
+    }
+
+    /// The normalized snippet of the loaded row a bubble replies to, if it is on screen.
+    fn reply_quote(&self, reply_to: Option<i64>) -> Option<&str> {
+        reply_to
+            .and_then(|id| self.messages.iter().find(|m| m.id == id))
+            .map(|m| m.text_for_quote.as_str())
+    }
+
+    fn fresh_optimistic_id(&mut self) -> i64 {
+        self.next_optimistic_id -= 1;
+        self.next_optimistic_id
+    }
+
     /// Replace the stored history with `entries`, keeping what is on screen but not stored and
     /// never showing anything twice. Issues no task: the caller batches the snap and onboarding
     /// check.
-    fn replace_stored_history(&mut self, entries: Vec<ChatHistoryEntry>) {
-        let mut kept: Vec<DisplayMessage> = std::mem::take(&mut self.messages)
-            .into_iter()
-            .filter(|m| m.id.is_none())
-            .collect();
+    fn replace_stored_history(&mut self, entries: Vec<ChatMessage>) {
+        let count = i64::try_from(entries.len()).unwrap_or(i64::MAX);
         let stored: Vec<DisplayMessage> = entries.into_iter().map(DisplayMessage::from).collect();
         // Anything the page carries goes in favour of the stored copy: a live arrival and a
         // confirmed pending send both show under the pipeline's id.
-        let stored_ids: HashSet<&str> = stored.iter().map(|m| m.message_id.as_str()).collect();
+        let stored_ids: HashSet<i64> = stored.iter().map(|m| m.id).collect();
+        let mut kept: Vec<DisplayMessage> = std::mem::take(&mut self.messages)
+            .into_iter()
+            .filter(|m| !stored_ids.contains(&m.id))
+            .collect();
         // A pending send shows under its local id, and a lag can drop exactly its confirmation,
         // leaving the bubble while the page brings the row back under the pipeline's id.
         kept.retain(|msg| {
-            if stored_ids.contains(msg.message_id.as_str()) {
-                return false;
-            }
             // Only a pending send is reconciled, and only against a bubble carrying its instant;
             // with nothing to compare, the bubble stays.
             if !msg.is_optimistic {
@@ -578,15 +737,22 @@ impl HomeState {
         }
         self.messages = merged;
         self.seen_ids.clear();
-        self.seen_ids
-            .extend(self.messages.iter().map(|m| m.message_id.clone()));
+        self.seen_ids.extend(self.messages.iter().map(|m| m.id));
+        // A refresh keeps the older pages already loaded: count every loaded stored row, so
+        // load-older resumes after them and never overshoots the ceiling.
+        self.loaded_history_rows =
+            i64::try_from(self.messages.iter().filter(|m| !m.is_optimistic).count())
+                .unwrap_or(i64::MAX);
+        self.older_has_more = count == HISTORY_PAGE && self.loaded_history_rows < HISTORY_CEILING;
+        self.older_loading = false;
+        self.refresh_pending_reply_snippet();
     }
 
     /// Snapshot the composer (text + reply) into the draft store and schedule a debounced persist;
     /// the in-memory mutation is synchronous, so the draft is always current.
     fn capture_draft(&mut self) -> Task<HomeMessage> {
         let text = self.editor_content.text();
-        let reply = self.pending_reply.clone();
+        let reply = self.pending_reply.as_ref().map(|r| r.id);
         self.drafts.set(text, reply);
         self.draft_save
             .trigger(DRAFT_SETTLE_MS)
@@ -596,7 +762,10 @@ impl HomeState {
     fn restore_draft(&mut self) {
         let draft = self.drafts.get();
         self.editor_content.set_text(&draft.text);
-        self.pending_reply = draft.reply;
+        self.pending_reply = draft.reply.map(|id| PendingReply {
+            id,
+            snippet: String::new(),
+        });
     }
 
     fn drop_draft(&mut self) {
@@ -613,83 +782,80 @@ impl HomeState {
     }
 
     /// Replace an optimistic placeholder with the confirmed message: swaps in the real
-    /// [`DisplayMessage`], marks the canonical ID as seen, clears `sending`, returns
+    /// [`DisplayMessage`], marks the canonical id as seen, clears `sending`, returns
     /// `Some(snap_task)`. A stored copy already on screen means the placeholder is removed instead.
     /// `None` only when no optimistic placeholder matched.
     #[expect(clippy::too_many_arguments)]
     fn replace_optimistic(
         &mut self,
-        optimistic_id: Option<&str>,
-        message_id: &str,
+        optimistic_id: Option<i64>,
+        message_id: i64,
         content: &str,
         direction: ChatDirection,
-        agent_role: Option<&str>,
+        role: Option<&str>,
         timestamp: Option<&str>,
-        reply_reference: Option<ReplyReference>,
+        reply_to: Option<i64>,
     ) -> Option<Task<HomeMessage>> {
-        if let Some(opt_id) = optimistic_id {
-            if let Some(pos) = self
-                .messages
-                .iter()
-                .position(|m| m.is_optimistic && m.message_id == *opt_id)
-            {
-                // The canonical copy is already shown: the bubble goes.
-                if self.seen_ids.contains(message_id) {
-                    self.messages.remove(pos);
-                    self.sending = false;
-                    return Some(self.maybe_snap());
-                }
-                // Fall back to the bubble's reference when the confirmed event carries none.
-                let reply = reply_reference.or_else(|| self.messages[pos].reply_reference.clone());
-                self.messages[pos] = display_message(
-                    None,
-                    message_id.to_string(),
-                    content.to_string(),
-                    direction,
-                    agent_role.map(std::string::ToString::to_string),
-                    timestamp.map(std::string::ToString::to_string),
-                    reply,
-                    false,
-                );
-                self.seen_ids.insert(message_id.to_string());
-                // The user's own message confirmed: clear `sending` so the button re-enables.
-                self.sending = false;
-                return Some(self.maybe_snap());
-            }
+        let opt_id = optimistic_id?;
+        let pos = self
+            .messages
+            .iter()
+            .position(|m| m.is_optimistic && m.id == opt_id)?;
+        // The canonical copy is already shown: the bubble goes.
+        if self.seen_ids.contains(&message_id) {
+            self.messages.remove(pos);
+            self.sending = false;
+            return Some(self.maybe_snap());
         }
-        None
+        // Fall back to the bubble's reply target when the confirmed event carries none.
+        let reply_to = reply_to.or(self.messages[pos].reply_to);
+        self.messages[pos] = display_message(
+            message_id,
+            content,
+            direction,
+            role.map(str::to_string),
+            timestamp.map(str::to_string),
+            reply_to,
+            None,
+            false,
+        );
+        self.seen_ids.insert(message_id);
+        // The user's own message confirmed: clear `sending` so the button re-enables.
+        self.sending = false;
+        Some(self.maybe_snap())
     }
 
-    /// `true` when the ID was already seen (the caller bails). A fresh ID goes into `seen_ids`,
+    /// `true` when the id was already seen (the caller bails). A fresh id goes into `seen_ids`,
     /// pruned past [`DEDUP_PRUNE_THRESHOLD`] to [`DEDUP_RETAIN`].
-    fn try_dedup(&mut self, message_id: &str) -> bool {
-        if self.seen_ids.contains(message_id) {
+    fn try_dedup(&mut self, message_id: i64) -> bool {
+        if self.seen_ids.contains(&message_id) {
             return true;
         }
-        self.seen_ids.insert(message_id.to_string());
+        self.seen_ids.insert(message_id);
 
         if self.seen_ids.len() > DEDUP_PRUNE_THRESHOLD {
-            let retain: HashSet<String> = self
+            let retain: HashSet<i64> = self
                 .messages
                 .iter()
                 .rev()
                 .take(DEDUP_RETAIN)
-                .map(|m| m.message_id.clone())
+                .map(|m| m.id)
                 .collect();
             self.seen_ids.retain(|id| retain.contains(id));
         }
         false
     }
 
-    /// An agent reply clears `typing` and `sending`; the admin's own echo clears `sending` only.
-    /// Does nothing for a non-admin user or outside the conversation's own workspace.
+    /// An agent or system reply clears `typing` and `sending`; the admin's own echo clears
+    /// `sending` only. Does nothing for a non-admin user or outside the conversation's own
+    /// workspace.
     fn update_sending_state(&mut self, direction: ChatDirection, user_name: &str, workspace: &str) {
         if !in_admin_conversation(user_name, workspace) {
             return;
         }
 
         self.sending = false;
-        if direction == ChatDirection::Agent {
+        if direction != ChatDirection::User {
             self.typing = false;
         }
     }
@@ -703,26 +869,19 @@ impl HomeState {
         &mut self,
         user_name: &str,
         workspace: &str,
-        message_id: String,
-        content: String,
+        message_id: i64,
+        content: &str,
         direction: ChatDirection,
-        agent_role: Option<String>,
+        role: Option<String>,
         timestamp: Option<String>,
-        reply_reference: Option<ReplyReference>,
+        reply_to: Option<i64>,
     ) {
         if !in_admin_conversation(user_name, workspace) {
             return;
         }
 
         self.messages.push(display_message(
-            None,
-            message_id,
-            content,
-            direction,
-            agent_role,
-            timestamp,
-            reply_reference,
-            false,
+            message_id, content, direction, role, timestamp, reply_to, None, false,
         ));
     }
 
@@ -748,137 +907,122 @@ impl HomeState {
                 .style(theme::base_container_style)
                 .into()
         } else {
-            let mut children: Vec<Element<'_, HomeMessage>> = self
-                .messages
-                .iter()
-                .map(|msg| {
-                    if msg.direction == ChatDirection::Divider {
-                        let label: Element<'_, HomeMessage> = container(
-                            text("─ Session cleared ─")
-                                .color(theme::TEXT_MUTED)
-                                .size(theme::TEXT_12),
-                        )
-                        .center_x(Length::Fill)
-                        .into();
+            let mut children: Vec<Element<'_, HomeMessage>> = Vec::new();
+            if let Some(control) = self.load_older_control() {
+                children.push(control);
+            }
+            children.extend(self.messages.iter().map(|msg| {
+                let is_user = msg.direction == ChatDirection::User;
 
-                        let divider_rule = |_: &iced::Theme| rule::Style {
-                            color: theme::TEXT_MUTED,
-                            radius: 0.0.into(),
-                            fill_mode: rule::FillMode::Padded(0),
-                            snap: true,
-                        };
-
-                        let divider = column![
-                            rule::horizontal(1).style(divider_rule),
-                            label,
-                            rule::horizontal(1).style(divider_rule),
-                        ]
-                        .spacing(theme::SPACE_4)
-                        .padding(theme::PAD_8)
-                        .width(Length::Fill);
-
-                        return divider.into();
+                // Each burst part is its own markdown block, with a thin divider between parts.
+                let mut parts: Vec<Element<'_, HomeMessage>> =
+                    Vec::with_capacity(msg.parts.len() * 2);
+                for (index, part) in msg.parts.iter().enumerate() {
+                    if index > 0 {
+                        parts.push(rule::horizontal(1).style(divider_rule).into());
                     }
-
-                    let is_user = msg.direction == ChatDirection::User;
-
-                    // Two blocks: the attachments above the whole text. Nothing draws a picture
-                    // inline, so no text is swallowed.
-                    let content: Element<'_, HomeMessage> = super::media_markers::body(
-                        &msg.attachments,
-                        &msg.md_items,
+                    parts.push(super::media_markers::body(
+                        &part.attachments,
+                        &part.md_items,
                         theme::markdown_settings(),
                         HomeMessage::LinkClicked,
-                        // Nothing parsed: the raw content stands in.
+                        // Nothing parsed: the raw part stands in.
                         || {
-                            super::widgets::selectable_text(&msg.content, theme::TEXT_PRIMARY)
+                            super::widgets::selectable_text(&part.text, theme::TEXT_PRIMARY)
                                 .size(theme::TEXT_13)
                                 .into()
                         },
-                    );
+                    ));
+                }
+                let content: Element<'_, HomeMessage> = Column::with_children(parts)
+                    .spacing(theme::SPACE_6)
+                    .width(Length::Fill)
+                    .into();
 
-                    let bubble_body: Element<'_, HomeMessage> = if is_user {
-                        content
-                    } else {
-                        let maybe_role = msg
-                            .agent_role
+                let bubble_body: Element<'_, HomeMessage> = if is_user {
+                    match msg.status.as_deref().filter(|status| !status.is_empty()) {
+                        Some(status) => column![
+                            content,
+                            super::widgets::secondary_text(status, theme::TEXT_11),
+                        ]
+                        .spacing(theme::SPACE_4)
+                        .into(),
+                        None => content,
+                    }
+                } else {
+                    let maybe_role = if msg.direction == ChatDirection::Agent {
+                        msg.role
                             .as_deref()
-                            .map(crate::channels::reply::strip_agent_role_suffix)
-                            .and_then(|stripped| stripped.parse::<Role>().ok());
-                        if let Some(role) = maybe_role {
-                            let (icon_color, _) = theme::role_badge_color_for(&role);
-                            let icon = theme::role_icon(&role)
-                                .size(theme::TEXT_14)
-                                .color(icon_color);
-                            let mut icon_row = row![icon]
-                                .align_y(Alignment::Center)
-                                .spacing(theme::SPACE_6);
-                            if let Some(ts) = msg.timestamp.as_deref() {
-                                let label = theme::format_relative_time(ts, chrono::Local::now());
-                                if !label.is_empty() {
-                                    icon_row = icon_row.push(super::widgets::secondary_text(
-                                        label,
-                                        theme::TEXT_11,
-                                    ));
-                                }
+                            .and_then(|role| role.parse::<Role>().ok())
+                    } else {
+                        None
+                    };
+                    if let Some(role) = maybe_role {
+                        let (icon_color, _) = theme::role_badge_color_for(&role);
+                        let icon = theme::role_icon(&role)
+                            .size(theme::TEXT_14)
+                            .color(icon_color);
+                        let mut icon_row = row![icon]
+                            .align_y(Alignment::Center)
+                            .spacing(theme::SPACE_6);
+                        if let Some(ts) = msg.timestamp.as_deref() {
+                            let label = theme::format_relative_time(ts, chrono::Local::now());
+                            if !label.is_empty() {
+                                icon_row = icon_row
+                                    .push(super::widgets::secondary_text(label, theme::TEXT_11));
                             }
-                            column![icon_row, content].spacing(theme::SPACE_4).into()
-                        } else {
-                            content
                         }
+                        column![icon_row, content].spacing(theme::SPACE_4).into()
+                    } else {
+                        content
+                    }
+                };
+
+                let bubble = container(bubble_body)
+                    .padding(theme::PAD_10)
+                    .style(theme::chat_bubble_style(is_user))
+                    .width(Length::FillPortion(3));
+
+                // Quote header for a replied-to message, above the bubble inside the same
+                // context-menu region so a reply stays tied to its target: the glyph and snippet.
+                let bubble_region: Element<'_, HomeMessage> =
+                    if let Some(snippet) = self.reply_quote(msg.reply_to) {
+                        column![reply_lead_row(snippet), bubble.width(Length::Fill)]
+                            .spacing(theme::SPACE_4)
+                            .width(Length::FillPortion(3))
+                            .into()
+                    } else {
+                        bubble.into()
                     };
 
-                    let bubble = container(bubble_body)
-                        .padding(theme::PAD_10)
-                        .style(theme::chat_bubble_style(is_user))
-                        .width(Length::FillPortion(3));
+                // Per-bubble menu: copy the raw markdown and reply (reply hidden on optimistic
+                // placeholders). Wrapping only the bubble, not the align_bubble row, keeps the
+                // spacer a fall-through for the outer menu.
+                let mut menu_items = vec![MenuItem::new(
+                    "Copy message".into(),
+                    HomeMessage::CopyMessage(msg.content.clone()),
+                )];
+                if !msg.is_optimistic {
+                    menu_items.push(MenuItem::with_icon(
+                        iced_fonts::lucide::advanced_text::reply,
+                        "Reply".into(),
+                        HomeMessage::ReplyTo { id: msg.id },
+                    ));
+                }
+                let bubble_region: Element<'_, HomeMessage> =
+                    mouse_area(bubble_region).on_press(HomeMessage::Noop).into();
+                let bubble: Element<'_, HomeMessage> =
+                    ContextMenu::new(bubble_region, menu_items).into();
 
-                    // Quote header for a replied-to message, above the bubble inside the same
-                    // context-menu region so a reply stays tied to its target: the glyph and
-                    // snippet.
-                    let bubble_region: Element<'_, HomeMessage> =
-                        if let Some(reply) = &msg.reply_reference {
-                            column![reply_lead_row(reply), bubble.width(Length::Fill),]
-                                .spacing(theme::SPACE_4)
-                                .width(Length::FillPortion(3))
-                                .into()
-                        } else {
-                            bubble.into()
-                        };
-
-                    // Per-bubble menu: copy the raw markdown and reply (reply hidden on optimistic
-                    // placeholders). Wrapping only the bubble, not the align_bubble row, keeps the
-                    // spacer a fall-through for the outer menu.
-                    let mut menu_items = vec![MenuItem::new(
-                        "Copy message".into(),
-                        HomeMessage::CopyMessage(msg.content.clone()),
-                    )];
-                    if !msg.is_optimistic {
-                        menu_items.push(MenuItem::with_icon(
-                            iced_fonts::lucide::advanced_text::reply,
-                            "Reply".into(),
-                            HomeMessage::ReplyTo {
-                                direction: msg.direction,
-                                agent_role: msg.agent_role.clone(),
-                                content: msg.content.clone(),
-                            },
-                        ));
-                    }
-                    let bubble_region: Element<'_, HomeMessage> =
-                        mouse_area(bubble_region).on_press(HomeMessage::Noop).into();
-                    let bubble: Element<'_, HomeMessage> =
-                        ContextMenu::new(bubble_region, menu_items).into();
-
-                    align_bubble(
-                        bubble,
-                        if is_user {
-                            BubbleSide::Left
-                        } else {
-                            BubbleSide::Right
-                        },
-                    )
-                })
-                .collect();
+                align_bubble(
+                    bubble,
+                    if is_user {
+                        BubbleSide::Left
+                    } else {
+                        BubbleSide::Right
+                    },
+                )
+            }));
 
             if self.typing {
                 let dots = match self.typing_tick_state {
@@ -977,8 +1121,8 @@ impl HomeState {
             .into();
 
         let reply_preview: Element<'_, HomeMessage> = match &self.pending_reply {
-            Some(reply) => reply_preview(reply),
-            None => Space::new().height(0).into(),
+            Some(reply) if !reply.snippet.is_empty() => reply_preview(reply),
+            _ => Space::new().height(0).into(),
         };
 
         column![chat_area, reply_preview, input_area,]
@@ -1115,7 +1259,7 @@ impl HomeState {
                         self.send_failed(
                             &text,
                             attachments,
-                            optimistic_id.as_deref(),
+                            optimistic_id,
                             has_voice,
                             Self::send_refused_toast(),
                         )
@@ -1142,6 +1286,28 @@ impl HomeState {
                 }
                 Task::none()
             }
+            HomeMessage::LoadOlder => self.load_older(),
+            HomeMessage::OlderLoaded {
+                entries,
+                generation,
+            } => {
+                // A superseded older page belongs to a transcript the page has left.
+                if generation != self.older_gen {
+                    return Task::none();
+                }
+                self.prepend_older(entries);
+                Task::none()
+            }
+            HomeMessage::OlderLoadError { generation, error } => {
+                if generation != self.older_gen {
+                    return Task::none();
+                }
+                self.older_loading = false;
+                tracing::warn!(error = %error, "Home: failed to load older messages");
+                Task::done(HomeMessage::Toast(ToastMessage::Warning(format!(
+                    "Could not load older messages: {error}"
+                ))))
+            }
             HomeMessage::ClearChat => {
                 self.messages.clear();
                 self.seen_ids.clear();
@@ -1162,17 +1328,17 @@ impl HomeState {
                 // A load in flight describes the dropped transcript: superseding it keeps it from
                 // landing in front of the reload.
                 self.history_gen = self.history_gen.wrapping_add(1);
+                self.older_gen = self.older_gen.wrapping_add(1);
+                self.older_loading = false;
+                self.older_has_more = false;
+                self.loaded_history_rows = 0;
                 // A deliberate clear shows the reset conversation from its bottom.
                 self.auto_scroll_enabled = true;
                 let draft = self.capture_draft();
                 let sender = crate::users::ADMIN_USER_NAME.to_string();
                 let clear_task = Task::perform(
                     async move {
-                        // Clear the session the admin actually talks to — the same resolution as
-                        // routing: the admin's personal workspace.
-                        let (_, ws) = crate::users::resolve_session_target(&sender);
-                        // Fail-closed: a failed abandon aborts the clear, so no divider is
-                        // inserted.
+                        // Fail-closed: a failed clear aborts the reload, so the session stays.
                         if let Err(e) = crate::session::clear_session(&sender).await {
                             tracing::warn!(
                                 user = %sender,
@@ -1181,19 +1347,7 @@ impl HomeState {
                             );
                             return Err(e.to_string());
                         }
-                        let store = crate::channels::chat_history::store();
-                        match store.insert_divider(&sender, &ws.name).await {
-                            Ok(()) => Ok(()),
-                            Err(e) => {
-                                tracing::warn!(
-                                    user = %sender,
-                                    workspace = %ws.name,
-                                    error = %e,
-                                    "Home: failed to insert chat divider"
-                                );
-                                Err(e.to_string())
-                            }
-                        }
+                        Ok(())
                     },
                     |result| match result {
                         Ok(()) => HomeMessage::ChatCleared,
@@ -1214,16 +1368,16 @@ impl HomeState {
                 // Raw markdown copy — no toast.
                 iced::clipboard::write(content)
             }
-            HomeMessage::ReplyTo {
-                direction,
-                agent_role,
-                content,
-            } => {
-                self.pending_reply = Some(reply_reference_for(
-                    direction,
-                    agent_role.as_deref(),
-                    &content,
-                ));
+            HomeMessage::ReplyTo { id } => {
+                let Some(snippet) = self
+                    .messages
+                    .iter()
+                    .find(|m| m.id == id)
+                    .map(|m| m.text_for_quote.clone())
+                else {
+                    return Task::none();
+                };
+                self.pending_reply = Some(PendingReply { id, snippet });
                 let draft = self.capture_draft();
                 // Refocus the composer so the reply can be typed at once; the field takes the
                 // text-selection shortcuts with the keyboard.
@@ -1254,20 +1408,19 @@ impl HomeState {
                     direction,
                     timestamp,
                     channel: _,
-                    agent_role,
+                    role,
                     workspace,
                     optimistic_id,
-                    reply_reference,
-                    ..
+                    reply_to,
                 } => {
                     if let Some(task) = self.replace_optimistic(
-                        optimistic_id.as_deref(),
-                        &message_id,
+                        optimistic_id,
+                        message_id,
                         &content,
                         direction,
-                        agent_role.as_deref(),
+                        role.as_deref(),
                         Some(timestamp.as_str()),
-                        reply_reference.clone(),
+                        reply_to,
                     ) {
                         return task;
                     }
@@ -1276,7 +1429,7 @@ impl HomeState {
                     // brought in is dropped below and must still free the composer.
                     self.update_sending_state(direction, &user_name, &workspace);
 
-                    if self.try_dedup(&message_id) {
+                    if self.try_dedup(message_id) {
                         return Task::none();
                     }
 
@@ -1284,11 +1437,11 @@ impl HomeState {
                         &user_name,
                         &workspace,
                         message_id,
-                        content,
+                        &content,
                         direction,
-                        agent_role,
+                        role,
                         Some(timestamp),
-                        reply_reference,
+                        reply_to,
                     );
 
                     self.maybe_snap()
@@ -1537,13 +1690,13 @@ impl HomeState {
         &mut self,
         text: &str,
         attachments: Vec<super::attachment::Attachment>,
-        optimistic_id: Option<&str>,
+        optimistic_id: Option<i64>,
     ) -> Task<HomeMessage> {
         self.sending = false;
         self.restore_attachments(attachments);
         if let Some(id) = optimistic_id {
             self.messages
-                .retain(|message| !(message.is_optimistic && message.message_id == id));
+                .retain(|message| !(message.is_optimistic && message.id == id));
         }
         if !self.editor_content.text().is_empty() {
             return Task::none();
@@ -1584,36 +1737,32 @@ impl HomeState {
         let optimistic_id = if is_command {
             None
         } else {
-            Some(crate::generate_id())
+            Some(self.fresh_optimistic_id())
         };
 
         // Push the optimistic message so the user sees it without the round-trip; the pending reply
         // attaches to the bubble so the quote header renders live.
-        if let Some(ref opt_id) = optimistic_id {
-            let reply = self.pending_reply.clone();
+        let reply_to_row = self.pending_reply.as_ref().map(|reply| reply.id);
+        if let Some(opt_id) = optimistic_id {
             // Carries the instant it was sent, which the load reconciles against the stored copy.
             self.messages.push(display_message(
-                None,
-                opt_id.clone(),
-                content.clone(),
+                opt_id,
+                &content,
                 ChatDirection::User,
                 None,
                 Some(crate::db::now()),
-                reply,
+                reply_to_row,
+                None,
                 true,
             ));
         }
-
-        // Capture the pending reply for the confirmed message — a command (no bubble) still carries
-        // it to the ChatEvent. Cleared only after the send is queued.
-        let reply = self.pending_reply.clone();
 
         let mut msg = crate::channels::ChannelMessage::new(sender.clone(), "gui", content);
         msg.reply_target = sender;
         msg.workspace = Self::conversation_workspace();
         msg.attachment_dirs = dirs;
-        msg.optimistic_id.clone_from(&optimistic_id);
-        msg.reply_reference = reply;
+        msg.optimistic_id = optimistic_id;
+        msg.reply_to_row = reply_to_row;
         msg.dictated = voice.is_some();
 
         let Some(tx) = crate::GUI_MESSAGE_TX.get().cloned() else {
@@ -1622,7 +1771,7 @@ impl HomeState {
             return self.send_failed(
                 trimmed,
                 attachments,
-                msg.optimistic_id.as_deref(),
+                msg.optimistic_id,
                 voice.is_some(),
                 Self::send_refused_toast(),
             );
@@ -1666,7 +1815,7 @@ impl HomeState {
                 generation,
                 text: send_text.clone(),
                 attachments: send_attachments.clone(),
-                optimistic_id: send_optimistic.clone(),
+                optimistic_id: send_optimistic,
                 has_voice,
                 result,
             },
@@ -1680,7 +1829,7 @@ impl HomeState {
         &mut self,
         text: &str,
         attachments: Vec<super::attachment::Attachment>,
-        optimistic_id: Option<&str>,
+        optimistic_id: Option<i64>,
         has_voice: bool,
         why: HomeMessage,
     ) -> Task<HomeMessage> {
@@ -1853,27 +2002,37 @@ mod tests {
         state
     }
 
-    fn stored_entry(id: i64, message_id: &str, content: &str) -> ChatHistoryEntry {
-        ChatHistoryEntry {
+    fn chat_message(
+        id: i64,
+        content: &str,
+        direction: &'static str,
+        timestamp: &str,
+    ) -> ChatMessage {
+        ChatMessage {
             id,
-            message_id: message_id.to_string(),
-            content: content.to_string(),
-            direction: ChatDirection::User,
-            agent_role: None,
-            timestamp: None,
-            reply_reference: None,
+            direction,
+            display: content.to_string(),
+            created_at: timestamp.to_string(),
+            finished_at: None,
+            channel: "gui".to_string(),
+            status: String::new(),
+            reply_to: None,
+            thread: id,
+            role: None,
         }
     }
 
-    fn timestamped_entry(
-        id: i64,
-        message_id: &str,
-        content: &str,
-        timestamp: &str,
-    ) -> ChatHistoryEntry {
-        let mut entry = stored_entry(id, message_id, content);
-        entry.timestamp = Some(timestamp.to_string());
-        entry
+    fn stored_entry(id: i64, content: &str) -> ChatMessage {
+        chat_message(
+            id,
+            content,
+            crate::chat::DIRECTION_USER,
+            "2026-01-01T00:00:00+00:00",
+        )
+    }
+
+    fn timestamped_entry(id: i64, content: &str, timestamp: &str) -> ChatMessage {
+        chat_message(id, content, crate::chat::DIRECTION_USER, timestamp)
     }
 
     /// A draft store on a unique throwaway file in one shared test temp dir.
@@ -1903,7 +2062,7 @@ mod tests {
             generation,
             error: error.to_string(),
         };
-        let loaded = |entries: Vec<ChatHistoryEntry>, generation: u64| HomeMessage::HistoryLoaded {
+        let loaded = |entries: Vec<ChatMessage>, generation: u64| HomeMessage::HistoryLoaded {
             entries,
             generation,
         };
@@ -1928,52 +2087,48 @@ mod tests {
         let in_flight = state.history_gen;
         let _ = state.update(HomeMessage::ClearChat);
         assert!(state.history_error.is_none());
-        let _ = state.update(loaded(vec![stored_entry(1, "old-1", "old")], in_flight));
+        let _ = state.update(loaded(vec![stored_entry(1, "old")], in_flight));
         assert!(state.messages.is_empty(), "a pre-clear load lands nowhere");
     }
 
     fn make_msg(
-        message_id: &str,
+        id: i64,
         content: &str,
         direction: ChatDirection,
-        agent_role: Option<&str>,
+        role: Option<&str>,
         is_optimistic: bool,
     ) -> DisplayMessage {
-        DisplayMessage {
-            id: None,
-            message_id: message_id.to_string(),
-            content: content.to_string(),
+        display_message(
+            id,
+            content,
             direction,
-            agent_role: agent_role.map(String::from),
-            timestamp: None,
-            reply_reference: None,
-            md_items: Vec::new(),
-            attachments: Vec::new(),
+            role.map(str::to_string),
+            None,
+            None,
+            None,
             is_optimistic,
-        }
+        )
     }
 
     /// A message the page keeps but the store does not: a live arrival or a pending send, with its
     /// own instant and id.
     fn seed_msg(
-        message_id: &str,
+        id: i64,
         content: &str,
         direction: ChatDirection,
         timestamp: Option<&str>,
         is_optimistic: bool,
-        db_id: Option<i64>,
     ) -> DisplayMessage {
-        let mut message = make_msg(message_id, content, direction, None, is_optimistic);
+        let mut message = make_msg(id, content, direction, None, is_optimistic);
         message.timestamp = timestamp.map(str::to_string);
-        message.id = db_id;
         message
     }
 
-    fn bubble(id: &str, content: &str) -> DisplayMessage {
+    fn bubble(id: i64, content: &str) -> DisplayMessage {
         make_msg(id, content, ChatDirection::User, None, true)
     }
 
-    fn live(id: &str, content: &str, direction: ChatDirection) -> DisplayMessage {
+    fn live(id: i64, content: &str, direction: ChatDirection) -> DisplayMessage {
         make_msg(id, content, direction, None, false)
     }
 
@@ -1986,7 +2141,7 @@ mod tests {
             (
                 "the admin's own message is appended",
                 (admin, None, ChatDirection::User, None),
-                Some(("msg-1", "Hello!", None)),
+                Some((1_i64, "Hello!", None)),
             ),
             (
                 "another user's message is filtered out",
@@ -2001,7 +2156,7 @@ mod tests {
             (
                 "an agent response carries its role",
                 (admin, None, ChatDirection::Agent, Some("engineer")),
-                Some(("msg-agent", "Agent answer", Some("engineer"))),
+                Some((2_i64, "Agent answer", Some("engineer"))),
             ),
         ];
         for (name, setup, expected) in cases {
@@ -2011,12 +2166,12 @@ mod tests {
                 || crate::users::personal_workspace_name(admin),
                 str::to_string,
             );
-            let (id, content) = expected.map_or(("msg-1", "Hello!"), |(id, text, _)| (id, text));
+            let (id, content) = expected.map_or((1, "Hello!"), |(id, text, _)| (id, text));
             state.append_message(
                 user,
                 &workspace,
-                id.to_string(),
-                content.to_string(),
+                id,
+                content,
                 direction,
                 role.map(str::to_string),
                 None,
@@ -2028,10 +2183,10 @@ mod tests {
                 "case {name}: appended"
             );
             if let (Some(message), Some((id, text, role))) = (state.messages.first(), expected) {
-                assert_eq!(message.message_id, id, "case {name}: id");
+                assert_eq!(message.id, id, "case {name}: id");
                 assert_eq!(message.content, text, "case {name}: content");
                 assert_eq!(message.direction, direction, "case {name}: direction");
-                assert_eq!(message.agent_role.as_deref(), role, "case {name}: role");
+                assert_eq!(message.role.as_deref(), role, "case {name}: role");
             }
         }
     }
@@ -2039,18 +2194,18 @@ mod tests {
     #[test]
     fn live_work_follows_the_conversation_workspace() {
         let personal = HomeState::conversation_workspace();
-        let message = |workspace: &str, id: &str| {
+        let message = |workspace: &str, id: i64| {
             HomeMessage::ChatEvent(crate::ChatEvent::Message {
-                message_id: id.to_string(),
+                message_id: id,
                 user_name: crate::users::ADMIN_USER_NAME.to_string(),
                 content: format!("from {workspace}"),
                 direction: ChatDirection::Agent,
                 timestamp: crate::db::now(),
                 channel: "gui".to_string(),
-                agent_role: Some("assistant".to_string()),
+                role: Some("assistant".to_string()),
                 workspace: workspace.to_string(),
                 optimistic_id: None,
-                reply_reference: None,
+                reply_to: None,
             })
         };
         let typing = |workspace: &str| {
@@ -2065,35 +2220,35 @@ mod tests {
         // managed project's.
         let mut state = make_home_state();
         state.sending = true;
-        let _ = state.update(message("ws1", "project-1"));
+        let _ = state.update(message("ws1", 1));
         let _ = state.update(typing("ws1"));
         assert!(state.messages.is_empty(), "a project's message is filtered");
         assert!(!state.typing && state.sending, "nor is its typing cue");
-        let _ = state.update(message(&personal, "own-1"));
+        let _ = state.update(message(&personal, 2));
         let _ = state.update(typing(&personal));
-        assert_eq!(state.messages[0].message_id, "own-1");
+        assert_eq!(state.messages[0].id, 2);
         assert!(state.typing, "the conversation's own typing cue is shown");
         assert!(!state.sending, "its own live traffic clears the send");
     }
 
-    fn stored(id: &str, content: &str, db_id: i64) -> DisplayMessage {
-        seed_msg(id, content, ChatDirection::User, None, false, Some(db_id))
+    fn stored(id: i64, content: &str) -> DisplayMessage {
+        seed_msg(id, content, ChatDirection::User, None, false)
     }
 
-    fn unstored(id: &str, content: &str, at: &str) -> DisplayMessage {
-        seed_msg(id, content, ChatDirection::Agent, Some(at), false, None)
+    fn unstored(id: i64, content: &str, at: &str) -> DisplayMessage {
+        seed_msg(id, content, ChatDirection::Agent, Some(at), false)
     }
 
-    fn pending(id: &str, content: &str, at: &str) -> DisplayMessage {
-        seed_msg(id, content, ChatDirection::User, Some(at), true, None)
+    fn pending(id: i64, content: &str, at: &str) -> DisplayMessage {
+        seed_msg(id, content, ChatDirection::User, Some(at), true)
     }
 
     struct ReloadCase {
         name: &'static str,
         on_screen: Vec<DisplayMessage>,
-        stored: &'static [(i64, &'static str, &'static str, Option<&'static str>)],
-        page: &'static [(&'static str, &'static str)],
-        stored_ids: Option<&'static [Option<i64>]>,
+        stored: &'static [(i64, &'static str, Option<&'static str>)],
+        page: &'static [(i64, &'static str)],
+        ids: Option<&'static [i64]>,
         optimistic: Option<&'static [bool]>,
     }
     #[test]
@@ -2106,61 +2261,53 @@ mod tests {
             ReloadCase {
                 name: "the stored page replaces the stored and keeps the rest",
                 on_screen: vec![
-                    live("live-1", "live", Agent),
-                    stored("old-1", "old", 1),
-                    bubble("opt-1", "optimistic"),
+                    live(3, "live", Agent),
+                    stored(1, "old"),
+                    bubble(-1, "optimistic"),
                 ],
-                stored: &[(1, "old-1", "old", None), (2, "new-2", "new", None)],
-                page: &[
-                    ("old-1", "old"),
-                    ("new-2", "new"),
-                    ("live-1", "live"),
-                    ("opt-1", "optimistic"),
-                ],
-                stored_ids: Some(&[Some(1), Some(2), None, None]),
+                stored: &[(1, "old", None), (2, "new", None)],
+                page: &[(1, "old"), (2, "new"), (3, "live"), (-1, "optimistic")],
+                ids: Some(&[1, 2, 3, -1]),
                 optimistic: Some(&[false, false, false, true]),
             },
             ReloadCase {
                 name: "a kept unstored message goes back among the stored ones",
-                on_screen: vec![unstored("unstored-1", "intro", SENT)],
-                stored: &[(5, "reply", "the reply", Some(LATER))],
-                page: &[("unstored-1", "intro"), ("reply", "the reply")],
-                stored_ids: None,
+                on_screen: vec![unstored(10, "intro", SENT)],
+                stored: &[(5, "the reply", Some(LATER))],
+                page: &[(10, "intro"), (5, "the reply")],
+                ids: None,
                 optimistic: None,
             },
             ReloadCase {
                 name: "a lost confirmation does not double a pending send",
-                on_screen: vec![
-                    pending("opt-1", "hello", SENT),
-                    live("live-1", "later", Agent),
-                ],
-                stored: &[(9, "pipeline-9", "hello", Some(SENT))],
-                page: &[("pipeline-9", "hello"), ("live-1", "later")],
-                stored_ids: None,
+                on_screen: vec![pending(-1, "hello", SENT), live(10, "later", Agent)],
+                stored: &[(9, "hello", Some(SENT))],
+                page: &[(9, "hello"), (10, "later")],
+                ids: None,
                 optimistic: None,
             },
             ReloadCase {
                 name: "an older row of the same text is not the pending send's copy",
-                on_screen: vec![pending("opt-2", "hello", SENT)],
-                stored: &[(1, "old-1", "hello", Some(EARLIER))],
-                page: &[("old-1", "hello"), ("opt-2", "hello")],
-                stored_ids: None,
+                on_screen: vec![pending(-2, "hello", SENT)],
+                stored: &[(1, "hello", Some(EARLIER))],
+                page: &[(1, "hello"), (-2, "hello")],
+                ids: None,
                 optimistic: None,
             },
             ReloadCase {
                 name: "a reload never doubles history",
-                on_screen: vec![live("in-flight", "text", Agent)],
-                stored: &[(5, "in-flight", "text", None)],
-                page: &[("in-flight", "text")],
-                stored_ids: Some(&[Some(5)]),
+                on_screen: vec![live(5, "text", Agent)],
+                stored: &[(5, "text", None)],
+                page: &[(5, "text")],
+                ids: Some(&[5]),
                 optimistic: None,
             },
         ];
         for case in cases {
             let name = case.name;
-            let entries = case.stored.iter().map(|(id, mid, content, at)| match at {
-                Some(at) => timestamped_entry(*id, mid, content, at),
-                None => stored_entry(*id, mid, content),
+            let entries = case.stored.iter().map(|(id, content, at)| match at {
+                Some(at) => timestamped_entry(*id, content, at),
+                None => stored_entry(*id, content),
             });
             let mut state = HomeState::new();
             state.messages = case.on_screen;
@@ -2170,23 +2317,290 @@ mod tests {
                 generation: g,
             };
             let _ = state.update(loaded);
-            let got: Vec<(&str, &str)> = state
+            let got: Vec<(i64, &str)> = state
                 .messages
                 .iter()
-                .map(|m| (m.message_id.as_str(), m.content.as_str()))
+                .map(|m| (m.id, m.content.as_str()))
                 .collect();
             assert_eq!(got, case.page, "case {name}: the page");
-            let ids: HashSet<&str> = got.iter().map(|(id, _)| *id).collect();
+            let ids: HashSet<i64> = got.iter().map(|(id, _)| *id).collect();
             assert_eq!(ids.len(), got.len(), "case {name}: no duplicated ids");
-            if let Some(stored_ids) = case.stored_ids {
-                let got: Vec<Option<i64>> = state.messages.iter().map(|m| m.id).collect();
-                assert_eq!(got, stored_ids, "case {name}: stored row ids");
+            if let Some(ids) = case.ids {
+                let got: Vec<i64> = state.messages.iter().map(|m| m.id).collect();
+                assert_eq!(got, ids, "case {name}: row ids");
             }
             if let Some(optimistic) = case.optimistic {
                 let got: Vec<bool> = state.messages.iter().map(|m| m.is_optimistic).collect();
                 assert_eq!(got, optimistic, "case {name}: optimistic flags");
             }
         }
+    }
+
+    #[test]
+    fn burst_parts_render_separately_and_never_show_the_service_separator() {
+        let content = format!(
+            "first{}second{}third",
+            crate::channels::GROUP_PART_SEPARATOR,
+            crate::channels::GROUP_PART_SEPARATOR
+        );
+        let message = display_message(
+            1,
+            &content,
+            ChatDirection::Agent,
+            Some("assistant".to_string()),
+            None,
+            None,
+            None,
+            false,
+        );
+        let texts: Vec<&str> = message
+            .parts
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect();
+        assert_eq!(texts, ["first", "second", "third"]);
+        assert!(
+            message
+                .parts
+                .iter()
+                .all(|part| !part.text.contains("--- next message ---")),
+            "the service separator line never reaches a part"
+        );
+        assert_eq!(message.content, "first\n\n---\n\nsecond\n\n---\n\nthird");
+        assert!(
+            !message.content.contains("--- next message ---"),
+            "copying a message never copies the hidden service separator"
+        );
+        assert_eq!(message.text_for_quote, "first second third");
+    }
+
+    #[test]
+    fn optimistic_ids_are_negative_and_replaced_by_the_row_id() {
+        let mut state = make_home_state();
+        let opt = state.fresh_optimistic_id();
+        assert_eq!(opt, -1);
+        assert_eq!(state.fresh_optimistic_id(), -2);
+        state.messages.push(display_message(
+            opt,
+            "hello",
+            ChatDirection::User,
+            None,
+            Some("2026-01-01T10:00:00+00:00".to_string()),
+            None,
+            None,
+            true,
+        ));
+        let task = state.replace_optimistic(
+            Some(opt),
+            42,
+            "hello",
+            ChatDirection::User,
+            None,
+            Some("2026-01-01T10:00:01+00:00"),
+            None,
+        );
+        assert!(task.is_some());
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].id, 42);
+        assert!(!state.messages[0].is_optimistic);
+        assert!(state.seen_ids.contains(&42));
+
+        // Already seen: the placeholder goes instead of doubling the row.
+        state.sending = true;
+        state.messages.push(display_message(
+            -2,
+            "dup",
+            ChatDirection::User,
+            None,
+            None,
+            None,
+            None,
+            true,
+        ));
+        state.seen_ids.insert(43);
+        let task =
+            state.replace_optimistic(Some(-2), 43, "dup", ChatDirection::User, None, None, None);
+        assert!(task.is_some());
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].id, 42);
+        assert!(!state.sending);
+    }
+
+    #[test]
+    fn reply_to_uses_the_row_id_and_quotes_only_loaded_targets() {
+        let mut state = make_home_state();
+        state.messages.push(display_message(
+            7,
+            "target text",
+            ChatDirection::Agent,
+            Some("assistant".to_string()),
+            None,
+            None,
+            None,
+            false,
+        ));
+        state.messages.push(display_message(
+            8,
+            "reply text",
+            ChatDirection::User,
+            None,
+            None,
+            Some(7),
+            None,
+            false,
+        ));
+        assert_eq!(state.reply_quote(Some(7)), Some("target text"));
+        assert_eq!(state.reply_quote(Some(99)), None);
+        assert_eq!(state.reply_quote(None), None);
+
+        let _ = state.update(HomeMessage::ReplyTo { id: 7 });
+        assert_eq!(
+            state.pending_reply,
+            Some(PendingReply {
+                id: 7,
+                snippet: "target text".to_string(),
+            })
+        );
+        assert_eq!(state.drafts.get().reply, Some(7));
+
+        // A restored id not among the loaded rows keeps the id but shows no preview.
+        state.messages.clear();
+        state.refresh_pending_reply_snippet();
+        assert_eq!(
+            state.pending_reply,
+            Some(PendingReply {
+                id: 7,
+                snippet: String::new(),
+            })
+        );
+        state.drafts.set("restored".to_string(), Some(7));
+        state.restore_draft();
+        assert_eq!(
+            state.pending_reply,
+            Some(PendingReply {
+                id: 7,
+                snippet: String::new(),
+            })
+        );
+        assert_eq!(state.editor_content.text(), "restored");
+    }
+
+    #[test]
+    fn load_older_prepends_pages_and_stops_at_the_ceiling() {
+        let mut state = make_home_state();
+        state.messages = vec![stored(100, "newest")];
+        state.seen_ids.insert(100);
+        state.older_has_more = true;
+        state.loaded_history_rows = HISTORY_PAGE;
+        let page: Vec<ChatMessage> = (70..100)
+            .map(|id| stored_entry(id, &format!("row {id}")))
+            .collect();
+        let generation = state.older_gen;
+        let _ = state.update(HomeMessage::OlderLoaded {
+            entries: page,
+            generation,
+        });
+        assert_eq!(state.messages.len(), 31);
+        assert_eq!(state.messages[0].id, 70);
+        assert_eq!(state.messages[30].id, 100);
+        assert_eq!(state.loaded_history_rows, HISTORY_PAGE * 2);
+        assert!(state.older_has_more, "a full page leaves more to load");
+        assert!(state.load_older_visible());
+
+        // A stale generation is dropped.
+        let stale = generation.wrapping_sub(1);
+        let _ = state.update(HomeMessage::OlderLoaded {
+            entries: vec![stored_entry(69, "stale")],
+            generation: stale,
+        });
+        assert_eq!(state.messages.len(), 31);
+
+        // Fewer than a full page: no older rows remain.
+        state.older_gen = state.older_gen.wrapping_add(1);
+        let generation = state.older_gen;
+        let short: Vec<ChatMessage> = (60..69)
+            .map(|id| stored_entry(id, &format!("row {id}")))
+            .collect();
+        let _ = state.update(HomeMessage::OlderLoaded {
+            entries: short,
+            generation,
+        });
+        assert!(!state.older_has_more);
+        assert!(!state.load_older_visible());
+
+        // At the 1000-row ceiling the control is gone even if more rows exist.
+        state.older_has_more = true;
+        state.loaded_history_rows = HISTORY_CEILING;
+        assert!(!state.load_older_visible());
+        assert!(state.load_older_control().is_none());
+    }
+
+    #[test]
+    fn system_messages_map_to_the_system_direction_and_clear_typing() {
+        let mut state = make_home_state();
+        state.sending = true;
+        state.typing = true;
+        let _ = state.update(HomeMessage::ChatEvent(crate::ChatEvent::Message {
+            message_id: 12,
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            content: "system notice".to_string(),
+            direction: ChatDirection::System,
+            timestamp: crate::db::now(),
+            channel: "gui".to_string(),
+            role: Some("assistant".to_string()),
+            workspace: HomeState::conversation_workspace(),
+            optimistic_id: None,
+            reply_to: None,
+        }));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].direction, ChatDirection::System);
+        assert_eq!(state.messages[0].role.as_deref(), Some("assistant"));
+        assert!(!state.typing && !state.sending);
+
+        let system = chat_message(
+            5,
+            "notice",
+            crate::chat::DIRECTION_SYSTEM,
+            "2026-01-01T00:00:01+00:00",
+        );
+        assert_eq!(
+            DisplayMessage::from(system).direction,
+            ChatDirection::System
+        );
+
+        let mut user = chat_message(
+            6,
+            "done text",
+            crate::chat::DIRECTION_USER,
+            "2026-01-01T00:00:02+00:00",
+        );
+        user.status = "done".to_string();
+        let display = DisplayMessage::from(user);
+        assert_eq!(display.id, 6);
+        assert_eq!(display.status.as_deref(), Some("done"));
+    }
+
+    #[test]
+    fn clear_chat_adds_no_divider_and_reloads_history() {
+        let mut state = make_home_state();
+        state.messages = vec![stored(1, "hello")];
+        state.seen_ids.insert(1);
+        state.pending_reply = Some(PendingReply {
+            id: 1,
+            snippet: "hello".to_string(),
+        });
+        let generation = state.history_gen;
+        let _ = state.update(HomeMessage::ClearChat);
+        assert!(state.messages.is_empty());
+        assert!(state.pending_reply.is_none());
+        assert_ne!(
+            state.history_gen, generation,
+            "the reload supersedes the old read"
+        );
+        assert!(!state.older_has_more);
+        assert_eq!(state.loaded_history_rows, 0);
+        let _ = state.update(HomeMessage::ChatCleared);
+        assert!(state.messages.is_empty(), "clear adds no divider row");
     }
 
     #[test]

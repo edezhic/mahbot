@@ -412,7 +412,7 @@ async fn add_comment_delivers_to_live_slots_and_marks_stage_comments() {
     assert!(delivered_at.is_some(), "a delivered comment is marked");
     let notes = tx
         .query(
-            "SELECT sender, is_request, text FROM agent_messages WHERE addressee = ?1",
+            "SELECT sender, is_request, text FROM messages WHERE addressee = ?1",
             crate::db::params![slot_conv.id.as_str()],
         )
         .await
@@ -508,7 +508,7 @@ async fn a_comment_waits_only_for_the_active_pass_slot_between_rows() {
         .unwrap()
         .unwrap();
         tx.execute(
-            "UPDATE agent_messages SET status = 'done', answer = 'done', finished_at = ?1 \
+            "UPDATE messages SET status = 'done', answer = 'done', finished_at = ?1 \
              WHERE id IN (?2, ?3)",
             crate::db::params![now.as_str(), old_stage, old_slot_row],
         )
@@ -569,7 +569,7 @@ async fn a_comment_waits_only_for_the_active_pass_slot_between_rows() {
     // The live slot fails: it is between rows, so the next comment waits for its next row.
     let tx = conn.begin_tx().await.unwrap();
     tx.execute(
-        "UPDATE agent_messages SET status = 'failed', reason = 'boom', finished_at = ?1 \
+        "UPDATE messages SET status = 'failed', reason = 'boom', finished_at = ?1 \
          WHERE addressee = ?2",
         crate::db::params![now.as_str(), live_slot.id.clone()],
     )

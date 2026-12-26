@@ -59,10 +59,13 @@ impl IntakeLedgerStore {
         self.conn
             .execute("DELETE FROM telegram_bursts", db::params![])
             .await?;
-        // A changed Bot API server renumbers update ids, so the old inbound identities no longer
-        // deduplicate anything: reset them on every row.
+        // A changed Bot API server renumbers update ids, so the old Telegram inbound identities no
+        // longer deduplicate anything: reset only those (chat API keys and GUI ids stay).
         self.conn
-            .execute("UPDATE agent_messages SET inbound_id = NULL", db::params![])
+            .execute(
+                "UPDATE messages SET inbound_id = NULL WHERE inbound_id LIKE 'inbound:telegram:%'",
+                db::params![],
+            )
             .await?;
         Ok(())
     }

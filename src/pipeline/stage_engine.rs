@@ -150,7 +150,7 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
         };
         let pass: i64 = connection
             .query_map_strict(
-                "SELECT COUNT(*) FROM agent_messages WHERE addressee = ?1 AND parent IS NULL",
+                "SELECT COUNT(*) FROM messages WHERE addressee = ?1 AND parent IS NULL",
                 params![conv.id.as_str()],
                 |row| row.get::<i64>(0),
             )
@@ -187,7 +187,7 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
             let plan_json = plan_json.clone();
             Box::pin(async move {
                 tx.execute(
-                    "UPDATE agent_messages SET work = ?1 WHERE id = ?2",
+                    "UPDATE messages SET work = ?1 WHERE id = ?2",
                     params![plan_json.as_str(), row_id],
                 )
                 .await?;
@@ -521,7 +521,7 @@ async fn retry_or_fail(
             }
             let count: i64 = tx
                 .query(
-                    "SELECT COUNT(*) FROM agent_messages WHERE parent = ?1 AND step = ?2",
+                    "SELECT COUNT(*) FROM messages WHERE parent = ?1 AND step = ?2",
                     params![stage_row_id, slot.idx],
                 )
                 .await?
@@ -533,7 +533,7 @@ async fn retry_or_fail(
             }
             let existing: Option<String> = tx
                 .query(
-                    "SELECT addressee FROM agent_messages WHERE parent = ?1 AND step = ?2 \
+                    "SELECT addressee FROM messages WHERE parent = ?1 AND step = ?2 \
                      ORDER BY id DESC LIMIT 1",
                     params![stage_row_id, slot.idx],
                 )
@@ -860,7 +860,7 @@ async fn stage_death_tx(
     let now = db::now();
     let stage_conv: Option<String> = tx
         .query(
-            "SELECT addressee FROM agent_messages WHERE id = ?1",
+            "SELECT addressee FROM messages WHERE id = ?1",
             params![stage_row_id],
         )
         .await?

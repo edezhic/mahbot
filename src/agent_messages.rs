@@ -1,6 +1,6 @@
 //! One message record for every message and every piece of work addressed to a conversation.
 //!
-//! `agent_messages` is the single durable record: the same row is the message the model reads and
+//! `messages` is the single durable record: the same row is the message the model reads and
 //! — when its sender awaits an answer (`is_request`) — the work record `agents result` reads. One
 //! write path ([`send`] / [`insert_tx`]), one consumption point (the round boundary, [`drain`]), one
 //! answer rule ([`complete_turn`]), one status vocabulary ([`Status`]).
@@ -78,7 +78,7 @@ impl Status {
     }
 }
 
-/// One row of `agent_messages`.
+/// One row of `messages`.
 #[derive(Debug, Clone)]
 pub(crate) struct AgentMessage {
     pub id: i64,
@@ -98,10 +98,13 @@ pub(crate) struct AgentMessage {
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
+    /// The message being replied to (a thread link; a row's thread link is `parent` when present,
+    /// else `reply_to`).
+    pub reply_to: Option<i64>,
 }
 
 crate::columns! {
-    MESSAGE_COLUMNS [AM] {
+    pub(crate) MESSAGE_COLUMNS [AM] {
         ID           => "id",
         PARENT       => "parent",
         ADDRESSEE    => "addressee",
@@ -118,21 +121,22 @@ crate::columns! {
         RETRY_COUNT  => "retry_count",
         CREATED_AT   => "created_at",
         UPDATED_AT   => "updated_at",
-        FINISHED_AT  => "finished_at"
+        FINISHED_AT  => "finished_at",
+        REPLY_TO     => "reply_to"
     }
 }
 
-fn from_row(row: &Row) -> Result<AgentMessage> {
+pub(crate) fn from_row(row: &Row) -> Result<AgentMessage> {
     let status_raw: String = row.get(COL_AM_STATUS)?;
     let status = Status::parse(&status_raw)
-        .ok_or_else(|| anyhow::anyhow!("unknown agent_messages status '{status_raw}'"))?;
+        .ok_or_else(|| anyhow::anyhow!("unknown messages status '{status_raw}'"))?;
     let work_raw: Option<String> = row.get(COL_AM_WORK)?;
     let work = work_raw
         .as_deref()
         .filter(|raw| !raw.is_empty())
         .map(serde_json::from_str)
         .transpose()
-        .context("agent_messages.work is not valid JSON")?;
+        .context("messages.work is not valid JSON")?;
     Ok(AgentMessage {
         id: row.get(COL_AM_ID)?,
         parent: row.get(COL_AM_PARENT)?,
@@ -151,6 +155,7 @@ fn from_row(row: &Row) -> Result<AgentMessage> {
         created_at: row.get(COL_AM_CREATED_AT)?,
         updated_at: row.get(COL_AM_UPDATED_AT)?,
         finished_at: row.get(COL_AM_FINISHED_AT)?,
+        reply_to: row.get(COL_AM_REPLY_TO)?,
     })
 }
 
@@ -192,6 +197,10 @@ pub(crate) struct NewMessage {
     pub is_request: bool,
     pub work: Option<Value>,
     pub inbound_id: Option<String>,
+    pub reply_to: Option<i64>,
+    /// Written terminal at once (`done`, `finished_at` = the write time) instead of `queued`: a
+    /// row to the user is never work the loop takes.
+    pub terminal: bool,
 }
 
 impl NewMessage {
@@ -213,6 +222,8 @@ impl NewMessage {
             is_request: true,
             work: None,
             inbound_id: None,
+            reply_to: None,
+            terminal: false,
         }
     }
     #[must_use]
@@ -255,6 +266,16 @@ impl NewMessage {
         self.inbound_id = inbound_id;
         self
     }
+    #[must_use]
+    pub(crate) fn reply_to(mut self, reply_to: Option<i64>) -> Self {
+        self.reply_to = reply_to;
+        self
+    }
+    #[must_use]
+    pub(crate) fn terminal(mut self) -> Self {
+        self.terminal = true;
+        self
+    }
 }
 
 /// The account a row is on behalf of: the addressee's account for an Assistant, else the root
@@ -278,7 +299,7 @@ async fn root_sender_tx(tx: &TxGuard<'_>, sender: &str, parent: Option<i64>) -> 
     while let Some(parent_id) = current_parent {
         let rows = tx
             .query(
-                "SELECT sender, parent FROM agent_messages WHERE id = ?1",
+                "SELECT sender, parent FROM messages WHERE id = ?1",
                 params![parent_id],
             )
             .await
@@ -305,7 +326,7 @@ async fn sender_account(tx: &TxGuard<'_>, sender: &str) -> Result<String> {
     }
 }
 
-/// Whether `err` is the unique-index conflict on `agent_messages.inbound_id` (a repeated inbound).
+/// Whether `err` is the unique-index conflict on `messages.inbound_id` (a repeated inbound).
 fn is_inbound_conflict(err: &turso::Error) -> bool {
     let (turso::Error::Constraint(message) | turso::Error::Error(message)) = err else {
         return false;
@@ -318,15 +339,30 @@ fn is_inbound_conflict(err: &turso::Error) -> bool {
 /// the authority: a racing duplicate fails on it and is caught here without aborting the
 /// transaction (the caller still settles its ledger).
 pub(crate) async fn insert_tx(tx: &TxGuard<'_>, msg: &NewMessage) -> Result<Option<i64>> {
-    let addressee = conversations::get_tx(tx, &msg.addressee)
-        .await?
-        .ok_or_else(|| {
-            anyhow::anyhow!("addressee conversation '{}' does not exist", msg.addressee)
-        })?;
-    let account = if msg.account.is_empty() {
-        resolve_account_tx(tx, &addressee, &msg.sender, msg.parent).await?
+    let account = if let Some(user) = sender_user(&msg.addressee) {
+        // A row to the user: no addressee conversation; its account and folder are the user's.
+        let exists = tx
+            .query("SELECT 1 FROM users WHERE name = ?1 LIMIT 1", params![user])
+            .await?;
+        if exists.is_empty() {
+            anyhow::bail!("addressee user '{user}' does not exist");
+        }
+        if msg.account.is_empty() {
+            user.to_string()
+        } else {
+            msg.account.clone()
+        }
     } else {
-        msg.account.clone()
+        let addressee = conversations::get_tx(tx, &msg.addressee)
+            .await?
+            .ok_or_else(|| {
+                anyhow::anyhow!("addressee conversation '{}' does not exist", msg.addressee)
+            })?;
+        if msg.account.is_empty() {
+            resolve_account_tx(tx, &addressee, &msg.sender, msg.parent).await?
+        } else {
+            msg.account.clone()
+        }
     };
     let now = db::now();
     let work = msg
@@ -334,13 +370,19 @@ pub(crate) async fn insert_tx(tx: &TxGuard<'_>, msg: &NewMessage) -> Result<Opti
         .as_ref()
         .map(serde_json::to_string)
         .transpose()
-        .context("serialize agent_messages.work")?;
+        .context("serialize messages.work")?;
+    let (status, finished_at) = if msg.terminal {
+        ("done", Some(now.as_str()))
+    } else {
+        ("queued", None)
+    };
     let inserted = tx
         .execute_one(
-            "INSERT INTO agent_messages \
+            "INSERT INTO messages \
              (parent, step, addressee, sender, text, workspace, account, channel, is_request, \
-              work, inbound_id, status, retry_count, created_at, updated_at) \
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 'queued', 0, ?12, ?12) \
+              work, inbound_id, status, retry_count, created_at, updated_at, finished_at, \
+              reply_to) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, 0, ?13, ?13, ?14, ?15) \
              RETURNING id",
             params![
                 msg.parent,
@@ -354,7 +396,10 @@ pub(crate) async fn insert_tx(tx: &TxGuard<'_>, msg: &NewMessage) -> Result<Opti
                 i64::from(msg.is_request),
                 work.as_deref(),
                 msg.inbound_id.as_deref(),
-                now.as_str()
+                status,
+                now.as_str(),
+                finished_at,
+                msg.reply_to
             ],
             |row| row.get::<i64>(0),
         )
@@ -371,8 +416,22 @@ pub(crate) async fn insert_tx(tx: &TxGuard<'_>, msg: &NewMessage) -> Result<Opti
             });
         }
     };
-    conversations::touch_tx(tx, &msg.addressee).await?;
+    if let Some(user) = sender_user(&msg.addressee) {
+        touch_user_assistant_tx(tx, user).await?;
+    } else {
+        conversations::touch_tx(tx, &msg.addressee).await?;
+    }
     Ok(Some(id))
+}
+
+/// Bump `user`'s Assistant conversation's activity clock when it exists (a row to the user has no
+/// addressee conversation; a `send to` before the chat exists creates nothing).
+pub(crate) async fn touch_user_assistant_tx(tx: &TxGuard<'_>, user: &str) -> Result<()> {
+    let spec = conversations::NewConversation::new(Kind::Assistant).account(user);
+    if let Some(conv) = conversations::find_named_tx(tx, &spec).await? {
+        conversations::touch_tx(tx, &conv.id).await?;
+    }
+    Ok(())
 }
 
 /// Insert one message on its own transaction and wake its addressee after commit.
@@ -383,7 +442,7 @@ pub(crate) async fn send(msg: NewMessage) -> Result<Option<i64>> {
         Box::pin(async move { insert_tx(tx, &msg).await })
     })
     .await?;
-    if id.is_some() {
+    if id.is_some() && !msg.terminal && sender_user(&msg.addressee).is_none() {
         wake(&msg.addressee);
     }
     Ok(id)
@@ -462,7 +521,7 @@ pub(crate) async fn mark_running(row_id: i64) -> Marked {
             let now = db::now();
             let changed = tx
                 .execute(
-                    "UPDATE agent_messages SET status = 'running', updated_at = ?1 \
+                    "UPDATE messages SET status = 'running', updated_at = ?1 \
                      WHERE id = ?2 AND status = 'queued'",
                     params![now.as_str(), row_id],
                 )
@@ -571,7 +630,7 @@ pub(crate) async fn insert_notice_tx(
 /// Read one row by id.
 pub(crate) async fn get(conn: &Connection, id: i64) -> Result<Option<AgentMessage>> {
     conn.query_optional(
-        &format!("SELECT {MESSAGE_COLUMNS} FROM agent_messages WHERE id = ?1"),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
         params![id],
         from_row,
     )
@@ -581,7 +640,7 @@ pub(crate) async fn get(conn: &Connection, id: i64) -> Result<Option<AgentMessag
 /// Read one row by id inside a transaction.
 pub(crate) async fn get_tx(tx: &TxGuard<'_>, id: i64) -> Result<Option<AgentMessage>> {
     tx.query(
-        &format!("SELECT {MESSAGE_COLUMNS} FROM agent_messages WHERE id = ?1"),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1"),
         params![id],
     )
     .await?
@@ -593,7 +652,7 @@ pub(crate) async fn get_tx(tx: &TxGuard<'_>, id: i64) -> Result<Option<AgentMess
 /// Every row addressed to `addressee`, oldest first.
 pub(crate) async fn rows_for(conn: &Connection, addressee: &str) -> Result<Vec<AgentMessage>> {
     conn.query_map_strict(
-        &format!("SELECT {MESSAGE_COLUMNS} FROM agent_messages WHERE addressee = ?1 ORDER BY id"),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE addressee = ?1 ORDER BY id"),
         params![addressee],
         from_row,
     )
@@ -608,7 +667,7 @@ pub(crate) async fn last_finished_for(
     let rows = conn
         .query_map_strict(
             &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+                "SELECT {MESSAGE_COLUMNS} FROM messages \
                  WHERE addressee = ?1 AND status IN ('done', 'failed', 'stopped') \
                  ORDER BY id DESC LIMIT 1"
             ),
@@ -626,7 +685,7 @@ pub(crate) async fn unfinished_for(
 ) -> Result<Vec<AgentMessage>> {
     conn.query_map_strict(
         &format!(
-            "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE addressee = ?1 AND status IN ('queued', 'running') ORDER BY id"
         ),
         params![addressee],
@@ -639,7 +698,7 @@ pub(crate) async fn unfinished_for(
 pub(crate) async fn running_for(conn: &Connection, addressee: &str) -> Result<Vec<AgentMessage>> {
     conn.query_map_strict(
         &format!(
-            "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE addressee = ?1 AND status = 'running' ORDER BY id"
         ),
         params![addressee],
@@ -657,7 +716,7 @@ pub(crate) async fn slot_rows(
 ) -> Result<Vec<AgentMessage>> {
     conn.query_map_strict(
         &format!(
-            "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE parent = ?1 AND step = ?2 ORDER BY id DESC"
         ),
         params![parent, step],
@@ -669,7 +728,7 @@ pub(crate) async fn slot_rows(
 /// Every child row of `parent`, oldest first.
 pub(crate) async fn children(conn: &Connection, parent: i64) -> Result<Vec<AgentMessage>> {
     conn.query_map_strict(
-        &format!("SELECT {MESSAGE_COLUMNS} FROM agent_messages WHERE parent = ?1 ORDER BY id"),
+        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE parent = ?1 ORDER BY id"),
         params![parent],
         from_row,
     )
@@ -689,7 +748,7 @@ pub(crate) async fn drain(addressee: &str) -> Result<Vec<AgentMessage>> {
             let queued = tx
                 .query(
                     &format!(
-                        "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+                        "SELECT {MESSAGE_COLUMNS} FROM messages \
                  WHERE addressee = ?1 AND status = 'queued' ORDER BY id"
                     ),
                     params![addressee],
@@ -702,7 +761,7 @@ pub(crate) async fn drain(addressee: &str) -> Result<Vec<AgentMessage>> {
                 let msg = from_row(row)?;
                 let changed = tx
                     .execute(
-                        "UPDATE agent_messages SET status = 'running', updated_at = ?1 \
+                        "UPDATE messages SET status = 'running', updated_at = ?1 \
                      WHERE id = ?2 AND status = 'queued'",
                         params![now.as_str(), msg.id],
                     )
@@ -745,11 +804,11 @@ async fn requeue_running_where(addressee: &str, workspace: Option<&str>) -> Resu
         Box::pin(async move {
             let rows = tx
                 .query(
-                    "UPDATE agent_messages SET status = 'queued', updated_at = ?1 \
+                    "UPDATE messages SET status = 'queued', updated_at = ?1 \
                      WHERE addressee = ?2 AND status = 'running' \
                        AND (?3 IS NULL OR workspace = ?3 OR (workspace = '' AND EXISTS ( \
                          SELECT 1 FROM conversations c \
-                         WHERE c.id = agent_messages.addressee AND c.workspace = ?3))) \
+                         WHERE c.id = messages.addressee AND c.workspace = ?3))) \
                      RETURNING id",
                     params![db::now().as_str(), addressee.as_str(), workspace.as_deref()],
                 )
@@ -779,7 +838,7 @@ pub(crate) async fn place_cleanup_tx(
 ) -> Result<Option<(String, i64)>> {
     let existing = tx
         .query(
-            "SELECT m.work FROM agent_messages m \
+            "SELECT m.work FROM messages m \
              JOIN conversations c ON c.id = m.addressee \
              WHERE c.kind = 'cleanup' AND m.status IN ('queued', 'running')",
             (),
@@ -898,7 +957,7 @@ pub(crate) async fn stop_row_tx(
     let now = db::now();
     let changed = tx
         .execute(
-            "UPDATE agent_messages \
+            "UPDATE messages \
              SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
              WHERE id = ?3 AND status IN ('queued', 'running')",
             params![reason, now.as_str(), id],
@@ -910,7 +969,7 @@ pub(crate) async fn stop_row_tx(
     }
     let rows = tx
         .query(
-            "SELECT addressee, parent, workspace, account, work FROM agent_messages WHERE id = ?1",
+            "SELECT addressee, parent, workspace, account, work FROM messages WHERE id = ?1",
             params![id],
         )
         .await?;
@@ -928,7 +987,7 @@ pub(crate) async fn stop_row_tx(
         // Stopping a slot row ends the pass: stop the stage row and everything under it too.
         let parents = tx
             .query(
-                "SELECT p.id, p.addressee, p.parent FROM agent_messages p WHERE p.id = ?1",
+                "SELECT p.id, p.addressee, p.parent FROM messages p WHERE p.id = ?1",
                 params![parent_id],
             )
             .await?;
@@ -941,7 +1000,7 @@ pub(crate) async fn stop_row_tx(
             {
                 let changed = tx
                     .execute(
-                        "UPDATE agent_messages \
+                        "UPDATE messages \
                          SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, \
                              finished_at = ?2 \
                          WHERE id = ?3 AND status IN ('queued', 'running')",
@@ -1006,7 +1065,7 @@ pub(crate) async fn stop_code_tree_tx(
         let mut convs = vec![conv];
         let children = tx
             .query(
-                "SELECT id, addressee FROM agent_messages WHERE parent = ?1",
+                "SELECT id, addressee FROM messages WHERE parent = ?1",
                 params![row_id],
             )
             .await?;
@@ -1018,7 +1077,7 @@ pub(crate) async fn stop_code_tree_tx(
         for conv in &convs {
             let nested = tx
                 .query(
-                    "SELECT m.id, m.addressee FROM agent_messages m \
+                    "SELECT m.id, m.addressee FROM messages m \
                      JOIN conversations k ON k.id = m.addressee \
                      WHERE (m.addressee = ?1 OR m.sender = ?1) AND m.parent IS NULL \
                        AND m.status IN ('queued', 'running') \
@@ -1035,7 +1094,7 @@ pub(crate) async fn stop_code_tree_tx(
             }
             let rows = tx
                 .query(
-                    "UPDATE agent_messages \
+                    "UPDATE messages \
                      SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
                      WHERE (addressee = ?3 OR sender = ?3) AND status IN ('queued', 'running') \
                      RETURNING addressee",
@@ -1062,7 +1121,7 @@ async fn place_run_cleanup_for_tree_stop_tx(
     let rows = tx
         .query(
             "SELECT m.workspace, m.account, m.work, m.parent, m.status \
-             FROM agent_messages m JOIN conversations k ON k.id = m.addressee \
+             FROM messages m JOIN conversations k ON k.id = m.addressee \
              WHERE m.id = ?1 AND k.kind = 'run'",
             params![row_id],
         )
@@ -1105,7 +1164,7 @@ pub(crate) async fn stop_for_addressee_tx(
     if is_code {
         let rows = tx
             .query(
-                "SELECT id FROM agent_messages WHERE addressee = ?1 AND parent IS NULL \
+                "SELECT id FROM messages WHERE addressee = ?1 AND parent IS NULL \
                  ORDER BY id DESC LIMIT 1",
                 params![addressee],
             )
@@ -1120,7 +1179,7 @@ pub(crate) async fn stop_for_addressee_tx(
     }
     let changed = tx
         .execute(
-            "UPDATE agent_messages \
+            "UPDATE messages \
              SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
              WHERE addressee = ?3 AND status IN ('queued', 'running')",
             params![reason, now.as_str(), addressee],
@@ -1152,7 +1211,7 @@ pub(crate) async fn stop_by_sender_tx(
     let now = db::now();
     let rows = tx
         .query(
-            "SELECT m.id, m.addressee FROM agent_messages m \
+            "SELECT m.id, m.addressee FROM messages m \
              JOIN conversations k ON k.id = m.addressee \
              WHERE m.sender = ?1 AND m.parent IS NULL AND m.status IN ('queued', 'running') \
                AND k.kind IN ('stage', 'run', 'chain')",
@@ -1172,7 +1231,7 @@ pub(crate) async fn stop_by_sender_tx(
     }
     let addressees = tx
         .query(
-            "UPDATE agent_messages \
+            "UPDATE messages \
              SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
              WHERE sender = ?3 AND status IN ('queued', 'running') \
              RETURNING addressee",
@@ -1225,11 +1284,11 @@ async fn stop_rows_where_tx(
 ) -> Result<Vec<String>> {
     let sql = match column {
         StopColumn::Workspace => {
-            "SELECT id FROM agent_messages WHERE workspace = ?1 \
+            "SELECT id FROM messages WHERE workspace = ?1 \
              AND status IN ('queued', 'running') ORDER BY id"
         }
         StopColumn::Account => {
-            "SELECT id FROM agent_messages WHERE account = ?1 \
+            "SELECT id FROM messages WHERE account = ?1 \
              AND status IN ('queued', 'running') ORDER BY id"
         }
     };
@@ -1255,7 +1314,7 @@ pub(crate) async fn settle_cleanups() {
     let conn = &crate::session::store().conn;
     let Ok(rows) = conn
         .query(
-            "SELECT m.id, m.addressee, m.status, m.work FROM agent_messages m \
+            "SELECT m.id, m.addressee, m.status, m.work FROM messages m \
              JOIN conversations c ON c.id = m.addressee \
              WHERE c.kind = 'cleanup' AND m.status IN ('queued', 'stopped') \
              ORDER BY m.addressee, m.id",
@@ -1305,8 +1364,9 @@ pub(crate) async fn settle_cleanups() {
 /// One destination of a turn's answer.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Destination {
-    /// A user's chat (`chat_history` + broadcast + channels, best-effort after commit).
-    UserChat { user: String, workspace: String },
+    /// A user's chat: a row to the user (`addressee = user:<name>`) + broadcast + channels,
+    /// best-effort after commit.
+    UserChat { user: String },
     /// A note row into a model-loop conversation.
     Conversation(String),
 }
@@ -1323,8 +1383,8 @@ pub(crate) struct Delivery {
     pub workspace: String,
     pub account: String,
     pub channel: String,
-    /// The `chat_history` bubble id written for a user-chat delivery (empty for a note).
-    pub message_id: String,
+    /// The row written for a user-chat delivery (None for a conversation note).
+    pub row_id: Option<i64>,
 }
 
 /// How a turn ended.
@@ -1449,7 +1509,7 @@ struct TurnCommit {
 
 /// Complete a turn in one transaction: settle every `running` row of `addressee`, transform each
 /// row's answer by its own schema, insert note rows to request senders, insert the user's
-/// `chat_history` row, and return the deliveries to perform after commit.
+/// row to the user, and return the deliveries to perform after commit.
 ///
 /// `result` is the turn's raw answer or its failure. Schema transformations run before the
 /// transaction (they are model calls); the transaction itself is DB-only.
@@ -1530,7 +1590,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 let work = settled_work_json(row, settled_row.status, settled_row.transient);
                 let changed = tx
                     .execute(
-                        "UPDATE agent_messages \
+                        "UPDATE messages \
                      SET status = ?1, answer = ?2, reason = ?3, updated_at = ?4, finished_at = ?4, \
                          work = ?6 \
                      WHERE id = ?5 AND status = 'running'",
@@ -1559,7 +1619,10 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             // One delivery per destination per turn, merged in id order.
             let mut deliveries: Vec<Delivery> = Vec::new();
             let mut destination_index: HashMap<Destination, usize> = HashMap::new();
-            let role_label = conv_ref.role_label();
+            let role_label = conv_ref
+                .role()
+                .map(|role| role.as_str().to_string())
+                .unwrap_or_default();
 
             // The conversation's owner: a (non-guest) Assistant's own chat, the admin assistant
             // conversation for a manager, none for every other conversation. A manager's owner
@@ -1567,7 +1630,6 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             let owner = match conv_ref.kind {
                 Kind::Assistant if is_admin_viewer(conv_ref) => Some(Destination::UserChat {
                     user: conv_ref.account.clone(),
-                    workspace: crate::users::personal_workspace_name(&conv_ref.account),
                 }),
                 Kind::Manager
                     if result_ref.failure.is_none()
@@ -1618,10 +1680,15 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             if result_ref.failure.is_none()
                 && let Some(owner) = owner
                 && !destination_index.contains_key(&owner)
-                && let Some(source) = settled_now
+                && let Some(mut source) = settled_now
                     .first()
                     .map(|settled_row| settled_row.row.clone())
             {
+                source.channel = settled_now
+                    .iter()
+                    .fold(String::new(), |channel, settled_row| {
+                        pick_answer_channel(&channel, &settled_row.row.channel)
+                    });
                 push_delivery(
                     &mut deliveries,
                     &mut destination_index,
@@ -1642,14 +1709,11 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 );
             }
 
-            // Note rows and chat_history for the built deliveries, inside the same transaction.
+            // Note rows and rows to the user for the built deliveries, inside the same transaction.
             let mut written: Vec<Delivery> = Vec::with_capacity(deliveries.len());
-            for mut delivery in deliveries {
-                if let Some(message_id) =
-                    write_delivery_tx(tx, &delivery, addressee, &role_label).await?
-                {
-                    delivery.message_id = message_id;
-                    written.push(delivery);
+            for delivery in deliveries {
+                if let Some(written_delivery) = write_delivery_tx(tx, &delivery, addressee).await? {
+                    written.push(written_delivery);
                 }
             }
             let cleanup_works: Vec<Option<Value>> = if conv_ref.kind == Kind::Cleanup {
@@ -1762,6 +1826,7 @@ fn push_delivery(
             existing.text.push_str("\n\n");
         }
         existing.text.push_str(&text);
+        existing.channel = pick_answer_channel(&existing.channel, &source.channel);
     } else {
         destination_index.insert(destination.clone(), deliveries.len());
         deliveries.push(Delivery {
@@ -1772,9 +1837,22 @@ fn push_delivery(
             workspace: source.workspace.clone(),
             account: source.account.clone(),
             channel: source.channel.clone(),
-            message_id: String::new(),
+            row_id: None,
         });
     }
+}
+
+/// The answer row's channel across the request rows of the turn: the first non-empty, non-silent
+/// channel; when every one is silent, the silent one; when every one is empty, empty.
+fn pick_answer_channel(current: &str, candidate: &str) -> String {
+    let silent = |channel: &str| crate::chat::is_silent_channel(channel);
+    if candidate.is_empty() {
+        return current.to_string();
+    }
+    if current.is_empty() || (silent(current) && !silent(candidate)) {
+        return candidate.to_string();
+    }
+    current.to_string()
 }
 
 /// The destination a request row's sender names, or `None` for a code kind, `system` or a one-way
@@ -1793,7 +1871,6 @@ async fn sender_destination_tx(
         }
         return Ok(Some(Destination::UserChat {
             user: user.to_string(),
-            workspace: crate::users::personal_workspace_name(user),
         }));
     }
     if is_system(&row.sender) {
@@ -1810,15 +1887,14 @@ async fn sender_destination_tx(
 }
 
 /// Write one delivery inside the caller's transaction by the common answer rule: a note row into a
-/// model-loop conversation (skipped when the recipient no longer exists), or a `chat_history`
-/// bubble for a user chat. Returns the `message_id` (empty for a note), or `None` when nothing was
-/// written.
+/// model-loop conversation (skipped when the recipient no longer exists), or a row to the user
+/// (`addressee = user:<name>`, terminal at once) for a user chat. Returns the delivery carrying the
+/// written row id (None for a note), or `None` when nothing was written.
 async fn write_delivery_tx(
     tx: &TxGuard<'_>,
     delivery: &Delivery,
     answerer: &str,
-    role_label: &str,
-) -> Result<Option<String>> {
+) -> Result<Option<Delivery>> {
     match &delivery.destination {
         Destination::Conversation(target) => {
             if conversations::get_tx(tx, target).await?.is_none() {
@@ -1831,18 +1907,28 @@ async fn write_delivery_tx(
                 .account(delivery.account.clone())
                 .channel(delivery.channel.clone());
             insert_tx(tx, &note).await?;
-            Ok(Some(String::new()))
+            Ok(Some(delivery.clone()))
         }
-        Destination::UserChat { user, workspace } => {
-            let id = crate::generate_id();
-            insert_chat_history_tx(tx, &id, user, workspace, &delivery.text, role_label).await?;
-            Ok(Some(id))
+        Destination::UserChat { user } => {
+            let msg = NewMessage::new(user_sender(user), answerer, delivery.text.clone())
+                .parent(delivery.parent)
+                .request(false)
+                .workspace(crate::users::personal_workspace_name(user))
+                .account(user.clone())
+                .channel(delivery.channel.clone())
+                .terminal();
+            let Some(id) = insert_tx(tx, &msg).await? else {
+                return Ok(None);
+            };
+            let mut written = delivery.clone();
+            written.row_id = Some(id);
+            Ok(Some(written))
         }
     }
 }
 
 /// The DB half of notifying the recipient of a failed top-level request row by the common rule: a
-/// note row into a model-loop sender's conversation, or a `chat_history` bubble for a user sender.
+/// note row into a model-loop sender's conversation, or a row to the user for a user sender.
 /// Returns the delivery to perform after commit. `system`, code senders and a missing recipient get
 /// nothing — the reason stays in `reason`.
 pub(crate) async fn notify_failed_request_tx(
@@ -1857,7 +1943,7 @@ pub(crate) async fn notify_failed_request_tx(
     let Some(destination) = sender_destination_tx(tx, row).await? else {
         return Ok(None);
     };
-    let mut delivery = Delivery {
+    let delivery = Delivery {
         destination,
         text: reason.to_string(),
         role: Some(role_label.to_string()),
@@ -1865,41 +1951,9 @@ pub(crate) async fn notify_failed_request_tx(
         workspace: row.workspace.clone(),
         account: row.account.clone(),
         channel: row.channel.clone(),
-        message_id: String::new(),
+        row_id: None,
     };
-    let Some(message_id) = write_delivery_tx(tx, &delivery, &row.addressee, role_label).await?
-    else {
-        return Ok(None);
-    };
-    delivery.message_id = message_id;
-    Ok(Some(delivery))
-}
-
-/// Insert one answer bubble into `chat_history` inside the transaction, with the given id.
-async fn insert_chat_history_tx(
-    tx: &TxGuard<'_>,
-    message_id: &str,
-    user_name: &str,
-    workspace: &str,
-    content: &str,
-    role: &str,
-) -> Result<()> {
-    tx.execute(
-        "INSERT OR IGNORE INTO chat_history \
-         (message_id, user_name, direction, content, agent_role, workspace, timestamp) \
-         VALUES (?1, ?2, 'agent', ?3, ?4, ?5, ?6)",
-        params![
-            message_id,
-            user_name,
-            content,
-            role,
-            workspace,
-            db::now().as_str()
-        ],
-    )
-    .await
-    .context("write an answer bubble to chat_history")?;
-    Ok(())
+    write_delivery_tx(tx, &delivery, &row.addressee).await
 }
 
 /// Planned handover for a code body (stage / run / chain): wait until its child rows are no longer
@@ -1949,9 +2003,7 @@ pub(crate) async fn sweep() -> Result<()> {
     let conn = &crate::session::store().conn;
     let running = conn
         .query_map_strict(
-            &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM agent_messages WHERE status = 'running' ORDER BY id"
-            ),
+            &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE status = 'running' ORDER BY id"),
             (),
             from_row,
         )
@@ -2031,7 +2083,7 @@ pub(crate) async fn sweep() -> Result<()> {
                 for (id, addressee) in requeue {
                     let changed = tx
                         .execute(
-                            "UPDATE agent_messages \
+                            "UPDATE messages \
                              SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1 \
                              WHERE id = ?2 AND status = 'running'",
                             params![now.as_str(), id],
@@ -2046,7 +2098,7 @@ pub(crate) async fn sweep() -> Result<()> {
                 for (row, dir, is_code) in fail_rows {
                     let changed = tx
                         .execute(
-                            "UPDATE agent_messages \
+                            "UPDATE messages \
                              SET status = 'failed', reason = 'the work died three times', updated_at = ?1, \
                                  finished_at = ?1 \
                              WHERE id = ?2 AND status = 'running'",
@@ -2080,7 +2132,8 @@ pub(crate) async fn sweep() -> Result<()> {
                     let role_label = conversations::get_tx(tx, &row.addressee)
                         .await?
                         .as_ref()
-                        .map(Conversation::role_label)
+                        .and_then(Conversation::role)
+                        .map(|role| role.as_str().to_string())
                         .unwrap_or_default();
                     if let Some(delivery) = notify_failed_request_tx(
                         tx,
@@ -2132,7 +2185,7 @@ pub(crate) async fn sweep() -> Result<()> {
     // Wake every conversation with queued rows unless its workspace pause holds them.
     let queued = conn
         .query_map_strict(
-            "SELECT DISTINCT addressee FROM agent_messages WHERE status = 'queued'",
+            "SELECT DISTINCT addressee FROM messages WHERE status = 'queued'",
             (),
             |row| row.get::<String>(0),
         )
@@ -2219,9 +2272,9 @@ pub(crate) async fn age_cleanup() -> Result<u64> {
             // A row that still has children is kept: a child's root sender walks up to it.
             let old_queued = tx
                 .query(
-                    "SELECT id FROM agent_messages \
+                    "SELECT id FROM messages \
                      WHERE status = 'queued' AND created_at < ?1 \
-                       AND NOT EXISTS (SELECT 1 FROM agent_messages c WHERE c.parent = agent_messages.id)",
+                       AND NOT EXISTS (SELECT 1 FROM messages c WHERE c.parent = messages.id)",
                     params![queued_cutoff.as_str()],
                 )
                 .await?;
@@ -2229,23 +2282,23 @@ pub(crate) async fn age_cleanup() -> Result<u64> {
             for row in &old_queued {
                 let id: i64 = row.get(0)?;
                 tx.execute(
-                    "UPDATE agent_messages \
+                    "UPDATE messages \
                      SET status = 'stopped', reason = 'expired', updated_at = ?1, finished_at = ?1 \
                      WHERE id = ?2 AND status = 'queued'",
                     params![now.as_str(), id],
                 )
                 .await?;
                 removed += tx
-                    .execute("DELETE FROM agent_messages WHERE id = ?1", params![id])
+                    .execute("DELETE FROM messages WHERE id = ?1", params![id])
                     .await?;
             }
             // Finished rows age out bottom-up: a row with a child row stays until its children are
             // gone, so a retained child keeps its true root sender.
             removed += tx
                 .execute(
-                    "DELETE FROM agent_messages \
+                    "DELETE FROM messages \
                      WHERE status IN ('done', 'failed', 'stopped') AND finished_at < ?1 \
-                       AND NOT EXISTS (SELECT 1 FROM agent_messages c WHERE c.parent = agent_messages.id)",
+                       AND NOT EXISTS (SELECT 1 FROM messages c WHERE c.parent = messages.id)",
                     params![finished_cutoff.as_str()],
                 )
                 .await?;
@@ -2372,7 +2425,7 @@ pub(crate) async fn any_row_visible(
     }
     let rows = conn
         .query(
-            "SELECT addressee, sender, parent FROM agent_messages \
+            "SELECT addressee, sender, parent FROM messages \
              WHERE addressee = ?1 ORDER BY id DESC",
             params![conversation],
         )
@@ -2417,7 +2470,7 @@ pub(crate) async fn owns_conversation_tx(
 ) -> Result<bool> {
     let rows = tx
         .query(
-            "SELECT addressee, sender, parent FROM agent_messages \
+            "SELECT addressee, sender, parent FROM messages \
              WHERE addressee = ?1 OR sender = ?1 ORDER BY id DESC",
             params![id],
         )
@@ -2455,7 +2508,7 @@ async fn root_sender_cached(
         } else {
             let rows = tx
                 .query(
-                    "SELECT sender, parent FROM agent_messages WHERE id = ?1",
+                    "SELECT sender, parent FROM messages WHERE id = ?1",
                     params![parent_id],
                 )
                 .await?;
@@ -2482,7 +2535,7 @@ async fn root_sender_cached(
 pub(crate) async fn has_unfinished_ordered(conn: &Connection, conversation: &str) -> Result<bool> {
     let rows = conn
         .query(
-            "SELECT 1 FROM agent_messages \
+            "SELECT 1 FROM messages \
              WHERE sender = ?1 AND status IN ('queued', 'running') LIMIT 1",
             params![conversation],
         )
@@ -2506,7 +2559,7 @@ pub(crate) async fn fail_done_row_tx(tx: &TxGuard<'_>, id: i64, reason: &str) ->
 async fn set_failed_tx(tx: &TxGuard<'_>, id: i64, reason: &str, from: &str) -> Result<bool> {
     let now = db::now();
     let sql = format!(
-        "UPDATE agent_messages \
+        "UPDATE messages \
          SET status = 'failed', reason = ?1, updated_at = ?2, finished_at = ?2 \
          WHERE id = ?3 AND status IN ({from})"
     );
@@ -2539,7 +2592,7 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
         Box::pin(async move {
             let rows = tx
                 .query(
-                    "SELECT work FROM agent_messages \
+                    "SELECT work FROM messages \
                      WHERE id = ?1 AND status = 'failed' AND retry_count < 2",
                     params![row_id],
                 )
@@ -2554,7 +2607,7 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
             let now = db::now();
             let changed = tx
                 .execute(
-                    "UPDATE agent_messages \
+                    "UPDATE messages \
                      SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1, \
                          finished_at = NULL, answer = NULL, reason = NULL, work = ?2 \
                      WHERE id = ?3 AND status = 'failed' AND retry_count < 2",
@@ -2574,7 +2627,7 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
 pub(crate) async fn touch_addressee_tx(tx: &TxGuard<'_>, row_id: i64) -> Result<()> {
     tx.execute(
         "UPDATE conversations SET activity_at = ?1 \
-         WHERE id = (SELECT addressee FROM agent_messages WHERE id = ?2)",
+         WHERE id = (SELECT addressee FROM messages WHERE id = ?2)",
         params![db::now().as_str(), row_id],
     )
     .await?;
@@ -2653,7 +2706,7 @@ async fn settle_code_row(
 }
 
 /// Settle a code kind's own row inside the caller's transaction: CAS the row, stop its work
-/// tree, deliver the answer / reason to its sender by the common rule (note row / chat_history),
+/// tree, deliver the answer / reason to its sender by the common rule (note row / row to user),
 /// and — when `cleanup_dir` is `Some` — place its research cleanup row. Returns `None` when the
 /// CAS matched no row (already stopped / settled), otherwise the deliveries to perform after
 /// commit.
@@ -2669,7 +2722,7 @@ pub(crate) async fn settle_code_row_tx(
     let now = db::now();
     let changed = tx
         .execute(
-            "UPDATE agent_messages \
+            "UPDATE messages \
              SET status = ?1, answer = COALESCE(?2, answer), reason = COALESCE(?3, reason), \
                  updated_at = ?4, finished_at = ?4 \
              WHERE id = ?5 AND status IN ('queued', 'running')",
@@ -2716,7 +2769,7 @@ async fn stop_children_tx(
 ) -> Result<Vec<String>> {
     let rows = tx
         .query(
-            "UPDATE agent_messages \
+            "UPDATE messages \
              SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
              WHERE parent = ?3 AND status IN ('queued', 'running') RETURNING addressee",
             params![reason, now, parent],
@@ -2745,7 +2798,7 @@ async fn deliver_code_answer_tx(
     let Some(destination) = sender_destination_tx(tx, row).await? else {
         return Ok(Vec::new());
     };
-    let mut delivery = Delivery {
+    let delivery = Delivery {
         destination,
         text: text.to_string(),
         role: Some(role_label.to_string()),
@@ -2753,14 +2806,12 @@ async fn deliver_code_answer_tx(
         workspace: row.workspace.clone(),
         account: row.account.clone(),
         channel: row.channel.clone(),
-        message_id: String::new(),
+        row_id: None,
     };
-    let Some(message_id) = write_delivery_tx(tx, &delivery, &row.addressee, role_label).await?
-    else {
+    let Some(written) = write_delivery_tx(tx, &delivery, &row.addressee).await? else {
         return Ok(Vec::new());
     };
-    delivery.message_id = message_id;
-    Ok(vec![delivery])
+    Ok(vec![written])
 }
 
 /// The latest top-level row addressed to `conversation`, if any. It does not create one.
@@ -2771,7 +2822,7 @@ pub(crate) async fn top_level_row(
     let rows = conn
         .query_map_strict(
             &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+                "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE addressee = ?1 AND parent IS NULL ORDER BY id DESC LIMIT 1"
             ),
             params![conversation],
@@ -2789,7 +2840,7 @@ pub(crate) async fn active_top_level_row_tx(
     let rows = tx
         .query(
             &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+                "SELECT {MESSAGE_COLUMNS} FROM messages \
                  WHERE addressee = ?1 AND parent IS NULL AND status IN ('queued', 'running') \
                  ORDER BY id DESC LIMIT 1"
             ),
@@ -2807,7 +2858,7 @@ pub(crate) async fn active_top_level_row(
     let rows = conn
         .query_map_strict(
             &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM agent_messages \
+                "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE addressee = ?1 AND parent IS NULL AND status IN ('queued', 'running') \
              ORDER BY id DESC LIMIT 1"
             ),
@@ -2866,6 +2917,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             finished_at: None,
+            reply_to: None,
         }
     }
 
@@ -2894,7 +2946,7 @@ mod tests {
     async fn remove_conversation(conv_id: &str) {
         let conn = &crate::session::store().conn;
         conn.execute(
-            "DELETE FROM agent_messages WHERE addressee = ?1 OR sender = ?1",
+            "DELETE FROM messages WHERE addressee = ?1 OR sender = ?1",
             params![conv_id],
         )
         .await
@@ -3080,7 +3132,7 @@ mod tests {
         .await;
         let conn = &crate::session::store().conn;
         conn.execute(
-            "UPDATE agent_messages SET status = 'running' WHERE id IN (?1, ?2)",
+            "UPDATE messages SET status = 'running' WHERE id IN (?1, ?2)",
             params![first, second],
         )
         .await
@@ -3133,6 +3185,128 @@ mod tests {
         assert!(row.finished_at.is_some());
 
         remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    async fn complete_turn_writes_a_row_to_the_user_for_a_user_request() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        let request_id = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "hello")
+                .request(true)
+                .workspace(crate::users::personal_workspace_name(admin))
+                .account(admin)
+                .channel("telegram"),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("hi there"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1);
+        let delivery = &deliveries[0];
+        assert_eq!(delivery.channel, "telegram");
+        assert_eq!(delivery.role.as_deref(), Some("assistant"));
+        let row_id = delivery.row_id.expect("a row to the user was written");
+        let row = get(conn, row_id).await.unwrap().expect("row to user");
+        assert_eq!(row.addressee, user_sender(admin));
+        assert_eq!(row.sender, assistant.id);
+        assert_eq!(row.text, "hi there");
+        assert_eq!(row.status, Status::Done);
+        assert!(!row.is_request);
+        assert_eq!(row.parent, Some(request_id));
+        assert_eq!(row.channel, "telegram");
+        assert_eq!(row.workspace, crate::users::personal_workspace_name(admin));
+        assert!(row.finished_at.is_some());
+
+        // A silent channel still gets its answer row; only the broadcast/delivery skips it.
+        let silent_id = insert_message(
+            NewMessage::new(assistant.id.clone(), user_sender(admin), "silent")
+                .request(true)
+                .workspace(crate::users::personal_workspace_name(admin))
+                .account(admin)
+                .channel(crate::chat::CHANNEL_AGENTS_API),
+        )
+        .await;
+        drain(&assistant.id).await.expect("drain");
+        let deliveries = complete_turn(&assistant.id, TurnResult::answered("silent answer"))
+            .await
+            .expect("complete turn");
+        assert_eq!(deliveries.len(), 1);
+        assert_eq!(deliveries[0].channel, crate::chat::CHANNEL_AGENTS_API);
+        let silent_row = get(conn, deliveries[0].row_id.expect("silent row"))
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(silent_row.parent, Some(silent_id));
+        assert_eq!(silent_row.channel, crate::chat::CHANNEL_AGENTS_API);
+
+        remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn a_row_to_the_user_is_terminal_touches_activity_and_checks_the_account() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conn = &crate::session::store().conn;
+        let assistant = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move { assistant_conversation_tx(tx, admin).await })
+        })
+        .await
+        .expect("assistant conversation");
+        conn.execute(
+            "UPDATE conversations SET activity_at = '2020-01-01T00:00:00Z' WHERE id = ?1",
+            params![assistant.id.as_str()],
+        )
+        .await
+        .unwrap();
+        let row_id = insert_message(
+            NewMessage::new(user_sender(admin), SYSTEM, "a notice")
+                .request(false)
+                .workspace(crate::users::personal_workspace_name(admin))
+                .account(admin)
+                .channel("chat_api")
+                .terminal(),
+        )
+        .await;
+        let row = get(conn, row_id).await.unwrap().expect("row");
+        assert_eq!(row.status, Status::Done);
+        assert!(row.finished_at.is_some());
+        assert!(!row.is_request);
+        assert_eq!(row.addressee, user_sender(admin));
+        let activity: String = conn
+            .query(
+                "SELECT activity_at FROM conversations WHERE id = ?1",
+                params![assistant.id.as_str()],
+            )
+            .await
+            .unwrap()[0]
+            .get(0)
+            .unwrap();
+        assert_ne!(activity, "2020-01-01T00:00:00Z", "activity_at is touched");
+
+        let missing = crate::db::write_tx(conn, |tx| {
+            Box::pin(async move {
+                insert_tx(tx, &NewMessage::new("user:nobody", SYSTEM, "x").terminal()).await
+            })
+        })
+        .await;
+        assert!(missing.is_err(), "an unknown user addressee is refused");
+
+        // Only the admin sees a row to the user; another conversation does not.
+        let admin_viewer = assistant.clone();
+        let other = create_conversation(Kind::Branch, "bob", "other").await;
+        assert!(visible_to(conn, &admin_viewer, &row).await.unwrap());
+        assert!(!visible_to(conn, &other, &row).await.unwrap());
+
+        remove_conversation(&assistant.id).await;
+        remove_conversation(&other.id).await;
     }
 
     #[tokio::test]
@@ -3280,7 +3454,7 @@ mod tests {
         assert_eq!(repeated, None, "a repeated inbound id is silently accepted");
         let rows = conn
             .query(
-                "SELECT COUNT(*) FROM agent_messages WHERE addressee = ?1",
+                "SELECT COUNT(*) FROM messages WHERE addressee = ?1",
                 params![conv.id.as_str()],
             )
             .await
@@ -3357,7 +3531,7 @@ mod tests {
         let old = (chrono::Utc::now() - chrono::Duration::days(40)).to_rfc3339();
         let conn = &crate::session::store().conn;
         conn.execute(
-            "UPDATE agent_messages SET status = 'done', finished_at = ?1 WHERE id = ?2",
+            "UPDATE messages SET status = 'done', finished_at = ?1 WHERE id = ?2",
             params![old.as_str(), parent],
         )
         .await
@@ -3368,7 +3542,7 @@ mod tests {
             "a parent with a live child is kept"
         );
         conn.execute(
-            "UPDATE agent_messages SET status = 'done', finished_at = ?1 WHERE id = ?2",
+            "UPDATE messages SET status = 'done', finished_at = ?1 WHERE id = ?2",
             params![old.as_str(), child],
         )
         .await
@@ -3404,12 +3578,13 @@ mod tests {
         .await;
         let conn = &crate::session::store().conn;
         conn.execute(
-            "UPDATE agent_messages SET status = 'failed', reason = 'parse_failed', answer = 'stale', \
+            "UPDATE messages SET status = 'failed', reason = 'parse_failed', answer = 'stale', \
              finished_at = ?2, work = ?3 WHERE id = ?1",
             params![
                 row_id,
                 db::now().as_str(),
-                serde_json::json!({ "schema": { "type": "object" }, "transient": true }).to_string()
+                serde_json::json!({ "schema": { "type": "object" }, "transient": true })
+                    .to_string()
             ],
         )
         .await
@@ -3427,7 +3602,7 @@ mod tests {
         assert!(!row_transient(&row), "the transient mark is cleared");
         assert!(row.work.is_some(), "the row's own work is kept");
         conn.execute(
-            "UPDATE agent_messages SET status = 'failed' WHERE id = ?1",
+            "UPDATE messages SET status = 'failed' WHERE id = ?1",
             params![row_id],
         )
         .await
@@ -3439,7 +3614,7 @@ mod tests {
             "the counter advances on each requeue"
         );
         conn.execute(
-            "UPDATE agent_messages SET status = 'failed' WHERE id = ?1",
+            "UPDATE messages SET status = 'failed' WHERE id = ?1",
             params![row_id],
         )
         .await
@@ -3473,7 +3648,7 @@ mod tests {
         .await;
         let conn = &crate::session::store().conn;
         conn.execute(
-            "UPDATE agent_messages SET status = 'done', answer = 'the answer', finished_at = ?1 \
+            "UPDATE messages SET status = 'done', answer = 'the answer', finished_at = ?1 \
              WHERE id = ?2",
             params![db::now().as_str(), row_id],
         )
@@ -3520,6 +3695,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             finished_at: None,
+            reply_to: None,
         };
         let work = settled_work_json(&row, Status::Failed, true)
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

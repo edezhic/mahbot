@@ -360,7 +360,10 @@ pub(crate) async fn create(spec: &NewConversation) -> Result<Conversation> {
 }
 
 /// Read a named conversation by its unique key inside a transaction.
-async fn find_named_tx(tx: &TxGuard<'_>, spec: &NewConversation) -> Result<Option<Conversation>> {
+pub(crate) async fn find_named_tx(
+    tx: &TxGuard<'_>,
+    spec: &NewConversation,
+) -> Result<Option<Conversation>> {
     tx.query(
         &format!(
             "SELECT {CONVERSATION_COLUMNS} FROM {TABLE} \
@@ -480,12 +483,12 @@ pub(crate) fn after_delete(id: &str) {
 /// sender, or it is a child (slot / sub-agent / step) of an active code conversation's top-level
 /// row. The in-process live turn is checked beside it.
 const GUARD_ALIVE_SQL: &str = "SELECT c.id FROM conversations c WHERE \
-     EXISTS (SELECT 1 FROM agent_messages m \
+     EXISTS (SELECT 1 FROM messages m \
              WHERE (m.addressee = c.id OR m.sender = c.id) \
                AND m.status IN ('queued', 'running')) \
-     OR EXISTS (SELECT 1 FROM agent_messages m \
+     OR EXISTS (SELECT 1 FROM messages m \
                 WHERE m.addressee = c.id AND m.parent IN ( \
-                  SELECT p.id FROM agent_messages p \
+                  SELECT p.id FROM messages p \
                   JOIN conversations pc ON pc.id = p.addressee \
                   WHERE pc.kind IN ('stage', 'run', 'chain') \
                     AND p.parent IS NULL AND p.status IN ('queued', 'running')))";
@@ -864,7 +867,7 @@ mod tests {
     ) -> i64 {
         let now = db::now();
         conn.execute(
-            "INSERT INTO agent_messages \
+            "INSERT INTO messages \
          (parent, addressee, sender, text, status, created_at, updated_at) \
          VALUES (?1, ?2, ?3, 'probe', ?4, ?5, ?5)",
             params![parent, addressee, sender, status, now],
@@ -873,7 +876,7 @@ mod tests {
         .expect("insert message row");
         let rows = conn
             .query(
-                "SELECT id FROM agent_messages WHERE addressee = ?1 AND parent IS ?2 \
+                "SELECT id FROM messages WHERE addressee = ?1 AND parent IS ?2 \
              ORDER BY id DESC LIMIT 1",
                 params![addressee, parent],
             )
@@ -947,7 +950,7 @@ mod tests {
         );
 
         conn.execute(
-            "UPDATE agent_messages SET status = 'done' WHERE id = ?1",
+            "UPDATE messages SET status = 'done' WHERE id = ?1",
             params![parent_row],
         )
         .await
@@ -958,7 +961,7 @@ mod tests {
         );
 
         conn.execute(
-            "DELETE FROM agent_messages WHERE id IN (?1, ?2, ?3, ?4, ?5)",
+            "DELETE FROM messages WHERE id IN (?1, ?2, ?3, ?4, ?5)",
             params![
                 addressee_row,
                 sender_row,
@@ -1060,7 +1063,7 @@ mod tests {
         let tx = conn.begin_tx().await.expect("begin tx");
         assert!(is_alive_tx(&tx, &conv).await.expect("guard in tx"));
         tx.commit().await.expect("commit tx");
-        conn.execute("DELETE FROM agent_messages WHERE id = ?1", params![row])
+        conn.execute("DELETE FROM messages WHERE id = ?1", params![row])
             .await
             .expect("delete row");
         let tx = conn.begin_tx().await.expect("begin cleanup tx");

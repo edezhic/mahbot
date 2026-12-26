@@ -1901,7 +1901,7 @@ mod tests {
     async fn cleanup_automation(automation: &Automation) {
         let conn = &crate::session::store().conn;
         conn.execute(
-            "DELETE FROM agent_messages WHERE addressee = ?1",
+            "DELETE FROM messages WHERE addressee = ?1",
             db::params![automation.session_id.as_str()],
         )
         .await
@@ -2193,7 +2193,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "DELETE FROM agent_messages WHERE addressee = ?1",
+                "DELETE FROM messages WHERE addressee = ?1",
                 db::params![admin.id.as_str()],
             )
             .await
@@ -2272,7 +2272,7 @@ mod tests {
         let rows = crate::session::store()
             .conn
             .query(
-                "SELECT m.id, c.id FROM agent_messages m \
+                "SELECT m.id, c.id FROM messages m \
                  JOIN conversations c ON c.id = m.addressee \
                  WHERE c.kind = 'role-run' AND c.role = ?1",
                 db::params![role_name.as_str()],
@@ -2289,7 +2289,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "DELETE FROM agent_messages WHERE addressee = ?1",
+                "DELETE FROM messages WHERE addressee = ?1",
                 db::params![run_id.as_str()],
             )
             .await
@@ -2424,10 +2424,7 @@ mod tests {
         for row in &notices {
             crate::session::store()
                 .conn
-                .execute(
-                    "DELETE FROM agent_messages WHERE id = ?1",
-                    db::params![row.id],
-                )
+                .execute("DELETE FROM messages WHERE id = ?1", db::params![row.id])
                 .await
                 .unwrap();
         }

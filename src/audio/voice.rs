@@ -431,11 +431,7 @@ pub(crate) async fn broadcast_notice(message: &str) {
     let user_name = crate::users::ADMIN_USER_NAME;
     let ws = crate::users::resolve_workspace_for_user_name(user_name);
     crate::channels::broadcast_and_persist_agent_response(
-        user_name,
-        "voice",
-        message,
-        "voice".to_string(),
-        &ws.name,
+        user_name, "voice", message, &ws.name, None,
     )
     .await;
 }

@@ -35,6 +35,24 @@ pub fn is_dir_name(name: &str) -> bool {
     !name.is_empty() && name != "." && name != ".." && !name.contains(std::path::is_separator)
 }
 
+/// Create one message's attachment directory under the staging root, answering its path and the
+/// directory name a message records in `attachment_dirs`.
+pub async fn create_dir(scope: &str) -> std::io::Result<(PathBuf, String)> {
+    let root = root();
+    tokio::fs::create_dir_all(&root).await?;
+    let base = dir_name(
+        scope,
+        i64::try_from(crate::util::unix_millis()).unwrap_or(i64::MAX),
+    );
+    let dir = crate::util::create_unique_dir(&root, &base).await?;
+    let name = dir
+        .file_name()
+        .and_then(std::ffi::OsStr::to_str)
+        .unwrap_or(base.as_str())
+        .to_string();
+    Ok((dir, name))
+}
+
 /// The staging root as the filesystem resolves it; `None` when absent.
 pub async fn canonical_root() -> Option<PathBuf> {
     tokio::fs::canonicalize(root()).await.ok()

@@ -274,7 +274,7 @@ async fn update_work(row_id: i64, work: &Value) -> Result<()> {
         let serialized = serialized.clone();
         Box::pin(async move {
             tx.execute(
-                "UPDATE agent_messages SET work = ?1, updated_at = ?2 \
+                "UPDATE messages SET work = ?1, updated_at = ?2 \
                  WHERE id = ?3 AND status IN ('queued', 'running')",
                 crate::db::params![serialized.as_str(), crate::db::now().as_str(), row_id],
             )
@@ -457,7 +457,7 @@ async fn advance_chain(row_id: i64, work: &Value, answer: &str) -> Result<()> {
         let answer = answer.clone();
         Box::pin(async move {
             tx.execute(
-                "UPDATE agent_messages SET work = ?1, answer = ?2, updated_at = ?3 \
+                "UPDATE messages SET work = ?1, answer = ?2, updated_at = ?3 \
                  WHERE id = ?4 AND status IN ('queued', 'running')",
                 crate::db::params![
                     serialized.as_str(),
@@ -520,6 +520,7 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             finished_at: None,
+            reply_to: None,
         }
     }
 

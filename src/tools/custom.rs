@@ -680,7 +680,7 @@ impl Identity {
     /// The identity of the turn this call runs in, read synchronously from the task-locals.
     pub(crate) fn of_turn() -> Self {
         Self {
-            account: if crate::agent::tool_channel() == crate::cli::CHANNEL {
+            account: if crate::agent::tool_command_line() {
                 COMMAND_LINE.to_string()
             } else {
                 crate::agent::tool_user_name()

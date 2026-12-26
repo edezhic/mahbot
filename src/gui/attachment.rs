@@ -136,22 +136,9 @@ pub struct Staged {
 }
 
 pub(crate) async fn stage(attachments: &[Attachment]) -> Result<Staged, String> {
-    let root = crate::staging::root();
-    if let Err(error) = tokio::fs::create_dir_all(&root).await {
-        return Err(format!("Could not create the attachment folder: {error}"));
-    }
-    let base = crate::staging::dir_name(
-        "gui",
-        i64::try_from(crate::util::unix_millis()).unwrap_or(i64::MAX),
-    );
-    let dir = crate::util::create_unique_dir(&root, &base)
+    let (dir, dir_name) = crate::staging::create_dir("gui")
         .await
         .map_err(|error| format!("Could not create the attachment folder: {error}"))?;
-    let dir_name = dir
-        .file_name()
-        .and_then(std::ffi::OsStr::to_str)
-        .unwrap_or(base.as_str())
-        .to_string();
     let mut markers = Vec::with_capacity(attachments.len());
     for attachment in attachments {
         match write_attachment(&dir, attachment).await {

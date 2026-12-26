@@ -331,7 +331,7 @@ async fn pass_rows(ws_name: &str, pass: i64) -> Result<Vec<DiscoveryRow>> {
     let rows = crate::session::store()
         .conn
         .query(
-            "SELECT m.id, m.addressee, c.name, m.status, m.answer, m.work FROM agent_messages m \
+            "SELECT m.id, m.addressee, c.name, m.status, m.answer, m.work FROM messages m \
              JOIN conversations c ON c.id = m.addressee \
              WHERE c.kind = 'discovery' AND c.scope = ?1 ORDER BY m.id",
             db::params![ws_name],
@@ -1132,7 +1132,7 @@ impl WorkspaceStore {
             .execute(
                 "UPDATE workspaces SET status = ?, updated_at = ? \
                  WHERE status = ? AND NOT EXISTS ( \
-                   SELECT 1 FROM agent_messages m JOIN conversations c ON c.id = m.addressee \
+                   SELECT 1 FROM messages m JOIN conversations c ON c.id = m.addressee \
                    WHERE c.kind = 'discovery' AND c.scope = workspaces.name \
                      AND m.status IN ('queued', 'running'))",
                 db::params![
@@ -1864,7 +1864,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "INSERT INTO agent_messages \
+                "INSERT INTO messages \
                  (addressee, sender, text, workspace, status, created_at, updated_at) \
                  VALUES ('conv-probe', 'user:admin', 'work', ?1, 'queued', ?2, ?2)",
                 db::params![name.as_str(), now.as_str()],
@@ -1876,7 +1876,7 @@ mod tests {
         let rows = crate::session::store()
             .conn
             .query(
-                "SELECT status FROM agent_messages WHERE workspace = ?1 AND text = 'work'",
+                "SELECT status FROM messages WHERE workspace = ?1 AND text = 'work'",
                 db::params![name.as_str()],
             )
             .await
@@ -1886,7 +1886,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "DELETE FROM agent_messages WHERE text = 'work' AND workspace = ?1",
+                "DELETE FROM messages WHERE text = 'work' AND workspace = ?1",
                 db::params![name.as_str()],
             )
             .await
@@ -1940,7 +1940,7 @@ mod tests {
         crate::session::store()
             .conn
             .execute(
-                "UPDATE agent_messages SET status = ?1, answer = ?2, finished_at = ?3 \
+                "UPDATE messages SET status = ?1, answer = ?2, finished_at = ?3 \
                  WHERE id = ?4",
                 db::params![status, answer, db::now().as_str(), id],
             )
@@ -1957,7 +1957,7 @@ mod tests {
                 .expect("delete conversation");
             tx.commit().await.expect("commit cleanup");
             conn.execute(
-                "DELETE FROM agent_messages WHERE addressee = ?1",
+                "DELETE FROM messages WHERE addressee = ?1",
                 db::params![id.as_str()],
             )
             .await
@@ -2048,7 +2048,7 @@ mod tests {
         let (qa_row, qa_work) = seed_discovery_row(&qa.id, &name, 7, Some(7)).await;
         set_row_status(qa_row, "failed", None).await;
         conn.execute(
-            "UPDATE agent_messages SET work = ?1 WHERE id = ?2",
+            "UPDATE messages SET work = ?1 WHERE id = ?2",
             db::params![
                 serde_json::json!({ "generation": 7, "pass": 7, "transient": true }).to_string(),
                 qa_row
