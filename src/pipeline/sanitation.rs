@@ -9,11 +9,11 @@ use super::SlotSpec;
 /// The comment role sanitation records under.
 pub(crate) const STAGE: &str = "sanitation";
 
-/// The single sanitation slot: the current ticket, the untracked/new files, and the verdict
-/// extraction instruction. Returns no slots when there is no git repository to audit or git
-/// reports no new or untracked files — the pass goes straight to Done without a comment. A failure
-/// to list the files keeps the slot, rendering the no-untracked notice so the agent still judges
-/// the tree.
+/// The single sanitation slot: the current ticket and the untracked/new files. The verdict is
+/// extracted from the answer after the round by the row's schema. Returns no slots when there is
+/// no git repository to audit or git reports no new or untracked files — the pass goes straight to
+/// Done without a comment. A failure to list the files keeps the slot, rendering the no-untracked
+/// notice so the agent still judges the tree.
 pub(crate) async fn slots(ws: &crate::Workspace, ticket: &Ticket) -> Vec<SlotSpec> {
     if !super::git_usable(ws).await {
         return Vec::new();
@@ -36,10 +36,9 @@ pub(crate) async fn slots(ws: &crate::Workspace, ticket: &Ticket) -> Vec<SlotSpe
             ("{{untracked_files}}", &untracked_files),
         ],
     );
-    let extraction = load_prompt("extraction/sanitation.md");
     vec![SlotSpec {
         role: Role::Sanitation.as_str().to_string(),
-        task: format!("{base}\n\n{extraction}"),
+        task: base,
         cohort: "sanitation".to_string(),
     }]
 }

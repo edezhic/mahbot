@@ -846,18 +846,15 @@ impl HomeState {
         false
     }
 
-    /// An agent or system reply clears `typing` and `sending`; the admin's own echo clears
-    /// `sending` only. Does nothing for a non-admin user or outside the conversation's own
-    /// workspace.
-    fn update_sending_state(&mut self, direction: ChatDirection, user_name: &str, workspace: &str) {
+    /// A live message clears `sending`; `typing` is driven only by `ChatEvent::Typing`, so a
+    /// mid-turn system notice does not hide the working indicator. Does nothing for a non-admin
+    /// user or outside the conversation's own workspace.
+    fn update_sending_state(&mut self, user_name: &str, workspace: &str) {
         if !in_admin_conversation(user_name, workspace) {
             return;
         }
 
         self.sending = false;
-        if direction != ChatDirection::User {
-            self.typing = false;
-        }
     }
 
     /// Append a message if it belongs to the conversation — the admin's own chat in their personal
@@ -1425,9 +1422,9 @@ impl HomeState {
                         return task;
                     }
 
-                    // Sending/typing is cleared before the dedup: a confirmation a load already
-                    // brought in is dropped below and must still free the composer.
-                    self.update_sending_state(direction, &user_name, &workspace);
+                    // Sending is cleared before the dedup: a confirmation a load already brought in
+                    // is dropped below and must still free the composer.
+                    self.update_sending_state(&user_name, &workspace);
 
                     if self.try_dedup(message_id) {
                         return Task::none();
@@ -1463,9 +1460,10 @@ impl HomeState {
                 }
             },
             HomeMessage::StreamLagged => {
-                // Resync through the one load path; clearing `sending` is the safety net for a
-                // response the lag swallowed.
+                // Resync through the one load path; clearing `sending` and `typing` is the safety
+                // net for a response or stop-event the lag swallowed.
                 self.sending = false;
+                self.typing = false;
                 self.refresh_history()
             }
             HomeMessage::ScrollChanged(viewport) => {
@@ -2231,6 +2229,15 @@ mod tests {
         assert!(!state.sending, "its own live traffic clears the send");
     }
 
+    #[test]
+    fn stream_lag_clears_typing_and_sending() {
+        let mut state = make_home_state();
+        state.sending = true;
+        state.typing = true;
+        let _ = state.update(HomeMessage::StreamLagged);
+        assert!(!state.typing && !state.sending);
+    }
+
     fn stored(id: i64, content: &str) -> DisplayMessage {
         seed_msg(id, content, ChatDirection::User, None, false)
     }
@@ -2536,7 +2543,7 @@ mod tests {
     }
 
     #[test]
-    fn system_messages_map_to_the_system_direction_and_clear_typing() {
+    fn system_messages_map_to_the_system_direction_and_clear_sending_not_typing() {
         let mut state = make_home_state();
         state.sending = true;
         state.typing = true;
@@ -2555,7 +2562,18 @@ mod tests {
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].direction, ChatDirection::System);
         assert_eq!(state.messages[0].role.as_deref(), Some("assistant"));
-        assert!(!state.typing && !state.sending);
+        assert!(!state.sending, "a system notice clears the send");
+        assert!(
+            state.typing,
+            "a mid-turn notice leaves the working indicator"
+        );
+
+        let _ = state.update(HomeMessage::ChatEvent(crate::ChatEvent::Typing {
+            user_name: crate::users::ADMIN_USER_NAME.to_string(),
+            is_typing: false,
+            workspace: HomeState::conversation_workspace(),
+        }));
+        assert!(!state.typing, "only the turn's own Typing=false ends it");
 
         let system = chat_message(
             5,

@@ -1,4 +1,4 @@
-A research team is answering the question below. You are responsible for ONE sub-question — research it thoroughly and report your findings as structured claim-level findings (same JSON schema as the extraction prompt).
+A research team is answering the question below. You are responsible for ONE sub-question — research it thoroughly and report your findings: the load-bearing claims with their sources, and what you could not answer.
 
 # Original Question
 
@@ -26,4 +26,4 @@ This run has a temporary per-run folder you may use for scratch files
 Rules:
 - Research your sub-question deeply and report load-bearing claims with sources.
 - Do not repeat queries already asked (list above).
-- If part of the sub-question is unanswerable with available evidence, record it in "unanswered" rather than fabricating.
+- If part of the sub-question is unanswerable with available evidence, say so plainly — what remains unanswered — rather than fabricating.

@@ -715,7 +715,7 @@ async fn a_comment_waits_only_for_the_active_pass_slot_between_rows() {
 }
 
 #[test]
-fn analysis_slots_deal_the_angles_and_append_extraction() {
+fn analysis_slots_deal_the_angles_and_leave_the_verdict_to_the_schema() {
     let ticket = Ticket {
         id: "ws-1".to_string(),
         title: "T".to_string(),
@@ -744,11 +744,10 @@ fn analysis_slots_deal_the_angles_and_append_extraction() {
     assert_eq!(slots.len(), 2);
     assert!(slots.iter().all(|slot| slot.role == "analyst"));
     assert!(slots.iter().all(|slot| slot.cohort == "analyst"));
-    let extraction = crate::prompt::load_prompt("extraction/analyst.md");
     assert!(
         slots
             .iter()
-            .all(|slot| slot.task.contains(extraction.trim()))
+            .all(|slot| !slot.task.contains("Do NOT call any tools"))
     );
     let angles = crate::prompt::load_prompt_sections("analyze/angles.md");
     assert!(slots[0].task.contains(angles[0].trim()));

@@ -1442,15 +1442,48 @@ struct TransformFailure {
 }
 
 /// Transform a raw answer by the row's `schema` when it carries one, before the completion
-/// transaction. Returns the transformed answer, or why it could not be produced.
+/// transaction. Returns the transformed answer, or why it could not be produced. The row's
+/// `guidance` is what its answer means (the verdict's grades and rules) and goes to the extraction
+/// call ahead of the schema; a row marked `fail_open` keeps its raw answer when the transform
+/// fails.
 async fn transform_row(
     conv: &Conversation,
     row: &AgentMessage,
     raw: &str,
 ) -> Result<String, TransformFailure> {
-    let Some(schema_value) = row.work.as_ref().and_then(|w| w.get("schema")) else {
+    let work = row.work.as_ref();
+    let Some(schema_value) = work.and_then(|w| w.get("schema")) else {
         return Ok(raw.to_string());
     };
+    let guidance = work
+        .and_then(|w| w.get("guidance"))
+        .and_then(serde_json::Value::as_str);
+    let fail_open = work
+        .and_then(|w| w.get("fail_open"))
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    match transform_answer(conv, row, schema_value, guidance, raw).await {
+        Ok(answer) => Ok(answer),
+        Err(failure) if fail_open => {
+            tracing::warn!(
+                row = row.id,
+                reason = %failure.reason,
+                "Schema transform failed on a fail-open row — the raw answer is kept"
+            );
+            Ok(raw.to_string())
+        }
+        Err(failure) => Err(failure),
+    }
+}
+
+/// The transform itself: the row's answer turned into its schema's JSON document.
+async fn transform_answer(
+    conv: &Conversation,
+    row: &AgentMessage,
+    schema_value: &serde_json::Value,
+    guidance: Option<&str>,
+    raw: &str,
+) -> Result<String, TransformFailure> {
     if raw.trim().is_empty() {
         return Err(TransformFailure {
             reason: "no_response".to_string(),
@@ -1475,7 +1508,7 @@ async fn transform_row(
         conversation: Some(&conv.id),
         parent: None,
     };
-    crate::extract::transform(&extract, &step, raw)
+    crate::extract::transform(&extract, &step, guidance, raw)
         .await
         .map_err(|e| TransformFailure {
             reason: format!("parse_failed: {e}"),

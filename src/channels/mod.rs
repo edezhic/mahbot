@@ -34,10 +34,12 @@ use crate::ChatDirection;
 use crate::util::UnwrapPoison;
 use async_trait::async_trait;
 use enrichment::has_inbound_temp_marker;
+use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+/// Telegram's typing action expires after ~5s, so it is refreshed well inside that window.
 const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
 /// The first readiness re-check's wait; each following one doubles towards
 /// [`USER_DELIVERY_WAIT_CAP`].
@@ -960,41 +962,103 @@ async fn settle_ledger_tx(
     Ok(())
 }
 
-#[must_use]
-pub fn spawn_scoped_typing_task(
-    recipient: String,
-    channel: String,
-    cancellation_token: CancellationToken,
-) -> tokio::task::JoinHandle<()> {
-    let refresh_interval = std::time::Duration::from_secs(CHANNEL_TYPING_REFRESH_INTERVAL_SECS);
-    tokio::spawn(async move {
-        let Some(ch) = channel_registry().get(&channel) else {
-            tracing::warn!(
-                channel = %channel,
-                "Channel not found in registry — skipping typing indicator"
-            );
-            return;
-        };
-        let mut interval = tokio::time::interval(refresh_interval);
-        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+/// The live "assistant is working" cue for one Assistant turn: the desktop Home chat's typing
+/// bubble and the typing action on every typing-capable channel binding of the turn's user.
+///
+/// Best-effort by construction: starting and stopping never await, the channel sends run on a
+/// detached task that races cancellation, and a slow or failing channel can never hold up the
+/// turn or its answer. Dropping the indicator stops the cue on every path, panic included.
+pub(crate) struct TypingIndicator {
+    cancel: CancellationToken,
+    user: String,
+    workspace: String,
+}
 
-        loop {
-            tokio::select! {
-                () = cancellation_token.cancelled() => break,
-                _ = interval.tick() => {
-                    if let Err(e) = ch.start_typing(&recipient).await {
-                        tracing::debug!("Failed to start typing on {}: {e}", ch.name());
-                    }
+impl TypingIndicator {
+    /// Start the cue; `user` is the account whose assistant is working.
+    pub(crate) fn start(user: &str) -> Self {
+        let workspace = crate::users::personal_workspace_name(user);
+        broadcast_typing(user, &workspace, true);
+        let cancel = CancellationToken::new();
+        let task_cancel = cancel.clone();
+        let task_user = user.to_string();
+        tokio::spawn(async move { run_typing(&task_user, task_cancel).await });
+        Self {
+            cancel,
+            user: user.to_string(),
+            workspace,
+        }
+    }
+}
+
+impl Drop for TypingIndicator {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        broadcast_typing(&self.user, &self.workspace, false);
+    }
+}
+
+fn broadcast_typing(user: &str, workspace: &str, is_typing: bool) {
+    if let Some(tx) = crate::CHAT_BROADCAST.get() {
+        let _ = tx.send(crate::ChatEvent::Typing {
+            user_name: user.to_string(),
+            is_typing,
+            workspace: workspace.to_string(),
+        });
+    }
+}
+
+/// One Assistant turn's typing sends: every typing-capable binding of `user` gets its own
+/// detached refresh task, cancelled with the turn. The spawned resolver; nothing awaits it.
+async fn run_typing(user: &str, cancel: CancellationToken) {
+    let Some(store) = crate::users::USER_STORE.get() else {
+        return;
+    };
+    let Ok(Some(record)) = store.find_by_name(user).await else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    for binding in &record.channels {
+        let Some(reply_target) = binding.reply_target.as_deref() else {
+            continue;
+        };
+        let Address::Reachable(channel, recipient) = address_of(&record.name, binding) else {
+            continue;
+        };
+        if !channel.capabilities().typing
+            || !seen.insert((binding.channel.clone(), reply_target.to_string()))
+        {
+            continue;
+        }
+        let cancel = cancel.clone();
+        tokio::spawn(async move { refresh_typing(channel, recipient, cancel).await });
+    }
+}
+
+/// Refresh one channel's typing action until `cancel` fires. The first tick is immediate.
+async fn refresh_typing(channel: Arc<dyn Channel>, recipient: String, cancel: CancellationToken) {
+    let mut interval = tokio::time::interval(std::time::Duration::from_secs(
+        CHANNEL_TYPING_REFRESH_INTERVAL_SECS,
+    ));
+    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        // `biased` makes a cancelled turn win over a ready tick, so a typing action is never sent
+        // after the turn has ended.
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            _ = interval.tick() => {}
+        }
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => break,
+            result = channel.start_typing(&recipient) => {
+                if let Err(e) = result {
+                    tracing::debug!(channel = channel.name(), error = %e, "Failed to start typing");
                 }
             }
         }
-    })
-}
-
-/// Log a typing task's crash; cancel the token first.
-pub async fn stop_typing(handle: tokio::task::JoinHandle<()>) {
-    if let Err(error) = handle.await {
-        tracing::error!("Typing task crashed: {error}");
     }
 }
 
@@ -1298,5 +1362,202 @@ mod tests {
 
         registry.unregister_if(&registry.get(name).expect("registered above"));
         registry.undeclare(name);
+    }
+
+    /// A channel stub standing in for one transport: records every recipient `start_typing`
+    /// receives, and can optionally block forever to prove the indicator never awaits it.
+    struct TypingStub {
+        name: &'static str,
+        typing: bool,
+        blocks: bool,
+        recipients: Arc<std::sync::Mutex<Vec<String>>>,
+        called: Arc<tokio::sync::Notify>,
+        abandoned: Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl TypingStub {
+        fn new(name: &'static str, typing: bool, blocks: bool) -> Self {
+            Self {
+                name,
+                typing,
+                blocks,
+                recipients: Arc::new(std::sync::Mutex::new(Vec::new())),
+                called: Arc::new(tokio::sync::Notify::new()),
+                abandoned: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            }
+        }
+    }
+
+    struct AbandonOnDrop(Arc<std::sync::atomic::AtomicBool>);
+
+    impl Drop for AbandonOnDrop {
+        fn drop(&mut self) {
+            self.0.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+
+    #[async_trait]
+    impl Channel for TypingStub {
+        async fn send(&self, _message: &SendMessage) -> Result<SendOutcome, SendFailure> {
+            Ok(SendOutcome::default())
+        }
+
+        async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
+            Ok(())
+        }
+
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn capabilities(&self) -> Capabilities {
+            Capabilities {
+                typing: self.typing,
+            }
+        }
+
+        fn resolve_recipient(&self, _user: &str, address: &str) -> Option<String> {
+            Some(format!("to-{address}"))
+        }
+
+        async fn start_typing(&self, recipient: &str) -> anyhow::Result<()> {
+            self.recipients
+                .lock()
+                .unwrap_poison()
+                .push(recipient.to_string());
+            self.called.notify_one();
+            if self.blocks {
+                let _abandon = AbandonOnDrop(self.abandoned.clone());
+                std::future::pending::<()>().await;
+            }
+            Ok(())
+        }
+    }
+
+    fn subscribe_chat_events() -> tokio::sync::broadcast::Receiver<crate::ChatEvent> {
+        crate::CHAT_BROADCAST
+            .get_or_init(|| {
+                let (tx, _rx) = tokio::sync::broadcast::channel(256);
+                tx
+            })
+            .subscribe()
+    }
+
+    async fn next_typing_event(
+        events: &mut tokio::sync::broadcast::Receiver<crate::ChatEvent>,
+        user: &str,
+    ) -> (bool, String) {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+                .await
+                .expect("a typing event arrives")
+            {
+                Ok(crate::ChatEvent::Typing {
+                    user_name,
+                    is_typing,
+                    workspace,
+                }) if user_name == user => return (is_typing, workspace),
+                Ok(_) => {}
+                Err(error) => panic!("chat broadcast failed: {error}"),
+            }
+        }
+    }
+
+    async fn bind_typing_account(user: &str, channel: &str, reply_target: &str) {
+        let store = crate::users::store_if_ready().expect("the test stores are up");
+        store.add_user(user).await.unwrap();
+        store.bind_channel(user, channel, "ident").await.unwrap();
+        store
+            .update_channel_contact(channel, "ident", reply_target)
+            .await
+            .unwrap();
+    }
+
+    async fn cleanup_typing_account(user: &str, channel: &str) {
+        let store = crate::users::store_if_ready().expect("the test stores are up");
+        store.delete_user(user).await.unwrap();
+        let registry = channel_registry();
+        if let Some(registered) = registry.get(channel) {
+            registry.unregister_if(&registered);
+        }
+    }
+
+    /// One Assistant turn's cue broadcasts the Home bubble on start and stop, and calls the
+    /// typing action of each typing-capable channel with the resolved recipient.
+    #[tokio::test]
+    #[serial_test::serial(channel_registry)]
+    async fn typing_indicator_broadcasts_and_drives_typing_channels() {
+        crate::util::test::init_test_stores().await;
+        let registry = CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
+        const CHANNEL_NAME: &str = "typing-stub-live";
+        const DISABLED_NAME: &str = "typing-stub-disabled";
+        const USER: &str = "typing-indicator-live-user";
+        let stub = Arc::new(TypingStub::new(CHANNEL_NAME, true, false));
+        let disabled = Arc::new(TypingStub::new(DISABLED_NAME, false, false));
+        bind_typing_account(USER, CHANNEL_NAME, "chat-42").await;
+        bind_typing_account(USER, DISABLED_NAME, "chat-9").await;
+        registry.register(stub.clone());
+        registry.register(disabled.clone());
+
+        let mut events = subscribe_chat_events();
+        let indicator = TypingIndicator::start(USER);
+        let (is_typing, workspace) = next_typing_event(&mut events, USER).await;
+        assert!(is_typing);
+        assert_eq!(workspace, crate::users::personal_workspace_name(USER));
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), stub.called.notified())
+            .await
+            .expect("the stub's typing action runs");
+        assert_eq!(
+            *stub.recipients.lock().unwrap_poison(),
+            vec!["to-chat-42".to_string()]
+        );
+        assert!(
+            disabled.recipients.lock().unwrap_poison().is_empty(),
+            "a channel without typing support is never asked"
+        );
+
+        drop(indicator);
+        let (is_typing, stop_workspace) = next_typing_event(&mut events, USER).await;
+        assert!(!is_typing);
+        assert_eq!(stop_workspace, workspace);
+
+        cleanup_typing_account(USER, CHANNEL_NAME).await;
+        cleanup_typing_account(USER, DISABLED_NAME).await;
+    }
+
+    /// Starting and stopping never await a channel's send; dropping the indicator abandons a send
+    /// that is still blocked.
+    #[tokio::test]
+    #[serial_test::serial(channel_registry)]
+    async fn typing_indicator_never_awaits_a_blocked_channel() {
+        crate::util::test::init_test_stores().await;
+        let registry = CHANNEL_REGISTRY.get_or_init(ChannelRegistry::default);
+        const CHANNEL_NAME: &str = "typing-stub-blocked";
+        const USER: &str = "typing-indicator-blocked-user";
+        let stub = Arc::new(TypingStub::new(CHANNEL_NAME, true, true));
+        bind_typing_account(USER, CHANNEL_NAME, "chat-7").await;
+        registry.register(stub.clone());
+        let _events = subscribe_chat_events();
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            let indicator = TypingIndicator::start(USER);
+            tokio::time::timeout(std::time::Duration::from_secs(1), stub.called.notified())
+                .await
+                .expect("the blocked send starts");
+            drop(indicator);
+        })
+        .await
+        .expect("start and drop return without awaiting the channel");
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            while !stub.abandoned.load(std::sync::atomic::Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("dropping the indicator abandons the blocked send");
+
+        cleanup_typing_account(USER, CHANNEL_NAME).await;
     }
 }

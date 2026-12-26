@@ -37,8 +37,9 @@ struct ResearchSlot {
     step: i64,
     role: String,
     task: String,
+    /// The row's `work`: its extraction schema and guidance, when the answer is turned into JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    schema: Option<Value>,
+    work: Option<Value>,
 }
 
 /// The deep research run's checkpoint, stored in `work.research`.
@@ -112,11 +113,11 @@ enum SlotOutcome {
     Stopped,
 }
 
-/// One quick-analyze slot's prompt and extraction schema.
+/// One quick-analyze slot's prompt and the extraction its answer goes through.
 struct QuickSlot {
     role: &'static str,
     task: String,
-    schema: Value,
+    work: Value,
 }
 
 /// Run the run conversation's code body.
@@ -202,27 +203,44 @@ async fn finish_run(
     }
 }
 
-/// The quick-analyze slots: the run text plus a dealt analysis angle and the verdict extraction.
+/// The quick-analyze slots: the run text plus a dealt analysis angle. The verdict is extracted
+/// from the answer after the round by the slot's schema.
 fn quick_slots(text: &str) -> Vec<QuickSlot> {
     let angles = crate::prompt::load_prompt_sections("analyze/angles.md");
-    let extraction = crate::prompt::load_prompt("extraction/analyst.md");
     let count = QUICK_SLOTS.min(angles.len().max(1));
-    let schema = crate::pipeline::analysis::schema();
+    let work = extraction_work(
+        &crate::pipeline::analysis::schema(),
+        "extraction/analyst.md",
+        false,
+    );
     (0..count)
         .map(|k| {
             let assigned = crate::prompt::deal_sections(&angles, count, k);
             let task = if assigned.is_empty() {
-                format!("{text}\n\n{extraction}")
+                text.to_string()
             } else {
-                format!("{text}\n\n{assigned}\n\n{extraction}")
+                format!("{text}\n\n{assigned}")
             };
             QuickSlot {
                 role: "analyst",
                 task,
-                schema: schema.clone(),
+                work: work.clone(),
             }
         })
         .collect()
+}
+
+/// The `work` of a slot row whose answer is turned into JSON after the round: the shape, the
+/// instruction of what the answer means, and whether a failed extraction keeps the raw answer.
+fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
+    let mut work = json!({
+        "schema": schema,
+        "guidance": crate::prompt::load_prompt(guidance),
+    });
+    if fail_open {
+        work["fail_open"] = Value::Bool(true);
+    }
+    work
 }
 
 /// Run one tick of a quick analyze round.
@@ -235,7 +253,7 @@ async fn run_quick(
     let mut pending = false;
     for (idx, slot) in slots.iter().enumerate() {
         let step = i64::try_from(idx).unwrap_or(0);
-        match join_slot(row, conv, step, slot.role, &slot.task, Some(&slot.schema)).await? {
+        match join_slot(row, conv, step, slot.role, &slot.task, Some(&slot.work)).await? {
             SlotOutcome::Done(answer) => answers.push(answer),
             SlotOutcome::Pending => pending = true,
             SlotOutcome::Stopped => return Ok(Outcome::Stopped),
@@ -261,13 +279,17 @@ async fn run_quick(
         .take(MAX_VERIFIERS)
         .cloned()
         .collect();
-    let schema = blocker_verification_schema();
+    let work = extraction_work(
+        &blocker_verification_schema(),
+        "extraction/blocker_verification.md",
+        true,
+    );
     let mut notes = Vec::new();
     let mut pending = false;
     for (k, blocker) in blockers.iter().enumerate() {
         let step = i64::try_from(QUICK_SLOTS + k).unwrap_or(0);
         let task = blocker_verification_task(blocker);
-        match join_slot(row, conv, step, "analyst", &task, Some(&schema)).await? {
+        match join_slot(row, conv, step, "analyst", &task, Some(&work)).await? {
             SlotOutcome::Done(answer) => {
                 if let Ok(verdict) = parse_fenced_json::<BlockerVerificationVerdict>(&answer) {
                     notes.extend(
@@ -358,6 +380,38 @@ fn blocker_verification_schema() -> Value {
     })
 }
 
+/// The findings a research round's answer is turned into: the claims the synthesis and the open
+/// questions read, and what the round could not answer.
+fn findings_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "claims": {
+                "type": "array",
+                "items": {
+                    "type": "object",
+                    "properties": {
+                        "claim": { "type": "string" },
+                        "source": { "type": "string" },
+                        "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
+                        "contradictions": { "type": "array", "items": { "type": "string" } }
+                    },
+                    "required": ["claim", "source", "confidence", "contradictions"],
+                    "additionalProperties": false
+                }
+            },
+            "unanswered": { "type": "array", "items": { "type": "string" } }
+        },
+        "required": ["claims", "unanswered"],
+        "additionalProperties": false
+    })
+}
+
+/// The findings extraction of a research round slot: the answer becomes the findings JSON, and a
+/// failed extraction keeps the raw answer.
+fn findings_work() -> Value {
+    extraction_work(&findings_schema(), "extraction/findings.md", true)
+}
 fn verification_schema() -> Value {
     json!({
         "type": "object",
@@ -381,7 +435,7 @@ async fn join_slot(
     step: i64,
     role: &str,
     task: &str,
-    schema: Option<&Value>,
+    work: Option<&Value>,
 ) -> anyhow::Result<SlotOutcome> {
     if agent_messages::pause_blocks(run_conv).await {
         return Ok(SlotOutcome::Pending);
@@ -391,7 +445,7 @@ async fn join_slot(
         .await
         .with_context(|| format!("read slot {step} rows"))?;
     let Some(last) = rows.first() else {
-        place_slot(row, run_conv, step, role, task, schema, None).await?;
+        place_slot(row, run_conv, step, role, task, work, None).await?;
         return Ok(SlotOutcome::Pending);
     };
     match last.status {
@@ -412,7 +466,7 @@ async fn join_slot(
             if rows.len() >= MAX_SLOT_ROWS {
                 Ok(SlotOutcome::Failed)
             } else {
-                place_slot(row, run_conv, step, role, task, schema, Some(last)).await?;
+                place_slot(row, run_conv, step, role, task, work, Some(last)).await?;
                 Ok(SlotOutcome::Pending)
             }
         }
@@ -426,7 +480,7 @@ async fn place_slot(
     step: i64,
     role: &str,
     task: &str,
-    schema: Option<&Value>,
+    work: Option<&Value>,
     previous: Option<&AgentMessage>,
 ) -> anyhow::Result<()> {
     let workspace = if run_conv.workspace.is_empty() {
@@ -438,7 +492,7 @@ async fn place_slot(
     let previous_conv = previous.map(|prev| prev.addressee.clone());
     let role = role.to_string();
     let task = task.to_string();
-    let work = schema.map(|schema| json!({ "schema": schema }));
+    let work = work.cloned();
     let run_conv_id = run_conv.id.clone();
     let account = run_conv.account.clone();
     let channel = row.channel.clone();
@@ -527,13 +581,14 @@ async fn deep_round1(
                 ("{{run_root}}", exec_dir),
             ],
         );
+        let work = findings_work();
         for role in ["analyst", "worker"] {
             let step = state.next_step();
             state.slots.push(ResearchSlot {
                 step,
                 role: role.to_string(),
                 task: task.clone(),
-                schema: None,
+                work: Some(work.clone()),
             });
         }
         save_research(row.id, row.work.as_ref(), state).await?;
@@ -547,7 +602,7 @@ async fn deep_round1(
             slot.step,
             &slot.role,
             &slot.task,
-            slot.schema.as_ref(),
+            slot.work.as_ref(),
         )
         .await?
         {
@@ -593,7 +648,11 @@ async fn deep_gap(
                 step,
                 role: "analyst".to_string(),
                 task,
-                schema: Some(verification_schema()),
+                work: Some(extraction_work(
+                    &verification_schema(),
+                    "extraction/verify.md",
+                    true,
+                )),
             });
         }
         save_research(row.id, row.work.as_ref(), state).await?;
@@ -605,7 +664,7 @@ async fn deep_gap(
             verifier.step,
             &verifier.role,
             &verifier.task,
-            verifier.schema.as_ref(),
+            verifier.work.as_ref(),
         )
         .await?
         {
@@ -664,7 +723,7 @@ async fn deep_gap(
             step,
             role: "analyst".to_string(),
             task,
-            schema: None,
+            work: Some(findings_work()),
         });
         save_research(row.id, row.work.as_ref(), state).await?;
     }
@@ -677,7 +736,7 @@ async fn deep_gap(
         slot.step,
         &slot.role,
         &slot.task,
-        slot.schema.as_ref(),
+        slot.work.as_ref(),
     )
     .await?
     {
@@ -744,7 +803,7 @@ async fn deep_synthesis(
             step,
             role: "analyst".to_string(),
             task,
-            schema: None,
+            work: None,
         });
         save_research(row.id, row.work.as_ref(), state).await?;
     }
@@ -757,7 +816,7 @@ async fn deep_synthesis(
         slot.step,
         &slot.role,
         &slot.task,
-        slot.schema.as_ref(),
+        slot.work.as_ref(),
     )
     .await?
     {
@@ -956,7 +1015,7 @@ mod tests {
             step,
             role: "analyst".to_string(),
             task: "research the gap".to_string(),
-            schema: Some(json!({ "type": "object" })),
+            work: Some(json!({ "type": "object" })),
         });
         let base = json!({ "analysis": "deep", "exec_dir": "/tmp/run" });
         let work = research_work(Some(&base), &state).unwrap();
@@ -1061,7 +1120,13 @@ mod tests {
         let shared = crate::pipeline::analysis::schema();
         for slot in &slots {
             assert_eq!(slot.role, "analyst");
-            assert_eq!(slot.schema, shared);
+            assert_eq!(slot.work["schema"], shared);
+            assert!(
+                slot.work["guidance"]
+                    .as_str()
+                    .is_some_and(|text| text.contains("verdict")),
+                "the analyst extraction instruction travels with the slot"
+            );
             assert!(slot.task.starts_with("Analyze the ticket\n\n"));
         }
         assert_ne!(slots[0].task, slots[1].task);

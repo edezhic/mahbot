@@ -174,9 +174,12 @@ pub(crate) struct StepContext<'a> {
 
 /// Turn one finished answer into JSON matching `extract`; `Err` is why it could not be produced,
 /// and the caller decides whether that is fatal. A reply cut by the output limit ends it.
+/// `guidance` is the caller's instruction of what the answer means — the verdict's grades and
+/// rules — put ahead of the generic schema prompt; `None` is the plain shape-only transform.
 pub(crate) async fn transform(
     extract: &Extract,
     step: &StepContext<'_>,
+    guidance: Option<&str>,
     answer: &str,
 ) -> Result<String> {
     // Visible for the whole call, so the Agents page shows it under its purpose.
@@ -192,6 +195,10 @@ pub(crate) async fn transform(
         &crate::prompt::load_prompt("extraction/schema.md"),
         &[("{{schema}}", &extract.canonical()), ("{{answer}}", answer)],
     );
+    let prompt = match guidance.map(str::trim).filter(|text| !text.is_empty()) {
+        Some(guidance) => format!("{guidance}\n\n{prompt}"),
+        None => prompt,
+    };
     let mut request = crate::agent::chat_request(step.role, None, Vec::new());
     // The call runs on the provider and model recorded for the step's conversation, unless the
     // session has been idle long enough to drop the pin; nothing recorded falls back to the role's
@@ -651,6 +658,46 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(provider, drain)]
+    async fn guidance_leads_the_extraction_prompt() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(r#"{"a":"one"}"#));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let schema = schema(json!({
+            "type": "object",
+            "properties": { "a": { "type": "string" } },
+            "required": ["a"],
+        }));
+        let step = StepContext {
+            role: crate::Role::Worker,
+            usage_role: None,
+            usage_user: None,
+            workspace: "ws",
+            conversation: None,
+            parent: None,
+        };
+        transform(
+            &schema,
+            &step,
+            Some("Grade every issue as minor, major or blocker."),
+            "the whole answer",
+        )
+        .await
+        .expect("the transformation returns JSON");
+        let messages = fake.request_messages.lock().unwrap();
+        let sent = &messages[0];
+        let guidance = sent
+            .find("Grade every issue")
+            .unwrap_or_else(|| panic!("the guidance is sent: {sent}"));
+        let answer = sent
+            .find("the whole answer")
+            .unwrap_or_else(|| panic!("the answer is sent: {sent}"));
+        assert!(guidance < answer, "the guidance leads the prompt: {sent}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
     async fn the_transformation_asks_in_one_user_turn() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let _policy_guard =
@@ -671,7 +718,7 @@ mod tests {
             conversation: None,
             parent: None,
         };
-        let out = transform(&schema, &step, "the whole answer")
+        let out = transform(&schema, &step, None, "the whole answer")
             .await
             .expect("the transformation returns JSON");
         assert_eq!(out, r#"{"a":"one"}"#);
@@ -755,7 +802,7 @@ mod tests {
             conversation: Some(&conversation),
             parent: None,
         };
-        transform(&schema, &step, "the answer")
+        transform(&schema, &step, None, "the answer")
             .await
             .expect("the transformation returns JSON");
 
@@ -798,7 +845,7 @@ mod tests {
             conversation: None,
             parent: None,
         };
-        let err = transform(&schema, &step, "the whole answer")
+        let err = transform(&schema, &step, None, "the whole answer")
             .await
             .expect_err("a non-JSON reply cannot converge");
         assert!(

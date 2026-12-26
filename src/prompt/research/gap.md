@@ -19,9 +19,9 @@ This run has a temporary per-run folder you may use for scratch files
 
 {{run_root}}
 
-For each assigned gap, find NEW evidence that the earlier rounds missed. Report your findings as structured claim-level findings (same JSON schema as the extraction prompt).
+For each assigned gap, find NEW evidence that the earlier rounds missed. Report your findings the same way: the load-bearing claims with their sources, and what you could not answer.
 
 Rules:
 - Hunt for evidence the earlier rounds did not find: new sources, new angles, primary documents.
 - Do not repeat queries already asked (list above).
-- If a gap is genuinely unanswerable with available evidence, record it in "unanswered" rather than fabricating.
+- If a gap is genuinely unanswerable with available evidence, say so plainly rather than fabricating.

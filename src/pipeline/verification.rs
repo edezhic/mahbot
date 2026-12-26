@@ -35,8 +35,8 @@ pub(crate) struct ReviewBase {
 }
 
 /// One reviewer slot: the review prompt filled with the engineer's response, the commands brief
-/// and the approval criteria, its strided share of the review angles, and the verdict-extraction
-/// instruction.
+/// and the approval criteria, and its strided share of the review angles. The verdict is extracted
+/// from the answer after the round by the row's schema.
 pub(crate) fn reviewer_slot(
     ticket: &Ticket,
     profile: &Profile,
@@ -56,17 +56,16 @@ pub(crate) fn reviewer_slot(
         ],
     );
     let angles = deal_sections(&load_prompt_sections("review_angles.md"), count, k);
-    let extraction = load_prompt("extraction/reviewer.md");
     SlotSpec {
         role: super::staffed_role_name(staffed),
-        task: format!("{base}\n\n{angles}\n\n{extraction}"),
+        task: format!("{base}\n\n{angles}"),
         cohort: "reviewer".to_string(),
     }
 }
 
 /// The single functional-tester slot: the QA prompt filled with the engineer's response, the
-/// commands brief and the approval criteria, the QA angles, and the verdict-extraction
-/// instruction.
+/// commands brief and the approval criteria, and the QA angles. The verdict is extracted from the
+/// answer after the round by the row's schema.
 pub(crate) fn tester_slot(
     ticket: &Ticket,
     profile: &Profile,
@@ -84,10 +83,9 @@ pub(crate) fn tester_slot(
         ],
     );
     let angles = deal_sections(&load_prompt_sections("qa_angles.md"), 1, 0);
-    let extraction = load_prompt("extraction/qa.md");
     SlotSpec {
         role: super::staffed_role_name(staffed),
-        task: format!("{base}\n\n{angles}\n\n{extraction}"),
+        task: format!("{base}\n\n{angles}"),
         cohort: "tester".to_string(),
     }
 }

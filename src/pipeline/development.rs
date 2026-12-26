@@ -8,19 +8,36 @@ use crate::prompt::load_prompt;
 use super::SlotSpec;
 
 /// The engineer slot: the shipped implement prompt, or the custom role's own instruction when the
-/// slot is staffed by a custom role, followed by the summary-extraction instruction.
+/// slot is staffed by a custom role. The summary is extracted from the answer after the round by
+/// the row's schema, never asked for in the working prompt.
 pub(crate) fn slot(role: String, custom: bool) -> SlotSpec {
     let base = load_prompt(if custom {
         "implement_custom_role.md"
     } else {
         "implement.md"
     });
-    let extraction = load_prompt("extraction/engineer.md");
     SlotSpec {
         role,
-        task: format!("{base}\n\n{extraction}"),
+        task: base,
         cohort: "engineer".to_string(),
     }
+}
+
+/// The `extract` schema an engineer slot row carries: the answer is transformed into an
+/// [`EngineerSummary`] after the round. The row is fail-open, so a summary that cannot be read
+/// leaves the raw answer as the comment.
+#[must_use]
+pub(crate) fn schema() -> serde_json::Value {
+    serde_json::json!({
+        "type": "object",
+        "properties": {
+            "items": { "type": "array", "items": { "type": "string" } },
+            "reported": { "type": "array", "items": { "type": "string" } },
+            "summary": { "type": "string" }
+        },
+        "required": ["items"],
+        "additionalProperties": false
+    })
 }
 
 /// The engineer's ticket comment: the structured summary when it parses, the raw answer otherwise

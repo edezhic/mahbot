@@ -136,8 +136,11 @@ async fn place_discovery_row_tx(
         }
     }
     if label == DIAGNOSTICS_ROLE {
-        // The diagnostics answer is transformed into the commands JSON by the row's schema.
+        // The diagnostics answer is transformed into the commands JSON by the row's schema, and its
+        // extraction instruction says what each command is and how multi-language projects chain.
         work["schema"] = diagnostics_schema();
+        work["guidance"] =
+            serde_json::json!(crate::prompt::load_prompt("extraction/diagnostics.md"));
     }
     let message = crate::agent_messages::NewMessage::new(
         conversation.id.clone(),

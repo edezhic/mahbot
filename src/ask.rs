@@ -157,7 +157,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
     };
     // The extraction is STRICT here, unlike a handover's: a caller that asked for JSON must be told
     // it did not get it.
-    match crate::extract::transform(&extract, &step, &answer).await {
+    match crate::extract::transform(&extract, &step, None, &answer).await {
         Ok(json) => Ok(Answer::Done(json)),
         Err(e) => Ok(Answer::Failed(format!(
             "the answer could not be turned into JSON matching the schema: {e:#}"

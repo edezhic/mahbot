@@ -306,14 +306,46 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
 }
 
 /// The `extract` schema a slot row of `phase` carries: the answer is transformed into the phase's
-/// verdict before the row settles. The engineer's summary fails open, so it carries none.
+/// verdict before the row settles. Every working phase's answer is extracted after the round, so
+/// no slot prompt ever asks for JSON.
 fn slot_schema(phase: TicketPhase) -> Option<serde_json::Value> {
     match phase {
         TicketPhase::Analysis => Some(analysis::schema()),
+        TicketPhase::InDevelopment => Some(development::schema()),
         TicketPhase::Verification => Some(verdict::schema()),
         TicketPhase::InSanitation => Some(sanitation::schema()),
         _ => None,
     }
+}
+
+/// The row's `work`: the phase's schema, the extraction instruction of the slot's cohort, and for
+/// the engineer's summary — which fails open — the flag that leaves the raw answer when the
+/// extraction cannot be read.
+fn slot_work(phase: TicketPhase, cohort: &str) -> Option<serde_json::Value> {
+    slot_schema(phase).map(|schema| {
+        let mut work = serde_json::json!({ "schema": schema });
+        if let Some(guidance) = extraction_guidance(cohort) {
+            work["guidance"] = serde_json::Value::String(guidance);
+        }
+        if phase == TicketPhase::InDevelopment {
+            work["fail_open"] = serde_json::Value::Bool(true);
+        }
+        work
+    })
+}
+
+/// The extraction instruction of a slot's cohort: what its answer means and how the verdict is
+/// graded, handed to the extraction call after the round — never to the working prompt.
+fn extraction_guidance(cohort: &str) -> Option<String> {
+    let prompt = match cohort {
+        "analyst" => "extraction/analyst.md",
+        "engineer" => "extraction/engineer.md",
+        "reviewer" => "extraction/reviewer.md",
+        "tester" => "extraction/qa.md",
+        "sanitation" => "extraction/sanitation.md",
+        _ => return None,
+    };
+    Some(crate::prompt::load_prompt(prompt))
 }
 
 /// Build a fresh pass's plan: the phase's slots from the workspace profile and the ticket's live
@@ -672,7 +704,7 @@ async fn place_slot_row_tx(
             .account(stage_conv.account.clone());
         conversations::create_tx(tx, &spec).await?.id
     };
-    let work = slot_schema(phase).map(|schema| serde_json::json!({ "schema": schema }));
+    let work = slot_work(phase, &slot.cohort);
     let msg = NewMessage::new(addressee.clone(), stage_conv.id.clone(), slot.task.clone())
         .parent(Some(stage_row_id))
         .step(Some(slot.idx))
@@ -1398,6 +1430,10 @@ mod tests {
     fn slot_schema_matches_each_working_phase() {
         assert_eq!(slot_schema(TicketPhase::Analysis), Some(analysis::schema()));
         assert_eq!(
+            slot_schema(TicketPhase::InDevelopment),
+            Some(development::schema())
+        );
+        assert_eq!(
             slot_schema(TicketPhase::Verification),
             Some(verdict::schema())
         );
@@ -1405,8 +1441,33 @@ mod tests {
             slot_schema(TicketPhase::InSanitation),
             Some(sanitation::schema())
         );
-        assert_eq!(slot_schema(TicketPhase::InDevelopment), None);
         assert_eq!(slot_schema(TicketPhase::Done), None);
+        assert_eq!(
+            slot_work(TicketPhase::InDevelopment, "engineer")
+                .and_then(|work| work.get("fail_open").and_then(serde_json::Value::as_bool)),
+            Some(true)
+        );
+        assert_eq!(
+            slot_work(TicketPhase::Analysis, "analyst")
+                .and_then(|work| work.get("fail_open").cloned()),
+            None
+        );
+        for (phase, cohort) in [
+            (TicketPhase::Analysis, "analyst"),
+            (TicketPhase::InDevelopment, "engineer"),
+            (TicketPhase::Verification, "reviewer"),
+            (TicketPhase::Verification, "tester"),
+            (TicketPhase::InSanitation, "sanitation"),
+        ] {
+            let guidance = slot_work(phase, cohort)
+                .and_then(|work| work.get("guidance").cloned())
+                .and_then(|value| value.as_str().map(str::to_string));
+            assert!(
+                guidance.is_some_and(|text| !text.trim().is_empty()),
+                "{cohort} carries its extraction instruction"
+            );
+        }
+        assert_eq!(extraction_guidance("nonexistent"), None);
     }
 
     #[test]

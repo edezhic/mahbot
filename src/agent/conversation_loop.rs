@@ -301,7 +301,12 @@ async fn run_turn(conv: &Conversation, batch: Vec<AgentMessage>) -> TurnRetry {
         return TurnRetry::Now;
     };
     let work = work_for_conversation(&effective).await;
+    let typing = (effective.kind == Kind::Assistant && !effective.account.is_empty())
+        .then(|| crate::channels::TypingIndicator::start(&effective.account));
     let outcome = crate::agent::run_conversation_turn(&effective, &ws, role, batch, work).await;
+    // Stop the cue as soon as the turn is over, before the answer is delivered: a late stop can
+    // never follow it.
+    drop(typing);
     match outcome {
         crate::agent::TurnOutcome::Answered(answer) => {
             if let Err(e) = finish_turn(&conv.id, TurnResult::answered(answer)).await {

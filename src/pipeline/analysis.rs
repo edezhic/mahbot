@@ -3,7 +3,7 @@
 use std::fmt::Write as _;
 
 use crate::pipeline::board::Ticket;
-use crate::prompt::{deal_sections, load_prompt, load_prompt_sections};
+use crate::prompt::{deal_sections, load_prompt_sections};
 use crate::{AnalysisVerdict, Role};
 
 use super::SlotSpec;
@@ -13,18 +13,17 @@ pub(crate) const STAGE: &str = "Analysis";
 
 const ANALYST_COUNT: usize = 2;
 
-/// The analyst slots: each gets the ticket's analysis base prompt, its strided share of the
-/// analysis angles, and the verdict-extraction instruction.
+/// The analyst slots: each gets the ticket's analysis base prompt and its strided share of the
+/// analysis angles. The verdict is extracted from the answer after the round by the row's schema.
 pub(crate) fn slots(ticket: &Ticket) -> Vec<SlotSpec> {
     let base = super::analyst_task_prompt(ticket);
     let angles = load_prompt_sections("analyze/angles.md");
-    let extraction = load_prompt("extraction/analyst.md");
     (0..ANALYST_COUNT)
         .map(|k| {
             let dealt = deal_sections(&angles, ANALYST_COUNT, k);
             SlotSpec {
                 role: Role::Analyst.as_str().to_string(),
-                task: format!("{base}\n\n{dealt}\n\n{extraction}"),
+                task: format!("{base}\n\n{dealt}"),
                 cohort: "analyst".to_string(),
             }
         })

@@ -12,4 +12,4 @@ Verify the following claim independently, using your research tools (web search,
 
 {{contradictions}}
 
-Research the claim and then report your verdict as structured output (see the extraction prompt).
+Research the claim and then report your verdict — whether the evidence supports the claim, contradicts it, or cannot decide — citing the sources.
