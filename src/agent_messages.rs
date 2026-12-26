@@ -472,9 +472,9 @@ pub(crate) fn stops_on_pause(conv: &Conversation, row: Option<&AgentMessage>) ->
 }
 
 /// The folder whose pause holds the conversation's work, or `None` when the pause never holds it
-/// (a continuing kind, or a personal/empty folder). Shared by [`pause_blocks`] and the sweep's
-/// queued-wake check, which caches the pause per folder.
-fn pause_folder(conv: &Conversation, row: Option<&AgentMessage>) -> Option<String> {
+/// (a continuing kind, or a personal/empty folder). Shared by [`pause_blocks`], the agent's turn
+/// boundary and the sweep's queued-wake check, which caches the pause per folder.
+pub(crate) fn pause_folder(conv: &Conversation, row: Option<&AgentMessage>) -> Option<String> {
     if !stops_on_pause(conv, row) {
         return None;
     }
@@ -487,13 +487,12 @@ fn pause_folder(conv: &Conversation, row: Option<&AgentMessage>) -> Option<Strin
 
 /// Whether the workspace pause holds the conversation's work: the continuing kinds never stop,
 /// every other kind waits while its workspace is paused. Shared by the conversation loop and the
-/// code engines.
+/// code engines. A row read error or pause read error is treated as not paused.
 #[expect(clippy::similar_names)]
 pub(crate) async fn pause_blocks(conv: &Conversation) -> bool {
     let conn = &crate::session::store().conn;
-    let row = match active_top_level_row(conn, &conv.id).await {
-        Ok(Some(row)) => Some(row),
-        _ => None,
+    let Ok(row) = active_top_level_row(conn, &conv.id).await else {
+        return false;
     };
     let Some(folder) = pause_folder(conv, row.as_ref()) else {
         return false;
@@ -696,6 +695,10 @@ pub(crate) async fn unfinished_for(
 
 /// The `running` rows addressed to `addressee`, oldest first.
 pub(crate) async fn running_for(conn: &Connection, addressee: &str) -> Result<Vec<AgentMessage>> {
+    #[cfg(test)]
+    if crate::util::test::take_store_failure("running_for") {
+        anyhow::bail!("injected store failure");
+    }
     conn.query_map_strict(
         &format!(
             "SELECT {MESSAGE_COLUMNS} FROM messages \
@@ -739,6 +742,10 @@ pub(crate) async fn children(conn: &Connection, parent: i64) -> Result<Vec<Agent
 /// This is the one consumption point: a turn absorbs the returned rows and writes them into its
 /// session.
 pub(crate) async fn drain(addressee: &str) -> Result<Vec<AgentMessage>> {
+    #[cfg(test)]
+    if crate::util::test::take_store_failure("drain") {
+        anyhow::bail!("injected store failure");
+    }
     let conn = &crate::session::store().conn;
     let addressee = addressee.to_string();
     crate::db::write_tx(conn, move |tx| {
@@ -2533,6 +2540,10 @@ async fn root_sender_cached(
 /// Whether the conversation has unfinished work it ordered itself (rows whose `sender` is the
 /// conversation and whose status is `queued` or `running`). The `stage-slot` wait rule.
 pub(crate) async fn has_unfinished_ordered(conn: &Connection, conversation: &str) -> Result<bool> {
+    #[cfg(test)]
+    if crate::util::test::take_store_failure("has_unfinished_ordered") {
+        anyhow::bail!("injected store failure");
+    }
     let rows = conn
         .query(
             "SELECT 1 FROM messages \

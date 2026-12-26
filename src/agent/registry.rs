@@ -63,9 +63,6 @@ pub(crate) struct AgentHandle {
     pub activity: Option<String>,
     /// When the live activity label was set — the label's own freshness.
     pub activity_since: Option<DateTime<Utc>>,
-    /// Whether a workspace-pause freeze was signalled: a frozen agent stops at its next round
-    /// boundary, so its Sessions row stays in place.
-    pub paused: bool,
 }
 
 /// The caller's identity for the warning row a tool makes about itself.
@@ -92,9 +89,10 @@ struct AgentEntry {
 /// The live handle of a running agent.
 struct LiveRun {
     handle: AgentHandle,
-    /// Everything that can stop this run — the same handle the agent holds. See
-    /// [`crate::stop::Stop`].
+    /// The run's cancel handle — the same handle the agent holds. See [`crate::stop::Stop`].
     stop: Arc<crate::stop::Stop>,
+    /// Wakes the run's waiting turn so it re-checks the store's pause state promptly.
+    wake: Arc<tokio::sync::Notify>,
 }
 
 /// Flatten a tool's JSON arguments into display pairs: object arguments become one pair per key,
@@ -128,6 +126,7 @@ impl AgentRegistry {
     /// holder.
     ///
     /// Used by [`crate::Agent::new`], where [`crate::Agent::drop`] deregisters instead of a guard.
+    #[expect(clippy::too_many_arguments)]
     pub(crate) fn register(
         &self,
         agent_id: String,
@@ -136,6 +135,7 @@ impl AgentRegistry {
         ws: &crate::Workspace,
         stop: Arc<crate::stop::Stop>,
         work: WorkUnit,
+        wake: Arc<tokio::sync::Notify>,
     ) -> (u64, Arc<ArcSwap<TranscriptSnapshot>>) {
         let generation = NEXT_ENTRY_GENERATION.fetch_add(1, Ordering::Relaxed);
         let handle = AgentHandle {
@@ -149,7 +149,6 @@ impl AgentRegistry {
             generation,
             activity: None,
             activity_since: None,
-            paused: false,
         };
         let transcript = Arc::new(ArcSwap::from_pointee(TranscriptSnapshot::default()));
         let replaced_stop = {
@@ -163,7 +162,7 @@ impl AgentRegistry {
                 agent_id,
                 AgentEntry {
                     generation,
-                    live: Some(LiveRun { handle, stop }),
+                    live: Some(LiveRun { handle, stop, wake }),
                     transcript: Some(transcript.clone()),
                 },
             );
@@ -301,71 +300,26 @@ impl AgentRegistry {
         targets
     }
 
-    /// Apply `act` to every live run the pause of `workspace` covers, publishing when it changed
-    /// something. `act` runs under the registry lock, so it must not re-enter `AgentRegistry`.
-    fn on_pause_targets(&self, workspace: &crate::Workspace, act: impl Fn(&LiveRun) -> bool) {
+    /// Wake every live run the pause of `workspace` covers so a waiting turn re-checks the store's
+    /// pause state promptly. Pause state is read from the store, so no run is modified and no
+    /// publish is needed; firing when the workspace is already paused is harmless.
+    pub fn signal_workspace_pause(&self, workspace: &crate::Workspace) {
         let targets = self.pause_targets(workspace);
-        let mut changed = false;
-        {
+        let wakes: Vec<Arc<tokio::sync::Notify>> = {
             let map = self.inner.lock().unwrap_poison();
-            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
-                if targets
-                    .iter()
-                    .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
-                {
-                    changed |= act(run);
-                }
-            }
+            map.values()
+                .filter_map(|entry| entry.live.as_ref())
+                .filter(|run| {
+                    targets
+                        .iter()
+                        .any(|(id, g)| *id == run.handle.agent_id && *g == run.handle.generation)
+                })
+                .map(|run| Arc::clone(&run.wake))
+                .collect()
+        };
+        for wake in wakes {
+            wake.notify_one();
         }
-        if changed {
-            publish();
-        }
-    }
-
-    /// Cancel every agent a pause stops in `workspace` as a workspace-pause (strict freeze):
-    /// sets the pause-stop flag WITHOUT firing its cancel token, so the current round finishes and
-    /// the run stops cooperatively at the next round boundary. The flag lets the failure classifier
-    /// treat a frozen run as a FREEZE (leave the ticket for unpause), not a failure.
-    ///
-    /// The classification is the conversation's (`agent_messages::stops_on_pause`): the continuing
-    /// kinds never stop, the Manager's triage is exempt so the pause notice stays deliverable.
-    #[expect(clippy::similar_names)]
-    pub async fn cancel_by_workspace_pause(&self, workspace: &crate::Workspace) {
-        let targets = self.pause_targets(workspace);
-        let conn = &crate::session::store().conn;
-        let mut pause_ids = std::collections::HashSet::new();
-        for (id, _) in &targets {
-            let Ok(Some(conv)) = crate::conversations::get(conn, id).await else {
-                continue;
-            };
-            let row = crate::agent_messages::active_top_level_row(conn, id)
-                .await
-                .ok()
-                .flatten();
-            if crate::agent_messages::stops_on_pause(&conv, row.as_ref()) {
-                pause_ids.insert(id.clone());
-            }
-        }
-        let mut changed = false;
-        {
-            let map = self.inner.lock().unwrap_poison();
-            for run in map.values().filter_map(|entry| entry.live.as_ref()) {
-                if pause_ids.contains(&run.handle.agent_id)
-                    && run.stop.fire(crate::stop::StopReason::Paused)
-                {
-                    changed = true;
-                }
-            }
-        }
-        if changed {
-            publish();
-        }
-    }
-
-    /// Clear the pause-stop flag for every agent in a workspace, so an agent mid-round when the
-    /// pause fired does not bail "frozen" after the resume.
-    pub fn clear_workspace_pause(&self, workspace: &crate::Workspace) {
-        self.on_pause_targets(workspace, |run| run.stop.clear_pause());
     }
 
     /// Cancel all agents running for a role within a workspace path.
@@ -381,11 +335,7 @@ impl AgentRegistry {
             .unwrap_poison()
             .values()
             .filter_map(|entry| entry.live.as_ref())
-            .map(|run| {
-                let mut handle = run.handle.clone();
-                handle.paused = run.stop.pause_requested();
-                handle
-            })
+            .map(|run| run.handle.clone())
             .collect()
     }
 
@@ -591,6 +541,7 @@ mod tests {
             &test_workspace(),
             Arc::clone(&stop),
             WorkUnit::Turn,
+            Arc::new(tokio::sync::Notify::new()),
         );
         (generation, stop)
     }
@@ -693,6 +644,52 @@ mod tests {
             assert_eq!(listed[0].kind, "consolidate");
         }
         assert!(registry.list().is_empty());
+    }
+
+    #[tokio::test]
+    async fn signal_workspace_pause_wakes_only_covered_runs() {
+        let registry = AgentRegistry::default();
+        let covered_wake = Arc::new(tokio::sync::Notify::new());
+        let other_wake = Arc::new(tokio::sync::Notify::new());
+        let stop = || Arc::new(crate::stop::Stop::default());
+        let (covered_gen, _) = registry.register(
+            "covered".to_string(),
+            "worker".to_string(),
+            None,
+            &test_workspace(),
+            stop(),
+            WorkUnit::Turn,
+            Arc::clone(&covered_wake),
+        );
+        let (other_gen, _) = registry.register(
+            "other".to_string(),
+            "worker".to_string(),
+            None,
+            &crate::workspace::test_ws_named("/tmp/registry-other-ws", "registry-other-ws"),
+            stop(),
+            WorkUnit::Turn,
+            Arc::clone(&other_wake),
+        );
+
+        registry.signal_workspace_pause(&test_workspace());
+
+        assert!(
+            tokio::time::timeout(
+                std::time::Duration::from_millis(50),
+                covered_wake.notified()
+            )
+            .await
+            .is_ok(),
+            "a covered run's wake is notified"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(20), other_wake.notified())
+                .await
+                .is_err(),
+            "another workspace's run is not notified"
+        );
+        registry.deregister("covered", covered_gen);
+        registry.deregister("other", other_gen);
     }
 
     #[test]

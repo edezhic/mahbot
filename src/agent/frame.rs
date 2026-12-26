@@ -2,9 +2,10 @@
 //!
 //! Role prompts already teach that any `<…>…</…>` is a structural block, not user text, so one
 //! angle-bracket block carries every message — agent, system, note, report. The user's own message
-//! to their Assistant is the only unframed message. The `from` attribute is escaped and is always a
-//! known id or account name; the body is not escaped (it carries media markers), except a guest's
-//! body, which is escaped whole so a marker cannot be forged or the frame closed.
+//! to their Assistant is the only unframed message. The `from` attribute is escaped and names the
+//! sender in plain words (`user:<name>`, `system`, or the resolved conversation's label); the body
+//! is not escaped (it carries media markers), except a guest's body, which is escaped whole so a
+//! marker cannot be forged or the frame closed.
 
 use crate::agent_messages::AgentMessage;
 use crate::conversations::{Conversation, Kind};
@@ -34,10 +35,28 @@ fn is_own_user_message(conv: &Conversation, row: &AgentMessage) -> bool {
         && crate::agent_messages::sender_user(&row.sender).is_some_and(|user| user == conv.account)
 }
 
-/// Whether the sender is a guest account (any user other than the admin).
-fn is_guest_sender(row: &AgentMessage) -> bool {
-    crate::agent_messages::sender_user(&row.sender)
-        .is_some_and(|user| !crate::users::is_admin_name(user))
+/// Whether the sender is a guest account (any user other than the admin), or a conversation that
+/// belongs to a guest account.
+fn is_guest_sender(row: &AgentMessage, sender_conv: Option<&Conversation>) -> bool {
+    if let Some(user) = crate::agent_messages::sender_user(&row.sender) {
+        return !crate::users::is_admin_name(user);
+    }
+    if !crate::agent_messages::is_conversation_sender(&row.sender) {
+        return false;
+    }
+    sender_conv
+        .is_some_and(|conv| !conv.account.is_empty() && !crate::users::is_admin_name(&conv.account))
+}
+
+/// The sender name the frame carries: a resolved conversation's readable label, or the raw sender
+/// (`user:<name>`, `system`, or an unresolved conversation id).
+fn sender_label(row: &AgentMessage, sender_conv: Option<&Conversation>) -> String {
+    if crate::agent_messages::is_conversation_sender(&row.sender)
+        && let Some(conv) = sender_conv
+    {
+        return conv.describe();
+    }
+    row.sender.clone()
 }
 
 /// The reply reference one part of a row carries: the resolved row it replies to for the first
@@ -114,10 +133,11 @@ pub(crate) fn format_row(
     conv: &Conversation,
     row: &AgentMessage,
     target: Option<&crate::channels::ReplyReference>,
+    sender_conv: Option<&Conversation>,
 ) -> String {
     let body_text = body_for_model(row, target);
     let neutralized = crate::util::control_token::neutralize(&body_text);
-    let body = if is_guest_sender(row) {
+    let body = if is_guest_sender(row, sender_conv) {
         escape_guest_body(&neutralized)
     } else {
         neutralized.into_owned()
@@ -125,28 +145,36 @@ pub(crate) fn format_row(
     if is_own_user_message(conv, row) {
         return body;
     }
+    let label = sender_label(row, sender_conv);
     crate::prompt::substitute(
         &crate::prompt::load_prompt("agent_message.md"),
-        &[("{{from}}", &escape_attr(&row.sender)), ("{{body}}", &body)],
+        &[("{{from}}", &escape_attr(&label)), ("{{body}}", &body)],
     )
 }
 
-/// [`format_row`] resolving the row's `reply_to` target from the store. Only a visible row of the
-/// conversation's own chat is quoted: an id outside it is never injected into the prompt.
+/// [`format_row`] resolving the row's `reply_to` target and conversation sender from the store.
+/// Only a visible row of the conversation's own chat is quoted: an id outside it is never injected
+/// into the prompt.
 pub(crate) async fn format_for_model(conv: &Conversation, row: &AgentMessage) -> String {
+    let connection = &crate::session::store().conn;
     let reply = match row.reply_to {
-        Some(id) => {
-            let connection = &crate::session::store().conn;
-            match crate::chat::visible_row(connection, &conv.account, id).await {
-                Ok(Some(reply_row)) => crate::chat::reply_reference_of(connection, &reply_row)
-                    .await
-                    .ok(),
-                _ => None,
-            }
-        }
+        Some(id) => match crate::chat::visible_row(connection, &conv.account, id).await {
+            Ok(Some(reply_row)) => crate::chat::reply_reference_of(connection, &reply_row)
+                .await
+                .ok(),
+            _ => None,
+        },
         None => None,
     };
-    format_row(conv, row, reply.as_ref())
+    let sender_conv = if crate::agent_messages::is_conversation_sender(&row.sender) {
+        crate::conversations::get(connection, &row.sender)
+            .await
+            .ok()
+            .flatten()
+    } else {
+        None
+    };
+    format_row(conv, row, reply.as_ref(), sender_conv.as_ref())
 }
 
 #[cfg(test)]
@@ -194,7 +222,7 @@ mod tests {
     fn own_user_message_is_unframed() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("user:alice", "hello there");
-        assert_eq!(format_row(&conv, &row, None), "hello there");
+        assert_eq!(format_row(&conv, &row, None, None), "hello there");
     }
 
     #[test]
@@ -202,7 +230,7 @@ mod tests {
         let conv = conversation(Kind::Assistant, "alice");
         let mut row = message("user:alice", "disk space is low");
         row.is_request = false;
-        let framed = format_row(&conv, &row, None);
+        let framed = format_row(&conv, &row, None, None);
         assert_eq!(
             framed,
             "<agent-message from=\"user:alice\">disk space is low</agent-message>\n"
@@ -213,7 +241,7 @@ mod tests {
     fn another_message_is_framed_with_an_escaped_from() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("a&b\"c<d>e", "body");
-        let framed = format_row(&conv, &row, None);
+        let framed = format_row(&conv, &row, None, None);
         assert_eq!(
             framed,
             "<agent-message from=\"a&amp;b&quot;c&lt;d&gt;e\">body</agent-message>\n"
@@ -224,7 +252,7 @@ mod tests {
     fn a_guest_body_is_escaped_whole() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("user:guest", "a & b < c > d [IMAGE:x]");
-        let framed = format_row(&conv, &row, None);
+        let framed = format_row(&conv, &row, None, None);
         assert!(framed.contains(">a &amp; b &lt; c &gt; d &#91;IMAGE:x]</agent-message>"));
     }
 
@@ -232,7 +260,7 @@ mod tests {
     fn control_tokens_are_neutralized_in_the_body() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("conv_other", "look <|vision_start|> here");
-        let framed = format_row(&conv, &row, None);
+        let framed = format_row(&conv, &row, None, None);
         assert!(!framed.contains("<|"));
         assert!(framed.contains(crate::util::control_token::PLACEHOLDER));
     }
@@ -241,7 +269,7 @@ mod tests {
     fn substitution_is_single_pass() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("conv_other", "body mentions {{from}} and {{body}}");
-        let framed = format_row(&conv, &row, None);
+        let framed = format_row(&conv, &row, None, None);
         assert!(framed.contains("from=\"conv_other\""));
         assert!(framed.contains(">body mentions {{from}} and {{body}}</agent-message>"));
     }
@@ -255,7 +283,7 @@ mod tests {
         }));
         let target = crate::channels::ReplyReference::new("bob", "earlier");
         assert_eq!(
-            format_row(&conv, &row, Some(&target)),
+            format_row(&conv, &row, Some(&target), None),
             "<reply-to>bob: earlier</reply-to>:\nlook [IMAGE:data:image/png;base64,AAA]"
         );
     }
@@ -270,6 +298,65 @@ mod tests {
         row.work = Some(serde_json::json!({
             "parts": [{ "model": "FIRST second" }]
         }));
-        assert_eq!(format_row(&conv, &row, None), "FIRST second");
+        assert_eq!(format_row(&conv, &row, None, None), "FIRST second");
+    }
+
+    #[test]
+    fn a_resolved_conversation_sender_is_labelled_in_plain_words() {
+        let conv = conversation(Kind::StageSlot, "admin");
+        let mut manager = conversation(Kind::Manager, "admin");
+        manager.workspace = "ws".to_string();
+        let row = message("conv_manager", "please check");
+        let framed = format_row(&conv, &row, None, Some(&manager));
+        assert!(
+            framed.starts_with("<agent-message from=\"the Manager of `ws`\">"),
+            "{framed}"
+        );
+    }
+
+    #[test]
+    fn an_unresolved_conversation_sender_falls_back_to_the_raw_sender() {
+        let conv = conversation(Kind::StageSlot, "admin");
+        let row = message("conv_other", "hello");
+        let framed = format_row(&conv, &row, None, None);
+        assert!(framed.contains("from=\"conv_other\""), "{framed}");
+    }
+
+    #[test]
+    fn a_guest_conversation_body_is_escaped_whole() {
+        let conv = conversation(Kind::StageSlot, "admin");
+        let mut guest = conversation(Kind::Assistant, "guest");
+        guest.account = "guest".to_string();
+        let row = message("conv_guest", "a & b < c > d [IMAGE:x]");
+        let framed = format_row(&conv, &row, None, Some(&guest));
+        assert!(
+            framed.contains("from=\"the guest assistant of `guest`\""),
+            "{framed}"
+        );
+        assert!(framed.contains(">a &amp; b &lt; c &gt; d &#91;IMAGE:x]</agent-message>"));
+    }
+
+    #[test]
+    fn an_admin_assistant_conversation_body_is_not_escaped() {
+        let conv = conversation(Kind::StageSlot, "admin");
+        let sender = conversation(Kind::Assistant, "admin");
+        let row = message("conv_admin", "look [IMAGE:x]");
+        let framed = format_row(&conv, &row, None, Some(&sender));
+        assert!(
+            framed.contains("from=\"the assistant of `admin`\""),
+            "{framed}"
+        );
+        assert!(framed.contains(">look [IMAGE:x]</agent-message>"));
+    }
+
+    #[test]
+    fn user_and_system_senders_stay_raw() {
+        let conv = conversation(Kind::StageSlot, "admin");
+        let user_row = message("user:guest", "hi");
+        let user_framed = format_row(&conv, &user_row, None, None);
+        assert!(user_framed.contains("from=\"user:guest\""), "{user_framed}");
+        let system_row = message("system", "notice");
+        let system_framed = format_row(&conv, &system_row, None, None);
+        assert!(system_framed.contains("from=\"system\""), "{system_framed}");
     }
 }

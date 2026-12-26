@@ -1,6 +1,6 @@
-//! The stop signals of a run and the one place they are fired: the per-run cancel and the
-//! workspace pause are one [`Stop`]; drain and shutdown are process facts read from
-//! [`crate::shutdown`], never duplicated.
+//! The stop signals of a run and the one place they are fired: the per-run cancel and the record
+//! of having obeyed a workspace pause live in one [`Stop`]; drain and shutdown are process facts
+//! read from [`crate::shutdown`], never duplicated.
 //!
 //! The invariant: the reason is a *function* of the signals, never stored beside them, so the
 //! classifier, the failure reason and the cut-short gate cannot disagree about one run.
@@ -64,22 +64,21 @@ pub(crate) struct Stop {
     /// Why the cancel token fired: none, a process force-cancel, or a deliberate per-run cancel
     /// (which outranks a later force-cancel).
     cancel_cause: AtomicU8,
-    pause_requested: AtomicBool,
     /// The record of having obeyed the pause, which an unpause must not erase.
     pause_obeyed: AtomicBool,
 }
 
 impl Stop {
     /// Fire a stop of one kind, returning whether anything changed. Drain and shutdown are the
-    /// process's to fire; asking here changes nothing.
+    /// process's to fire, and a pause is read from the store rather than fired; asking here
+    /// changes nothing.
     pub(crate) fn fire(&self, reason: StopReason) -> bool {
         let token = match reason {
             StopReason::Cancelled => {
                 self.cancel_cause.store(CANCEL_DELIBERATE, Ordering::SeqCst);
                 &self.cancel
             }
-            StopReason::Paused => return !self.pause_requested.swap(true, Ordering::SeqCst),
-            StopReason::Drain | StopReason::Shutdown => return false,
+            StopReason::Paused | StopReason::Drain | StopReason::Shutdown => return false,
         };
         let already = token.is_cancelled();
         token.cancel();
@@ -150,16 +149,6 @@ impl Stop {
         })
     }
 
-    #[must_use]
-    pub(crate) fn pause_requested(&self) -> bool {
-        self.pause_requested.load(Ordering::SeqCst)
-    }
-
-    /// Drop the live request on unpause; the obeyed record stays.
-    pub(crate) fn clear_pause(&self) -> bool {
-        self.pause_requested.swap(false, Ordering::SeqCst)
-    }
-
     /// Record for good that the run obeyed the pause.
     pub(crate) fn obey_pause(&self) {
         self.pause_obeyed.store(true, Ordering::SeqCst);
@@ -171,35 +160,25 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_pause_stop_records_the_request_and_the_obedience_apart() {
+    #[serial_test::serial(drain)]
+    fn a_pause_stop_is_read_from_the_store_and_obedience_is_recorded() {
         let stop = Stop::default();
-        assert!(!stop.pause_requested(), "a fresh run is not paused");
-        assert!(
-            stop.fire(StopReason::Paused),
-            "the first request changes the state"
-        );
-        assert!(stop.pause_requested());
-        assert!(
-            !stop.fire(StopReason::Paused),
-            "a repeated request changes nothing"
-        );
         assert!(
             !stop.is_fired(StopReason::Paused),
-            "the request is not yet obeyed"
+            "a fresh run is not paused"
+        );
+        assert!(!stop.fire(StopReason::Paused), "pause is never fired");
+        assert!(
+            !stop.is_fired(StopReason::Paused),
+            "firing a pause changes nothing"
         );
 
         stop.obey_pause();
-        assert!(
-            stop.is_fired(StopReason::Paused),
-            "the record survives the unpause"
-        );
-
-        assert!(stop.clear_pause(), "the unpause clears the live request");
-        assert!(!stop.pause_requested());
-        assert!(!stop.clear_pause(), "a second unpause changes nothing");
-        assert!(
-            stop.is_fired(StopReason::Paused),
-            "the obeyed record is never cleared"
+        assert!(stop.is_fired(StopReason::Paused));
+        assert_eq!(
+            stop.reason(),
+            Some(StopReason::Paused),
+            "an obeyed pause names the stop reason"
         );
     }
 

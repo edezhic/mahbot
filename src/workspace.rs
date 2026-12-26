@@ -798,38 +798,28 @@ pub(crate) fn status_reason(read: &ProfileRead) -> Option<String> {
     }
 }
 
-/// Whether the workspace is paused as it stands now — the live read every run a pause stops takes
+/// Whether the workspace is paused as it stands now — one live read every run a pause stops takes
 /// at the moment it starts, so a pause landing between a decision and the work stops it. `false`
-/// for a name with no managed row: a personal workspace cannot be paused.
+/// when the store is uninitialized or the name has no managed row: a personal workspace cannot be
+/// paused. A read error is returned to the caller.
 pub(crate) async fn paused_now(name: &str) -> anyhow::Result<bool> {
+    #[cfg(test)]
+    if crate::util::test::take_store_failure("paused_now") {
+        anyhow::bail!("injected store failure");
+    }
     let Some(store) = WORKSPACES.get() else {
         return Ok(false);
     };
-    let mut attempt = 0;
-    loop {
-        attempt += 1;
-        match store
-            .conn
-            .query_optional(
-                "SELECT paused FROM workspaces WHERE name = ?1",
-                db::params![name],
-                |row| row.get::<i64>(0),
-            )
-            .await
-        {
-            Ok(paused) => return Ok(paused == Some(1)),
-            Err(e) if attempt == 1 => {
-                tracing::debug!(
-                    workspace = name,
-                    error = %e,
-                    "Retrying the workspace's pause read",
-                );
-            }
-            Err(e) => {
-                return Err(e).with_context(|| format!("reading the pause of workspace '{name}'"));
-            }
-        }
-    }
+    let paused = store
+        .conn
+        .query_optional(
+            "SELECT paused FROM workspaces WHERE name = ?1",
+            db::params![name],
+            |row| row.get::<i64>(0),
+        )
+        .await
+        .with_context(|| format!("reading the pause of workspace '{name}'"))?;
+    Ok(paused == Some(1))
 }
 
 /// Why the pipeline starts nothing at all in this workspace, whatever the ticket: only an
@@ -1192,7 +1182,7 @@ impl WorkspaceStore {
     /// no-op: every caller reports the toggle as applied.
     ///
     /// Pausing is [`Self::pause_with_record`] with nothing to record, so there is one pause write;
-    /// resuming is the plain update, followed by the two re-drives a resume owes.
+    /// resuming is the plain update, followed by the wake a resume owes.
     pub async fn set_paused(&self, name: &str, paused: bool) -> Result<()> {
         if paused {
             let (outcome, _) = self
@@ -1205,12 +1195,6 @@ impl WorkspaceStore {
         }
         self.exec_update_existing("paused = ?", vec![Value::from(0)], name)
             .await?;
-        let ws = self
-            .get_by_name(name)
-            .await?
-            .ok_or_else(|| no_workspace(name))?;
-        // Clear the cooperative pause-stop flags so a resumed workspace does not freeze them.
-        crate::agent::registry::AGENT_REGISTRY.clear_workspace_pause(&ws);
         // Unpause wakes every conversation of the workspace with queued or running rows; a running
         // row without a live turn goes back to queued without growing its counter.
         crate::agent::conversation_loop::wake_workspace(name).await;
@@ -1221,11 +1205,11 @@ impl WorkspaceStore {
     /// The one pause write: pause the workspace and run `record` in the SAME transaction, so a
     /// pause is never committed without the write that explains it — a stage death's notice.
     /// `record` runs first and a declining outcome must not write: no pause is applied and
-    /// [`PauseOutcome::Declined`] is returned (no cooperative freeze, no log). The pause and its
-    /// record commit together, retried on the engine's stale-snapshot conflict (`BusySnapshot`) so a
-    /// checkpoint race does not fail the stage-death pause. A workspace already paused is not paused
-    /// again, but the cooperative freeze is signalled for it too. Returns the outcome and the
-    /// conversations the record stopped (for the caller to signal after commit).
+    /// [`PauseOutcome::Declined`] is returned (no wake, no log). The pause and its record commit
+    /// together, retried on the engine's stale-snapshot conflict (`BusySnapshot`) so a checkpoint
+    /// race does not fail the stage-death pause. A workspace already paused is not paused again,
+    /// but its live runs are woken for it too. Returns the outcome and the conversations the record
+    /// stopped (for the caller to signal after commit).
     pub(crate) async fn pause_with_record(
         &self,
         name: &str,
@@ -1256,9 +1240,8 @@ impl WorkspaceStore {
             path,
             ..Default::default()
         };
-        crate::agent::registry::AGENT_REGISTRY
-            .cancel_by_workspace_pause(&workspace)
-            .await;
+        // Pause state is read from the store; the wake only lets a waiting turn re-check it promptly.
+        crate::agent::registry::AGENT_REGISTRY.signal_workspace_pause(&workspace);
         if outcome == PauseOutcome::Paused {
             tracing::info!(workspace = name, "Workspace pipeline paused");
         }

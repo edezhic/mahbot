@@ -103,6 +103,35 @@ pub(crate) fn docx_with_images(body: &[u8], count: usize) -> Vec<u8> {
 /// whole body. Async-aware, so a guard may be held across `.await`.
 pub(crate) static STORE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Per-probe count of upcoming injected store failures, armed by [`fail_next_store_ops`].
+static STORE_FAILURES: OnceLock<std::sync::Mutex<std::collections::HashMap<&'static str, usize>>> =
+    OnceLock::new();
+
+/// Make the next `count` calls of the store probe named `probe` fail.
+pub(crate) fn fail_next_store_ops(probe: &'static str, count: usize) {
+    let mut failures = STORE_FAILURES
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap_poison();
+    *failures.entry(probe).or_insert(0) += count;
+}
+
+/// Whether a call of `probe` should fail now, consuming one armed failure.
+pub(crate) fn take_store_failure(probe: &'static str) -> bool {
+    let Some(failures) = STORE_FAILURES.get() else {
+        return false;
+    };
+    let mut failures = failures.lock().unwrap_poison();
+    let Some(count) = failures.get_mut(probe) else {
+        return false;
+    };
+    if *count == 0 {
+        return false;
+    }
+    *count -= 1;
+    true
+}
+
 #[must_use]
 pub(crate) struct RetryPolicyGuard {
     previous: Option<crate::retry::RetryPolicy>,
@@ -807,6 +836,7 @@ impl RunningAgent {
             ws,
             Arc::new(crate::stop::Stop::default()),
             work,
+            Arc::new(tokio::sync::Notify::new()),
         );
         Self(agent_id.to_string(), generation)
     }

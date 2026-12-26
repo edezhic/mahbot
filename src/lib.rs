@@ -558,9 +558,12 @@ pub struct Agent {
     chrome_sessions: std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
     /// Cached tool specs — computed once from `tools` at construction time.
     pub(crate) tool_specs: Vec<ToolSpec>,
-    /// Everything that can stop this run — the cancel and the workspace pause — owned here and
-    /// shared with the registry. See [`crate::stop::Stop`].
+    /// The run's cancel handle and pause-obedience record, shared with the registry. See
+    /// [`crate::stop::Stop`].
     pub(crate) stop: Arc<crate::stop::Stop>,
+    /// Woken by [`crate::agent::registry::AgentRegistry::signal_workspace_pause`] so a waiting turn
+    /// re-checks the store's pause state promptly.
+    pub(crate) pause_wake: Arc<tokio::sync::Notify>,
     /// What this invocation works for: the one descriptor the session, prompt, registry card, log
     /// columns and tool attribution read.
     pub(crate) work: crate::work_unit::WorkUnit,

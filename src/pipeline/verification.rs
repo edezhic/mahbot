@@ -345,7 +345,10 @@ pub(crate) async fn run_project_commands(
         let Some(cmd) = cmd else {
             continue;
         };
-        if crate::workspace::paused_now(&ws.name).await? {
+        if crate::workspace::paused_now(&ws.name)
+            .await
+            .unwrap_or(false)
+        {
             return Ok(None);
         }
         let started = std::time::Instant::now();

@@ -206,6 +206,67 @@ impl Conversation {
             ),
         }
     }
+
+    /// A human-readable label naming the conversation and the field that disambiguates it, used
+    /// wherever a sender is shown to a model or a person instead of the opaque id.
+    #[must_use]
+    pub(crate) fn describe(&self) -> String {
+        let of_workspace = |prefix: &str, fallback: &str| {
+            if self.workspace.is_empty() {
+                fallback.to_string()
+            } else {
+                format!("{prefix} `{}`", self.workspace)
+            }
+        };
+        match self.kind {
+            Kind::Assistant => {
+                if crate::users::is_admin_name(&self.account) {
+                    format!("the assistant of `{}`", self.account)
+                } else {
+                    format!("the guest assistant of `{}`", self.account)
+                }
+            }
+            Kind::Manager => of_workspace("the Manager of", "the Manager"),
+            Kind::Branch => format!("branch `{}`", self.name),
+            Kind::Role => format!("custom role `{}`", self.role),
+            Kind::RoleBranch => format!("custom role `{}` (branch `{}`)", self.role, self.name),
+            Kind::RoleRun => format!("one-off custom role `{}`", self.role),
+            Kind::Stage => {
+                if !self.role.is_empty() {
+                    format!("the {} stage", self.role)
+                } else if !self.ticket.is_empty() {
+                    format!("the stage of ticket `{}`", self.ticket)
+                } else {
+                    "the stage".to_string()
+                }
+            }
+            Kind::StageSlot => {
+                if self.role.is_empty() {
+                    "the stage slot".to_string()
+                } else {
+                    format!("the {} stage slot", self.role)
+                }
+            }
+            Kind::Run => {
+                if self.role.is_empty() {
+                    "the run".to_string()
+                } else {
+                    format!("the {} run", self.role)
+                }
+            }
+            Kind::RunAgent => {
+                if self.role.is_empty() {
+                    "the run agent".to_string()
+                } else {
+                    format!("the {} run agent", self.role)
+                }
+            }
+            Kind::Chain => "the chain conversation".to_string(),
+            Kind::Cleanup => "the cleanup conversation".to_string(),
+            Kind::Maintainer => of_workspace("the maintainer of", "the maintainer"),
+            Kind::Discovery => of_workspace("the discovery of", "the discovery"),
+        }
+    }
 }
 
 /// The fields a new conversation is created from.
@@ -378,6 +439,21 @@ pub(crate) async fn find_named_tx(
             spec.role.as_str(),
             spec.ticket.as_str()
         ],
+    )
+    .await?
+    .first()
+    .map(from_row)
+    .transpose()
+}
+
+/// The ticket's stage conversation, when one exists.
+pub(crate) async fn find_stage_tx(tx: &TxGuard<'_>, ticket: &str) -> Result<Option<Conversation>> {
+    tx.query(
+        &format!(
+            "SELECT {CONVERSATION_COLUMNS} FROM {TABLE} \
+             WHERE kind = 'stage' AND ticket = ?1 LIMIT 1"
+        ),
+        params![ticket],
     )
     .await?
     .first()
@@ -706,6 +782,85 @@ mod tests {
             };
             assert_eq!(kind.ttl_hours(), expected, "{}", kind.as_str());
         }
+    }
+
+    #[test]
+    fn describe_names_each_kind_and_its_disambiguating_field() {
+        let with = |kind: Kind, role: &str, name: &str, workspace: &str, account: &str| {
+            let mut conv = conversation(kind, account, workspace);
+            conv.role = role.to_string();
+            conv.name = name.to_string();
+            conv
+        };
+
+        assert_eq!(
+            with(Kind::Assistant, "", "", "", "admin").describe(),
+            "the assistant of `admin`"
+        );
+        assert_eq!(
+            with(Kind::Assistant, "", "", "", "guest").describe(),
+            "the guest assistant of `guest`"
+        );
+        assert_eq!(
+            with(Kind::Manager, "", "", "ws", "admin").describe(),
+            "the Manager of `ws`"
+        );
+        assert_eq!(
+            with(Kind::Manager, "", "", "", "admin").describe(),
+            "the Manager"
+        );
+        assert_eq!(
+            with(Kind::Branch, "", "feature", "ws", "admin").describe(),
+            "branch `feature`"
+        );
+        assert_eq!(
+            with(Kind::Role, "reviewer", "", "ws", "admin").describe(),
+            "custom role `reviewer`"
+        );
+        assert_eq!(
+            with(Kind::RoleBranch, "reviewer", "feature", "ws", "admin").describe(),
+            "custom role `reviewer` (branch `feature`)"
+        );
+        assert_eq!(
+            with(Kind::RoleRun, "reviewer", "", "ws", "admin").describe(),
+            "one-off custom role `reviewer`"
+        );
+        assert_eq!(
+            with(Kind::Stage, "Analysis", "", "ws", "admin").describe(),
+            "the Analysis stage"
+        );
+        assert_eq!(
+            with(Kind::StageSlot, "analyst", "", "ws", "admin").describe(),
+            "the analyst stage slot"
+        );
+        assert_eq!(
+            with(Kind::StageSlot, "", "", "ws", "admin").describe(),
+            "the stage slot"
+        );
+        assert_eq!(
+            with(Kind::Run, "analyst", "", "ws", "admin").describe(),
+            "the analyst run"
+        );
+        assert_eq!(
+            with(Kind::RunAgent, "worker", "", "ws", "admin").describe(),
+            "the worker run agent"
+        );
+        assert_eq!(
+            with(Kind::Chain, "", "", "ws", "admin").describe(),
+            "the chain conversation"
+        );
+        assert_eq!(
+            with(Kind::Cleanup, "", "", "ws", "admin").describe(),
+            "the cleanup conversation"
+        );
+        assert_eq!(
+            with(Kind::Maintainer, "", "", "ws", "admin").describe(),
+            "the maintainer of `ws`"
+        );
+        assert_eq!(
+            with(Kind::Discovery, "", "", "ws", "admin").describe(),
+            "the discovery of `ws`"
+        );
     }
 
     #[test]

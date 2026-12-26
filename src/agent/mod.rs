@@ -405,6 +405,7 @@ impl Agent {
         );
 
         let stop = Arc::new(crate::stop::Stop::default());
+        let pause_wake = Arc::new(tokio::sync::Notify::new());
         let role_name = custom_role.as_ref().map(|r| r.name.clone());
         let (generation, transcript) = crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.clone(),
@@ -413,6 +414,7 @@ impl Agent {
             ws,
             Arc::clone(&stop),
             work.clone(),
+            Arc::clone(&pause_wake),
         );
 
         // A fresh live-transcript snapshot holder for this run, so the Running Agents GUI reads the
@@ -429,6 +431,7 @@ impl Agent {
             tools,
             tool_specs,
             stop,
+            pause_wake,
             work,
             generation,
             tool_stats: std::sync::Mutex::new(Vec::new()),
@@ -592,7 +595,7 @@ impl Agent {
     }
 
     /// The run was cut short rather than failing: a cancellation, a shutdown or a drain, or a
-    /// cooperative workspace-pause freeze. Never reported as a failure.
+    /// cooperative workspace pause. Never reported as a failure.
     #[must_use]
     pub fn cut_short(&self) -> bool {
         self.stop().is_some()
@@ -656,28 +659,27 @@ impl Agent {
         self.turn(rows).instrument(span).await
     }
 
+    /// Whether the workspace pause holds this turn right now: one store read for the folder the
+    /// active row resolves to; a read error counts as not paused.
+    async fn pause_requested(&self) -> bool {
+        let Some(folder) =
+            crate::agent_messages::pause_folder(&self.conversation, self.running_rows.first())
+        else {
+            return false;
+        };
+        crate::workspace::paused_now(&folder).await.unwrap_or(false)
+    }
+
     async fn turn(
         &mut self,
         rows: Vec<crate::agent_messages::AgentMessage>,
     ) -> anyhow::Result<String> {
-        // The freeze, read live at the one point every run it stops passes: a pause that landed
+        self.running_rows = rows;
+        // The pause, read live at the one point every run it stops passes: a pause that landed
         // after this run was decided stops it here, before the work starts.
-        if crate::agent_messages::stops_on_pause(&self.conversation, rows.first()) {
-            let folder = self.conversation.folder();
-            if !folder.is_empty() && !folder.starts_with("personal:") {
-                match crate::workspace::paused_now(&folder).await {
-                    Ok(false) => {}
-                    Ok(true) => {
-                        self.stop.obey_pause();
-                        return Err(anyhow::Error::new(WorkspacePaused));
-                    }
-                    Err(e) => {
-                        return Err(
-                            e.context("could not read the workspace's pause before the run")
-                        );
-                    }
-                }
-            }
+        if self.pause_requested().await {
+            self.stop.obey_pause();
+            return Err(anyhow::Error::new(WorkspacePaused));
         }
         // Whether the turn's message lands decides whether it may advance a personal folder's
         // change baseline.
@@ -700,7 +702,6 @@ impl Agent {
 
         // The index the turn's messages start at: a compaction below must keep every one of them.
         let turn_start = self.session.history().len();
-        self.running_rows = rows;
         let added = self.append_running_rows().await?;
         // A crash-resumed turn whose frames are all already in the session and whose last frame is
         // the final assistant answer completes from the session without another model call.
@@ -714,7 +715,7 @@ impl Agent {
                     &self.agent_id,
                 )
                 .await
-                .unwrap_or(false)
+                .unwrap_or(true)
             {
                 if let Some(answer) = self.wait_for_ordered(answer).await? {
                     return Ok(answer);
@@ -836,29 +837,28 @@ impl Agent {
     }
 
     /// The round boundary: drain everything `queued` for this conversation, mark it running, and
-    /// append the new frames to the session. Returns whether any message was absorbed.
+    /// append the new frames to the session. Returns whether any frame was appended; dedup by
+    /// session message id makes the append idempotent.
     async fn drain_boundary(&mut self) -> anyhow::Result<bool> {
         self.check_row_stops().await?;
         let rows = crate::agent_messages::drain(&self.agent_id).await?;
-        if rows.is_empty() {
-            return Ok(false);
-        }
         for row in &rows {
             self.remember_row_roots(row).await;
         }
         self.running_rows.extend(rows);
-        self.append_running_rows().await?;
-        Ok(true)
+        self.append_running_rows().await
     }
 
     /// The finish boundary: absorb anything queued (a new message continues the same turn); the
-    /// stage-slot is the one conversation that waits for work it ordered.
+    /// stage-slot is the one conversation that waits for work it ordered. A pause landing here
+    /// parks the turn before its answer is delivered; a failed ordered-work read also keeps it
+    /// waiting rather than resolving to "no work".
     async fn finish_boundary(&mut self, display_text: String) -> anyhow::Result<Option<String>> {
         self.check_row_stops().await?;
         if self.is_cancelled() {
             anyhow::bail!("Agent cancelled");
         }
-        if self.stop.pause_requested() {
+        if self.pause_requested().await {
             self.stop.obey_pause();
             return Err(anyhow::Error::new(WorkspacePaused));
         }
@@ -871,16 +871,26 @@ impl Agent {
                 &self.agent_id,
             )
             .await
-            .unwrap_or(false)
+            .unwrap_or(true)
         {
             return self.wait_for_ordered(display_text).await;
         }
         Ok(Some(display_text))
     }
 
+    /// One wait tick of [`Self::wait_for_ordered`]: the 1-second poll, woken early by a workspace
+    /// pause signal. Returns `false` when shutdown or drain interrupted the wait.
+    async fn ordered_wait_tick(&self) -> bool {
+        tokio::select! {
+            () = self.pause_wake.notified() => true,
+            result = crate::shutdown::sleep_or_shutdown_or_drain(std::time::Duration::from_secs(1)) => result,
+        }
+    }
+
     /// A stage slot waits for the work it ordered: its running rows stay running, the answers
     /// arrive as note rows and continue the same turn, and once nothing it ordered is unfinished
-    /// the turn's answer settles its rows.
+    /// the turn's answer settles its rows. A store failure on any read or write keeps waiting for
+    /// the next tick instead of resolving to an outcome.
     async fn wait_for_ordered(&mut self, display_text: String) -> anyhow::Result<Option<String>> {
         let _waiting = self.activity_guard("waiting for its ordered work");
         loop {
@@ -888,30 +898,59 @@ impl Agent {
             if self.is_cancelled() {
                 anyhow::bail!("Agent cancelled");
             }
-            if self.stop.pause_requested() {
+            if self.pause_requested().await {
                 self.stop.obey_pause();
                 return Err(anyhow::Error::new(WorkspacePaused));
             }
             Self::bail_on_shutdown()?;
             let conn = &crate::session::store().conn;
             // The code kind may have stopped the slot's rows: nothing running means the turn ends.
-            let running = crate::agent_messages::running_for(conn, &self.agent_id)
-                .await
-                .unwrap_or_default();
-            if running.is_empty() {
-                anyhow::bail!("Agent cancelled");
+            match crate::agent_messages::running_for(conn, &self.agent_id).await {
+                Ok(running) if running.is_empty() => anyhow::bail!("Agent cancelled"),
+                Ok(_) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        agent_id = %self.agent_id,
+                        error = %e,
+                        "Waiting for ordered work: failed to read running rows — retrying"
+                    );
+                    if !self.ordered_wait_tick().await {
+                        Self::bail_on_shutdown()?;
+                    }
+                    continue;
+                }
             }
-            if self.drain_boundary().await? {
-                return Ok(None);
+            match self.drain_boundary().await {
+                Ok(true) => return Ok(None),
+                Ok(false) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        agent_id = %self.agent_id,
+                        error = %e,
+                        "Waiting for ordered work: failed to drain — retrying"
+                    );
+                    if !self.ordered_wait_tick().await {
+                        Self::bail_on_shutdown()?;
+                    }
+                    continue;
+                }
             }
-            if !crate::agent_messages::has_unfinished_ordered(conn, &self.agent_id)
-                .await
-                .unwrap_or(true)
-            {
-                return Ok(Some(display_text));
+            match crate::agent_messages::has_unfinished_ordered(conn, &self.agent_id).await {
+                Ok(false) => return Ok(Some(display_text)),
+                Ok(true) => {}
+                Err(e) => {
+                    tracing::debug!(
+                        agent_id = %self.agent_id,
+                        error = %e,
+                        "Waiting for ordered work: failed to read ordered work — retrying"
+                    );
+                    if !self.ordered_wait_tick().await {
+                        Self::bail_on_shutdown()?;
+                    }
+                    continue;
+                }
             }
-            if !crate::shutdown::sleep_or_shutdown_or_drain(std::time::Duration::from_secs(1)).await
-            {
+            if !self.ordered_wait_tick().await {
                 Self::bail_on_shutdown()?;
             }
         }
@@ -1043,10 +1082,10 @@ impl Agent {
             if self.is_cancelled() {
                 anyhow::bail!("Agent cancelled");
             }
-            // Cooperative workspace-pause (strict freeze): the round ends here, no new LLM call
-            // starts. The pause does NOT fire the cancel token, so an in-flight round completes and
-            // commits first.
-            if self.stop.pause_requested() {
+            // Cooperative workspace-pause: the round ends here, no new LLM call starts. The pause
+            // is read from the store and does NOT fire the cancel token, so an in-flight round
+            // completes and commits first.
+            if self.pause_requested().await {
                 self.stop.obey_pause();
                 return Err(anyhow::Error::new(WorkspacePaused));
             }
@@ -2343,5 +2382,160 @@ mod tests {
         assert_eq!(current_agent_id(), None);
         assert!(tool_agent_id().is_err());
         assert!(tool_identity().is_err());
+    }
+
+    async fn slot_agent(
+        name: &str,
+    ) -> (crate::Workspace, crate::conversations::Conversation, Agent) {
+        let ws = crate::util::test::create_test_workspace(&format!("/tmp/{name}"), name).await;
+        let conv = crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::StageSlot)
+                .role("analyst")
+                .workspace(ws.name.clone())
+                .account(crate::users::ADMIN_USER_NAME)
+                .ticket("t1"),
+        )
+        .await
+        .unwrap();
+        let agent = Agent::new(
+            conv.clone(),
+            crate::Role::Analyst,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+            "gui".to_string(),
+            AccountTools::default(),
+            None,
+        );
+        (ws, conv, agent)
+    }
+
+    async fn insert_running_row(conv: &crate::conversations::Conversation, workspace: &str) {
+        use crate::agent_messages::{NewMessage, SYSTEM, insert_tx};
+        let conn = &crate::session::store().conn;
+        let tx = conn.begin_tx().await.unwrap();
+        let id = insert_tx(
+            &tx,
+            &NewMessage::new(conv.id.clone(), SYSTEM, "task")
+                .request(true)
+                .workspace(workspace.to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.execute(
+            "UPDATE messages SET status = 'running' WHERE id = ?1",
+            crate::db::params![id],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn pause_requested_reads_the_store_and_skips_continuing_kinds() {
+        use crate::conversations::{Kind, NewConversation};
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let ws =
+            crate::util::test::create_test_workspace("/tmp/agent_pause_ws", "agent_pause_ws").await;
+        crate::workspace::store()
+            .set_paused(&ws.name, true)
+            .await
+            .unwrap();
+        let slot = crate::conversations::create(
+            &NewConversation::new(Kind::StageSlot)
+                .role("analyst")
+                .workspace(ws.name.clone())
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap();
+        let agent = Agent::new(
+            slot,
+            crate::Role::Analyst,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+            "gui".to_string(),
+            AccountTools::default(),
+            None,
+        );
+        crate::util::test::fail_next_store_ops("paused_now", 1);
+        assert!(
+            !agent.pause_requested().await,
+            "a pause read error counts as not paused"
+        );
+        assert!(
+            agent.pause_requested().await,
+            "the next read sees the workspace pause"
+        );
+
+        let manager = crate::conversations::create(
+            &NewConversation::new(Kind::Manager)
+                .scope(ws.name.clone())
+                .workspace(ws.name.clone())
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap();
+        let manager_agent = Agent::new(
+            manager,
+            crate::Role::Manager,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+            "gui".to_string(),
+            AccountTools::default(),
+            None,
+        );
+        assert!(
+            !manager_agent.pause_requested().await,
+            "a continuing kind ignores the workspace pause"
+        );
+    }
+
+    #[tokio::test]
+    async fn wait_for_ordered_tolerates_a_running_for_read_error() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ws, conv, mut agent) = slot_agent("agent_wait_running_for_ws").await;
+        insert_running_row(&conv, &ws.name).await;
+        crate::util::test::fail_next_store_ops("running_for", 1);
+        agent.pause_wake.notify_one();
+        let out = agent.wait_for_ordered("answer".to_string()).await.unwrap();
+        assert_eq!(out, Some("answer".to_string()));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ordered_tolerates_a_drain_error() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ws, conv, mut agent) = slot_agent("agent_wait_drain_ws").await;
+        insert_running_row(&conv, &ws.name).await;
+        crate::util::test::fail_next_store_ops("drain", 1);
+        agent.pause_wake.notify_one();
+        let out = agent.wait_for_ordered("answer".to_string()).await.unwrap();
+        assert_eq!(out, Some("answer".to_string()));
+    }
+
+    #[tokio::test]
+    async fn wait_for_ordered_tolerates_a_has_unfinished_ordered_error() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ws, conv, mut agent) = slot_agent("agent_wait_ordered_ws").await;
+        insert_running_row(&conv, &ws.name).await;
+        crate::util::test::fail_next_store_ops("has_unfinished_ordered", 1);
+        agent.pause_wake.notify_one();
+        let out = agent.wait_for_ordered("answer".to_string()).await.unwrap();
+        assert_eq!(out, Some("answer".to_string()));
+    }
+
+    #[tokio::test]
+    async fn finish_boundary_keeps_waiting_on_an_ordered_work_read_error() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (_ws, _conv, mut agent) = slot_agent("agent_finish_ordered_ws").await;
+        crate::util::test::fail_next_store_ops("has_unfinished_ordered", 1);
+        let err = agent
+            .finish_boundary("answer".to_string())
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("Agent cancelled"),
+            "a failed ordered-work read enters the wait: {err:#}"
+        );
     }
 }

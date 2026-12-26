@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::agent_messages::{self, AgentMessage, NewMessage, Status};
-use crate::conversations::{self, Conversation, Kind};
+use crate::conversations::{self, Conversation};
 use crate::db::Connection;
 use crate::targets::{self, Target};
 
@@ -212,6 +212,10 @@ pub(crate) async fn run(conv: &Conversation) {
             .workspace(workspace)
             .channel(plan.channel.clone())
             .work(work);
+        if agent_messages::pause_blocks(conv).await {
+            agent_messages::code_handover(&conv.id, row.id, true).await;
+            return;
+        }
         let sent = if step.generated {
             // A generated branch name collides in the shared branch namespace: the name is redrawn
             // and the plan saves the one that was actually created.
@@ -372,23 +376,12 @@ async fn describe_requester(conn: &Connection, row: &AgentMessage, plan: &ChainP
         return "the system".to_string();
     }
     if let Ok(Some(conv)) = conversations::get(conn, &row.sender).await {
-        return describe_conversation(&conv);
+        return conv.describe();
     }
     if !plan.user.is_empty() {
         return format!("the user `{}`", plan.user);
     }
     "the requester".to_string()
-}
-
-/// A human description of a conversation's address.
-fn describe_conversation(conv: &Conversation) -> String {
-    match conv.kind {
-        Kind::Assistant => format!("the assistant of `{}`", conv.account),
-        Kind::Manager => format!("the Manager of `{}`", conv.workspace),
-        Kind::Branch => format!("branch `{}`", conv.name),
-        Kind::Role | Kind::RoleBranch => format!("custom role `{}`", conv.role),
-        _ => format!("the {} conversation", conv.kind.as_str()),
-    }
 }
 
 /// Stop the chain row (and its work tree) when one of its steps was deliberately stopped.
@@ -641,46 +634,6 @@ mod tests {
             "`assistant`"
         );
         assert_eq!(describe_step(&chain_step("other"), &plan), "`other`");
-    }
-
-    #[test]
-    fn describe_conversation_names_each_kind() {
-        let conv = |kind: Kind| Conversation {
-            id: "c".to_string(),
-            kind,
-            role: "reviewer".to_string(),
-            name: "feature".to_string(),
-            workspace: "ws".to_string(),
-            scope: String::new(),
-            account: "alice".to_string(),
-            ticket: String::new(),
-            activity_at: String::new(),
-        };
-
-        assert_eq!(
-            describe_conversation(&conv(Kind::Assistant)),
-            "the assistant of `alice`"
-        );
-        assert_eq!(
-            describe_conversation(&conv(Kind::Manager)),
-            "the Manager of `ws`"
-        );
-        assert_eq!(
-            describe_conversation(&conv(Kind::Branch)),
-            "branch `feature`"
-        );
-        assert_eq!(
-            describe_conversation(&conv(Kind::Role)),
-            "custom role `reviewer`"
-        );
-        assert_eq!(
-            describe_conversation(&conv(Kind::RoleBranch)),
-            "custom role `reviewer`"
-        );
-        assert_eq!(
-            describe_conversation(&conv(Kind::Chain)),
-            "the chain conversation"
-        );
     }
 
     #[tokio::test]

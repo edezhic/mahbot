@@ -124,8 +124,6 @@ struct CachedSessionItem {
 enum SessionActivity {
     Idle,
     Working,
-    /// A registered agent was frozen by a workspace pause, so the row keeps its normal place.
-    Paused,
 }
 
 impl CachedSessionItem {
@@ -327,7 +325,6 @@ fn session_rows(
 
 fn session_activity(handle: Option<&crate::agent::registry::AgentHandle>) -> SessionActivity {
     match handle {
-        Some(handle) if handle.paused => SessionActivity::Paused,
         Some(_) => SessionActivity::Working,
         None => SessionActivity::Idle,
     }
@@ -802,12 +799,6 @@ impl SessionsState {
                         title_row = title_row
                             .push(Space::new().width(Length::Fill))
                             .push(super::activity_dot());
-                    }
-                    // A frozen agent produces nothing: its row keeps its place.
-                    SessionActivity::Paused => {
-                        title_row = title_row
-                            .push(Space::new().width(Length::Fill))
-                            .push(text("paused").size(theme::TEXT_11).color(theme::TEXT_MUTED));
                     }
                     SessionActivity::Idle => {}
                 }

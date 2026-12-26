@@ -203,6 +203,10 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
         .parse()
         .map_err(|e| anyhow::anyhow!("stage plan has an unknown phase '{}': {e}", plan.phase))?;
     if plan_phase == TicketPhase::InSanitation && plan.slots.is_empty() {
+        if workspace_paused(&ws_name).await {
+            agent_messages::code_handover(&conv.id, row_id, true).await;
+            return Ok(());
+        }
         // No sanitation slot: the workspace has no new/untracked files, or no git repository to
         // audit. Commit and go straight to Done without a comment.
         if let Some(ticket) = board::store().get_ticket(&ticket_id).await? {
@@ -244,6 +248,10 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
         let mut any_pending = false;
         let mut ended = false;
         for slot in &plan.slots {
+            if workspace_paused(&ws_name).await {
+                agent_messages::code_handover(&conv.id, row_id, true).await;
+                return Ok(());
+            }
             match evaluate_slot(
                 connection, conv, &current, slot, plan_phase, &ws_name, &ticket_id,
             )
@@ -272,6 +280,10 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
                 return Ok(());
             }
             continue;
+        }
+        if workspace_paused(&ws_name).await {
+            agent_messages::code_handover(&conv.id, row_id, true).await;
+            return Ok(());
         }
         if let Some(reason) = states.iter().find_map(|state| match state {
             Some(Err(reason)) => Some(reason.clone()),
@@ -670,11 +682,13 @@ async fn place_slot_row_tx(
         .work(work);
     agent_messages::insert_tx(tx, &msg).await?;
     if retry {
-        for (comment_id, content) in board::undelivered_comments_tx(tx, ticket_id).await? {
+        for (comment_id, role, content) in board::undelivered_comments_tx(tx, ticket_id).await? {
             if board::comment_noted_to_tx(tx, &addressee, &comment_id).await? {
                 continue;
             }
-            let note = NewMessage::new(addressee.clone(), agent_messages::SYSTEM, content)
+            let sender =
+                board::BoardStore::comment_sender_tx(tx, ticket_id, ws_name, &role).await?;
+            let note = NewMessage::new(addressee.clone(), sender, content)
                 .request(false)
                 .workspace(ws_name.to_string())
                 .work(Some(board::comment_work(&comment_id)));
@@ -1497,5 +1511,105 @@ mod tests {
         let restored: PlanCommands = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.section, "cargo clippy: passed");
         assert!(!restored.passed);
+    }
+
+    #[tokio::test]
+    async fn place_slot_row_retry_notes_carry_the_comment_author() {
+        use crate::agent_messages::{NewMessage, SYSTEM, insert_tx};
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::pipeline::board::store();
+        let ws =
+            crate::util::test::create_test_workspace("/tmp/retry_sender_ws", "retry_sender_ws")
+                .await;
+        let ticket = crate::util::test::TicketBuilder::new(store, &ws)
+            .title("T")
+            .desc("D")
+            .create()
+            .await
+            .unwrap();
+        let admin = crate::users::ADMIN_USER_NAME;
+        let manager = crate::conversations::ensure_named(
+            &NewConversation::new(Kind::Manager)
+                .scope(ws.name.clone())
+                .workspace(ws.name.clone())
+                .account(admin),
+        )
+        .await
+        .unwrap();
+        let stage_conv = crate::conversations::ensure_named(
+            &NewConversation::new(Kind::Stage)
+                .ticket(ticket.clone())
+                .workspace(ws.name.clone())
+                .account(admin),
+        )
+        .await
+        .unwrap();
+        let slot_conv = crate::conversations::create(
+            &NewConversation::new(Kind::StageSlot)
+                .role("engineer")
+                .workspace(ws.name.clone())
+                .account(admin)
+                .ticket(ticket.clone()),
+        )
+        .await
+        .unwrap();
+        let now = crate::db::now();
+        let tx = store.conn.begin_tx().await.unwrap();
+        let stage_row = insert_tx(
+            &tx,
+            &NewMessage::new(stage_conv.id.clone(), SYSTEM, "pass")
+                .request(true)
+                .workspace(ws.name.clone()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        for (id, role, content) in [
+            ("retry_user_comment", "user:admin", "user note"),
+            ("retry_manager_comment", "manager", "manager note"),
+        ] {
+            tx.execute(
+                "INSERT INTO ticket_comments (id, ticket_id, role, content, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                crate::db::params![id, ticket.as_str(), role, content, now.as_str()],
+            )
+            .await
+            .unwrap();
+        }
+        let slot = SlotPlan {
+            idx: 0,
+            role: "engineer".to_string(),
+            task: "task".to_string(),
+            cohort: "engineer".to_string(),
+        };
+        place_slot_row_tx(
+            &tx,
+            &stage_conv,
+            stage_row,
+            "gui",
+            &slot,
+            TicketPhase::InDevelopment,
+            &ws.name,
+            &ticket,
+            Some(&slot_conv.id),
+        )
+        .await
+        .unwrap();
+        let rows = tx
+            .query(
+                "SELECT sender, text FROM messages WHERE addressee = ?1 AND work IS NOT NULL",
+                crate::db::params![slot_conv.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let sender_for = |text: &str| {
+            rows.iter()
+                .find(|row| row.get::<String>(1).unwrap() == text)
+                .map(|row| row.get::<String>(0).unwrap())
+                .unwrap_or_default()
+        };
+        assert_eq!(sender_for("user note"), "user:admin");
+        assert_eq!(sender_for("manager note"), manager.id);
+        tx.commit().await.unwrap();
     }
 }

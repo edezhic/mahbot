@@ -446,6 +446,119 @@ async fn add_comment_delivers_to_live_slots_and_marks_stage_comments() {
     tx.commit().await.unwrap();
 }
 
+/// Each comment note carries its author's sender: the workspace's Manager or the admin Assistant
+/// conversation, the ticket's stage conversation for a known stage role, or `system`.
+#[expect(clippy::too_many_lines)]
+#[tokio::test]
+async fn comment_note_senders_name_the_author_conversation() {
+    use crate::agent_messages::{NewMessage, SYSTEM, insert_tx};
+    use crate::conversations::{Kind, NewConversation};
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let store = crate::pipeline::board::store();
+    let ws = create_test_workspace("/tmp/comment_senders_ws", "comment_senders_ws").await;
+    let ticket = crate::util::test::TicketBuilder::new(store, &ws)
+        .title("T")
+        .desc("D")
+        .create()
+        .await
+        .unwrap();
+    let admin = crate::users::ADMIN_USER_NAME;
+    let manager = crate::conversations::ensure_named(
+        &NewConversation::new(Kind::Manager)
+            .scope(ws.name.clone())
+            .workspace(ws.name.clone())
+            .account(admin),
+    )
+    .await
+    .unwrap();
+    let assistant =
+        crate::conversations::ensure_named(&NewConversation::new(Kind::Assistant).account(admin))
+            .await
+            .unwrap();
+    let stage_conv = crate::conversations::ensure_named(
+        &NewConversation::new(Kind::Stage)
+            .ticket(ticket.clone())
+            .workspace(ws.name.clone())
+            .account(admin),
+    )
+    .await
+    .unwrap();
+    let slot_conv = crate::conversations::create(
+        &NewConversation::new(Kind::StageSlot)
+            .role("analyst")
+            .workspace(ws.name.clone())
+            .account(admin)
+            .ticket(ticket.clone()),
+    )
+    .await
+    .unwrap();
+    let tx = store.conn.begin_tx().await.unwrap();
+    let stage_row = insert_tx(
+        &tx,
+        &NewMessage::new(stage_conv.id.clone(), SYSTEM, "pass")
+            .request(true)
+            .workspace(ws.name.clone()),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    insert_tx(
+        &tx,
+        &NewMessage::new(slot_conv.id.clone(), stage_conv.id.clone(), "task")
+            .parent(Some(stage_row))
+            .step(Some(0))
+            .request(true)
+            .workspace(ws.name.clone()),
+    )
+    .await
+    .unwrap();
+    for (role, text) in [
+        ("manager", "from manager"),
+        ("assistant", "from assistant"),
+        ("system", "from system"),
+        ("user:admin", "from user:admin"),
+    ] {
+        BoardStore::add_comment_tx(&tx, &ticket, role, None, text)
+            .await
+            .unwrap();
+    }
+    for (role, expected) in [
+        ("manager", manager.id.as_str()),
+        ("assistant", assistant.id.as_str()),
+        ("system", "system"),
+        ("user:admin", "user:admin"),
+    ] {
+        let rows = tx
+            .query(
+                "SELECT sender FROM messages WHERE addressee = ?1 AND text = ?2",
+                crate::db::params![slot_conv.id.as_str(), format!("from {role}")],
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            rows[0].get::<String>(0).unwrap(),
+            expected,
+            "sender for {role}"
+        );
+    }
+    for role in ["Analysis", "Verification", "engineer", "sanitation"] {
+        assert_eq!(
+            BoardStore::comment_sender_tx(&tx, &ticket, &ws.name, role)
+                .await
+                .unwrap(),
+            stage_conv.id,
+            "stage sender for {role}"
+        );
+    }
+    assert_eq!(
+        BoardStore::comment_sender_tx(&tx, &ticket, &ws.name, "legacy")
+            .await
+            .unwrap(),
+        "system"
+    );
+    tx.commit().await.unwrap();
+}
+
 /// A comment waits only for the active pass's slot between rows: a completed slot of an earlier
 /// pass neither holds a later pass's comment undelivered nor re-injects it on a retry, and a slot
 /// that already got the note row is not noted again.

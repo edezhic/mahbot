@@ -374,6 +374,7 @@ fn verification_schema() -> Value {
 
 /// Join one slot: place its first row, wait, retry a failed row up to three rows, or settle its
 /// answer. A DB error propagates so the sweep retries the run instead of failing it permanently.
+/// A paused workspace starts no new slot row or retry.
 async fn join_slot(
     row: &AgentMessage,
     run_conv: &Conversation,
@@ -382,6 +383,9 @@ async fn join_slot(
     task: &str,
     schema: Option<&Value>,
 ) -> anyhow::Result<SlotOutcome> {
+    if agent_messages::pause_blocks(run_conv).await {
+        return Ok(SlotOutcome::Pending);
+    }
     let conn = &crate::session::store().conn;
     let rows = agent_messages::slot_rows(conn, row.id, step)
         .await

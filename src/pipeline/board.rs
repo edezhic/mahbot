@@ -1330,11 +1330,7 @@ impl BoardStore {
             .first()
             .and_then(|row| row.get::<String>(0).ok())
             .unwrap_or_default();
-        let sender = if role.starts_with("user:") {
-            role.to_string()
-        } else {
-            crate::agent_messages::SYSTEM.to_string()
-        };
+        let sender = Self::comment_sender_tx(tx, ticket_id, &workspace, role).await?;
         for slot in &slots {
             let note = crate::agent_messages::NewMessage::new(
                 slot.clone(),
@@ -1885,6 +1881,52 @@ fn is_stage_comment_role(role: &str) -> bool {
         && role != crate::agent::role::SYSTEM_ROLE
 }
 
+/// The four stage-authored comment roles that route to the ticket's stage conversation.
+fn is_known_stage_role(role: &str) -> bool {
+    role == crate::pipeline::analysis::STAGE
+        || role == crate::pipeline::verification::STAGE
+        || role == crate::pipeline::sanitation::STAGE
+        || role == crate::Role::Engineer.as_str()
+}
+
+impl BoardStore {
+    /// The `messages.sender` a ticket comment's note row carries: the user itself, the workspace's
+    /// Manager or the admin Assistant conversation, the ticket's stage conversation for a known
+    /// stage role, or `system` when the role has no conversation to name.
+    pub(crate) async fn comment_sender_tx(
+        tx: &TxGuard<'_>,
+        ticket_id: &str,
+        workspace: &str,
+        role: &str,
+    ) -> Result<String> {
+        if role.starts_with("user:") {
+            return Ok(role.to_string());
+        }
+        let conv = if role == crate::Role::Manager.as_str() {
+            crate::conversations::find_named_tx(
+                tx,
+                &crate::conversations::NewConversation::new(crate::conversations::Kind::Manager)
+                    .scope(workspace)
+                    .workspace(workspace)
+                    .account(crate::users::ADMIN_USER_NAME),
+            )
+            .await?
+        } else if role == crate::Role::Assistant.as_str() {
+            crate::conversations::find_named_tx(
+                tx,
+                &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                    .account(crate::users::ADMIN_USER_NAME),
+            )
+            .await?
+        } else if is_known_stage_role(role) {
+            crate::conversations::find_stage_tx(tx, ticket_id).await?
+        } else {
+            None
+        };
+        Ok(conv.map_or_else(|| crate::agent_messages::SYSTEM.to_string(), |conv| conv.id))
+    }
+}
+
 /// Mark one comment delivered inside the caller's transaction.
 async fn mark_comment_delivered_tx(tx: &TxGuard<'_>, comment_id: &str) -> Result<()> {
     tx.execute(
@@ -1902,16 +1944,17 @@ pub(crate) fn comment_work(comment_id: &str) -> serde_json::Value {
     serde_json::json!({ "comment_id": comment_id })
 }
 
-/// The undelivered comments of a ticket, oldest first, as `(comment id, content)`. Called when a
-/// slot row is placed: a fresh slot conversation renders the whole ticket in its snapshot, and a
-/// retry row carries the comments the slot conversation has not seen yet.
+/// The undelivered comments of a ticket, oldest first, as `(comment id, role, content)`. Called
+/// when a slot row is placed: a fresh slot conversation renders the whole ticket in its snapshot,
+/// and a retry row carries the comments the slot conversation has not seen yet under their author's
+/// sender.
 pub(crate) async fn undelivered_comments_tx(
     tx: &TxGuard<'_>,
     ticket_id: &str,
-) -> Result<Vec<(String, String)>> {
+) -> Result<Vec<(String, String, String)>> {
     let rows = tx
         .query(
-            "SELECT id, content FROM ticket_comments \
+            "SELECT id, role, content FROM ticket_comments \
              WHERE ticket_id = ?1 AND delivered_at IS NULL ORDER BY created_at ASC",
             db::params![ticket_id],
         )
@@ -1920,7 +1963,8 @@ pub(crate) async fn undelivered_comments_tx(
     for row in &rows {
         out.push((
             row.get::<String>(0)?,
-            crate::util::control_token::neutralize_owned(row.get::<String>(1)?),
+            row.get::<String>(1)?,
+            crate::util::control_token::neutralize_owned(row.get::<String>(2)?),
         ));
     }
     Ok(out)

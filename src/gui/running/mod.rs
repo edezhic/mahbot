@@ -71,9 +71,11 @@ pub(crate) struct ActiveRow {
     pub name: String,
     pub ticket: String,
     pub work: Option<serde_json::Value>,
+    /// The sender conversation, when the row's sender is a conversation id.
+    pub sender_conversation: Option<crate::conversations::Conversation>,
 }
 
-/// Read every queued or running `messages` row, joined to its addressee conversation.
+/// Read every queued or running `messages` row, joined to its addressee and sender conversations.
 pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
     let conn = &crate::session::store().conn;
     conn.query_map_strict(
@@ -82,8 +84,10 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
                 m.status, COALESCE(c.kind, ''), COALESCE(c.role, ''), COALESCE(c.name, ''), \
                 COALESCE(NULLIF(c.ticket, ''), (SELECT sc.ticket FROM messages p \
                     JOIN conversations sc ON sc.id = p.addressee WHERE p.id = m.parent), ''), \
-                m.work \
+                m.work, COALESCE(s.kind, ''), COALESCE(s.role, ''), COALESCE(s.name, ''), \
+                COALESCE(s.workspace, ''), COALESCE(s.account, ''), COALESCE(s.ticket, '') \
          FROM messages m LEFT JOIN conversations c ON c.id = m.addressee \
+         LEFT JOIN conversations s ON s.id = m.sender \
          WHERE m.status IN ('queued', 'running') ORDER BY m.id",
         (),
         |row| -> anyhow::Result<ActiveRow> {
@@ -96,12 +100,27 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
                         .map_err(|e| anyhow::anyhow!("messages.work is not valid JSON: {e}"))
                 })
                 .transpose()?;
+            let sender: String = row.get(4)?;
+            let sender_kind: String = row.get(13)?;
+            let sender_conversation = crate::conversations::Kind::parse(&sender_kind).map(|kind| {
+                crate::conversations::Conversation {
+                    id: sender.clone(),
+                    kind,
+                    role: row.get(14).unwrap_or_default(),
+                    name: row.get(15).unwrap_or_default(),
+                    workspace: row.get(16).unwrap_or_default(),
+                    scope: String::new(),
+                    account: row.get(17).unwrap_or_default(),
+                    ticket: row.get(18).unwrap_or_default(),
+                    activity_at: String::new(),
+                }
+            });
             Ok(ActiveRow {
                 id: row.get(0)?,
                 parent: row.get(1)?,
                 step: row.get(2)?,
                 addressee: row.get(3)?,
-                sender: row.get(4)?,
+                sender,
                 text: row.get(5)?,
                 workspace: row.get(6)?,
                 status: row.get(7)?,
@@ -110,6 +129,7 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
                 name: row.get(10)?,
                 ticket: row.get(11)?,
                 work,
+                sender_conversation,
             })
         },
     )
@@ -1063,6 +1083,21 @@ fn render_metric_tooltip(label: String) -> Element<'static, RunningMessage> {
     .into()
 }
 
+/// The sender shown on an active-row line: a user name, the system, or the sender conversation's
+/// readable label (falling back to `conversation` when it could not be resolved).
+fn sender_label(row: &ActiveRow) -> String {
+    if let Some(user) = crate::agent_messages::sender_user(&row.sender) {
+        return user.to_string();
+    }
+    if crate::agent_messages::is_system(&row.sender) {
+        return "system".to_string();
+    }
+    row.sender_conversation.as_ref().map_or_else(
+        || "conversation".to_string(),
+        crate::conversations::Conversation::describe,
+    )
+}
+
 /// Render a compact active-row line: status (and step), its text, and who sent it.
 fn render_row_item(item: &RowItem) -> Element<'static, RunningMessage> {
     let active = &item.row;
@@ -1070,16 +1105,7 @@ fn render_row_item(item: &RowItem) -> Element<'static, RunningMessage> {
     if let Some(step) = active.step {
         status = format!("{status} · step {step}");
     }
-    let sender = crate::agent_messages::sender_user(&active.sender).map_or_else(
-        || {
-            if crate::agent_messages::is_system(&active.sender) {
-                "system".to_string()
-            } else {
-                "conversation".to_string()
-            }
-        },
-        str::to_string,
-    );
+    let sender = sender_label(active);
     row![
         lucide::zap::<iced::Theme, iced::Renderer>()
             .size(theme::TEXT_16)
@@ -1236,6 +1262,7 @@ mod tests {
             name: name.to_string(),
             ticket: String::new(),
             work: None,
+            sender_conversation: None,
         }
     }
 
@@ -1251,7 +1278,6 @@ mod tests {
             generation: 1,
             activity: None,
             activity_since: None,
-            paused: false,
         }
     }
 
@@ -1347,5 +1373,31 @@ mod tests {
             labels.contains(&Some("[proj-3] in_development")),
             "{labels:?}"
         );
+    }
+
+    #[test]
+    fn sender_label_names_user_system_and_resolved_conversation() {
+        let mut row = active_row(1, None, "run", "", "task");
+        row.sender = "user:admin".to_string();
+        assert_eq!(sender_label(&row), "admin");
+
+        row.sender = "system".to_string();
+        assert_eq!(sender_label(&row), "system");
+
+        row.sender = "conv-sender".to_string();
+        assert_eq!(sender_label(&row), "conversation");
+
+        row.sender_conversation = Some(crate::conversations::Conversation {
+            id: "conv-sender".to_string(),
+            kind: crate::conversations::Kind::Branch,
+            role: String::new(),
+            name: "feature".to_string(),
+            workspace: "ws".to_string(),
+            scope: String::new(),
+            account: "admin".to_string(),
+            ticket: String::new(),
+            activity_at: String::new(),
+        });
+        assert_eq!(sender_label(&row), "branch `feature`");
     }
 }
