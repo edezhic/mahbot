@@ -11,9 +11,9 @@
 //! so the bundle can be built before the boot has anything to give.
 
 use crate::channels::{
-    Accounts, BurstRecord, ChannelCredential, ChannelMessage, ChannelServices, IntakeJournal,
-    IntakeLedger, LocalRelay, MenuCommand, Operations, Outbound, OutboundHttp, SendMessage,
-    SenderIdentity, Staging, WindDown,
+    Accounts, BurstRecord, ChannelCredential, ChannelMessage, ChannelServices, ErrorsListing,
+    IntakeJournal, IntakeLedger, LocalRelay, MenuCommand, Operations, Outbound, OutboundHttp,
+    SendMessage, SenderIdentity, Staging, WindDown,
 };
 use crate::util::{RECORDED_PATH_MAX_CHARS, UnwrapPoison, truncate};
 use async_trait::async_trait;
@@ -278,12 +278,14 @@ impl Operations for ProductOperations {
         }
     }
 
-    async fn errors_listing(&self, user_name: &str) -> String {
+    async fn errors_listing(&self, user_name: &str) -> ErrorsListing {
         if !crate::users::is_admin(user_name).await {
-            return crate::self_update::ADMIN_ONLY_CMD_MSG.to_string();
+            return ErrorsListing::Notice(crate::self_update::ADMIN_ONLY_CMD_MSG.to_string());
         }
         let Some(store) = crate::telemetry::log_store() else {
-            return "Failed to load the errors: the logs store is not open.".to_string();
+            return ErrorsListing::Notice(
+                "Failed to load the errors: the logs store is not open.".to_string(),
+            );
         };
         let query = crate::logs::LogQuery {
             level: Some(crate::logs::ISSUES_LEVEL_FILTER.to_string()),
@@ -291,13 +293,16 @@ impl Operations for ProductOperations {
             ..crate::logs::LogQuery::default()
         };
         match store.query(&query).await {
-            Ok((entries, _)) if entries.is_empty() => "No errors or warnings.".to_string(),
-            Ok((entries, _)) => entries
-                .iter()
-                .map(crate::logs::LogEntry::format_full)
-                .collect::<Vec<_>>()
-                .join("\n\n---\n\n"),
-            Err(e) => format!("Failed to load the errors: {e}"),
+            Ok((entries, _)) if entries.is_empty() => {
+                ErrorsListing::Notice("No errors or warnings.".to_string())
+            }
+            Ok((entries, _)) => ErrorsListing::Entries(
+                entries
+                    .iter()
+                    .map(crate::logs::LogEntry::format_full)
+                    .collect(),
+            ),
+            Err(e) => ErrorsListing::Notice(format!("Failed to load the errors: {e}")),
         }
     }
 
@@ -409,6 +414,14 @@ impl Outbound for ProductOutbound {
     async fn reply_literal(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()> {
         crate::channels::reply_to_literal(message, content).await
     }
+
+    async fn reply_code_blocks(
+        &self,
+        message: &ChannelMessage,
+        blocks: &[String],
+    ) -> anyhow::Result<()> {
+        crate::channels::reply_to_code_blocks(message, blocks).await
+    }
 }
 
 /// The product's wind-down.
@@ -448,10 +461,13 @@ mod tests {
             ProductOperations.board_listing("guest").await,
             ProductOperations.archive("guest", "/archive", false).await,
             ProductOperations.archive("guest", "/Archive", true).await,
-            ProductOperations.errors_listing("guest").await,
         ] {
             assert_eq!(answer, crate::self_update::ADMIN_ONLY_CMD_MSG);
         }
+        assert_eq!(
+            ProductOperations.errors_listing("guest").await,
+            ErrorsListing::Notice(crate::self_update::ADMIN_ONLY_CMD_MSG.to_string())
+        );
     }
 
     /// `/errors` answers with the three newest ERROR/WARN rows in full, newest recorded first; an
@@ -467,7 +483,7 @@ mod tests {
 
         assert_eq!(
             ProductOperations.errors_listing(admin).await,
-            "No errors or warnings."
+            ErrorsListing::Notice("No errors or warnings.".to_string())
         );
 
         let entry = |level: &str, message: &str, timestamp: &str| crate::logs::LogEntry {
@@ -489,13 +505,21 @@ mod tests {
             .await
             .unwrap();
 
-        let answer = ProductOperations.errors_listing(admin).await;
-        let blocks: Vec<&str> = answer.split("\n\n---\n\n").collect();
-        assert_eq!(blocks.len(), 3, "{answer}");
-        assert!(blocks[0].contains("fourth recorded"), "{answer}");
-        assert!(blocks[1].contains("third recorded"), "{answer}");
-        assert!(blocks[2].contains("second recorded"), "{answer}");
-        assert!(!answer.contains("first recorded") && !answer.contains("not an issue"));
+        let ErrorsListing::Entries(blocks) = ProductOperations.errors_listing(admin).await else {
+            panic!("the listing must carry the entries as separate blocks");
+        };
+        assert_eq!(blocks.len(), 3, "{blocks:?}");
+        assert!(
+            blocks[0].starts_with("2026-01-01T04:00:00Z  WARN\ntarget: test\n\nfourth recorded"),
+            "{blocks:?}"
+        );
+        assert!(blocks[1].contains("third recorded"), "{blocks:?}");
+        assert!(blocks[2].contains("second recorded"), "{blocks:?}");
+        assert!(
+            blocks
+                .iter()
+                .all(|block| !block.contains("first recorded") && !block.contains("not an issue"))
+        );
     }
 
     /// With no logs store open the reply is a plain failure, never "no errors".
@@ -503,9 +527,12 @@ mod tests {
     #[serial_test::serial(log_surface)]
     async fn errors_listing_without_a_log_store_reports_failure() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let answer = ProductOperations
+        let ErrorsListing::Notice(answer) = ProductOperations
             .errors_listing(crate::users::ADMIN_USER_NAME)
-            .await;
+            .await
+        else {
+            panic!("a failure is a plain notice");
+        };
         assert!(answer.starts_with("Failed to load the errors:"), "{answer}");
     }
 

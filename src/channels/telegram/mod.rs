@@ -44,6 +44,9 @@ pub const NAME: &str = "telegram";
 const TELEGRAM_MAX_MESSAGE_LENGTH: usize = 4096;
 /// Continuation-marker room: 29 chars worst case (a middle chunk), so 4066+29 = 4095 fits 4096.
 const TELEGRAM_CONTINUATION_OVERHEAD: usize = 30;
+/// The HTML wrapper around one code-block chunk.
+const CODE_BLOCK_OPEN: &str = "<pre><code>";
+const CODE_BLOCK_CLOSE: &str = "</code></pre>";
 
 /// Sanitized filename budget in bytes, extension included: `NAME_MAX` counts bytes.
 const MAX_ATTACHMENT_FILENAME_BYTES: usize = 180;
@@ -128,6 +131,32 @@ fn wrap_chunk(chunk: &str, index: usize, total: usize) -> String {
     } else {
         chunk.to_string()
     }
+}
+
+/// Split one raw block into chunks whose escaped code-block message fits Telegram's limit: counted
+/// in UTF-16 units, with the escaped HTML and the wrapper included, so any parsing rule fits.
+fn split_for_code_block(text: &str) -> Vec<String> {
+    let budget =
+        TELEGRAM_MAX_MESSAGE_LENGTH.saturating_sub(CODE_BLOCK_OPEN.len() + CODE_BLOCK_CLOSE.len());
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+    let mut used = 0usize;
+    let mut scratch = String::new();
+    for ch in text.chars() {
+        scratch.clear();
+        push_escaped(ch, &mut scratch);
+        let width = scratch.encode_utf16().count();
+        if used + width > budget && !current.is_empty() {
+            chunks.push(std::mem::take(&mut current));
+            used = 0;
+        }
+        current.push(ch);
+        used += width;
+    }
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+    chunks
 }
 
 fn find_split_boundary(text: &str, hard_split: usize) -> usize {
@@ -2686,6 +2715,62 @@ impl TelegramChannel {
         self.send_chunks(message, chat_id, thread_id, None).await
     }
 
+    /// Send each block as its own preformatted code block, one message per chunk; a formatted
+    /// chunk Telegram rejects is sent again as plain text from the same raw text.
+    async fn send_code_blocks(
+        &self,
+        blocks: &[String],
+        chat_id: &str,
+        thread_id: Option<&str>,
+    ) -> Result<SendOutcome, SendFailure> {
+        let chunks: Vec<String> = blocks
+            .iter()
+            .flat_map(|block| split_for_code_block(block))
+            .collect();
+        let mut deliveries = Vec::new();
+        for (index, chunk) in chunks.iter().enumerate() {
+            let formatted = format!("{CODE_BLOCK_OPEN}{}{CODE_BLOCK_CLOSE}", escape_html(chunk));
+            let message_id = match self
+                .send_single_message(chat_id, thread_id, &formatted, Some("HTML"))
+                .await
+            {
+                Ok(message_id) => message_id,
+                Err((status, _)) => {
+                    // Info only: a WARN/ERROR here would show up in `/errors` itself.
+                    tracing::info!(
+                        status = ?status,
+                        "Telegram code-block sendMessage failed; retrying as plain text"
+                    );
+                    match self
+                        .send_single_message(chat_id, thread_id, chunk, None)
+                        .await
+                    {
+                        Ok(message_id) => message_id,
+                        Err((plain_status, plain_err)) => {
+                            return Err(SendFailure::new(anyhow::anyhow!(
+                                "Telegram sendMessage failed ({plain_status}: {plain_err})"
+                            ))
+                            .delivered(!deliveries.is_empty())
+                            .with_deliveries(deliveries));
+                        }
+                    }
+                }
+            };
+            if let Some(message_id) = message_id {
+                deliveries.push(DeliveryRef::new(
+                    NAME,
+                    chat_id,
+                    thread_id.map(str::to_string),
+                    message_id,
+                ));
+            }
+            if index < chunks.len() - 1 {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        Ok(SendOutcome::default().with_deliveries(deliveries))
+    }
+
     /// Split to Telegram's limit and send each chunk, spaced apart; with `parse_mode`, a chunk
     /// Telegram rejects is retried as plain text with its tags stripped.
     async fn send_chunks(
@@ -3778,7 +3863,7 @@ impl Channel for TelegramChannel {
 
     async fn send(&self, message: &SendMessage) -> Result<SendOutcome, SendFailure> {
         let content = message.content.trim();
-        if content.is_empty() {
+        if content.is_empty() && message.code_blocks.is_empty() {
             tracing::warn!("TelegramChannel: attempted to send empty message – skipping");
             return Ok(SendOutcome::default()); // nothing to send, not an error
         }
@@ -3787,6 +3872,12 @@ impl Channel for TelegramChannel {
 
         // Per-user command menu refresh — fire-and-forget, fail-open, never blocks delivery.
         self.spawn_menu_refresh(chat_id);
+
+        if !message.code_blocks.is_empty() {
+            return self
+                .send_code_blocks(&message.code_blocks, chat_id, thread_id)
+                .await;
+        }
 
         if message.literal {
             return match self.send_literal_chunks(content, chat_id, thread_id).await {

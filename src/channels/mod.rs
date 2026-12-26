@@ -17,8 +17,8 @@ pub(crate) mod reply;
 pub(crate) mod telegram;
 pub use contract::{
     Accounts, BurstRecord, Capabilities, Channel, ChannelCredential, ChannelMessage,
-    ChannelServices, CredentialOwner, DeliveryRef, IntakeJournal, IntakeLedger, LocalRelay,
-    MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp,
+    ChannelServices, CredentialOwner, DeliveryRef, ErrorsListing, IntakeJournal, IntakeLedger,
+    LocalRelay, MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp,
     RefusedMarker, RelayMode, ReplyReference, SendFailure, SendMessage, SendOutcome,
     SenderIdentity, Staging, WindDown, has_media_marker, image_marker_targets, parse_media_marker,
 };
@@ -80,6 +80,15 @@ pub async fn reply_to_literal(
     content: impl Into<String>,
 ) -> anyhow::Result<()> {
     let send = SendMessage::new(content, &message.reply_target).literal();
+    send_message(&message.channel, &send).await
+}
+
+/// Deliver each block as its own preformatted code block to the address a message carries.
+pub async fn reply_to_code_blocks(
+    message: &ChannelMessage,
+    blocks: &[String],
+) -> anyhow::Result<()> {
+    let send = SendMessage::code_blocks(blocks.to_vec(), &message.reply_target);
     send_message(&message.channel, &send).await
 }
 

@@ -2,7 +2,7 @@
 //! agent turn. Nothing here speaks the Bot API: replies go out through the product's delivery
 //! service. [`control_input`] reads Telegram's own spellings.
 
-use crate::channels::contract::{ChannelMessage, ChannelServices};
+use crate::channels::contract::{ChannelMessage, ChannelServices, ErrorsListing};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BotCommand {
@@ -88,11 +88,15 @@ pub(crate) async fn handle_bot_command(
                 .await;
             reply(services, msg, answer).await;
         }
-        // Log content is literal: never restyled as markdown and never read for media markers.
-        BotCommand::Errors => {
-            let listing = services.operations.errors_listing(&msg.user_name).await;
-            let _ = services.outbound.reply_literal(msg, &listing).await;
-        }
+        // Log content is verbatim: a notice stays literal text, the entries go out as code blocks.
+        BotCommand::Errors => match services.operations.errors_listing(&msg.user_name).await {
+            ErrorsListing::Notice(text) => {
+                let _ = services.outbound.reply_literal(msg, &text).await;
+            }
+            ErrorsListing::Entries(blocks) => {
+                let _ = services.outbound.reply_code_blocks(msg, &blocks).await;
+            }
+        },
     }
 }
 

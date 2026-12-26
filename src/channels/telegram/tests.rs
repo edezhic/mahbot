@@ -1725,6 +1725,7 @@ struct FakeState {
     menu_delay: Mutex<Duration>,
     next_message_id: Mutex<i64>,
     fail_send_message_after: Mutex<Option<usize>>,
+    reject_parse_mode: Mutex<bool>,
 }
 
 struct ServedRequest {
@@ -1774,6 +1775,7 @@ impl FakeTelegram {
             menu_delay: Mutex::new(Duration::ZERO),
             next_message_id: Mutex::new(100),
             fail_send_message_after: Mutex::new(None),
+            reject_parse_mode: Mutex::new(false),
         });
         let stop = Arc::new(AtomicBool::new(false));
         let accept = std::thread::spawn({
@@ -1819,6 +1821,15 @@ impl FakeTelegram {
             .fail_send_message_after
             .lock()
             .expect("fake send failure lock") = Some(successes);
+    }
+
+    /// Reject every `sendMessage` that carries a parse mode, as Telegram does for bad markup.
+    fn reject_parse_mode(&self) {
+        *self
+            .state
+            .reject_parse_mode
+            .lock()
+            .expect("fake parse-mode rejection lock") = true;
     }
 
     pub(crate) fn push_batch(&self, token: &str, updates: Vec<serde_json::Value>) {
@@ -2154,6 +2165,26 @@ fn serve_send_message(stream: &mut TcpStream, state: &FakeState, request: &FakeR
         return;
     }
     let body = serde_json::from_slice::<serde_json::Value>(&request.body).ok();
+    let rejects_parse_mode = *state
+        .reject_parse_mode
+        .lock()
+        .expect("fake parse-mode rejection lock");
+    if rejects_parse_mode
+        && body
+            .as_ref()
+            .is_some_and(|body| body.get("parse_mode").is_some())
+    {
+        respond_status(
+            stream,
+            "400 Bad Request",
+            &serde_json::json!({
+                "ok": false,
+                "error_code": 400,
+                "description": "Bad Request: can't parse entities",
+            }),
+        );
+        return;
+    }
     if let Some(text) = body
         .as_ref()
         .and_then(|body| body["text"].as_str().map(str::to_string))
@@ -3455,6 +3486,8 @@ struct RecordingOperations {
     /// [`test_operations`] keeps.
     calls: Option<std::sync::Mutex<Vec<String>>>,
     reply: &'static str,
+    /// Non-empty makes `/errors` answer with entries instead of a notice.
+    errors_blocks: &'static [&'static str],
 }
 
 impl RecordingOperations {
@@ -3462,12 +3495,22 @@ impl RecordingOperations {
         Self {
             calls: Some(std::sync::Mutex::new(Vec::new())),
             reply,
+            errors_blocks: &[],
+        }
+    }
+
+    fn answering_errors(blocks: &'static [&'static str]) -> Self {
+        Self {
+            calls: Some(std::sync::Mutex::new(Vec::new())),
+            reply: "",
+            errors_blocks: blocks,
         }
     }
 
     const SILENT: Self = Self {
         calls: None,
         reply: "",
+        errors_blocks: &[],
     };
 
     fn record(&self, call: String) {
@@ -3500,9 +3543,18 @@ impl crate::channels::Operations for RecordingOperations {
         self.record(format!("archive:{user_name}:{command}:{stray}"));
         self.reply.to_string()
     }
-    async fn errors_listing(&self, user_name: &str) -> String {
+    async fn errors_listing(&self, user_name: &str) -> crate::channels::ErrorsListing {
         self.record(format!("errors:{user_name}"));
-        self.reply.to_string()
+        if self.errors_blocks.is_empty() {
+            crate::channels::ErrorsListing::Notice(self.reply.to_string())
+        } else {
+            crate::channels::ErrorsListing::Entries(
+                self.errors_blocks
+                    .iter()
+                    .map(|block| (*block).to_string())
+                    .collect(),
+            )
+        }
     }
 
     async fn clear_session(&self, message: &ChannelMessage) {
@@ -3627,6 +3679,7 @@ impl crate::channels::Accounts for MenuAccounts {
 struct RecordingOutbound {
     replies: std::sync::Mutex<Vec<(String, String)>>,
     literal_replies: std::sync::Mutex<Vec<(String, String)>>,
+    code_block_replies: std::sync::Mutex<Vec<(String, Vec<String>)>>,
 }
 
 impl RecordingOutbound {
@@ -3636,6 +3689,10 @@ impl RecordingOutbound {
 
     fn literal_replies(&self) -> Vec<(String, String)> {
         self.literal_replies.lock().unwrap().clone()
+    }
+
+    fn code_block_replies(&self) -> Vec<(String, Vec<String>)> {
+        self.code_block_replies.lock().unwrap().clone()
     }
 }
 
@@ -3658,6 +3715,18 @@ impl crate::channels::Outbound for RecordingOutbound {
             .lock()
             .unwrap()
             .push((message.channel.clone(), content.to_string()));
+        Ok(())
+    }
+
+    async fn reply_code_blocks(
+        &self,
+        message: &ChannelMessage,
+        blocks: &[String],
+    ) -> anyhow::Result<()> {
+        self.code_block_replies
+            .lock()
+            .unwrap()
+            .push((message.channel.clone(), blocks.to_vec()));
         Ok(())
     }
 }
@@ -3700,7 +3769,7 @@ fn test_staging() -> &'static dyn Staging {
 }
 
 /// `/board` and `/archive` ask the product for the text and send exactly what they are handed;
-/// `/errors` asks the product too, but its text goes out literally.
+/// `/errors` asks the product too, sending a notice literally and entries as code blocks.
 #[tokio::test]
 async fn control_commands_hand_every_decision_to_the_product() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
@@ -3741,8 +3810,9 @@ async fn control_commands_hand_every_decision_to_the_product() {
     assert_eq!(
         outbound.literal_replies().last().cloned(),
         Some(("telegram".to_string(), "the product's answer".to_string())),
-        "/errors must send the product's text literally"
+        "/errors must send a plain notice literally"
     );
+    assert!(outbound.code_block_replies().is_empty());
 
     for (command, expected_call) in [
         (BotCommand::Clear, "clear:alice"),
@@ -3760,6 +3830,30 @@ async fn control_commands_hand_every_decision_to_the_product() {
     // nothing for them: only the three text commands above appear here.
     assert_eq!(outbound.replies().len(), 3);
     assert_eq!(outbound.literal_replies().len(), 1);
+    assert_eq!(outbound.code_block_replies().len(), 0);
+
+    // Entries are handed to the channel as separate blocks, never joined.
+    let operations = Arc::new(RecordingOperations::answering_errors(&[
+        "first <entry>",
+        "second & entry",
+    ]));
+    let outbound = Arc::new(RecordingOutbound::default());
+    let services = recording_services(operations.clone(), outbound.clone());
+    let msg = telegram_msg("alice", "/errors");
+    handle_bot_command(&msg, BotCommand::Errors, &services).await;
+    assert_eq!(
+        operations.calls().last().map(String::as_str),
+        Some("errors:alice")
+    );
+    assert_eq!(
+        outbound.code_block_replies().last().cloned(),
+        Some((
+            "telegram".to_string(),
+            vec!["first <entry>".to_string(), "second & entry".to_string()],
+        )),
+        "/errors must send the entries as separate code blocks"
+    );
+    assert!(outbound.literal_replies().is_empty());
 }
 
 /// `/errors` is typed-only: parsed when typed, trailing arguments ignored, and never listed in
@@ -3821,6 +3915,130 @@ async fn literal_send_delivers_text_verbatim_without_reading_markers() {
         .await
         .unwrap();
     assert_eq!(total, 0, "no refusal row: {rows:?}");
+}
+
+/// `/errors` entries reach Telegram as their own escaped `<pre><code>` blocks: markup and
+/// marker-like text in a log line is shown literally, never restyled or read as an attachment.
+#[tokio::test]
+#[serial_test::serial(log_surface)] // the telemetry store seam is process-global
+async fn code_blocks_deliver_entries_escaped_and_verbatim() {
+    crate::users::test_util::init_test_store().await;
+    let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+    let _seam = crate::util::test::install_test_log_store(store.clone());
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    let telegram = fake_channel(&fake);
+    let first = "2026-01-01  ERROR\n\n**bold** `code` [IMAGE:/etc/passwd] [FILE:missing.pdf]";
+    let second = "<tag> & \"quoted\" 'apos' &lt; &amp; &#39; </code></pre>";
+
+    telegram
+        .send(&SendMessage::code_blocks(
+            vec![first.to_string(), second.to_string()],
+            "42",
+        ))
+        .await
+        .expect("the entries are delivered");
+
+    assert_eq!(
+        fake.sent_texts(),
+        vec![
+            format!("<pre><code>{}</code></pre>", escape_html(first)),
+            format!("<pre><code>{}</code></pre>", escape_html(second)),
+        ]
+    );
+    let bodies = fake.bodies("sendMessage");
+    assert_eq!(bodies.len(), 2);
+    for body in &bodies {
+        let body: serde_json::Value = serde_json::from_slice(body).unwrap();
+        assert_eq!(body["parse_mode"], "HTML", "{body}");
+    }
+    assert_eq!(fake.count("sendDocument") + fake.count("sendPhoto"), 0);
+    crate::telemetry::drain_for_test().await;
+    let (rows, total) = store
+        .query(&crate::logs::LogQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "no refusal row: {rows:?}");
+}
+
+/// A long entry is split on raw text into several balanced code-block messages, each within
+/// Telegram's UTF-16 limit, with no continuation marker; the chunks reassemble to the entry.
+#[tokio::test]
+async fn a_long_code_block_splits_into_balanced_messages_within_the_limit() {
+    crate::users::test_util::init_test_store().await;
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    let telegram = fake_channel(&fake);
+    // Escaping expands each `<` and `&`, and every emoji is two UTF-16 units: both count.
+    let entry = "line <&> 🚨 \"quoted\" 'apos'\n".repeat(400);
+
+    telegram
+        .send(&SendMessage::code_blocks(vec![entry.clone()], "42"))
+        .await
+        .expect("the split entry is delivered");
+
+    let sent = fake.sent_texts();
+    assert!(sent.len() > 1, "the entry must span several messages");
+    let mut inner = String::new();
+    for message in &sent {
+        let units = message.encode_utf16().count();
+        assert!(
+            units <= TELEGRAM_MAX_MESSAGE_LENGTH,
+            "a message exceeds Telegram's limit: {units} units"
+        );
+        let chunk = message
+            .strip_prefix("<pre><code>")
+            .and_then(|rest| rest.strip_suffix("</code></pre>"))
+            .unwrap_or_else(|| panic!("not one balanced code block: {message}"));
+        assert!(
+            !chunk.contains("(continues...)") && !chunk.contains("(continued)"),
+            "no continuation marker is added"
+        );
+        inner.push_str(chunk);
+    }
+    assert_eq!(
+        inner,
+        escape_html(&entry),
+        "the chunks must reassemble the entry"
+    );
+}
+
+/// A formatted code block Telegram rejects falls back to the same chunk as plain raw text — the
+/// log text preserved exactly, entities and all — and writes no WARN/ERROR log entry.
+#[tokio::test]
+#[serial_test::serial(log_surface)] // the telemetry store seam is process-global
+async fn a_rejected_code_block_falls_back_to_the_raw_text_without_an_issue_log() {
+    crate::users::test_util::init_test_store().await;
+    let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+    let _seam = crate::util::test::install_test_log_store(store.clone());
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    fake.reject_parse_mode();
+    let telegram = fake_channel(&fake);
+    let entry = "panic: <tag> & \"quoted\" &lt; &#39; [IMAGE:/etc/passwd]";
+
+    telegram
+        .send(&SendMessage::code_blocks(vec![entry.to_string()], "42"))
+        .await
+        .expect("the plain fallback is delivered");
+
+    assert_eq!(
+        fake.sent_texts(),
+        vec![entry.to_string()],
+        "the fallback is the raw entry, not tag-stripped HTML"
+    );
+    let bodies = fake.bodies("sendMessage");
+    assert_eq!(bodies.len(), 2);
+    let formatted: serde_json::Value = serde_json::from_slice(&bodies[0]).unwrap();
+    assert_eq!(formatted["parse_mode"], "HTML", "{formatted}");
+    let fallback: serde_json::Value = serde_json::from_slice(&bodies[1]).unwrap();
+    assert!(fallback.get("parse_mode").is_none(), "{fallback}");
+    crate::telemetry::drain_for_test().await;
+    let (rows, total) = store
+        .query(&crate::logs::LogQuery {
+            level: Some(crate::logs::ISSUES_LEVEL_FILTER.to_string()),
+            ..crate::logs::LogQuery::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(total, 0, "the fallback must not log an issue: {rows:?}");
 }
 
 /// Every outbound message reports the platform ids it was delivered as, text and attachments in

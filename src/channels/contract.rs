@@ -221,7 +221,7 @@ pub enum MenuCommand {
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct SendMessage {
-    /// The body; empty sends media alone.
+    /// The body; empty sends media alone, or the code blocks when [`Self::code_blocks`] is set.
     pub content: String,
     pub recipient: String,
     /// Workspace roots anchoring outbound media markers: a relative marker names a file in the
@@ -230,6 +230,9 @@ pub struct SendMessage {
     pub file_roots: Vec<PathBuf>,
     /// Deliver `content` as literal text: no markdown restyling and no media-marker parsing.
     pub literal: bool,
+    /// When non-empty, `content` is ignored and each block is delivered as its own preformatted
+    /// code block, in order, with its text preserved verbatim.
+    pub code_blocks: Vec<String>,
 }
 
 impl SendMessage {
@@ -240,6 +243,16 @@ impl SendMessage {
             recipient: recipient.into(),
             file_roots: Vec::new(),
             literal: false,
+            code_blocks: Vec::new(),
+        }
+    }
+
+    /// Each block is delivered as its own preformatted code block, in order.
+    #[must_use]
+    pub fn code_blocks(blocks: Vec<String>, recipient: impl Into<String>) -> Self {
+        Self {
+            code_blocks: blocks,
+            ..Self::new(String::new(), recipient)
         }
     }
 
@@ -549,6 +562,15 @@ pub trait Accounts: Send + Sync {
     async fn known_addresses(&self, channel: &str) -> Vec<String>;
 }
 
+/// The `/errors` reply: a plain notice, or the newest log issues to render as code blocks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ErrorsListing {
+    /// A plain-text answer: refusal, empty store or load failure.
+    Notice(String),
+    /// The newest log issues, each formatted in full.
+    Entries(Vec<String>),
+}
+
 /// The product's answers to the channel's control plane: the board, active agents, archive and log
 /// issues, a conversation's session, the update flow and the Issues view.
 ///
@@ -563,8 +585,8 @@ pub trait Operations: Send + Sync {
 
     async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String;
 
-    /// The `/errors` reply: the newest log issues, each in full; the channel sends it literally.
-    async fn errors_listing(&self, user_name: &str) -> String;
+    /// The `/errors` reply: a plain notice, or the newest log issues each in full.
+    async fn errors_listing(&self, user_name: &str) -> ErrorsListing;
 
     /// Clear the session `message` belongs to and deliver the reply.
     async fn clear_session(&self, message: &ChannelMessage);
@@ -591,6 +613,13 @@ pub trait Outbound: Send + Sync {
 
     /// Reply with literal text: no markdown restyling and no attachment-marker interpretation.
     async fn reply_literal(&self, message: &ChannelMessage, content: &str) -> anyhow::Result<()>;
+
+    /// Reply with each block as its own preformatted code block, its text preserved verbatim.
+    async fn reply_code_blocks(
+        &self,
+        message: &ChannelMessage,
+        blocks: &[String],
+    ) -> anyhow::Result<()>;
 }
 
 /// The product's wind-down, as a channel observes it: the channel asks, never decides.
