@@ -3803,7 +3803,8 @@ fn test_staging() -> &'static dyn Staging {
 }
 
 /// `/board` and `/archive` ask the product for the text and send exactly what they are handed;
-/// `/errors` asks the product too, sending a notice literally and entries as code blocks.
+/// `/agents` sends its listing literally, and `/errors` sends a notice literally and entries as
+/// code blocks.
 #[tokio::test]
 async fn control_commands_hand_every_decision_to_the_product() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
@@ -3814,7 +3815,6 @@ async fn control_commands_hand_every_decision_to_the_product() {
 
     for (command, content, expected_call) in [
         (BotCommand::Board, "/board", "board:alice"),
-        (BotCommand::Agents, "/agents", "agents:alice"),
         (
             BotCommand::Archive,
             "/archive",
@@ -3834,6 +3834,18 @@ async fn control_commands_hand_every_decision_to_the_product() {
             "{command:?} must send the product's text"
         );
     }
+
+    let msg = telegram_msg("alice", "/agents");
+    handle_bot_command(&msg, BotCommand::Agents, &services).await;
+    assert_eq!(
+        operations.calls().last().map(String::as_str),
+        Some("agents:alice")
+    );
+    assert_eq!(
+        outbound.literal_replies().last().cloned(),
+        Some(("telegram".to_string(), "the product's answer".to_string())),
+        "/agents must send the listing literally so markdown never mangles it"
+    );
 
     let msg = telegram_msg("alice", "/errors");
     handle_bot_command(&msg, BotCommand::Errors, &services).await;
@@ -3861,9 +3873,9 @@ async fn control_commands_hand_every_decision_to_the_product() {
         );
     }
     // `/clear` and `/update` deliver their own answer through the product, so the channel sent
-    // nothing for them: only the three text commands above appear here.
-    assert_eq!(outbound.replies().len(), 3);
-    assert_eq!(outbound.literal_replies().len(), 1);
+    // nothing for them: only `/board` and `/archive` appear here.
+    assert_eq!(outbound.replies().len(), 2);
+    assert_eq!(outbound.literal_replies().len(), 2);
     assert_eq!(outbound.code_block_replies().len(), 0);
 
     // Entries are handed to the channel as separate blocks, never joined.

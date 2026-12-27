@@ -64,10 +64,11 @@ pub(crate) async fn handle_bot_command(
     match cmd {
         BotCommand::Start => handle_start_command(msg, services).await,
         BotCommand::Clear => services.operations.clear_session(msg).await,
-        // `/agents` answers with a readable listing scoped to the caller's account.
+        // `/agents` answers with a readable listing scoped to the caller's account, sent literally
+        // so paths and names stay as they are instead of being read as markdown.
         BotCommand::Agents => {
             let listing = services.operations.agents_listing(&msg.user_name).await;
-            reply(services, msg, listing).await;
+            let _ = services.outbound.reply_literal(msg, &listing).await;
         }
         // The update flow is the product's; the channel only reports the request.
         BotCommand::Update => services.operations.request_update(msg).await,

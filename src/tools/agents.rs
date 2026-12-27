@@ -24,7 +24,7 @@ use anyhow::Result;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
 /// The tool's own name.
@@ -273,7 +273,16 @@ impl AgentsTool {
             Self::guest()
         };
         let listing = tool.active_listing(&viewer).await?;
-        Ok(render_telegram_listing(&listing, Utc::now()))
+        let managed_workspaces: HashSet<String> = crate::users::managed_workspaces()
+            .await?
+            .into_iter()
+            .map(|workspace| workspace.name)
+            .collect();
+        Ok(render_telegram_listing(
+            &listing,
+            &managed_workspaces,
+            Utc::now(),
+        ))
     }
 
     fn actions(&self) -> Vec<&'static str> {
@@ -418,6 +427,7 @@ impl AgentsTool {
                 .filter(|ticket| !ticket.is_empty())
                 .map(str::to_string)
                 .or_else(|| handle.work.ticket_id().map(str::to_string));
+            let workspace = handle.workspace_name.clone();
             entries.push(ListingEntry {
                 row_id: running_rows.get(&handle.agent_id).copied(),
                 conversation_id: handle.agent_id.clone(),
@@ -427,7 +437,8 @@ impl AgentsTool {
                     .unwrap_or(&handle.role)
                     .to_string(),
                 branch: conversation.as_ref().and_then(branch_of),
-                workspace: handle.workspace_name.clone(),
+                workspace,
+                workspace_path: handle.workspace_path.clone(),
                 activity: crate::agent::live_state::action_label(&handle),
                 started_at: handle.started_at,
                 ticket,
@@ -1038,7 +1049,10 @@ struct ListingEntry {
     conversation_id: String,
     role: String,
     branch: Option<String>,
+    /// The workspace name the tool listing prints.
     workspace: String,
+    /// The workspace's filesystem path, the Telegram listing's fallback scope.
+    workspace_path: String,
     activity: String,
     started_at: DateTime<Utc>,
     ticket: Option<String>,
@@ -1050,7 +1064,7 @@ fn branch_of(conv: &Conversation) -> Option<String> {
         .filter(|name| !name.is_empty())
 }
 
-/// The line both renderers share: identity, workspace, working time and current activity.
+/// One tool-listing line: identity, workspace, working time and current activity.
 fn render_agent_line(entry: &ListingEntry, now: DateTime<Utc>) -> String {
     let mut line = format!("- {}", entry.role);
     if let Some(branch) = &entry.branch {
@@ -1091,17 +1105,79 @@ fn render_tool_listing(entries: &[ListingEntry], now: DateTime<Utc>) -> String {
     lines.join("\n")
 }
 
-fn render_telegram_listing(entries: &[ListingEntry], now: DateTime<Utc>) -> String {
+/// The Telegram `/agents` role icon for a built-in role token. A custom role and an unknown token
+/// show their own name instead; the exhaustive match makes a new built-in role a compile error.
+fn telegram_role_icon(role: &str) -> Option<&'static str> {
+    Some(match role.parse::<crate::Role>().ok()? {
+        crate::Role::Assistant => "\u{1F916}",
+        crate::Role::Manager => "\u{1F4CB}",
+        crate::Role::Analyst => "\u{1F52C}",
+        crate::Role::Engineer => "\u{1F6E0}\u{FE0F}",
+        crate::Role::Worker => "\u{2699}\u{FE0F}",
+        crate::Role::Qa => "\u{1F41E}",
+        crate::Role::Reviewer => "\u{1F440}",
+        crate::Role::Discovery => "\u{1F52D}",
+        crate::Role::Maintainer => "\u{267B}\u{FE0F}",
+        crate::Role::Sanitation => "\u{1F5D1}\u{FE0F}",
+        crate::Role::Custom => return None,
+    })
+}
+
+const TELEGRAM_NO_TOOL: &str = "clanking";
+
+impl ListingEntry {
+    /// The Telegram listing's scope: a personal workspace shows its user, a managed workspace its
+    /// ticket (or its name without one), and anything else its path; `?` when nothing is known.
+    fn telegram_scope(&self, managed: bool) -> String {
+        if let Some(user) =
+            crate::users::personal_user_name(&self.workspace).filter(|user| !user.is_empty())
+        {
+            return user.to_string();
+        }
+        if managed {
+            if let Some(ticket) = self.ticket.as_deref().filter(|ticket| !ticket.is_empty()) {
+                return ticket.to_string();
+            }
+            if !self.workspace.is_empty() {
+                return self.workspace.clone();
+            }
+        }
+        if !self.workspace_path.is_empty() {
+            return self.workspace_path.clone();
+        }
+        if !self.workspace.is_empty() {
+            return self.workspace.clone();
+        }
+        "?".to_string()
+    }
+}
+
+fn render_telegram_listing(
+    entries: &[ListingEntry],
+    managed_workspaces: &HashSet<String>,
+    now: DateTime<Utc>,
+) -> String {
     if entries.is_empty() {
         return "No active agents.".to_string();
     }
-    let count = entries.len();
-    let mut lines = vec![format!("Active agents ({count}):")];
+    let mut lines = Vec::with_capacity(entries.len());
     for entry in entries {
-        let mut line = render_agent_line(entry, now);
-        if let Some(ticket) = &entry.ticket {
-            let _ = write!(line, " `{ticket}`");
+        let mut line = match telegram_role_icon(&entry.role) {
+            Some(icon) => icon.to_string(),
+            None => entry.role.clone(),
+        };
+        if let Some(branch) = &entry.branch {
+            let _ = write!(line, " {branch}");
         }
+        let scope = entry.telegram_scope(managed_workspaces.contains(&entry.workspace));
+        let elapsed = format_elapsed(now, entry.started_at);
+        let activity = entry.activity.trim();
+        let tool = if activity.is_empty() || activity == crate::agent::live_state::WORKING {
+            TELEGRAM_NO_TOOL
+        } else {
+            activity
+        };
+        let _ = write!(line, " for {scope} ({elapsed}) - {tool}");
         lines.push(line);
     }
     lines.join("\n")
@@ -2126,6 +2202,47 @@ mod tests {
         assert!(analyst < worker, "the list is ordered: {listing}");
     }
 
+    #[tokio::test]
+    async fn active_listing_carries_the_workspace_path_and_telegram_scope() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (_dir, ws) = temp_workspace(&[]);
+        let managed =
+            crate::util::test::create_test_workspace(&ws.path, "ws_agents_scope_probe").await;
+        let caller = assistant("admin").await;
+        let branch = targets::resolve(&Target::Branch {
+            branch: "scope-probe".to_string(),
+            workspace: managed.name.clone(),
+            account: "admin".to_string(),
+            generated: false,
+        })
+        .await
+        .unwrap();
+        let _run = crate::util::test::RunningAgent::register(
+            &branch.id,
+            crate::Role::Worker,
+            &managed,
+            crate::work_unit::WorkUnit::Branch {
+                id: branch.id.clone(),
+                label: branch.name.clone(),
+            },
+        );
+        let listing = AgentsTool::admin().active_listing(&caller).await.unwrap();
+        assert_eq!(listing.len(), 1);
+        assert_eq!(listing[0].workspace, "ws_agents_scope_probe");
+        assert_eq!(listing[0].workspace_path, ws.path);
+        let managed_workspaces: HashSet<String> = crate::users::managed_workspaces()
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|workspace| workspace.name)
+            .collect();
+        let telegram = render_telegram_listing(&listing, &managed_workspaces, Utc::now());
+        assert!(
+            telegram.starts_with("⚙️ scope-probe for ws_agents_scope_probe ("),
+            "{telegram}"
+        );
+    }
+
     #[test]
     fn listings_render_elapsed_working_time_and_the_tool_keeps_the_row_id() {
         let now = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
@@ -2137,15 +2254,15 @@ mod tests {
             role: "manager".to_string(),
             branch: None,
             workspace: "jobsearch".to_string(),
+            workspace_path: "/tmp/jobsearch".to_string(),
             activity: "shell".to_string(),
             started_at: now - chrono::Duration::seconds(90),
             ticket: Some("job-1".to_string()),
         };
-        let telegram = render_telegram_listing(std::slice::from_ref(&entry), now);
-        assert_eq!(
-            telegram,
-            "Active agents (1):\n- manager in jobsearch — running for 1m 30s (shell) `job-1`"
-        );
+        let managed_workspaces = HashSet::from(["jobsearch".to_string()]);
+        let telegram =
+            render_telegram_listing(std::slice::from_ref(&entry), &managed_workspaces, now);
+        assert_eq!(telegram, "📋 for job-1 (1m 30s) - shell");
         let tool = render_tool_listing(std::slice::from_ref(&entry), now);
         assert!(
             tool.contains("running for 1m 30s")
@@ -2166,6 +2283,114 @@ mod tests {
             format_elapsed(now, now + chrono::Duration::seconds(5)),
             "0s"
         );
+    }
+
+    fn telegram_entry(role: &str, now: DateTime<Utc>) -> ListingEntry {
+        ListingEntry {
+            row_id: None,
+            conversation_id: format!("conv-{role}"),
+            role: role.to_string(),
+            branch: None,
+            workspace: String::new(),
+            workspace_path: String::new(),
+            activity: "shell".to_string(),
+            started_at: now - chrono::Duration::seconds(5),
+            ticket: None,
+        }
+    }
+
+    #[test]
+    fn telegram_listing_renders_role_icon_scope_duration_and_tool() {
+        let now = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut entries = Vec::new();
+
+        // A named branch sits right after the built-in role's icon; a personal workspace is its user.
+        let mut branch = telegram_entry("engineer", now);
+        branch.branch = Some("my-branch".to_string());
+        branch.workspace = "personal:admin".to_string();
+        branch.workspace_path = "/home/admin".to_string();
+        branch.started_at = now - chrono::Duration::seconds(12);
+        entries.push(branch);
+
+        // A managed workspace with a ticket shows the ticket.
+        let mut ticket = telegram_entry("analyst", now);
+        ticket.workspace = "mahbot_peers".to_string();
+        ticket.workspace_path = "/Users/egordezic/Desktop/mahbot_peers/".to_string();
+        ticket.ticket = Some("mahbot_peers-354".to_string());
+        ticket.started_at = now - chrono::Duration::seconds(12 * 60 + 18);
+        entries.push(ticket);
+
+        // A managed workspace without a ticket shows its name; the no-tool label is `clanking`.
+        let mut managed = telegram_entry("worker", now);
+        managed.workspace = "mahbot_docs".to_string();
+        managed.workspace_path = "/Users/egordezic/Desktop/mahbot_docs/".to_string();
+        managed.activity = "working".to_string();
+        entries.push(managed);
+
+        // A custom role shows its name (no icon) and keeps its branch after the name.
+        let mut custom = telegram_entry("myrole", now);
+        custom.branch = Some("custom-branch".to_string());
+        custom.workspace = "personal:admin".to_string();
+        custom.activity = "summarizing".to_string();
+        entries.push(custom);
+
+        // Nothing known about the workspace is `?`; the ordered-work wait stays in the tool slot.
+        let mut empty = telegram_entry("assistant", now);
+        empty.activity = "waiting for its ordered work".to_string();
+        entries.push(empty);
+
+        // An unknown token shows the token; an ephemeral workspace shows its path.
+        let mut legacy = telegram_entry("legacy", now);
+        legacy.workspace = "dir-scratch-abc".to_string();
+        legacy.workspace_path = "/Users/egordezic/Desktop/scratch".to_string();
+        legacy.activity = String::new();
+        entries.push(legacy);
+
+        // A custom path (not a managed workspace) shows the path itself.
+        let mut custom_path = telegram_entry("worker", now);
+        custom_path.workspace = "/tmp/scratch".to_string();
+        custom_path.workspace_path = "/tmp/scratch".to_string();
+        entries.push(custom_path);
+
+        let managed_workspaces =
+            HashSet::from(["mahbot_peers".to_string(), "mahbot_docs".to_string()]);
+        let listing = render_telegram_listing(&entries, &managed_workspaces, now);
+        assert_eq!(
+            listing,
+            [
+                "🛠️ my-branch for admin (12s) - shell",
+                "🔬 for mahbot_peers-354 (12m 18s) - shell",
+                "⚙️ for mahbot_docs (5s) - clanking",
+                "myrole custom-branch for admin (5s) - summarizing",
+                "🤖 for ? (5s) - waiting for its ordered work",
+                "legacy for /Users/egordezic/Desktop/scratch (5s) - clanking",
+                "⚙️ for /tmp/scratch (5s) - shell",
+            ]
+            .join("\n")
+        );
+        assert_eq!(
+            render_telegram_listing(&[], &managed_workspaces, now),
+            "No active agents."
+        );
+    }
+
+    #[test]
+    fn every_builtin_role_has_a_telegram_icon() {
+        use strum::IntoEnumIterator;
+        for role in crate::Role::iter() {
+            let icon = telegram_role_icon(role.as_str());
+            if role == crate::Role::Custom {
+                assert!(icon.is_none(), "a custom role shows its name, not an icon");
+            } else {
+                assert!(
+                    icon.is_some(),
+                    "built-in role {} has no Telegram icon",
+                    role.as_str()
+                );
+            }
+        }
     }
 
     #[tokio::test]

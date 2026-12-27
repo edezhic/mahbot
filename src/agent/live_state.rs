@@ -5,7 +5,7 @@ use crate::agent::registry::{AGENT_REGISTRY, AgentHandle};
 use crate::session::ledger::{build_ledger, current_turn_entries, latest_tool_call};
 
 /// The label for a live agent with no activity label and no step in its current turn yet.
-const WORKING: &str = "working";
+pub(crate) const WORKING: &str = "working";
 
 /// The live activity label for a running agent: its activity label, the newest live step's tool
 /// name, else `working`.
