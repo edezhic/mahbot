@@ -17,6 +17,7 @@ use crate::conversations::{self, Conversation, Kind};
 use crate::custom_role::CustomRoleBehavior;
 use crate::db::{Connection, params};
 use crate::tools::send::{self, Addressee, Analysis, SendPolicy};
+use crate::util::format_elapsed;
 use crate::util::json::{get_opt_str_strict, get_str};
 use crate::{Tool, Workspace};
 use anyhow::Result;
@@ -1047,18 +1048,6 @@ fn branch_of(conv: &Conversation) -> Option<String> {
     matches!(conv.kind, Kind::Branch | Kind::RoleBranch)
         .then(|| conv.name.clone())
         .filter(|name| !name.is_empty())
-}
-
-/// How long a live agent has been working, in the desktop page's elapsed-run-time format.
-fn format_elapsed(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
-    let secs = now.signed_duration_since(since).num_seconds().max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    }
 }
 
 /// The line both renderers share: identity, workspace, working time and current activity.

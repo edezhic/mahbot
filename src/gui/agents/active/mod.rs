@@ -28,7 +28,7 @@ use crate::gui::theme;
 use crate::gui::widgets;
 use crate::session::ledger::{current_turn_entries, is_user_turn_boundary};
 use crate::work_unit::WorkUnit;
-use chrono::{DateTime, Utc};
+use chrono::Utc;
 
 use iced::widget::{Column, Row, Space, button, column, container, mouse_area, row, text, tooltip};
 use iced::{Alignment, Element, Length};
@@ -680,7 +680,7 @@ fn render_agent_card(
     stored: &HashSet<String>,
 ) -> Element<'static, AgentsMessage> {
     let h = &card.handle;
-    let elapsed = format_elapsed(h.started_at);
+    let elapsed = crate::util::format_elapsed(Utc::now(), h.started_at);
 
     // The live snapshot feeds the trace groups; the groups borrow the ledger, which outlives them
     // here.
@@ -1169,7 +1169,7 @@ fn render_row_item(
 /// raw kind name.
 fn render_call_row(call: &CallRow) -> Element<'static, AgentsMessage> {
     let h = &call.handle;
-    let elapsed = format_elapsed(h.started_at);
+    let elapsed = crate::util::format_elapsed(Utc::now(), h.started_at);
     let purpose = crate::agent::registry::call_kind_label(h.kind);
 
     row![
@@ -1183,18 +1183,6 @@ fn render_call_row(call: &CallRow) -> Element<'static, AgentsMessage> {
     .spacing(theme::SPACE_6)
     .align_y(Alignment::Center)
     .into()
-}
-
-fn format_elapsed(started_at: DateTime<Utc>) -> String {
-    let now = Utc::now();
-    let secs = now.signed_duration_since(started_at).num_seconds().max(0);
-    if secs < 60 {
-        format!("{secs}s")
-    } else if secs < 3600 {
-        format!("{}m {:02}s", secs / 60, secs % 60)
-    } else {
-        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
-    }
 }
 
 #[cfg(test)]

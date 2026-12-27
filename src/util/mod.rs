@@ -35,6 +35,7 @@ use std::sync::LazyLock;
 
 use anyhow::{Context as _, Result};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use chrono::{DateTime, Utc};
 use tracing::error;
 
 // The product's spelling of the shared vocabulary defined in `crate::channels::contract`: aliases
@@ -271,6 +272,19 @@ pub(crate) fn setsid_in_child() -> std::io::Result<()> {
         return Err(std::io::Error::last_os_error());
     }
     Ok(())
+}
+
+/// Elapsed working time as the Agents page shows it: `42s`, `3m 07s`, or `2h 05m`.
+#[must_use]
+pub(crate) fn format_elapsed(now: DateTime<Utc>, since: DateTime<Utc>) -> String {
+    let secs = now.signed_duration_since(since).num_seconds().max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3600 {
+        format!("{}m {:02}s", secs / 60, secs % 60)
+    } else {
+        format!("{}h {:02}m", secs / 3600, (secs % 3600) / 60)
+    }
 }
 
 #[must_use]
