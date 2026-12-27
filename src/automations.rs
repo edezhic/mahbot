@@ -1889,6 +1889,20 @@ mod tests {
             .expect("the automation row exists")
     }
 
+    async fn automation_status(id: &str) -> String {
+        store()
+            .conn
+            .query(
+                "SELECT status FROM automations WHERE id = ?1",
+                db::params![id],
+            )
+            .await
+            .expect("read status")
+            .first()
+            .and_then(|row| row.get::<String>(0).ok())
+            .unwrap_or_default()
+    }
+
     async fn notice_rows(automation: &Automation) -> Vec<crate::agent_messages::AgentMessage> {
         crate::agent_messages::rows_for(&crate::session::store().conn, &automation.session_id)
             .await
@@ -1944,17 +1958,7 @@ mod tests {
             "{}",
             notice.text
         );
-        let status: String = store()
-            .conn
-            .query(
-                "SELECT status FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .expect("read status")
-            .first()
-            .and_then(|row| row.get::<String>(0).ok())
-            .unwrap_or_default();
+        let status = automation_status(&automation.id).await;
         assert_eq!(
             status, "removed",
             "a failed check soft-deletes the automation"
@@ -1983,17 +1987,7 @@ mod tests {
             "{}",
             notice.text
         );
-        let status: String = store()
-            .conn
-            .query(
-                "SELECT status FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .expect("read status")
-            .first()
-            .and_then(|row| row.get::<String>(0).ok())
-            .unwrap_or_default();
+        let status = automation_status(&automation.id).await;
         assert_eq!(
             status, "removed",
             "a broken check soft-deletes the automation"
@@ -2024,17 +2018,7 @@ mod tests {
                 );
             }
         }
-        let status: String = store()
-            .conn
-            .query(
-                "SELECT status FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .expect("read status")
-            .first()
-            .and_then(|row| row.get::<String>(0).ok())
-            .unwrap_or_default();
+        let status = automation_status(&automation.id).await;
         assert_eq!(status, "active", "an unfinished check stays armed");
         cleanup_automation(&automation).await;
     }
@@ -2176,16 +2160,7 @@ mod tests {
                 .any(|row| row.text.contains("managed workspace")),
             "the owner is told the folder is managed"
         );
-        let status: String = store()
-            .conn
-            .query(
-                "SELECT status FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .unwrap()[0]
-            .get(0)
-            .unwrap();
+        let status = automation_status(&automation.id).await;
         assert_eq!(status, "active", "a periodic automation stays armed");
         crate::session::store()
             .conn
@@ -2388,18 +2363,7 @@ mod tests {
         .await
         .unwrap();
         fire_custom_role_automation(&automation).await.unwrap();
-        let status: String = store()
-            .conn
-            .query_map_strict(
-                "SELECT status FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-                |row| row.get::<String>(0),
-            )
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap_or_default();
+        let status = automation_status(&automation.id).await;
         assert_eq!(status, "removed", "the collided automation is removed");
         let assistant = crate::conversations::find_named(
             &crate::session::store().conn,
