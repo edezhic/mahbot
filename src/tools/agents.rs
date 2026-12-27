@@ -1199,7 +1199,8 @@ impl Tool for AgentsTool {
                         "type": "string",
                         "enum": policy.analyses.iter().map(|analysis| analysis.as_str()).collect::<Vec<_>>(),
                         "description": "Start an analysis run instead of addressing a conversation: \
-                         `quick` is one round, `deep` a multi-round investigation."
+                         `quick` answers the question directly in one round from two analysts' \
+                         key points, `deep` a multi-round investigation."
                     }),
                 );
             }

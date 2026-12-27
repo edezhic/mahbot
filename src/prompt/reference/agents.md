@@ -31,7 +31,7 @@ A chain step without a spelled `branch` gets a generated name, and a repeat of t
 
 ## Analysis
 
-`analysis: "quick"` is one round of two decorrelated analysts; each reports structured, claim-level findings, the consolidated answer lists every finding as a graded bullet, and a `Blocker verification:` section follows with the blockers verified by fresh analysts. A focused question one batch can answer directly.
+`analysis: "quick"` is one round of two decorrelated analysts answering the question from different angles; the consolidated answer leads with the direct answer, then the analysts' key points, and names any disagreement between them. A focused question one batch can answer directly.
 
 `analysis: "deep"` is a long multi-round investigation that can take hours: it decomposes the question into sub-questions, runs rounds of fresh analysts over the remaining gaps, and delivers a compact, source-cited answer with the unresolved questions named. Because it can take hours, clarify the scope with the user and confirm it explicitly before dispatching.
 

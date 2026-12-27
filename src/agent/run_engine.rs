@@ -6,25 +6,21 @@
 //! failed slot up to three rows, and completes the run row with the consolidated report. A research
 //! cleanup row is placed in the same transaction as the run's completion.
 
+use std::fmt::Write as _;
 use std::time::Duration;
 
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::VerificationVerdict;
 use crate::agent_messages::{self, AgentMessage, MAX_SLOT_ROWS, NewMessage, Status};
 use crate::conversations::{self, Conversation, Kind, NewConversation};
 use crate::db::params;
 use crate::util::json::{parse_fenced_json, try_repair_json};
-use crate::{
-    AnalysisIssue, AnalysisVerdict, BlockerVerificationItem, BlockerVerificationVerdict,
-    IssueGrade, VerificationVerdict,
-};
 
 /// How many analyst slots a quick analyze round places.
 const QUICK_SLOTS: usize = 2;
-/// How many blocker-grade issues quick analyze verifies.
-const MAX_VERIFIERS: usize = 2;
 /// How many gap rounds deep research runs before synthesis.
 const MAX_GAP_ROUNDS: usize = 2;
 /// The synthesis answer's target character band.
@@ -113,17 +109,10 @@ enum SlotOutcome {
     Stopped,
 }
 
-/// One quick-analyze slot's prompt and the extraction its answer goes through.
-struct QuickSlot {
-    role: &'static str,
-    task: String,
-    work: Value,
-}
-
 /// Run the run conversation's code body.
 #[expect(clippy::similar_names)]
 pub(crate) async fn run(conv: &Conversation) {
-    let mut quick: Option<Vec<QuickSlot>> = None;
+    let mut quick: Option<Vec<String>> = None;
     loop {
         let conn = &crate::session::store().conn;
         let Ok(Some(row)) = agent_messages::top_level_row(conn, &conv.id).await else {
@@ -203,28 +192,24 @@ async fn finish_run(
     }
 }
 
-/// The quick-analyze slots: the run text plus a dealt analysis angle. The verdict is extracted
-/// from the answer after the round by the slot's schema.
-fn quick_slots(text: &str) -> Vec<QuickSlot> {
+/// The quick-analyze slots: the question and one dealt analysis angle, answered directly. The run
+/// consolidates the analysts' own answers itself; no extraction schema is attached.
+fn quick_slots(text: &str) -> Vec<String> {
     let angles = crate::prompt::load_prompt_sections("analyze/angles.md");
     let count = QUICK_SLOTS.min(angles.len().max(1));
-    let work = extraction_work(
-        &crate::pipeline::analysis::schema(),
-        "extraction/analyst.md",
-        false,
+    let template = crate::prompt::load_prompt("analyze/quick.md");
+    let count_str = count.to_string();
+    let base = crate::prompt::substitute(
+        &template,
+        &[("{{question}}", text), ("{{count}}", &count_str)],
     );
     (0..count)
         .map(|k| {
             let assigned = crate::prompt::deal_sections(&angles, count, k);
-            let task = if assigned.is_empty() {
-                text.to_string()
+            if assigned.is_empty() {
+                base.clone()
             } else {
-                format!("{text}\n\n{assigned}")
-            };
-            QuickSlot {
-                role: "analyst",
-                task,
-                work: work.clone(),
+                format!("{base}\n\n{assigned}")
             }
         })
         .collect()
@@ -247,13 +232,13 @@ fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
 async fn run_quick(
     conv: &Conversation,
     row: &AgentMessage,
-    slots: &[QuickSlot],
+    slots: &[String],
 ) -> anyhow::Result<Outcome> {
     let mut answers = Vec::new();
     let mut pending = false;
-    for (idx, slot) in slots.iter().enumerate() {
+    for (idx, task) in slots.iter().enumerate() {
         let step = i64::try_from(idx).unwrap_or(0);
-        match join_slot(row, conv, step, slot.role, &slot.task, Some(&slot.work)).await? {
+        match join_slot(row, conv, step, "analyst", task, None).await? {
             SlotOutcome::Done(answer) => answers.push(answer),
             SlotOutcome::Pending => pending = true,
             SlotOutcome::Stopped => return Ok(Outcome::Stopped),
@@ -268,116 +253,234 @@ async fn run_quick(
     if pending {
         return Ok(Outcome::Pending);
     }
-    let verdicts: Vec<AnalysisVerdict> = answers
-        .iter()
-        .filter_map(|answer| parse_fenced_json::<AnalysisVerdict>(answer).ok())
-        .collect();
-    let blockers: Vec<AnalysisIssue> = verdicts
-        .iter()
-        .flat_map(|verdict| verdict.issues_detected.iter())
-        .filter(|issue| issue.grade == IssueGrade::Blocker)
-        .take(MAX_VERIFIERS)
-        .cloned()
-        .collect();
-    let work = extraction_work(
-        &blocker_verification_schema(),
-        "extraction/blocker_verification.md",
-        true,
-    );
-    let mut notes = Vec::new();
-    let mut pending = false;
-    for (k, blocker) in blockers.iter().enumerate() {
-        let step = i64::try_from(QUICK_SLOTS + k).unwrap_or(0);
-        let task = blocker_verification_task(blocker);
-        match join_slot(row, conv, step, "analyst", &task, Some(&work)).await? {
-            SlotOutcome::Done(answer) => {
-                if let Ok(verdict) = parse_fenced_json::<BlockerVerificationVerdict>(&answer) {
-                    notes.extend(
-                        verdict
-                            .verdicts
-                            .iter()
-                            .map(|item| blocker_note(blocker, item)),
-                    );
-                }
+    let report = consolidate_quick(&answers);
+    if report.is_empty() {
+        return Ok(Outcome::Failed(
+            "the analysts returned no answer".to_string(),
+        ));
+    }
+    Ok(Outcome::Done(report))
+}
+
+/// One analyst's quick answer, split into its direct answer, key points and disagreement note.
+#[derive(Debug, Default)]
+struct QuickReport {
+    answer: String,
+    points: Vec<String>,
+    disagreement: String,
+}
+
+/// The section a line of a quick analyst's answer belongs to.
+#[derive(Clone, Copy)]
+enum QuickSection {
+    Answer,
+    Points,
+    Disagreement,
+}
+
+/// Parse one quick analyst's answer; prose without the labels keeps its first line as the direct
+/// answer and its remaining lines as key points.
+fn parse_quick_answer(answer: &str) -> QuickReport {
+    let mut report = QuickReport::default();
+    let mut section = None;
+    for line in answer.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        // A bulleted line is a list item, never a section heading.
+        if !is_bullet(line)
+            && let Some((next, rest)) = quick_label(line)
+        {
+            section = Some(next);
+            match next {
+                QuickSection::Answer => report.answer = rest.to_string(),
+                QuickSection::Points => push_point(&mut report.points, rest),
+                QuickSection::Disagreement => report.disagreement = rest.to_string(),
             }
-            SlotOutcome::Pending => pending = true,
-            SlotOutcome::Stopped => return Ok(Outcome::Stopped),
-            SlotOutcome::Failed => {
-                // Fail open: drop the verification, keep the analysis.
-                tracing::warn!(
-                    row = row.id,
-                    blocker = %blocker.text,
-                    "Run engine: blocker verifier failed; dropping its verification"
-                );
+            continue;
+        }
+        match section {
+            Some(QuickSection::Answer) => push_space(&mut report.answer, line),
+            Some(QuickSection::Points) => push_point(&mut report.points, line),
+            Some(QuickSection::Disagreement) => push_space(&mut report.disagreement, line),
+            None => {
+                if report.answer.is_empty() {
+                    report.answer = line.to_string();
+                } else {
+                    push_point(&mut report.points, line);
+                }
             }
         }
     }
-    if pending {
-        return Ok(Outcome::Pending);
+    if report.answer.is_empty() && !report.points.is_empty() {
+        report.answer = report.points.remove(0);
     }
-    Ok(Outcome::Done(consolidate_quick(&verdicts, &notes)))
+    report
 }
 
-/// The consolidated quick-analysis report: graded issue bullets plus verification notes.
-fn consolidate_quick(verdicts: &[AnalysisVerdict], notes: &[String]) -> String {
-    let mut out = crate::pipeline::analysis::comment(verdicts);
-    if !notes.is_empty() {
-        if !out.is_empty() {
-            out.push_str("\n\n");
-        }
-        out.push_str("Blocker verification:\n");
-        out.push_str(&notes.join("\n"));
-    }
-    if out.trim().is_empty() {
-        out = "No issues found.".to_string();
-    }
-    out
-}
-
-fn blocker_note(blocker: &AnalysisIssue, item: &BlockerVerificationItem) -> String {
-    format!(
-        "- [{} / {}] {} — {} — {}",
-        item.kind.as_str(),
-        item.severity.as_str(),
-        blocker.text.trim(),
-        item.impact.trim(),
-        item.reasoning.trim()
-    )
-}
-
-fn blocker_verification_task(blocker: &AnalysisIssue) -> String {
-    let blockers = format!("0. {}", blocker.text.trim());
-    let template = crate::prompt::load_prompt("analyze/blocker_verification.md");
-    crate::prompt::substitute(&template, &[("{{blockers}}", &blockers)])
-}
-
-fn blocker_verification_schema() -> Value {
-    json!({
-        "type": "object",
-        "properties": {
-            "verdicts": {
-                "type": "array",
-                "items": {
-                    "type": "object",
-                    "properties": {
-                        "index": { "type": "integer" },
-                        "kind": {
-                            "type": "string",
-                            "enum": ["main_path_blocker", "risk_edge_case"]
-                        },
-                        "severity": {
-                            "type": "string",
-                            "enum": ["low", "medium", "high", "critical"]
-                        },
-                        "impact": { "type": "string" },
-                        "reasoning": { "type": "string" }
-                    },
-                    "required": ["index", "kind", "severity", "impact", "reasoning"]
-                }
-            }
-        },
-        "required": ["verdicts"]
+fn is_bullet(line: &str) -> bool {
+    ['-', '+', '*', '•'].iter().any(|mark| {
+        line.strip_prefix(*mark)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
     })
+}
+
+/// The section and text after `label:` on a line, tolerating markdown heading/emphasis decoration;
+/// a bare heading (`## Answer`) matches with an empty rest.
+fn quick_label(line: &str) -> Option<(QuickSection, &str)> {
+    let cleaned = line.trim_start_matches(|c: char| matches!(c, '#' | '*') || c.is_whitespace());
+    let (head, rest) = match cleaned.split_once(':') {
+        Some((head, rest)) => (head, rest.trim_matches('*').trim()),
+        None => (cleaned, ""),
+    };
+    let label = head.trim().trim_matches('*');
+    let section = if label.eq_ignore_ascii_case("answer") {
+        QuickSection::Answer
+    } else if label.eq_ignore_ascii_case("key points") {
+        QuickSection::Points
+    } else if label.eq_ignore_ascii_case("disagreement") {
+        QuickSection::Disagreement
+    } else {
+        return None;
+    };
+    Some((section, rest))
+}
+
+fn push_point(points: &mut Vec<String>, text: &str) {
+    let point = text
+        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '+' | '•') || c.is_whitespace())
+        .trim();
+    if !point.is_empty() {
+        points.push(point.to_string());
+    }
+}
+
+fn push_space(target: &mut String, line: &str) {
+    if !target.is_empty() {
+        target.push(' ');
+    }
+    target.push_str(line);
+}
+
+/// The consolidated quick-analysis answer, built deterministically from the analysts' own answers:
+/// the direct answer first, then their key points, and any disagreement between them.
+fn consolidate_quick(answers: &[String]) -> String {
+    let reports: Vec<(usize, QuickReport)> = answers
+        .iter()
+        .enumerate()
+        .map(|(idx, answer)| (idx, parse_quick_answer(answer)))
+        .filter(|(_, report)| !report.answer.is_empty() || !report.points.is_empty())
+        .collect();
+    if reports.is_empty() {
+        return String::new();
+    }
+
+    let mut sections: Vec<String> = Vec::new();
+    let mut distinct: Vec<&str> = Vec::new();
+    for (_, report) in &reports {
+        if !report.answer.is_empty()
+            && !distinct
+                .iter()
+                .any(|seen| normalize_quick_text(seen) == normalize_quick_text(&report.answer))
+        {
+            distinct.push(&report.answer);
+        }
+    }
+    match distinct.as_slice() {
+        [] => {}
+        [answer] => sections.push(answer.trim().to_string()),
+        _ => {
+            let mut block = String::from("Analyst answers:");
+            for (idx, report) in &reports {
+                if !report.answer.is_empty() {
+                    let _ = write!(block, "\n- Analyst {}: {}", idx + 1, report.answer.trim());
+                }
+            }
+            sections.push(block);
+        }
+    }
+
+    let mut points: Vec<String> = Vec::new();
+    for (_, report) in &reports {
+        for point in &report.points {
+            let point = point.trim();
+            if !point.is_empty()
+                && !points
+                    .iter()
+                    .any(|seen| normalize_quick_text(seen) == normalize_quick_text(point))
+            {
+                points.push(point.to_string());
+            }
+        }
+    }
+    if !points.is_empty() {
+        let mut block = String::from("Key points:");
+        for point in &points {
+            let _ = write!(block, "\n- {point}");
+        }
+        sections.push(block);
+    }
+
+    let mut notes: Vec<(Vec<usize>, String)> = Vec::new();
+    for (idx, report) in &reports {
+        let note = report.disagreement.trim();
+        if is_no_disagreement(note) {
+            continue;
+        }
+        match notes
+            .iter_mut()
+            .find(|(_, seen)| normalize_quick_text(seen) == normalize_quick_text(note))
+        {
+            Some((analysts, _)) => analysts.push(idx + 1),
+            None => notes.push((vec![idx + 1], note.to_string())),
+        }
+    }
+    if !notes.is_empty() {
+        let mut block = String::from("Disagreement notes:");
+        for (analysts, note) in &notes {
+            let who = if analysts.len() == 1 {
+                "Analyst"
+            } else {
+                "Analysts"
+            };
+            let list = analysts
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = write!(block, "\n- {who} {list}: {note}");
+        }
+        sections.push(block);
+    }
+
+    sections.join("\n\n")
+}
+
+fn normalize_quick_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?') || c.is_whitespace())
+        .to_lowercase()
+}
+
+fn is_no_disagreement(text: &str) -> bool {
+    let normalized = text
+        .trim()
+        .trim_matches(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '`' | '*' | '_' | '«' | '»' | '.' | '!' | '?' | ':'
+                )
+        })
+        .to_lowercase();
+    normalized.is_empty()
+        || matches!(
+            normalized.as_str(),
+            "none" | "n/a" | "no" | "no disagreement" | "no disagreements"
+        )
 }
 
 /// The findings a research round's answer is turned into: the claims the synthesis and the open
@@ -1080,60 +1183,107 @@ mod tests {
     }
 
     #[test]
-    fn consolidate_quick_renders_bullets_then_verification_notes() {
-        let verdicts = vec![AnalysisVerdict {
-            issues_detected: vec![
-                AnalysisIssue {
-                    text: "missing test".to_string(),
-                    grade: IssueGrade::Major,
-                },
-                AnalysisIssue {
-                    text: "broken path".to_string(),
-                    grade: IssueGrade::Blocker,
-                },
-            ],
-        }];
-        let notes =
-            vec!["- [main_path_blocker / high] broken path — loses data — verified".to_string()];
+    fn consolidate_quick_leads_with_the_answer_and_key_points() {
+        let answers = vec![
+            "Answer: 4\nKey points:\n- 2 + 2 = 4.\n- Arithmetic is exact.\nDisagreement: none"
+                .to_string(),
+            "Answer: 4.\nKey points:\n- Twice two is four.\nDisagreement: none".to_string(),
+        ];
 
-        let report = consolidate_quick(&verdicts, &notes);
+        let report = consolidate_quick(&answers);
 
         assert_eq!(
             report,
-            "- [major] missing test\n\
-             - [blocker] broken path\n\n\
-             Blocker verification:\n\
-             - [main_path_blocker / high] broken path — loses data — verified"
+            "4\n\nKey points:\n- 2 + 2 = 4.\n- Arithmetic is exact.\n- Twice two is four."
         );
-        assert_eq!(consolidate_quick(&[], &[]), "No issues found.");
+        assert!(!report.contains("issue"));
+        assert!(!report.contains("blocker"));
+    }
+
+    #[test]
+    fn consolidate_quick_lists_different_answers_and_disagreement_notes() {
+        let answers = vec![
+            "Answer: 4\nKey points:\n- 2 + 2 = 4\nDisagreement: none".to_string(),
+            "Answer: 5\nKey points:\n- arithmetic error\nDisagreement: in base 3 it differs"
+                .to_string(),
+        ];
+
+        let report = consolidate_quick(&answers);
+
+        assert!(report.starts_with("Analyst answers:"));
+        assert!(report.contains("- Analyst 1: 4"));
+        assert!(report.contains("- Analyst 2: 5"));
+        assert!(report.contains("Key points:\n- 2 + 2 = 4\n- arithmetic error"));
+        assert!(report.contains("Disagreement notes:\n- Analyst 2: in base 3 it differs"));
+    }
+
+    #[test]
+    fn consolidate_quick_ignores_decorated_none_and_duplicate_notes() {
+        let answers = vec![
+            "Answer: 4\nKey points:\n- exact\nDisagreement: **none**".to_string(),
+            "Answer: 4\nKey points:\n- exact\nDisagreement: \"none\"".to_string(),
+        ];
+
+        assert_eq!(consolidate_quick(&answers), "4\n\nKey points:\n- exact");
+    }
+
+    #[test]
+    fn consolidate_quick_keeps_original_analyst_numbers() {
+        let answers = vec![
+            "  ".to_string(),
+            "Answer: 4\nDisagreement: maybe 5".to_string(),
+        ];
+
         assert_eq!(
-            consolidate_quick(&[], &["- note".to_string()]),
-            "Blocker verification:\n- note"
+            consolidate_quick(&answers),
+            "4\n\nDisagreement notes:\n- Analyst 2: maybe 5"
         );
     }
 
     #[test]
-    fn quick_slots_use_the_shared_analysis_schema_and_deal_the_angles() {
-        let slots = quick_slots("Analyze the ticket");
+    fn consolidate_quick_keeps_unlabelled_prose_and_fails_on_no_answers() {
+        let answers = vec!["Четыре.\n2 + 2 = 4.".to_string(), "  ".to_string()];
+
+        let report = consolidate_quick(&answers);
+
+        assert_eq!(report, "Четыре.\n\nKey points:\n- 2 + 2 = 4.");
+        assert_eq!(consolidate_quick(&[]), "");
+        assert_eq!(consolidate_quick(&[String::new(), "   ".to_string()]), "");
+    }
+
+    #[test]
+    fn parse_quick_answer_accepts_markdown_headings_without_a_colon() {
+        let report = parse_quick_answer("## Answer\n4\n## Key points\n- exact arithmetic\n");
+
+        assert_eq!(report.answer, "4");
+        assert_eq!(report.points, vec!["exact arithmetic".to_string()]);
+    }
+
+    #[test]
+    fn parse_quick_answer_does_not_let_a_bulleted_point_reset_the_answer() {
+        let report = parse_quick_answer("Answer: 4\nKey points:\n- Answer: a key point\n");
+
+        assert_eq!(report.answer, "4");
+        assert_eq!(report.points, vec!["Answer: a key point".to_string()]);
+    }
+
+    #[test]
+    fn quick_slots_deal_the_angles_without_an_extraction_schema() {
+        let slots = quick_slots("How many is 2+2?");
 
         assert_eq!(slots.len(), QUICK_SLOTS);
-        let shared = crate::pipeline::analysis::schema();
-        for slot in &slots {
-            assert_eq!(slot.role, "analyst");
-            assert_eq!(slot.work["schema"], shared);
-            assert!(
-                slot.work["guidance"]
-                    .as_str()
-                    .is_some_and(|text| text.contains("verdict")),
-                "the analyst extraction instruction travels with the slot"
-            );
-            assert!(slot.task.starts_with("Analyze the ticket\n\n"));
+        for task in &slots {
+            assert!(task.contains("How many is 2+2?"));
+            assert!(task.contains("Answer the question below directly"));
+            assert!(task.contains(&format!("one of {QUICK_SLOTS} independent analysts")));
+            assert!(!task.contains("{{"));
+            assert!(!task.contains("readiness"));
         }
-        assert_ne!(slots[0].task, slots[1].task);
+        assert_ne!(slots[0], slots[1]);
     }
 
     #[test]
-    fn verify_and_blocker_tasks_render_their_inputs() {
+    fn verify_task_renders_its_inputs() {
         let claim = FindingClaim {
             claim: "X holds".to_string(),
             source: "doc".to_string(),
@@ -1143,12 +1293,5 @@ mod tests {
         assert!(task.contains("X holds"));
         assert!(task.contains("doc"));
         assert!(task.contains("Y; Z"));
-
-        let blocker = AnalysisIssue {
-            text: "broken path".to_string(),
-            grade: IssueGrade::Blocker,
-        };
-        let task = blocker_verification_task(&blocker);
-        assert!(task.contains("0. broken path"));
     }
 }

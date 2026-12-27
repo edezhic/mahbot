@@ -8,7 +8,7 @@ Actions:
 
 One addressee per `send`, and only the arguments that address takes: `assistant` takes `name` (an account's own assistant; omit for your own); `branch` takes `branch` (omit for a generated name); `manager` takes `workspace` (the managed workspace); `role` takes `name` (the custom role) and optionally its own `branch`. Every send takes `workspace` to run elsewhere and `is_request` (default true). A managed workspace is entered from outside its pipeline only through its Manager: a conversation working inside one may address work there, and a custom role may address its Manager only with the `agents:send:manager` grant.
 
-`analysis` starts a run instead of addressing a conversation: `quick` is one round, `deep` is a multi-round investigation that can take hours and whose scope is confirmed with the user first. `deep` refuses `workspace`; `analysis` refuses `addressee`, `branch` and `name`.
+`analysis` starts a run instead of addressing a conversation: `quick` answers the question directly in one round from two analysts' key points, `deep` is a multi-round investigation that can take hours and whose scope is confirmed with the user first. `deep` refuses `workspace`; `analysis` refuses `addressee`, `branch` and `name`.
 
 `for` names where this step's answer goes next, so one call runs a whole chain and only the final answer comes back; a chain is at most ten steps. `extract` asks for the answer as JSON matching a schema. Both belong to the admin Assistant and the command line alone, and neither is accepted for the `assistant` address.
 

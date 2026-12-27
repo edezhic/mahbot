@@ -659,62 +659,6 @@ pub(crate) struct AnalysisVerdict {
     pub issues_detected: Vec<AnalysisIssue>,
 }
 
-/// What kind of concern a verified blocker is.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub(crate) enum BlockerKind {
-    MainPathBlocker,
-    RiskEdgeCase,
-}
-
-impl BlockerKind {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::MainPathBlocker => "main_path_blocker",
-            Self::RiskEdgeCase => "risk_edge_case",
-        }
-    }
-}
-
-/// Severity of an aggregated blocker. `Ord` uses declaration order so the merge can take the max.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum BlockerSeverity {
-    Low,
-    Medium,
-    High,
-    Critical,
-}
-
-impl BlockerSeverity {
-    #[must_use]
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Low => "low",
-            Self::Medium => "medium",
-            Self::High => "high",
-            Self::Critical => "critical",
-        }
-    }
-}
-
-/// One blocker's verification outcome, indexed into the injected blocker list.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct BlockerVerificationItem {
-    pub index: usize,
-    pub kind: BlockerKind,
-    pub severity: BlockerSeverity,
-    pub impact: String,
-    pub reasoning: String,
-}
-
-/// The blocker-verification round's verdict: one item per injected blocker.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub(crate) struct BlockerVerificationVerdict {
-    pub verdicts: Vec<BlockerVerificationItem>,
-}
-
 /// One claim's independent verification outcome.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub(crate) struct VerificationVerdict {

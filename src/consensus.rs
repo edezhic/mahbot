@@ -1,4 +1,4 @@
-//! Shared LLM grouping/synthesis core for pipeline joint-verdict and analyze consolidation.
+//! Shared LLM grouping/synthesis core for the pipeline's joint verdict.
 //!
 //! One LLM pass groups id-referenced items: ids are assigned once per operation, the model refers
 //! to them by id only, and [`ItemTable`] resolves id → (agent, text) for rendering. The model never

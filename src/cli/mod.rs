@@ -415,9 +415,9 @@ const AGENTS_ADDRESSEE_FLAG: Flag = flag(
 const AGENTS_ANALYSIS_FLAG: Flag = flag(
     "analysis",
     FlagKind::Value,
-    "Start an analysis run instead of addressing a conversation: 'quick' is one \
-     round, 'deep' a multi-round investigation; refuses '--addressee', '--branch', \
-     '--name' and, for 'deep', '--workspace'",
+    "Start an analysis run instead of addressing a conversation: 'quick' answers \
+     the question directly in one round, 'deep' a multi-round investigation; \
+     refuses '--addressee', '--branch', '--name' and, for 'deep', '--workspace'",
 );
 
 const AGENTS_WORKSPACE_FLAG: Flag = flag(
