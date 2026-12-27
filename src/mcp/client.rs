@@ -1494,7 +1494,8 @@ fn reports_death(kind: ServerKind, exited: bool) -> bool {
 }
 
 /// The refusal a call cannot change: a switched-off connection, and one awaiting a sign-in — unless
-/// the store still holds a refresh token.
+/// the store holds a renewable credential (a refresh token with its token endpoint and client id,
+/// and no static token; a failed load passes).
 async fn blocked(row: &ServerRow) -> Option<String> {
     match row.state {
         ServerState::Disabled => Some(super::disabled_refusal(&row.name)),

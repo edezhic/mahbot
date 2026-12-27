@@ -11,9 +11,9 @@
 //!
 //! The flow lives in the running product: `login` binds the listener, starts the flow and returns
 //! the address at once, a later `status` reporting it while it runs. Signing in never damages a
-//! connection: nothing is written and no live connection dropped before it succeeds, so a server
-//! that works without authorization keeps working through a sign-in that fails or ends without
-//! tokens.
+//! connection: before it succeeds it writes no token or connection state — only the dynamic client
+//! registration, stored so a later login reuses it — and drops no live connection, so a server that
+//! works without authorization keeps working through a sign-in that fails or ends without tokens.
 
 use std::time::Duration;
 
@@ -97,7 +97,8 @@ pub(crate) async fn login(name: &str) -> Result<String> {
         };
         match outcome {
             // A cancelled flow is not this task's to report: the canceller (`logout`, `remove`,
-            // `disable`) has already left the record as it wants it.
+            // `disable`, or `update` when it replaces the server or supplies a static token) has
+            // already left the record as it wants it.
             Ok(()) if !cancel.is_cancelled() => {
                 // The live connection carries the replaced credential: dropping it makes the next
                 // call restart the server.

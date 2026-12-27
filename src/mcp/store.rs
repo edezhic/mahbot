@@ -63,7 +63,8 @@ impl ServerKind {
     }
 }
 
-/// A connection's state. A sign-in the server no longer accepts is a failure, not a state.
+/// A connection's state. A refused sign-in is not a state of its own: a refused refresh clears the
+/// tokens and lands in `AwaitingSignIn`, a refused static token in `Failed`.
 #[derive(
     Debug,
     Clone,
@@ -211,8 +212,10 @@ impl ServerRow {
 /// the record and credential it began with are still in force, so its late result can never undo
 /// what the owner did.
 ///
-/// Every state, catalogue and token writer takes one; the guard is a parameter, not a step each
-/// writer must remember. Structural writes are the owner's commands and need no claim.
+/// Every credential writer and every claimed state and catalogue write takes one; the guard is a
+/// parameter, not a step each writer must remember. Owner actions need no claim, nor do the two
+/// background writes that only normalise state: the `connected`→not-started demotion and the
+/// restart reset.
 #[derive(Debug, Clone)]
 pub(crate) struct WriteClaim {
     name: String,
@@ -429,9 +432,9 @@ impl McpServerStore {
     }
 
     /// A connection whose live handle was dropped is "not started" again, or `tools` would print
-    /// the catalogue of a server that is not running; the catalogue stays. The one write needing no
-    /// [`WriteClaim`]: it can only demote `connected`, and every owner action either leaves that
-    /// state already or deletes the row.
+    /// the catalogue of a server that is not running; the catalogue stays. One of the two writes
+    /// needing no [`WriteClaim`]: it can only demote `connected`, and every owner action either
+    /// leaves that state already or deletes the row.
     pub(crate) async fn mark_not_started_if_connected(&self, name: &str) -> Result<bool> {
         let connected = ServerState::Connected.as_str();
         let changed = self

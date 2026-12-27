@@ -10,7 +10,8 @@ use super::McpScope;
 use super::render::{Reader, one_line};
 use super::store::{ServerRow, ServerState};
 
-/// The most entries one server contributes; the block is a prompt prefix.
+/// The most entries one section (tools, resources, prompts) contributes per server; the block is a
+/// prompt prefix.
 const MAX_PER_SERVER: usize = 40;
 
 const MAX_DESCRIPTION: usize = 140;
@@ -102,7 +103,8 @@ fn server_line(row: &ServerRow) -> String {
     out
 }
 
-/// One section's entries: at most [`MAX_PER_SERVER`], each one clipped line.
+/// One section's entries: at most [`MAX_PER_SERVER`], each on one line with its description
+/// clipped.
 fn entries<'a>(items: impl IntoIterator<Item = (&'a str, Option<&'a str>)>) -> Vec<String> {
     items
         .into_iter()

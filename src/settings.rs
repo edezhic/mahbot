@@ -119,7 +119,8 @@ impl Setting {
     }
 }
 
-/// A credential's read-back: that it is set, plus its last four characters. Never the value.
+/// A credential's read-back: that it is set, plus its last four characters when it is longer than
+/// eight. Never the value.
 pub(crate) fn mask(value: Option<&str>) -> String {
     match value.map(str::trim).filter(|value| !value.is_empty()) {
         None => "not set".to_string(),
