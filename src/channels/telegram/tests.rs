@@ -1418,11 +1418,15 @@ fn sanitize_attachment_filename_neutralizes_traversal() {
         sanitize_attachment_filename("a\nb\r\t.txt", fallback),
         "a_b__.txt"
     );
-    // Brackets map out too: the emitted `[FILE:<path>]` marker's path group cannot carry a `]`, and
-    // an unsanitized one would truncate the marker.
+    // Brackets and frame angle brackets map out too: the emitted `[FILE:<path>]` marker's path
+    // group cannot carry a `]`, and a name cannot close the `<agent-message>` frame.
     assert_eq!(
         sanitize_attachment_filename("notes]v2[1].pdf", fallback),
         "notes_v2_1_.pdf"
+    );
+    assert_eq!(
+        sanitize_attachment_filename("a<b>c.txt", fallback),
+        "a_b_c.txt"
     );
     assert_eq!(
         sanitize_attachment_filename(".bashrc", fallback),

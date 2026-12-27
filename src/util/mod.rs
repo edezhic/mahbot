@@ -15,6 +15,7 @@ pub(crate) mod macros;
 pub(crate) mod managed_bin;
 pub(crate) mod markdown;
 pub(crate) mod model_state;
+pub(crate) mod model_text;
 pub(crate) mod owner_path;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod proc_table;
@@ -50,6 +51,7 @@ pub(crate) use crate::channels::contract::{
 };
 use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 pub use crate::channels::contract::{UnwrapPoison, truncate};
+pub use model_text::ModelText;
 
 /// The note a picture leaves behind when it is not delivered: the marker's byte size, so the model
 /// can see a picture was attached here and how big it was.

@@ -23,15 +23,15 @@ pub use contract::{
     SenderIdentity, Staging, WindDown, has_media_marker, image_marker_targets, parse_media_marker,
 };
 pub(crate) use enrichment::marked_transcript;
-pub use enrichment::{LinkBudget, enrich_links, enrich_message};
+pub use enrichment::{EnrichedMessage, LinkBudget, enrich_links, enrich_message};
 pub use registry::{CHANNEL_REGISTRY, ChannelRegistry, channel_registry};
-pub use reply::apply_reply_marker;
+pub use reply::reply_marker;
 
 /// The boundary a collected burst's parts are joined with.
 pub const GROUP_PART_SEPARATOR: &str = "\n\n--- next message ---\n\n";
 
 use crate::ChatDirection;
-use crate::util::UnwrapPoison;
+use crate::util::{ModelText, UnwrapPoison};
 use async_trait::async_trait;
 use enrichment::has_inbound_temp_marker;
 use std::collections::HashSet;
@@ -732,28 +732,32 @@ pub struct IncomingPart {
     pub raw: String,
     /// The bubble display for this part: durable attachment paths, no service wrapping.
     pub display: String,
-    /// The model-facing text for this part: enriched, link summaries included, no reply marker.
-    pub model: String,
+    /// The model-facing text for this part: enriched, link summaries included, no reply marker,
+    /// kept as trusted/untrusted provenance segments.
+    pub model: ModelText,
 }
 
 /// Finish one enriched incoming part: its bubble display and its model-facing text (link summaries
-/// included, no reply marker). `display` is the bubble text — durable copies, no service wrapping.
+/// included, no reply marker). `display` is the bubble text — durable copies, no service wrapping;
+/// `model` is the enriched model text whose provenance segments are preserved.
 pub async fn prepare_part(
     part: &mut ChannelMessage,
     raw: &str,
     display: String,
     links: &mut LinkBudget,
+    model: ModelText,
 ) -> IncomingPart {
-    let enriched = enrich_links(&part.content, links).await;
-    let model = if let std::borrow::Cow::Owned(summaries) = enriched {
+    let model = if let Some(summaries) = enrich_links(&part.content, links).await {
         tracing::info!(
             channel = %part.channel,
             user_name = %part.user_name,
             "Link enricher: prepended URL summaries to message"
         );
-        summaries
+        let mut combined = ModelText::untrusted(format!("{summaries}\n\n"));
+        combined.push(model);
+        combined
     } else {
-        part.content.clone()
+        model
     };
     IncomingPart {
         msg: part.clone(),
@@ -765,16 +769,14 @@ pub async fn prepare_part(
 
 /// The enrichment `work` JSON of one incoming row: per-part model/display copies when they differ
 /// from the raw text, and each part's channel reply reference as the fallback when no row is found.
+/// `model` is trusted/untrusted segments (a legacy string is read as untrusted).
 pub(crate) fn incoming_work(parts: &[IncomingPart]) -> Option<serde_json::Value> {
     let mut entries = Vec::with_capacity(parts.len());
     let mut any = false;
     for part in parts {
         let mut entry = serde_json::Map::new();
-        if part.model != part.raw {
-            entry.insert(
-                "model".to_string(),
-                serde_json::Value::String(part.model.clone()),
-            );
+        if part.model.plain() != part.raw {
+            entry.insert("model".to_string(), part.model.to_json());
             any = true;
         }
         if part.display != part.raw {
@@ -1559,5 +1561,23 @@ mod tests {
         .expect("dropping the indicator abandons the blocked send");
 
         cleanup_typing_account(USER, CHANNEL_NAME).await;
+    }
+
+    #[tokio::test]
+    async fn incoming_work_stores_the_model_as_provenance_segments() {
+        let mut msg = ChannelMessage::new("test", "test", "hi");
+        let mut model = ModelText::untrusted("hi ");
+        model.push_trusted("[IMAGE:data:image/png;base64,AAA]");
+        let mut links = LinkBudget::per_message();
+        let part = prepare_part(&mut msg, "hi", "hi".to_string(), &mut links, model).await;
+        let work = incoming_work(std::slice::from_ref(&part)).expect("model differs from raw");
+        let segments = work["parts"][0]["model"]
+            .as_array()
+            .expect("model is a segment array");
+        assert_eq!(segments.len(), 2);
+        assert_eq!(segments[0]["text"], "hi ");
+        assert_eq!(segments[0]["trust"], "untrusted");
+        assert_eq!(segments[1]["text"], "[IMAGE:data:image/png;base64,AAA]");
+        assert_eq!(segments[1]["trust"], "trusted");
     }
 }

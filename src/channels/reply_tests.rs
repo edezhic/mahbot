@@ -3,11 +3,17 @@
 use super::*;
 
 #[test]
-fn apply_reply_marker_precedes_forwarded_prefix() {
+fn reply_marker_precedes_forwarded_prefix() {
     let reply = ReplyReference::new("alice", "hi");
     let content = "[Forwarded from @bob] hello";
+    let mut body = reply_marker(&reply);
+    body.push_untrusted(content);
     assert_eq!(
-        apply_reply_marker(content, &reply),
+        body.plain(),
         "<reply-to>alice: hi</reply-to>:\n[Forwarded from @bob] hello"
+    );
+    assert_eq!(
+        body.segments().last().expect("content").trust,
+        crate::util::model_text::Trust::Untrusted
     );
 }

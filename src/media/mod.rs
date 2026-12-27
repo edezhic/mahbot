@@ -16,6 +16,7 @@ use std::path::{Path, PathBuf};
 
 use crate::ffmpeg::{self, ClipInfo, FfmpegError};
 use crate::speech::Segment;
+use crate::util::ModelText;
 
 mod transcript;
 
@@ -342,13 +343,15 @@ pub(crate) async fn read(path: &Path, window: Window) -> Result<Reading, MediaEr
 
 /// The arrival form: the timeline, the line naming each picture's frames, then those pictures as
 /// the `[IMAGE:]` markers the model reads, in that order. Answers whether it attached any.
-pub(crate) async fn inline(reading: &Reading) -> (String, bool) {
+/// The timeline is untrusted (it carries transcribed speech); the product's picture line and
+/// markers are trusted.
+pub(crate) async fn inline(reading: &Reading) -> (ModelText, bool) {
     let pictures = reading.pictures().await;
-    let mut text = reading.text.clone();
+    let mut text = ModelText::untrusted(reading.text.clone());
     if !pictures.is_empty() {
-        let _ = write!(text, "\n{}", pictures_attached(&pictures));
+        text.push_trusted(format!("\n{}", pictures_attached(&pictures)));
         for picture in &pictures {
-            let _ = write!(text, "\n[IMAGE:{}]", picture.data_uri);
+            text.push_trusted(format!("\n[IMAGE:{}]", picture.data_uri));
         }
     }
     (text, !pictures.is_empty())

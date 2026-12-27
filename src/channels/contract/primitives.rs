@@ -46,12 +46,13 @@ pub fn is_line_break(character: char) -> bool {
     )
 }
 
-/// Every control char, line break, path separator and the `[`/`]` of a media marker become `_`.
+/// Every control char, line break, path separator, marker `[`/`]` and frame `<`/`>` become `_`.
 #[must_use]
 pub fn neutralized_name(name: &str) -> String {
     name.chars()
         .map(|c| {
-            if c.is_control() || is_line_break(c) || matches!(c, '/' | '\\' | '[' | ']') {
+            if c.is_control() || is_line_break(c) || matches!(c, '/' | '\\' | '[' | ']' | '<' | '>')
+            {
                 '_'
             } else {
                 c
@@ -328,6 +329,14 @@ pub fn normalize_reply_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn neutralized_name_maps_marker_and_frame_characters() {
+        assert_eq!(
+            neutralized_name("notes]v2[1] <a&b>.pdf"),
+            "notes_v2_1_ _a&b_.pdf"
+        );
+    }
 
     #[test]
     fn strips_only_the_verbatim_prefix() {

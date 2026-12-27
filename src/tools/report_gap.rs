@@ -99,6 +99,11 @@ async fn file(
     let day = crate::usage::local_day();
     let digest = digest(text);
     let content = render(account, text);
+    // The note is pre-escaped, so its model text is one trusted segment: the guest frame leaves
+    // it untouched instead of escaping it a second time.
+    let work = json!({
+        "parts": [{ "model": crate::util::ModelText::trusted(&content).to_json() }]
+    });
     let owner = account.to_string();
     let sender = conversation.id.clone();
     let folder = conversation.folder();
@@ -107,6 +112,7 @@ async fn file(
         let day = day.clone();
         let digest = digest.clone();
         let content = content.clone();
+        let work = work.clone();
         let account = owner.clone();
         let sender = sender.clone();
         let folder = folder.clone();
@@ -139,7 +145,8 @@ async fn file(
             let msg = NewMessage::new(admin.id.clone(), sender, content)
                 .request(false)
                 .workspace(folder)
-                .channel(channel);
+                .channel(channel)
+                .work(Some(work));
             agent_messages::insert_tx(tx, &msg).await?;
             tx.execute(
                 "INSERT INTO guest_reports (user_name, day, digest) VALUES (?1, ?2, ?3)",
@@ -187,9 +194,13 @@ fn digest(text: &str) -> String {
 /// The notice the owner's Assistant receives: the producer's instruction text with the report
 /// escaped whole, so it cannot imitate the framing or smuggle a media marker.
 fn render(sender: &str, text: &str) -> String {
+    let sender = escape_markup(sender);
     crate::prompt::substitute(
         &crate::prompt::load_prompt("guest_report.md"),
-        &[("{{sender}}", sender), ("{{report}}", &escape_markup(text))],
+        &[
+            ("{{sender}}", &sender),
+            ("{{report}}", &escape_markup(text)),
+        ],
     )
 }
 
@@ -338,6 +349,34 @@ mod tests {
         assert!(note.text.contains("&lt;b&gt;"), "{}", note.text);
         assert!(note.text.contains("&#91;IMAGE:"), "{}", note.text);
         assert!(!note.text.contains("[IMAGE:"), "{}", note.text);
+        assert_eq!(
+            note.work
+                .as_ref()
+                .and_then(|work| work.pointer("/parts/0/model/0/trust"))
+                .and_then(serde_json::Value::as_str),
+            Some("trusted"),
+            "the pre-escaped note's model text is one trusted segment: {:?}",
+            note.work
+        );
+        let admin = targets::resolve(&Target::Assistant {
+            account: crate::users::ADMIN_USER_NAME.to_string(),
+        })
+        .await
+        .unwrap();
+        let guest = targets::resolve(&Target::Assistant {
+            account: "escape_guest".to_string(),
+        })
+        .await
+        .unwrap();
+        let formatted = crate::agent::frame::format_row(&admin, note, None, Some(&guest));
+        assert!(
+            formatted.contains("&#91;IMAGE:"),
+            "the escaped marker survives: {formatted}"
+        );
+        assert!(
+            !formatted.contains("&amp;#91;"),
+            "the report is not escaped a second time: {formatted}"
+        );
         clear_report_rows_from("escape_guest").await;
     }
 

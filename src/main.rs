@@ -1328,17 +1328,24 @@ async fn process_channel_message(msg: ChannelMessage) {
     let mut links = mahbot::channels::LinkBudget::per_message();
     let mut incoming_parts = Vec::with_capacity(parts.len());
     let mut pending_notices: Vec<(ChannelMessage, String)> = Vec::new();
-    for ((part, original_content), part_notices) in parts.iter_mut().zip(&originals).zip(notices) {
+    for ((part, original_content), enriched) in parts.iter_mut().zip(&originals).zip(notices) {
         let display_enriched = part
             .display_content
             .clone()
             .unwrap_or_else(|| part.content.clone());
         let display = mahbot::channels::persist_content(original_content, &display_enriched);
-        for notice in part_notices {
+        for notice in enriched.notices {
             pending_notices.push((part.clone(), notice));
         }
         incoming_parts.push(
-            mahbot::channels::prepare_part(part, original_content, display, &mut links).await,
+            mahbot::channels::prepare_part(
+                part,
+                original_content,
+                display,
+                &mut links,
+                enriched.model,
+            )
+            .await,
         );
     }
 

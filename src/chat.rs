@@ -576,13 +576,16 @@ async fn enrich_text(user: &str, raw_text: &str) -> (String, Option<Value>, Vec<
     let mut msg = ChannelMessage::new(user, CHANNEL_CHAT_API, raw_text.to_string());
     msg.workspace = workspace.name.clone();
     let staged = stage_markers(&mut msg).await;
-    let notices = crate::channels::enrich_message(&mut msg, Some(workspace.as_path())).await;
+    let mut enriched = crate::channels::enrich_message(&mut msg, Some(workspace.as_path())).await;
     // A note about an unreadable staged copy names the path the user wrote: the copy is gone.
     for (staged_path, original) in &staged {
         msg.content = msg.content.replace(staged_path, original);
         if let Some(display) = &mut msg.display_content {
             *display = display.replace(staged_path, original);
         }
+        enriched.model = enriched
+            .model
+            .map_text(|t| t.replace(staged_path, original));
     }
     let display_enriched = msg
         .display_content
@@ -594,9 +597,10 @@ async fn enrich_text(user: &str, raw_text: &str) -> (String, Option<Value>, Vec<
         crate::util::strip_data_uris(&display_enriched)
     };
     let mut links = crate::channels::LinkBudget::per_message();
-    let part = crate::channels::prepare_part(&mut msg, raw_text, bubble, &mut links).await;
+    let part =
+        crate::channels::prepare_part(&mut msg, raw_text, bubble, &mut links, enriched.model).await;
     let work = crate::channels::incoming_work(std::slice::from_ref(&part));
-    (part.display, work, notices)
+    (part.display, work, enriched.notices)
 }
 
 /// Copy the local files a text's media markers name into one staging directory and point the
