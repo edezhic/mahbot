@@ -283,19 +283,12 @@ pub(crate) struct BatchMetadata {
     pub(crate) block_len: Option<usize>,
     /// Clear the recorded provider length in this same transaction.
     pub(crate) clear_token_length: bool,
-    /// The version of the leading context block this batch wrote, when it wrote one.
-    pub(crate) context_version: Option<i64>,
 }
 
 impl BatchMetadata {
     #[must_use]
     pub(crate) const fn block_len(mut self, len: Option<usize>) -> Self {
         self.block_len = len;
-        self
-    }
-    #[must_use]
-    pub(crate) const fn context_version(mut self, version: Option<i64>) -> Self {
-        self.context_version = version;
         self
     }
 }
@@ -351,15 +344,6 @@ async fn insert_messages_in_transaction(
             agent_id,
             MetadataColumn::ContextBlockLen,
             Value::Integer(len),
-        )
-        .await?;
-    }
-    if let Some(version) = meta.context_version {
-        set_metadata_value_in_tx(
-            tx,
-            agent_id,
-            MetadataColumn::ContextVersion,
-            Value::Integer(version),
         )
         .await?;
     }
@@ -477,7 +461,6 @@ pub(crate) enum MetadataColumn {
     TokenLength,
     Provider,
     ContextBlockLen,
-    ContextVersion,
     LastActivity,
 }
 
@@ -489,7 +472,6 @@ impl MetadataColumn {
             Self::TokenLength => "token_length",
             Self::Provider => "provider",
             Self::ContextBlockLen => "context_block_len",
-            Self::ContextVersion => "context_version",
             Self::LastActivity => "last_activity",
         }
     }
@@ -561,7 +543,6 @@ impl SessionStore {
         messages: &[ChatMessage],
         block_len: Option<usize>,
         replace_count: bool,
-        context_version: Option<i64>,
     ) -> Result<()> {
         let agent_id = agent_id.to_string();
         let messages = messages.to_vec();
@@ -574,9 +555,7 @@ impl SessionStore {
                     params![agent_id.as_str()],
                 )
                 .await?;
-                let meta = BatchMetadata::default()
-                    .block_len(block_len)
-                    .context_version(context_version);
+                let meta = BatchMetadata::default().block_len(block_len);
                 insert_messages_in_transaction(tx, &agent_id, &messages, meta, replace_count).await
             })
         })
@@ -979,7 +958,7 @@ pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
             let now = db::now();
             tx.execute(
                 "UPDATE session_metadata SET message_count = 0, token_length = 0, \
-                 context_version = 0, provider = NULL, last_activity = ?1 WHERE agent_id = ?2",
+                 provider = NULL, last_activity = ?1 WHERE agent_id = ?2",
                 params![now.as_str(), conversation.as_str()],
             )
             .await?;
@@ -1384,9 +1363,7 @@ mod tests {
             .batch_append_with_context(
                 &agent_id,
                 &[ChatMessage::user("hello"), ChatMessage::assistant("hi")],
-                BatchMetadata::default()
-                    .block_len(Some(2))
-                    .context_version(Some(1)),
+                BatchMetadata::default().block_len(Some(2)),
             )
             .await
             .expect("seed session");
@@ -1429,7 +1406,7 @@ mod tests {
         let rows = store
             .conn
             .query(
-                "SELECT message_count, token_length, context_version \
+                "SELECT message_count, token_length \
                  FROM session_metadata WHERE agent_id = ?1",
                 params![agent_id.clone()],
             )
@@ -1441,7 +1418,6 @@ mod tests {
             rows[0].get::<Option<i64>>(1).expect("token_length"),
             Some(0)
         );
-        assert_eq!(rows[0].get::<i64>(2).expect("context_version"), 0);
         assert_eq!(
             store.get_provider(&agent_id).await,
             None,

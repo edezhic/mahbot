@@ -29,10 +29,6 @@ use crate::{ChatMessage, ChatRole, Role, Workspace};
 
 use super::TranscriptSnapshot;
 
-/// Version of the Manager's cached leading context block: bump when Manager context blocks or its
-/// prompt change, so an existing session rebuilds its block on the next turn.
-const CONTEXT_VERSION: i64 = 1;
-
 #[derive(Default)]
 pub(crate) struct Session {
     history: Vec<ChatMessage>,
@@ -169,9 +165,7 @@ impl Session {
                 .await;
             let block_len = msgs.len();
             msgs.extend(frames);
-            let meta = super::BatchMetadata::default()
-                .block_len(Some(block_len))
-                .context_version(Some(CONTEXT_VERSION));
+            let meta = super::BatchMetadata::default().block_len(Some(block_len));
             crate::session::store()
                 .batch_append_with_context(agent_id, &msgs, meta)
                 .await?;
@@ -455,13 +449,7 @@ impl Session {
 
         // Persist the compacted history; only on success does the in-memory history follow.
         if let Err(e) = crate::session::store()
-            .replace_messages(
-                agent_id,
-                &compacted,
-                Some(context_block_len),
-                true,
-                Some(CONTEXT_VERSION),
-            )
+            .replace_messages(agent_id, &compacted, Some(context_block_len), true)
             .await
         {
             tracing::error!(
