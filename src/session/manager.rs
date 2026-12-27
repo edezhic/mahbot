@@ -449,7 +449,14 @@ impl Session {
 
         // Persist the compacted history; only on success does the in-memory history follow.
         if let Err(e) = crate::session::store()
-            .replace_messages(agent_id, &compacted, Some(context_block_len), true)
+            .replace_messages(
+                agent_id,
+                &compacted,
+                super::BatchMetadata::default()
+                    .block_len(Some(context_block_len))
+                    .clear_token_length(true),
+                true,
+            )
             .await
         {
             tracing::error!(

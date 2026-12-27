@@ -291,6 +291,12 @@ impl BatchMetadata {
         self.block_len = len;
         self
     }
+
+    #[must_use]
+    pub(crate) const fn clear_token_length(mut self, clear: bool) -> Self {
+        self.clear_token_length = clear;
+        self
+    }
 }
 
 /// Row insert shared by the append and settle paths.
@@ -541,7 +547,7 @@ impl SessionStore {
         &self,
         agent_id: &str,
         messages: &[ChatMessage],
-        block_len: Option<usize>,
+        meta: BatchMetadata,
         replace_count: bool,
     ) -> Result<()> {
         let agent_id = agent_id.to_string();
@@ -555,7 +561,6 @@ impl SessionStore {
                     params![agent_id.as_str()],
                 )
                 .await?;
-                let meta = BatchMetadata::default().block_len(block_len);
                 insert_messages_in_transaction(tx, &agent_id, &messages, meta, replace_count).await
             })
         })
@@ -880,9 +885,20 @@ impl SessionStore {
 
     /// The provider-reported token length recorded for a conversation.
     pub(crate) async fn get_token_length(&self, agent_id: &str) -> Option<u64> {
-        self.get_metadata_value(agent_id, MetadataColumn::TokenLength)
+        let column = MetadataColumn::TokenLength.as_str();
+        let rows = self
+            .conn
+            .query(
+                &format!("SELECT {column} FROM session_metadata WHERE agent_id = ?1"),
+                params![agent_id],
+            )
             .await
-            .and_then(|raw| raw.parse::<u64>().ok())
+            .ok()?;
+        rows.first()?
+            .get::<Option<i64>>(0)
+            .ok()
+            .flatten()
+            .and_then(|value| u64::try_from(value).ok())
     }
 
     async fn set_metadata_value(
@@ -1261,6 +1277,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn token_length_reads_the_integer_column_and_clears_with_compaction() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let agent_id = format!("session_tokens_{}", crate::generate_id());
+        let store = crate::session::store();
+        store
+            .batch_append(&agent_id, &[ChatMessage::user("old")])
+            .await
+            .expect("seed session");
+        store
+            .set_token_length(&agent_id, Some(250_000))
+            .await
+            .expect("seed token length");
+        assert_eq!(store.get_token_length(&agent_id).await, Some(250_000));
+
+        store
+            .replace_messages(
+                &agent_id,
+                &[ChatMessage::system("summary"), ChatMessage::user("kept")],
+                BatchMetadata::default()
+                    .block_len(Some(1))
+                    .clear_token_length(true),
+                true,
+            )
+            .await
+            .expect("replace with compaction");
+        assert_eq!(store.get_token_length(&agent_id).await, None);
+        let rows = store
+            .conn
+            .query(
+                "SELECT message_count FROM session_metadata WHERE agent_id = ?1",
+                params![agent_id.clone()],
+            )
+            .await
+            .expect("read metadata");
+        assert_eq!(rows[0].get::<i64>(0).expect("message count"), 2);
+
+        store
+            .set_token_length(&agent_id, None)
+            .await
+            .expect("clear token length");
+        assert_eq!(store.get_token_length(&agent_id).await, None);
+        store.delete(&agent_id).await.expect("cleanup");
+    }
+    #[tokio::test]
     async fn rewrite_message_at_changes_only_the_addressed_row() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let agent_id = format!("session_rewrite_{}", crate::generate_id());
@@ -1418,6 +1478,7 @@ mod tests {
             rows[0].get::<Option<i64>>(1).expect("token_length"),
             Some(0)
         );
+        assert_eq!(store.get_token_length(&agent_id).await, Some(0));
         assert_eq!(
             store.get_provider(&agent_id).await,
             None,
