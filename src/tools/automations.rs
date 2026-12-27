@@ -192,6 +192,15 @@ fn add_properties() -> serde_json::Map<String, serde_json::Value> {
     properties
 }
 
+/// An optional string argument trimmed; empty counts as absent, and a present non-string reads as
+/// absent (the lenient `get_opt_str` contract).
+fn optional_trimmed(args: &serde_json::Value, key: &str) -> Option<String> {
+    super::get_opt_str(args, key)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+}
+
 /// The `add` action: arms an automation, its trigger and, when it names one, its custom role.
 async fn run_add(args: serde_json::Value) -> Result<String> {
     // The shell-command arm was removed: refuse the parameter rather than quietly arming a plain
@@ -205,15 +214,9 @@ async fn run_add(args: serde_json::Value) -> Result<String> {
     }
     let ident = identity()?;
     let text = super::get_str(&args, "text")?;
-    let fire_at = super::get_opt_str(&args, "fire_at")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let fire_at = optional_trimmed(&args, "fire_at");
     let interval_seconds = super::get_opt_u64(&args, "interval_seconds")?;
-    let daily_time = super::get_opt_str(&args, "daily_time")
-        .map(str::trim)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string);
+    let daily_time = optional_trimmed(&args, "daily_time");
     let schedule = match (fire_at, interval_seconds, daily_time) {
         (Some(fire), None, None) => Schedule::OneShot(fire),
         (None, Some(interval), None) => Schedule::Periodic(interval),
@@ -248,15 +251,10 @@ async fn run_add(args: serde_json::Value) -> Result<String> {
 
 /// An empty value counts as absent; `identifier`/`workspace` without a `role` are a caller error.
 fn read_target(args: &serde_json::Value) -> Result<Option<AutomationTarget>> {
-    let normalized = |key: &str| {
-        super::get_opt_str(args, key)
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_string)
-    };
-    let Some(role) = normalized("role") else {
+    let Some(role) = optional_trimmed(args, "role") else {
         anyhow::ensure!(
-            normalized("identifier").is_none() && normalized("workspace").is_none(),
+            optional_trimmed(args, "identifier").is_none()
+                && optional_trimmed(args, "workspace").is_none(),
             "usage: `identifier` and `workspace` only apply to an automation addressed to a custom \
              role — pass `role` too"
         );
@@ -264,8 +262,8 @@ fn read_target(args: &serde_json::Value) -> Result<Option<AutomationTarget>> {
     };
     Ok(Some(AutomationTarget {
         role,
-        identifier: normalized("identifier"),
-        workspace: normalized("workspace"),
+        identifier: optional_trimmed(args, "identifier"),
+        workspace: optional_trimmed(args, "workspace"),
     }))
 }
 
@@ -884,6 +882,16 @@ mod tests {
             None
         );
         assert_eq!(object_action_name(&json!({"action": "list"})), None);
+    }
+
+    #[test]
+    fn optional_trimmed_treats_empty_and_non_string_as_absent() {
+        let args = json!({"a": "  value  ", "b": "   ", "c": 42, "d": null});
+        assert_eq!(optional_trimmed(&args, "a"), Some("value".to_string()));
+        assert_eq!(optional_trimmed(&args, "b"), None);
+        assert_eq!(optional_trimmed(&args, "c"), None);
+        assert_eq!(optional_trimmed(&args, "d"), None);
+        assert_eq!(optional_trimmed(&args, "missing"), None);
     }
 
     #[test]

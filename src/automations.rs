@@ -423,14 +423,17 @@ pub(crate) async fn add_automation(
 
     let (kind, interval_secs, daily_time, next_fire_at) = match schedule {
         Schedule::OneShot(fire) => {
-            let fire = db::parse_utc_timestamp(&fire)
-                .map(|dt| dt.to_rfc3339())
-                .with_context(|| format!("Invalid RFC3339/ISO-8601 fire time: {fire} — pass a UTC timestamp like 2026-08-28T10:30:00Z"))?;
+            let fire_dt = db::parse_utc_timestamp(&fire).with_context(|| {
+                format!(
+                    "Invalid RFC3339/ISO-8601 fire time: {fire} — pass a UTC timestamp like \
+                     2026-08-28T10:30:00Z"
+                )
+            })?;
             anyhow::ensure!(
-                db::parse_utc_timestamp(&fire)? > db::parse_utc_timestamp(&db::now())?,
+                fire_dt > db::parse_utc_timestamp(&db::now())?,
                 "Cannot set an automation for a time in the past: pass a future RFC3339/ISO-8601 UTC time (convert the user's local time to UTC)"
             );
-            ("one-shot", None, None, fire)
+            ("one-shot", None, None, fire_dt.to_rfc3339())
         }
         Schedule::Periodic(interval) => {
             anyhow::ensure!(
@@ -1364,6 +1367,11 @@ async fn defer_trigger_attempt(automation: &Automation, trigger: &StoredTrigger)
     Ok(())
 }
 
+/// A check's output clipped to the tool-output budget for the notification.
+fn clipped_check_output(text: &str) -> String {
+    crate::util::truncate_sandwich(text, crate::util::TOOL_OUTPUT_BUDGET_CHARS, "check output")
+}
+
 /// Decide the delivery for a finished evaluation: `None` stays silent; `Some` is the rendered
 /// `<automation-notification>` with the text, the trigger, the status line, the deletion note and
 /// the check's output. `deletion` carries the result of [`mark_automation_removed_tx`], `None` when
@@ -1384,11 +1392,7 @@ fn trigger_notification(
                 format!("The check FAILED ({}).", outcome.detail)
             };
             let shown = if !outcome.output.is_empty() {
-                crate::util::truncate_sandwich(
-                    &outcome.output,
-                    crate::util::TOOL_OUTPUT_BUDGET_CHARS,
-                    "check output",
-                )
+                clipped_check_output(&outcome.output)
             } else if outcome.has_output {
                 // Escape-only output: reported, so it woke the assistant, but nothing readable
                 // survives the ANSI strip — the notice must not call that "no output".
@@ -1405,14 +1409,7 @@ fn trigger_notification(
         // rather than inventing a status the tool never gave.
         TriggerOutcome::Answered(answer) => (
             "The check reported:".to_string(),
-            format!(
-                "\n{}",
-                crate::util::truncate_sandwich(
-                    answer,
-                    crate::util::TOOL_OUTPUT_BUDGET_CHARS,
-                    "check output",
-                )
-            ),
+            format!("\n{}", clipped_check_output(answer)),
         ),
     };
     let deletion_line = match deletion {
