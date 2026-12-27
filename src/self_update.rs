@@ -1797,6 +1797,21 @@ fn handoff_args() -> Vec<std::ffi::OsString> {
     }
 }
 
+/// Mark a replacement command as the update hand-off ([`HANDOFF_ENV`]) and as the replacement of
+/// a hidden window when the one it replaces was hidden ([`START_HIDDEN_ENV`]) — the environment
+/// both hand-off paths share.
+fn mark_handoff(cmd: &mut std::process::Command) {
+    cmd.env(HANDOFF_ENV, "1");
+    cmd.env(
+        START_HIDDEN_ENV,
+        if crate::gui::app_window::hidden() {
+            "1"
+        } else {
+            "0"
+        },
+    );
+}
+
 /// Hand this process over to the new binary, keeping the PID — how an update restarts a service
 /// under a systemd unit: a unit tracks its main process by PID, so handing over to a detached child
 /// would see the unit go inactive and a later `systemctl start` refused by the lock just released.
@@ -1815,15 +1830,7 @@ fn exec_in_place(binary_path: &Path) -> std::io::Error {
 
     let mut cmd = std::process::Command::new(binary_path);
     cmd.args(&args);
-    cmd.env(HANDOFF_ENV, "1");
-    cmd.env(
-        START_HIDDEN_ENV,
-        if crate::gui::app_window::hidden() {
-            "1"
-        } else {
-            "0"
-        },
-    );
+    mark_handoff(&mut cmd);
     // `exec` closes nothing it was not told to: the new image inherits the store connections, the
     // CDC writer and the IPC listener.
     #[cfg(target_os = "linux")]
@@ -1890,15 +1897,7 @@ fn spawn_new_instance_from(binary_path: &Path) -> Result<()> {
 
     let mut cmd = std::process::Command::new(binary_path);
     cmd.args(&args);
-    cmd.env(HANDOFF_ENV, "1");
-    cmd.env(
-        START_HIDDEN_ENV,
-        if crate::gui::app_window::hidden() {
-            "1"
-        } else {
-            "0"
-        },
-    );
+    mark_handoff(&mut cmd);
 
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
