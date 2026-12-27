@@ -713,12 +713,7 @@ async fn open_remote(
         Consent::new(&row.name).serve_with_lifecycle(transport, lifecycle()),
     )
     .await
-    .map_err(|_| StartFailure {
-        error: anyhow::anyhow!("the server at {} did not answer in time", row.target),
-        sign_in_required: false,
-        used: None,
-        stale: false,
-    })?;
+    .map_err(|_| anyhow::anyhow!("the server at {} did not answer in time", row.target))?;
     match service {
         Ok(service) => {
             // The credential this transport carries, read back because the token above may have
@@ -739,17 +734,13 @@ async fn open_remote(
             // authorization refusal.
             let retired = !sign_in_required && transport::is_retired_transport(&row.target).await;
             if retired {
-                return Err(StartFailure {
-                    error: anyhow::anyhow!(
-                        "the server at {} speaks only the retired 2024-11-05 HTTP+SSE transport, \
-                         which this client does not speak — it must offer the current Streamable \
-                         HTTP transport",
-                        row.target
-                    ),
-                    sign_in_required: false,
-                    used: None,
-                    stale: false,
-                });
+                return Err(anyhow::anyhow!(
+                    "the server at {} speaks only the retired 2024-11-05 HTTP+SSE transport, \
+                     which this client does not speak — it must offer the current Streamable \
+                     HTTP transport",
+                    row.target
+                )
+                .into());
             }
             Err(StartFailure {
                 sign_in_required,

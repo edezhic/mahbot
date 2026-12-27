@@ -248,6 +248,15 @@ pub(crate) async fn clear_field(owner: &super::store::WriteClaim, field: &str) -
     Ok(true)
 }
 
+/// The OAuth fields a sign-out drops, in the order [`clear_all`] deletes them.
+const OAUTH_FIELDS: [&str; 5] = [
+    "access_token",
+    "refresh_token",
+    "expires_at",
+    "token_endpoint",
+    "scope",
+];
+
 pub(crate) async fn clear_all(
     owner: &super::store::WriteClaim,
     env_keys: &[String],
@@ -257,16 +266,10 @@ pub(crate) async fn clear_all(
     }
     let server = owner.name();
     let store = config_db::store();
-    for field in [
-        "token",
-        "client_id",
-        "client_secret",
-        "access_token",
-        "refresh_token",
-        "expires_at",
-        "token_endpoint",
-        "scope",
-    ] {
+    for field in ["token", "client_id", "client_secret"]
+        .into_iter()
+        .chain(OAUTH_FIELDS)
+    {
         store.delete_kv(&key(server, field)).await?;
     }
     for variable in env_keys {
@@ -282,13 +285,7 @@ pub(crate) async fn clear_tokens(owner: &super::store::WriteClaim) -> Result<boo
         return Ok(false);
     }
     let store = config_db::store();
-    for field in [
-        "access_token",
-        "refresh_token",
-        "expires_at",
-        "token_endpoint",
-        "scope",
-    ] {
+    for field in OAUTH_FIELDS {
         store.delete_kv(&key(owner.name(), field)).await?;
     }
     Ok(true)

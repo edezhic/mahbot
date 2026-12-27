@@ -287,6 +287,14 @@ fn bump() {
     revision().send_modify(|revision| *revision += 1);
 }
 
+/// Bump the revision when the write changed a row, and report whether it did.
+fn bump_if(changed: u64) -> bool {
+    if changed > 0 {
+        bump();
+    }
+    changed > 0
+}
+
 /// Whether a write with this standing may land: an owner action always; a background claim only
 /// while the record still describes the same server.
 pub(crate) async fn claim_holds(claim: &WriteClaim) -> bool {
@@ -396,10 +404,7 @@ impl McpServerStore {
             .conn
             .execute("DELETE FROM mcp_servers WHERE name = ?1", db::params![name])
             .await?;
-        if changed > 0 {
-            bump();
-        }
-        Ok(changed > 0)
+        Ok(bump_if(changed))
     }
 
     /// Set a connection's state and last error, if `owner` still holds it. A disabled connection
@@ -425,10 +430,7 @@ impl McpServerStore {
                 db::params![owner.name(), state.as_str(), last_error, db::now()],
             )
             .await?;
-        if changed > 0 {
-            bump();
-        }
-        Ok(changed > 0)
+        Ok(bump_if(changed))
     }
 
     /// A connection whose live handle was dropped is "not started" again, or `tools` would print
@@ -447,10 +449,7 @@ impl McpServerStore {
                 db::params![name, ServerState::NotStarted.as_str(), db::now()],
             )
             .await?;
-        if changed > 0 {
-            bump();
-        }
-        Ok(changed > 0)
+        Ok(bump_if(changed))
     }
 
     /// Turn a disabled connection back on — the one write that may leave the disabled state.
@@ -498,10 +497,7 @@ impl McpServerStore {
                 ],
             )
             .await?;
-        if changed > 0 {
-            bump();
-        }
-        Ok(changed > 0)
+        Ok(bump_if(changed))
     }
 
     pub(crate) async fn set_tool_enabled(
