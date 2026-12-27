@@ -264,13 +264,8 @@ async fn write_discovery_answer(
     label: &str,
     answer: Option<&str>,
 ) -> Result<AnswerWrite> {
-    let Some(text) = answer else {
-        return Ok(AnswerWrite::Stored);
-    };
-    let text = text.trim();
-    if label == "general" {
-        storage.set_general_context(workspace, text).await?;
-    } else if label == DIAGNOSTICS_ROLE {
+    let text = answer.unwrap_or("").trim();
+    if label == DIAGNOSTICS_ROLE {
         let Ok(cmds) = crate::util::json::parse_fenced_json::<crate::DiagnosticsCommands>(text)
         else {
             return Ok(AnswerWrite::Rejected(
@@ -278,6 +273,12 @@ async fn write_discovery_answer(
             ));
         };
         storage.set_diagnostics(workspace, &cmds).await?;
+    } else if text.is_empty() {
+        return Ok(AnswerWrite::Rejected(format!(
+            "discovery returned an empty answer for '{label}'"
+        )));
+    } else if label == "general" {
+        storage.set_general_context(workspace, text).await?;
     } else {
         storage.set_context(workspace, label, text).await?;
     }
@@ -463,9 +464,10 @@ async fn apply_discovery_outcome(
             }
         }
         DiscoveryPassOutcome::Deferred => {
-            if set_analyzing_status(storage, ws_name, &WorkspaceStatus::Pending).await? {
-                record_pending_pickup_cooldown(ws_name);
-            }
+            // Arm the cooldown BEFORE the status write, so no poll sees `pending` unarmed and
+            // spawns a duplicate pass.
+            record_pending_pickup_cooldown(ws_name);
+            set_analyzing_status(storage, ws_name, &WorkspaceStatus::Pending).await?;
         }
         DiscoveryPassOutcome::Failed => {
             if set_analyzing_status(storage, ws_name, &WorkspaceStatus::Failed).await? {
@@ -601,11 +603,16 @@ static PENDING_PICKUP_COOLDOWNS: LazyLock<std::sync::Mutex<HashMap<String, Picku
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
 /// Arm the escalating cooldown for a provider-class failure, so the pickup waits before claiming
-/// `ws_name` again. Success, manual rediscover, delete and re-add reset it.
+/// `ws_name` again. Idempotent while a cooldown is already active, so retries and concurrent
+/// settles do not escalate it further. Success, manual rediscover, delete and re-add reset it.
 fn record_pending_pickup_cooldown(ws_name: &str) {
     let mut map = PENDING_PICKUP_COOLDOWNS.lock().unwrap_poison();
+    let now = Instant::now();
+    if map.get(ws_name).is_some_and(|c| now < c.deadline) {
+        return;
+    }
     let attempts = map.get(ws_name).map_or(0, |c| c.attempts) + 1;
-    let deadline = Instant::now() + pending_pickup_cooldown_duration(attempts);
+    let deadline = now + pending_pickup_cooldown_duration(attempts);
     map.insert(ws_name.to_string(), PickupCooldown { deadline, attempts });
 }
 
@@ -2488,5 +2495,96 @@ mod tests {
             Some("0123456789abcdef0123456789abcdef01234567")
         );
         cleanup_discovery(&name, &[general.id]).await;
+    }
+
+    #[tokio::test]
+    async fn an_empty_discovery_answer_fails_the_pass() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let dir = tempfile::tempdir().unwrap();
+        let name = format!("ws_disc_empty_{}", crate::generate_id().replace('-', "_"));
+        crate::util::test::create_test_workspace(dir.path().to_str().unwrap(), &name).await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE workspaces SET status = 'analyzing', discovery_generation = 12 WHERE name = ?1",
+            db::params![name.as_str()],
+        )
+        .await
+        .expect("analyzing workspace");
+        let general = seed_discovery_conversation(&name, "general").await;
+        let qa = seed_discovery_conversation(&name, "qa").await;
+        let (general_row, _) = seed_discovery_row(&general.id, &name, 12, Some(12)).await;
+        let (qa_row, qa_work) = seed_discovery_row(&qa.id, &name, 12, Some(12)).await;
+        set_row_status(general_row, "done", None).await;
+        set_row_status(qa_row, "done", Some("   \n  ")).await;
+        persist_discovery_answer(&qa, qa_row, Some("   \n  "), Some(&qa_work))
+            .await
+            .expect("persist the empty answers");
+        assert_eq!(
+            store().get_by_name(&name).await.unwrap().unwrap().status,
+            WorkspaceStatus::Failed,
+            "empty role or general answers fail the pass"
+        );
+        assert!(
+            store().get_general_context(&name).await.unwrap().is_none(),
+            "no empty general context is stored"
+        );
+        assert!(
+            store().get_context(&name, "qa").await.unwrap().is_none(),
+            "no empty role context is stored"
+        );
+        for row_id in [general_row, qa_row] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .unwrap()
+                .unwrap();
+            assert_eq!(row.status, crate::agent_messages::Status::Failed);
+            assert_ne!(
+                row.work
+                    .as_ref()
+                    .and_then(|work| work.get("transient"))
+                    .and_then(serde_json::Value::as_bool),
+                Some(true),
+                "an empty answer is a genuine failure"
+            );
+        }
+        cleanup_discovery(&name, &[general.id, qa.id]).await;
+    }
+
+    #[test]
+    fn cooldown_arming_is_idempotent_while_active() {
+        let name = format!("ws_cd_{}", crate::generate_id().replace('-', "_"));
+        clear_pending_pickup_cooldown(&name);
+        record_pending_pickup_cooldown(&name);
+        let first = *PENDING_PICKUP_COOLDOWNS
+            .lock()
+            .unwrap_poison()
+            .get(&name)
+            .expect("armed");
+        record_pending_pickup_cooldown(&name);
+        let second = *PENDING_PICKUP_COOLDOWNS
+            .lock()
+            .unwrap_poison()
+            .get(&name)
+            .expect("armed");
+        assert_eq!(first.attempts, 1);
+        assert_eq!(second.attempts, 1, "an active cooldown does not escalate");
+        assert_eq!(first.deadline, second.deadline);
+
+        {
+            let mut map = PENDING_PICKUP_COOLDOWNS.lock().unwrap_poison();
+            map.get_mut(&name).expect("armed").deadline = Instant::now() - Duration::from_secs(1);
+        }
+        record_pending_pickup_cooldown(&name);
+        let third = *PENDING_PICKUP_COOLDOWNS
+            .lock()
+            .unwrap_poison()
+            .get(&name)
+            .expect("armed");
+        assert_eq!(
+            third.attempts, 2,
+            "an expired cooldown escalates on the next failure"
+        );
+        assert!(pending_pickup_cooldown_active(&name));
+        clear_pending_pickup_cooldown(&name);
     }
 }

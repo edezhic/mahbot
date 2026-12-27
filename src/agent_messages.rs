@@ -1612,6 +1612,9 @@ struct TurnCommit {
     applied: bool,
     /// Every settled discovery row's own answer and work.
     discovery: Vec<DiscoveryAnswer>,
+    /// The first done row of a settled maintainer round, whose recommendations are extracted
+    /// after commit.
+    maintainer_row: Option<i64>,
 }
 
 /// One settled request row's place in the turn's delivery order.
@@ -1939,11 +1942,21 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             } else {
                 Vec::new()
             };
+            let maintainer_row: Option<i64> = if conv_ref.kind == Kind::Maintainer {
+                settled_now
+                    .iter()
+                    .filter(|settled_row| settled_row.status == Status::Done)
+                    .map(|settled_row| settled_row.row.id)
+                    .min()
+            } else {
+                None
+            };
             Ok::<TurnCommit, anyhow::Error>(TurnCommit {
                 deliveries: written,
                 cleanup_works,
                 applied: !settled_now.is_empty(),
                 discovery,
+                maintainer_row,
             })
         })
     })
@@ -1973,6 +1986,10 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 );
             }
         }
+    }
+    // A maintainer round that settled done carries its observations into the next run.
+    if let Some(row_id) = commit.maintainer_row {
+        crate::agent::maintainer::extract_recommendations_after_round(&conversation, row_id).await;
     }
     Ok(commit.deliveries)
 }

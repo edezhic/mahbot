@@ -246,10 +246,10 @@ enum TurnRetry {
 
 /// Marks a conversation live while a drained batch is processed, and removes it however the turn
 /// ends — normally or by panic.
-struct TurnGuard(String);
+pub(crate) struct TurnGuard(String);
 
 impl TurnGuard {
-    fn new(conversation: &str) -> Self {
+    pub(crate) fn new(conversation: &str) -> Self {
         LIVE_TURNS
             .lock()
             .unwrap_poison()

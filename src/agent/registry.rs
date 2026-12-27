@@ -518,6 +518,7 @@ pub(crate) fn call_kind_label(kind: &str) -> &'static str {
         "research_wrap_up" => "Research wrap-up",
         "research_orchestrator" => "Research orchestrator",
         "extract" => "Answer extraction",
+        "maintainer_recommendations" => "Maintainer recommendations",
         "ask" => "Command-line question",
         COMMAND_LINE_CALL => "Command line",
         _ => "Other LLM work",
