@@ -512,7 +512,7 @@ pub(crate) fn call_kind_label(kind: &str) -> &'static str {
         "synthesize" => "Research synthesis",
         "decompose_merge" => "Research plan merge",
         "gap_extract" => "Research gap extraction",
-        "abstain_check" => "Research answerability check",
+        "abstain_check" => "Research claim verification",
         "claim_annotate" => "Research claim annotation",
         "confirm_links" => "Research link confirmation",
         "research_wrap_up" => "Research wrap-up",
@@ -695,6 +695,10 @@ mod tests {
     #[test]
     fn call_kind_labels_never_leak_raw_names() {
         assert_eq!(call_kind_label("consolidate"), "Analyze consolidation");
+        assert_eq!(
+            call_kind_label("abstain_check"),
+            "Research claim verification"
+        );
         assert_eq!(call_kind_label(COMMAND_LINE_CALL), "Command line");
         assert_eq!(call_kind_label("some_future_kind"), "Other LLM work");
     }

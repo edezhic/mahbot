@@ -12,10 +12,6 @@ A research team is answering the question below. You are responsible for ONE sub
 
 {{evidence_needed}}
 
-# Queries Already Asked (do not repeat these verbatim)
-
-{{query_ledger}}
-
 # Scratch Workspace
 
 This run has a temporary per-run folder you may use for scratch files
@@ -25,5 +21,4 @@ This run has a temporary per-run folder you may use for scratch files
 
 Rules:
 - Research your sub-question deeply and report load-bearing claims with sources.
-- Do not repeat queries already asked (list above).
 - If part of the sub-question is unanswerable with available evidence, say so plainly — what remains unanswered — rather than fabricating.

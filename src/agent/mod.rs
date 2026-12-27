@@ -1,9 +1,9 @@
 //! One agent's turn: from the rows drained for its conversation to a finalized session through
 //! every tool round in between, plus the role/toolset metadata a turn is built from
 //! (`run_conversation_turn`). Submodules own what a running agent reads and publishes (`role`,
-//! `registry`, `frame`, `conversation_loop`), the code engines (`run_engine`, `chain_engine`) and
-//! the shared reasoning-only continuation (`continuation`) — not the conversation store of
-//! [`crate::session`].
+//! `registry`, `frame`, `conversation_loop`), the code engines (`run_engine`, `chain_engine`), the
+//! deep-research machinery (`research`) and the shared reasoning-only continuation (`continuation`)
+//! — not the conversation store of [`crate::session`].
 
 use std::sync::Arc;
 use std::time::Instant;
@@ -27,6 +27,7 @@ pub(crate) mod frame;
 pub(crate) mod live_state;
 pub mod maintainer;
 pub mod registry;
+pub(crate) mod research;
 pub(crate) mod role;
 pub(crate) mod run_engine;
 pub(crate) mod skills;

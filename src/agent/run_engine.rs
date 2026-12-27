@@ -21,84 +21,25 @@ use crate::util::json::{parse_fenced_json, try_repair_json};
 
 /// How many analyst slots a quick analyze round places.
 const QUICK_SLOTS: usize = 2;
-/// How many gap rounds deep research runs before synthesis.
-const MAX_GAP_ROUNDS: usize = 2;
-/// The synthesis answer's target character band.
-const SYNTHESIS_MIN_CHARS: usize = 800;
-const SYNTHESIS_MAX_CHARS: usize = 2400;
 /// The `work` key of the quick analyze checkpoint.
 const QUICK_WORK_KEY: &str = "quick";
-/// The `work` key of the deep research checkpoint.
-const RESEARCH_WORK_KEY: &str = "research";
 
 /// One sub-agent slot of a run stage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResearchSlot {
-    step: i64,
-    role: String,
-    task: String,
+pub(crate) struct ResearchSlot {
+    pub(crate) step: i64,
+    pub(crate) role: String,
+    pub(crate) task: String,
     /// The row's `work`: its extraction schema and guidance, when the answer is turned into JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    work: Option<Value>,
-}
-
-/// The deep research run's checkpoint, stored in `work.research`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct ResearchState {
-    /// `round1`, `gap` or `synthesis`.
-    stage: String,
-    /// Gap round index (0, 1).
-    #[serde(default)]
-    round: usize,
-    /// Accumulated round answers.
-    #[serde(default)]
-    findings: Vec<String>,
-    /// Parsed `unanswered` aspects from the findings JSON, when readable.
-    #[serde(default)]
-    open_questions: Vec<String>,
-    /// Next step number to assign to a slot.
-    #[serde(default)]
-    next_step: i64,
-    /// The current stage's slots, joined by step number.
-    #[serde(default)]
-    slots: Vec<ResearchSlot>,
-    /// Whether the claim verifier has been considered (placed or skipped).
-    #[serde(default)]
-    verifier_placed: bool,
-    /// The claim verifier slot, while it is being joined.
+    pub(crate) work: Option<Value>,
+    /// A per-slot workspace override (e.g. the run folder for the prototyping worker).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    verifier: Option<ResearchSlot>,
-}
-
-impl ResearchState {
-    fn new() -> Self {
-        Self {
-            stage: "round1".to_string(),
-            round: 0,
-            findings: Vec::new(),
-            open_questions: Vec::new(),
-            next_step: 0,
-            slots: Vec::new(),
-            verifier_placed: false,
-            verifier: None,
-        }
-    }
-
-    #[expect(clippy::ref_option)]
-    fn from_work(work: &Option<Value>) -> Option<Self> {
-        let value = work.as_ref()?.get(RESEARCH_WORK_KEY)?.clone();
-        serde_json::from_value(value).ok()
-    }
-
-    fn next_step(&mut self) -> i64 {
-        let step = self.next_step;
-        self.next_step += 1;
-        step
-    }
+    pub(crate) workspace: Option<String>,
 }
 
 /// What one engine tick produced.
-enum Outcome {
+pub(crate) enum Outcome {
     Pending,
     Done(String),
     Failed(String),
@@ -106,7 +47,7 @@ enum Outcome {
 }
 
 /// What a slot join produced.
-enum SlotOutcome {
+pub(crate) enum SlotOutcome {
     Pending,
     Done {
         answer: String,
@@ -137,7 +78,7 @@ pub(crate) async fn run(conv: &Conversation) {
         }
         let analysis = agent_messages::work_analysis(&row.work).unwrap_or("quick");
         let outcome = if analysis == "deep" {
-            run_deep(conv, &row).await
+            crate::agent::research::run_deep(conv, &row).await
         } else {
             run_quick(conv, &row).await
         };
@@ -304,6 +245,7 @@ fn quick_slots(text: &str) -> Vec<ResearchSlot> {
                 role: "analyst".to_string(),
                 task,
                 work: None,
+                workspace: None,
             }
         })
         .collect()
@@ -327,7 +269,7 @@ fn checkpoint_work<T: Serialize>(
 }
 
 /// Persist a run checkpoint in the row's `work` JSON in one transaction.
-async fn save_checkpoint<T: Serialize>(
+pub(crate) async fn save_checkpoint<T: Serialize>(
     row_id: i64,
     base: Option<&Value>,
     key: &str,
@@ -379,16 +321,7 @@ async fn run_quick_analysts(
             continue;
         }
         let slot = state.analysts[i].slot.clone();
-        match join_slot(
-            row,
-            conv,
-            slot.step,
-            &slot.role,
-            &slot.task,
-            slot.work.as_ref(),
-        )
-        .await?
-        {
+        match join_slot(row, conv, &slot).await? {
             SlotOutcome::Pending => pending = true,
             SlotOutcome::Stopped => return Ok(Outcome::Stopped),
             SlotOutcome::Done {
@@ -509,6 +442,7 @@ async fn run_quick_consolidate(
                             "extraction/verify.md",
                             true,
                         )),
+                        workspace: None,
                     },
                     claim: target.claim,
                 });
@@ -920,16 +854,7 @@ async fn run_quick_verify(
     let mut results: Vec<(String, String, String)> = Vec::new();
     for verifier in &state.verifiers {
         let slot = verifier.slot.clone();
-        match join_slot(
-            row,
-            conv,
-            slot.step,
-            &slot.role,
-            &slot.task,
-            slot.work.as_ref(),
-        )
-        .await?
-        {
+        match join_slot(row, conv, &slot).await? {
             SlotOutcome::Pending => pending = true,
             SlotOutcome::Stopped => return Ok(Outcome::Stopped),
             SlotOutcome::Done { answer, .. } => {
@@ -1000,7 +925,7 @@ fn render_verification_section(results: &[(String, String, String)]) -> String {
 }
 /// The `work` of a slot row whose answer is turned into JSON after the round: the shape, the
 /// instruction of what the answer means, and whether a failed extraction keeps the raw answer.
-fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
+pub(crate) fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
     let mut work = json!({
         "schema": schema,
         "guidance": crate::prompt::load_prompt(guidance),
@@ -1011,8 +936,8 @@ fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
     work
 }
 
-/// The findings a research round's answer is turned into: the claims the synthesis and the open
-/// questions read, and what the round could not answer.
+/// The findings a quick-analysis answer is turned into: the claims the consolidation groups, and
+/// what the analyst could not answer.
 fn findings_schema() -> Value {
     json!({
         "type": "object",
@@ -1037,11 +962,6 @@ fn findings_schema() -> Value {
     })
 }
 
-/// The findings extraction of a research round slot: the answer becomes the findings JSON, and a
-/// failed extraction keeps the raw answer.
-fn findings_work() -> Value {
-    extraction_work(&findings_schema(), "extraction/findings.md", true)
-}
 fn verification_schema() -> Value {
     json!({
         "type": "object",
@@ -1059,14 +979,12 @@ fn verification_schema() -> Value {
 /// Join one slot: place its first row, wait, retry a failed row up to three rows, or settle its
 /// answer. A DB error propagates so the sweep retries the run instead of failing it permanently.
 /// A paused workspace starts no new slot row or retry.
-async fn join_slot(
+pub(crate) async fn join_slot(
     row: &AgentMessage,
     run_conv: &Conversation,
-    step: i64,
-    role: &str,
-    task: &str,
-    work: Option<&Value>,
+    slot: &ResearchSlot,
 ) -> anyhow::Result<SlotOutcome> {
+    let step = slot.step;
     if agent_messages::pause_blocks(run_conv).await {
         return Ok(SlotOutcome::Pending);
     }
@@ -1075,7 +993,7 @@ async fn join_slot(
         .await
         .with_context(|| format!("read slot {step} rows"))?;
     let Some(last) = rows.first() else {
-        place_slot(row, run_conv, step, role, task, work, None).await?;
+        place_slot(row, run_conv, slot, None).await?;
         return Ok(SlotOutcome::Pending);
     };
     match last.status {
@@ -1099,7 +1017,7 @@ async fn join_slot(
             if rows.len() >= MAX_SLOT_ROWS {
                 Ok(SlotOutcome::Failed)
             } else {
-                place_slot(row, run_conv, step, role, task, work, Some(last)).await?;
+                place_slot(row, run_conv, slot, Some(last)).await?;
                 Ok(SlotOutcome::Pending)
             }
         }
@@ -1110,22 +1028,20 @@ async fn join_slot(
 async fn place_slot(
     row: &AgentMessage,
     run_conv: &Conversation,
-    step: i64,
-    role: &str,
-    task: &str,
-    work: Option<&Value>,
+    slot: &ResearchSlot,
     previous: Option<&AgentMessage>,
 ) -> anyhow::Result<()> {
-    let workspace = if run_conv.workspace.is_empty() {
-        row.workspace.clone()
-    } else {
-        run_conv.workspace.clone()
+    let workspace = match slot.workspace.as_deref() {
+        Some(workspace) => workspace.to_string(),
+        None if run_conv.workspace.is_empty() => row.workspace.clone(),
+        None => run_conv.workspace.clone(),
     };
     let conn = &crate::session::store().conn;
     let previous_conv = previous.map(|prev| prev.addressee.clone());
-    let role = role.to_string();
-    let task = task.to_string();
-    let work = work.cloned();
+    let step = slot.step;
+    let role = slot.role.clone();
+    let task = slot.task.clone();
+    let work = slot.work.clone();
     let run_conv_id = run_conv.id.clone();
     let account = run_conv.account.clone();
     let channel = row.channel.clone();
@@ -1173,339 +1089,32 @@ async fn place_slot(
     Ok(())
 }
 
-/// Run one tick of a deep research run, checkpointing in `work.research`.
-async fn run_deep(conv: &Conversation, row: &AgentMessage) -> anyhow::Result<Outcome> {
-    let default_exec_dir = crate::run_folders::run_root_path(&row.addressee);
-    let exec_dir =
-        agent_messages::work_exec_dir(&row.work).map_or(default_exec_dir, std::path::PathBuf::from);
-    let exec_dir = exec_dir.display().to_string();
-    if let Err(e) = tokio::fs::create_dir_all(&exec_dir).await {
-        tracing::warn!(
-            row = row.id,
-            dir = %exec_dir,
-            error = %e,
-            "Run engine: could not create the run folder"
-        );
-    }
-    let mut state = ResearchState::from_work(&row.work).unwrap_or_else(ResearchState::new);
-    match state.stage.as_str() {
-        "round1" => deep_round1(conv, row, &exec_dir, &mut state).await,
-        "gap" => deep_gap(conv, row, &exec_dir, &mut state).await,
-        _ => deep_synthesis(conv, row, &mut state).await,
-    }
-}
-
-/// Round 1: two independent research slots (an analyst and a worker) answer the question.
-async fn deep_round1(
-    conv: &Conversation,
-    row: &AgentMessage,
-    exec_dir: &str,
-    state: &mut ResearchState,
-) -> anyhow::Result<Outcome> {
-    if state.slots.is_empty() {
-        let template = crate::prompt::load_prompt("research/round1.md");
-        let task = crate::prompt::substitute(
-            &template,
-            &[
-                ("{{question}}", row.text.as_str()),
-                ("{{sub_question}}", row.text.as_str()),
-                ("{{evidence_needed}}", "primary sources and concrete facts"),
-                ("{{query_ledger}}", "none"),
-                ("{{run_root}}", exec_dir),
-            ],
-        );
-        let work = findings_work();
-        for role in ["analyst", "worker"] {
-            let step = state.next_step();
-            state.slots.push(ResearchSlot {
-                step,
-                role: role.to_string(),
-                task: task.clone(),
-                work: Some(work.clone()),
-            });
-        }
-        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-    }
-    let mut answers = Vec::new();
-    let mut pending = false;
-    for slot in &state.slots {
-        match join_slot(
-            row,
-            conv,
-            slot.step,
-            &slot.role,
-            &slot.task,
-            slot.work.as_ref(),
-        )
-        .await?
-        {
-            SlotOutcome::Done { answer, .. } => answers.push(answer),
-            SlotOutcome::Pending => pending = true,
-            SlotOutcome::Stopped => return Ok(Outcome::Stopped),
-            SlotOutcome::Failed => {
-                // Fail open: a research round slot failing three rows does not fail the run.
-                tracing::warn!(
-                    row = row.id,
-                    step = slot.step,
-                    "Run engine: research slot failed; continuing without it"
-                );
-            }
-        }
-    }
-    if pending {
-        return Ok(Outcome::Pending);
-    }
-    state.findings.extend(answers);
-    update_open_questions(state);
-    state.stage = "gap".to_string();
-    state.round = 0;
-    state.slots.clear();
-    save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-    Ok(Outcome::Pending)
-}
-
-/// Gap rounds (0, 1) plus the one-shot claim verifier placed after round 1.
-#[expect(clippy::too_many_lines)]
-async fn deep_gap(
-    conv: &Conversation,
-    row: &AgentMessage,
-    exec_dir: &str,
-    state: &mut ResearchState,
-) -> anyhow::Result<Outcome> {
-    if !state.verifier_placed {
-        state.verifier_placed = true;
-        if let Some(claim) = first_claim(&state.findings) {
-            let task = verify_task(&claim);
-            let step = state.next_step();
-            state.verifier = Some(ResearchSlot {
-                step,
-                role: "analyst".to_string(),
-                task,
-                work: Some(extraction_work(
-                    &verification_schema(),
-                    "extraction/verify.md",
-                    true,
-                )),
-            });
-        }
-        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-    }
-    if let Some(verifier) = state.verifier.clone() {
-        match join_slot(
-            row,
-            conv,
-            verifier.step,
-            &verifier.role,
-            &verifier.task,
-            verifier.work.as_ref(),
-        )
-        .await?
-        {
-            SlotOutcome::Done { answer, .. } => {
-                let evidence = match parse_fenced_json::<VerificationVerdict>(&answer) {
-                    Ok(verdict) => format!(
-                        "Claim verification ({}): {}",
-                        verdict.verdict.trim(),
-                        verdict.evidence.trim()
-                    ),
-                    Err(_) => format!("Claim verification: {}", answer.trim()),
-                };
-                state.findings.push(evidence);
-                state.verifier = None;
-                save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-            }
-            SlotOutcome::Pending => return Ok(Outcome::Pending),
-            SlotOutcome::Stopped => return Ok(Outcome::Stopped),
-            SlotOutcome::Failed => {
-                // Fail open: drop the verification, keep the analysis.
-                tracing::warn!(
-                    row = row.id,
-                    "Run engine: claim verifier failed; dropping it"
-                );
-                state.verifier = None;
-                save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-            }
-        }
-    }
-    if state.round >= MAX_GAP_ROUNDS {
-        state.stage = "synthesis".to_string();
-        state.slots.clear();
-        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-        return Ok(Outcome::Pending);
-    }
-    if state.slots.is_empty() {
-        let mut gaps: Vec<String> = state
-            .open_questions
-            .iter()
-            .map(|question| format!("- {}", question.trim()))
-            .collect();
-        gaps.push("- find new evidence the earlier rounds missed".to_string());
-        let gaps = gaps.join("\n");
-        let template = crate::prompt::load_prompt("research/gap.md");
-        let task = crate::prompt::substitute(
-            &template,
-            &[
-                ("{{question}}", row.text.as_str()),
-                ("{{gaps}}", &gaps),
-                ("{{query_ledger}}", "none"),
-                ("{{run_root}}", exec_dir),
-            ],
-        );
-        let step = state.next_step();
-        state.slots.push(ResearchSlot {
-            step,
-            role: "analyst".to_string(),
-            task,
-            work: Some(findings_work()),
-        });
-        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-    }
-    let Some(slot) = state.slots.first().cloned() else {
-        return Ok(Outcome::Pending);
-    };
-    match join_slot(
-        row,
-        conv,
-        slot.step,
-        &slot.role,
-        &slot.task,
-        slot.work.as_ref(),
-    )
-    .await?
-    {
-        SlotOutcome::Done { answer, .. } => {
-            state.findings.push(answer);
-            update_open_questions(state);
-            state.round += 1;
-            state.slots.clear();
-            if state.round >= MAX_GAP_ROUNDS {
-                state.stage = "synthesis".to_string();
-            }
-            save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-            Ok(Outcome::Pending)
-        }
-        SlotOutcome::Pending => Ok(Outcome::Pending),
-        SlotOutcome::Stopped => Ok(Outcome::Stopped),
-        SlotOutcome::Failed => {
-            // Fail open: a failed gap round skips to synthesis.
-            tracing::warn!(
-                row = row.id,
-                "Run engine: gap round failed; skipping to synthesis"
-            );
-            state.stage = "synthesis".to_string();
-            state.slots.clear();
-            save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-            Ok(Outcome::Pending)
-        }
-    }
-}
-
-/// Synthesis: one analyst slot writes the final answer from the accumulated evidence.
-async fn deep_synthesis(
-    conv: &Conversation,
-    row: &AgentMessage,
-    state: &mut ResearchState,
-) -> anyhow::Result<Outcome> {
-    if state.slots.is_empty() {
-        let evidence = state.findings.join("\n\n---\n\n");
-        let open_questions = if state.open_questions.is_empty() {
-            "none".to_string()
-        } else {
-            state
-                .open_questions
-                .iter()
-                .map(|question| format!("- {}", question.trim()))
-                .collect::<Vec<_>>()
-                .join("\n")
-        };
-        let min = SYNTHESIS_MIN_CHARS.to_string();
-        let max = SYNTHESIS_MAX_CHARS.to_string();
-        let template = crate::prompt::load_prompt("research/synthesize.md");
-        let task = crate::prompt::substitute(
-            &template,
-            &[
-                ("{{question}}", row.text.as_str()),
-                ("{{evidence}}", &evidence),
-                ("{{open_questions}}", &open_questions),
-                ("{{min}}", &min),
-                ("{{max}}", &max),
-            ],
-        );
-        let step = state.next_step();
-        state.slots.push(ResearchSlot {
-            step,
-            role: "analyst".to_string(),
-            task,
-            work: None,
-        });
-        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
-    }
-    let Some(slot) = state.slots.first().cloned() else {
-        return Ok(Outcome::Pending);
-    };
-    match join_slot(
-        row,
-        conv,
-        slot.step,
-        &slot.role,
-        &slot.task,
-        slot.work.as_ref(),
-    )
-    .await?
-    {
-        SlotOutcome::Done { answer, .. } => Ok(Outcome::Done(with_open_questions(
-            &answer,
-            &state.open_questions,
-        ))),
-        SlotOutcome::Pending => Ok(Outcome::Pending),
-        SlotOutcome::Stopped => Ok(Outcome::Stopped),
-        SlotOutcome::Failed => {
-            // Fail open: the accumulated findings become the answer.
-            let answer = state.findings.join("\n\n---\n\n");
-            Ok(Outcome::Done(with_open_questions(
-                &answer,
-                &state.open_questions,
-            )))
-        }
-    }
-}
-
-/// Append the run's open questions to its answer.
-fn with_open_questions(answer: &str, open: &[String]) -> String {
-    let answer = answer.trim_end();
-    if open.is_empty() {
-        return answer.to_string();
-    }
-    let mut out = answer.to_string();
-    out.push_str("\n\n### Questions This Run Could Not Settle\n\n");
-    for question in open {
-        out.push_str("- ");
-        out.push_str(question.trim());
-        out.push('\n');
-    }
-    out.trim_end().to_string()
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(crate) struct FindingsDoc {
+    #[serde(default)]
+    pub(crate) claims: Vec<FindingClaim>,
+    #[serde(default)]
+    pub(crate) unanswered: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct FindingsDoc {
+pub(crate) struct FindingClaim {
     #[serde(default)]
-    claims: Vec<FindingClaim>,
+    pub(crate) claim: String,
     #[serde(default)]
-    unanswered: Vec<String>,
+    pub(crate) source: String,
+    #[serde(default = "default_confidence")]
+    pub(crate) confidence: String,
+    #[serde(default)]
+    pub(crate) contradictions: Vec<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct FindingClaim {
-    #[serde(default)]
-    claim: String,
-    #[serde(default)]
-    source: String,
-    #[serde(default)]
-    contradictions: Vec<String>,
+fn default_confidence() -> String {
+    "medium".to_string()
 }
 
 /// Parse a findings answer as the structured findings JSON, tolerating prose around it.
-fn parse_findings(answer: &str) -> Option<FindingsDoc> {
+pub(crate) fn parse_findings(answer: &str) -> Option<FindingsDoc> {
     if let Ok(doc) = parse_fenced_json::<FindingsDoc>(answer) {
         return Some(doc);
     }
@@ -1515,43 +1124,6 @@ fn parse_findings(answer: &str) -> Option<FindingsDoc> {
     serde_json::from_str(slice)
         .ok()
         .or_else(|| try_repair_json(slice))
-}
-
-fn update_open_questions(state: &mut ResearchState) {
-    let mut open = Vec::new();
-    for finding in &state.findings {
-        if let Some(doc) = parse_findings(finding) {
-            for question in doc.unanswered {
-                let question = question.trim().to_string();
-                if !question.is_empty() && !open.contains(&question) {
-                    open.push(question);
-                }
-            }
-        }
-    }
-    state.open_questions = open;
-}
-
-fn first_claim(findings: &[String]) -> Option<FindingClaim> {
-    for finding in findings {
-        if let Some(doc) = parse_findings(finding)
-            && let Some(claim) = doc
-                .claims
-                .into_iter()
-                .find(|claim| !claim.claim.trim().is_empty())
-        {
-            return Some(claim);
-        }
-    }
-    None
-}
-
-fn verify_task(claim: &FindingClaim) -> String {
-    verify_task_for(
-        &claim.claim,
-        &claim.source,
-        &claim.contradictions.join("; "),
-    )
 }
 
 fn verify_task_for(claim: &str, sources: &str, contradictions: &str) -> String {
@@ -1607,36 +1179,6 @@ mod tests {
     }
 
     #[test]
-    fn research_state_round_trips_through_work_json_preserving_siblings() {
-        let mut state = ResearchState::new();
-        state.stage = "gap".to_string();
-        state.round = 1;
-        state.findings.push("a finding".to_string());
-        state.open_questions.push("what is missing?".to_string());
-        let step = state.next_step();
-        state.slots.push(ResearchSlot {
-            step,
-            role: "analyst".to_string(),
-            task: "research the gap".to_string(),
-            work: Some(json!({ "type": "object" })),
-        });
-        let base = json!({ "analysis": "deep", "exec_dir": "/tmp/run" });
-        let work = checkpoint_work(Some(&base), "research", &state).unwrap();
-        assert_eq!(work["analysis"], "deep");
-        assert_eq!(work["exec_dir"], "/tmp/run");
-
-        let restored = ResearchState::from_work(&Some(work)).unwrap();
-        assert_eq!(restored.stage, "gap");
-        assert_eq!(restored.round, 1);
-        assert_eq!(restored.findings, vec!["a finding"]);
-        assert_eq!(restored.open_questions, vec!["what is missing?"]);
-        assert_eq!(restored.slots.len(), 1);
-        assert_eq!(restored.slots[0].step, 0);
-        assert_eq!(restored.slots[0].role, "analyst");
-        assert_eq!(restored.next_step, 1);
-    }
-
-    #[test]
     fn parse_findings_reads_claims_and_unanswered_from_fenced_and_prose_answers() {
         let fenced = "Here are the findings:\n```json\n{\
             \"claims\": [{\"claim\": \"X holds\", \"source\": \"doc\", \"contradictions\": [\"Y\"]}],\
@@ -1655,31 +1197,6 @@ mod tests {
         assert_eq!(doc.unanswered, vec!["Q?"]);
 
         assert!(parse_findings("no json at all").is_none());
-    }
-
-    #[test]
-    fn update_open_questions_merges_unanswered_across_findings_without_duplicates() {
-        let mut state = ResearchState::new();
-        state
-            .findings
-            .push("```json\n{\"unanswered\": [\"first?\", \"second?\"]}\n```".to_string());
-        state
-            .findings
-            .push("```json\n{\"unanswered\": [\"second?\", \" third? \"]}\n```".to_string());
-        state.findings.push("plain prose".to_string());
-
-        update_open_questions(&mut state);
-
-        assert_eq!(state.open_questions, vec!["first?", "second?", "third?"]);
-    }
-
-    #[test]
-    fn with_open_questions_appends_the_section_only_when_questions_exist() {
-        assert_eq!(with_open_questions("Answer.\n", &[]), "Answer.");
-        assert_eq!(
-            with_open_questions("Answer.", &["What about X?".to_string()]),
-            "Answer.\n\n### Questions This Run Could Not Settle\n\n- What about X?"
-        );
     }
 
     #[tokio::test]
@@ -1728,6 +1245,7 @@ mod tests {
                 role: "analyst".to_string(),
                 task: "answer".to_string(),
                 work: None,
+                workspace: None,
             },
             answer: Some(answer.to_string()),
             conversation: None,
@@ -1739,6 +1257,7 @@ mod tests {
                     .map(|(claim, source, contradictions)| FindingClaim {
                         claim: (*claim).to_string(),
                         source: (*source).to_string(),
+                        confidence: "medium".to_string(),
                         contradictions: contradictions
                             .iter()
                             .map(|value| (*value).to_string())
@@ -1852,6 +1371,7 @@ mod tests {
                     role: "analyst".to_string(),
                     task: "answer".to_string(),
                     work: None,
+                    workspace: None,
                 },
                 answer: None,
                 conversation: None,
@@ -1911,6 +1431,7 @@ mod tests {
                     role: "analyst".to_string(),
                     task: "answer".to_string(),
                     work: None,
+                    workspace: None,
                 },
                 answer: Some("Четыре.".to_string()),
                 conversation: None,
@@ -1924,6 +1445,7 @@ mod tests {
                     role: "analyst".to_string(),
                     task: "answer".to_string(),
                     work: None,
+                    workspace: None,
                 },
                 answer: None,
                 conversation: None,
@@ -1951,6 +1473,7 @@ mod tests {
                     role: "analyst".to_string(),
                     task: "answer".to_string(),
                     work: None,
+                    workspace: None,
                 },
                 answer: Some("raw analyst prose".to_string()),
                 conversation: None,
@@ -2010,6 +1533,7 @@ mod tests {
                     role: "analyst".to_string(),
                     task: "answer".to_string(),
                     work: None,
+                    workspace: None,
                 },
                 answer: Some("raw analyst prose".to_string()),
                 conversation: None,
@@ -2096,19 +1620,6 @@ mod tests {
         );
         assert!(text.contains("Четыре."), "{text}");
         assert!(text.contains("Four."), "{text}");
-    }
-
-    #[test]
-    fn verify_task_renders_its_inputs() {
-        let claim = FindingClaim {
-            claim: "X holds".to_string(),
-            source: "doc".to_string(),
-            contradictions: vec!["Y".to_string(), "Z".to_string()],
-        };
-        let task = verify_task(&claim);
-        assert!(task.contains("X holds"));
-        assert!(task.contains("doc"));
-        assert!(task.contains("Y; Z"));
     }
 
     #[test]

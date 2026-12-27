@@ -1,0 +1,1 @@
+Your previous answer was {{chars}} characters; the answer must be {{min}}–{{max}} characters. Keep what was established and what follows from it, cite each load-bearing claim's source inline, and tighten the prose — do not reproduce the evidence list, the per-analyst reports, the verification results or the run bookkeeping.
