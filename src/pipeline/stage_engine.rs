@@ -452,6 +452,7 @@ async fn build_plan(
             vec![development::slot(
                 super::staffed_role_name(&engineer),
                 custom,
+                ticket,
             )]
         }
         TicketPhase::Verification => {
@@ -1102,11 +1103,11 @@ async fn stage_death_tx(
 }
 
 /// Complete the stage row and apply the ticket transition in ONE transaction: a crash cannot
-/// leave the row `done` while the ticket stays in its phase. The transition's context blocks are
-/// read before the transaction; after commit the row's sender deliveries are performed, the
-/// transition's side effects run, and the conversations the transition notified are woken. Returns
-/// whether the transition was applied.
-#[expect(clippy::too_many_arguments)]
+/// leave the row `done` while the ticket stays in its phase. The transition's Manager-notice
+/// blocks are read before the transaction; after commit the row's sender deliveries are performed,
+/// the transition's side effects run, and the conversations the transition notified are woken.
+/// Returns whether the transition was applied.
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn settle_and_transition(
     stage_row_id: i64,
     ticket: &Ticket,
@@ -1115,6 +1116,8 @@ async fn settle_and_transition(
     actor: &str,
     comments: &[(&str, Option<&str>, &str)],
     increment_bounce: bool,
+    failure_comment: Option<&str>,
+    breaker_trip: bool,
     answer: &str,
 ) -> anyhow::Result<bool> {
     let conn = &crate::session::store().conn;
@@ -1125,8 +1128,20 @@ async fn settle_and_transition(
         Some(stage_conv) => stage_conv.role_label(),
         None => String::new(),
     };
-    let failure_comment = comments.last().map(|(_, _, content)| *content);
-    let blocks = board::transition_blocks(ticket, target, increment_bounce, failure_comment).await;
+    let notice = board::transition_notice_blocks(
+        ticket,
+        source,
+        target,
+        increment_bounce,
+        failure_comment,
+        breaker_trip,
+    )
+    .await;
+    let drain_guard = if notice.is_some() {
+        Some(crate::pipeline::chronicle::drain_lock().await)
+    } else {
+        None
+    };
     let ticket_id = ticket.id.clone();
     let ticket = ticket.clone();
     let actor = actor.to_string();
@@ -1141,13 +1156,13 @@ async fn settle_and_transition(
             )
         })
         .collect();
-    let Some((deliveries, stopped, slots, manager_id)) = db::write_tx(conn, move |tx| {
+    let Some((deliveries, stopped, slots, manager)) = db::write_tx(conn, move |tx| {
         let row = row.clone();
         let ticket = ticket.clone();
         let actor = actor.clone();
         let answer = answer.clone();
         let comments = comments.clone();
-        let blocks = blocks.clone();
+        let notice = notice.clone();
         let role_label = role_label.clone();
         Box::pin(async move {
             let Some(deliveries) = agent_messages::settle_code_row_tx(
@@ -1171,31 +1186,54 @@ async fn settle_and_transition(
                     (role.as_str(), role_name.as_deref(), content.as_str())
                 })
                 .collect();
-            let Some((stopped, slots, manager_id)) = board::transition_with_notice_tx(
+            let Some((stopped, slots, manager)) = board::transition_with_notice_tx(
                 tx,
                 &ticket,
-                Some(source),
+                source,
                 target,
                 actor.as_str(),
                 &comment_refs,
                 increment_bounce,
-                &blocks,
+                notice.as_deref(),
             )
             .await?
             else {
                 return Ok::<_, anyhow::Error>(None);
             };
+            if breaker_trip {
+                board::BoardStore::drain_queued_to_planning_tx(
+                    tx,
+                    &ticket.workspace_name,
+                    actor.as_str(),
+                )
+                .await?;
+            }
             board::mark_comments_delivered_tx(tx, &ticket.id).await?;
-            Ok(Some((deliveries, stopped, slots, manager_id)))
+            Ok(Some((deliveries, stopped, slots, manager)))
         })
     })
     .await?
     else {
         return Ok(false);
     };
+    if let Some(manager) = &manager {
+        crate::pipeline::chronicle::finish_drain(
+            &manager.workspace_name,
+            manager.chronicle_last_id,
+        )
+        .await;
+    }
+    drop(drain_guard);
     agent_messages::signal_stopped(&stopped);
     agent_messages::deliver_code_deliveries(deliveries).await;
-    board::after_transition(&ticket_id, &slots, manager_id.as_deref()).await;
+    board::after_transition(
+        &ticket_id,
+        &slots,
+        manager
+            .as_ref()
+            .map(|notice| notice.conversation_id.as_str()),
+    )
+    .await;
     Ok(board::store().get_ticket_phase(&ticket_id).await? == Some(target))
 }
 
@@ -1369,6 +1407,8 @@ async fn advance_analysis(
         "analysis",
         &comments,
         false,
+        None,
+        false,
         &answer,
     )
     .await?;
@@ -1416,6 +1456,8 @@ async fn consolidate_and_advance(
                 TicketPhase::Verification,
                 "engineer",
                 &comments,
+                false,
+                None,
                 false,
                 &comment,
             )
@@ -1509,6 +1551,8 @@ async fn consolidate_and_advance(
                     "verification",
                     &comments,
                     false,
+                    None,
+                    false,
                     &comment,
                 )
                 .await?
@@ -1600,6 +1644,8 @@ async fn complete_sanitation(
         "sanitation",
         comments,
         false,
+        None,
+        false,
         comment,
     )
     .await?;
@@ -1657,8 +1703,8 @@ async fn commit_workspace_change(
 
 /// Bounce a failed verification or sanitation round back to development; once the rework budget is
 /// exhausted the circuit breaker trips: the ticket fails (terminal), its failure comment and the
-/// Manager note go in one transaction, and the workspace's queued siblings move to Planning.
-/// Returns whether the transition was applied.
+/// Manager note go in one transaction, and the workspace's queued siblings move to Planning in the
+/// same transaction. Returns whether the transition was applied.
 #[expect(clippy::too_many_arguments)]
 async fn bounce(
     stage_row_id: i64,
@@ -1670,6 +1716,7 @@ async fn bounce(
     comment: &str,
     answer: &str,
 ) -> anyhow::Result<bool> {
+    let failure_comment = (!comment.trim().is_empty()).then_some(comment);
     let max = super::MAX_BOUNCES;
     let next_count = ticket.bounce_count.saturating_add(1);
     if usize::try_from(next_count).unwrap_or(usize::MAX) > max {
@@ -1682,7 +1729,7 @@ async fn bounce(
             comments.push((comment_role, role_name, comment));
         }
         comments.push((crate::agent::role::SYSTEM_ROLE, None, trip.as_str()));
-        let applied = settle_and_transition(
+        return settle_and_transition(
             stage_row_id,
             ticket,
             source,
@@ -1690,22 +1737,11 @@ async fn bounce(
             actor,
             &comments,
             false,
+            failure_comment,
+            true,
             answer,
         )
-        .await?;
-        if applied
-            && let Err(e) = board::store()
-                .drain_queued_to_planning(&ticket.workspace_name, actor)
-                .await
-        {
-            warn!(
-                ticket = %ticket.id,
-                workspace = %ticket.workspace_name,
-                error = %e,
-                "Failed to move Queued tickets to Planning after the bounce breaker tripped"
-            );
-        }
-        return Ok(applied);
+        .await;
     }
     let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
         Vec::new()
@@ -1720,6 +1756,8 @@ async fn bounce(
         actor,
         &comments,
         true,
+        failure_comment,
+        false,
         answer,
     )
     .await
@@ -2606,5 +2644,385 @@ mod tests {
         assert_eq!(sender_for("user note"), "user:admin");
         assert_eq!(sender_for("manager note"), manager.id);
         tx.commit().await.unwrap();
+    }
+
+    async fn manager_messages(workspace: &str) -> Vec<String> {
+        let conn = &crate::session::store().conn;
+        let manager = crate::conversations::find_named(
+            conn,
+            &NewConversation::new(Kind::Manager)
+                .scope(workspace.to_string())
+                .workspace(workspace.to_string())
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap();
+        let Some(manager) = manager else {
+            return Vec::new();
+        };
+        conn.query_map_strict(
+            "SELECT text FROM messages WHERE addressee = ?1 AND sender = 'system' ORDER BY id",
+            params![manager.id.as_str()],
+            |row| row.get::<String>(0),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn insert_stage_row(stage_conv: &Conversation, ws_name: &str) -> i64 {
+        use crate::agent_messages::{NewMessage, SYSTEM};
+        let tx = board::store().conn.begin_tx().await.unwrap();
+        let id = agent_messages::insert_tx(
+            &tx,
+            &NewMessage::new(stage_conv.id.clone(), SYSTEM, "pass")
+                .request(true)
+                .workspace(ws_name.to_string()),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    #[tokio::test]
+    async fn routine_hops_buffer_until_the_next_notification_which_includes_its_own_hop() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, stage_conv, stage_row) = stage_fixture(
+            TicketPhase::InDevelopment,
+            "/tmp/notify_buffer_ws",
+            "notify_buffer_ws",
+        )
+        .await;
+        let ws_name = ticket.workspace_name.clone();
+
+        settle_and_transition(
+            stage_row,
+            &ticket,
+            TicketPhase::InDevelopment,
+            TicketPhase::Verification,
+            "engineer",
+            &[],
+            false,
+            None,
+            false,
+            "engineer answer",
+        )
+        .await
+        .unwrap();
+        assert!(
+            manager_messages(&ws_name).await.is_empty(),
+            "in_development -> verification must not wake the Manager"
+        );
+
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = insert_stage_row(&stage_conv, &ws_name).await;
+        settle_and_transition(
+            row,
+            &ticket,
+            TicketPhase::Verification,
+            TicketPhase::InSanitation,
+            "verification",
+            &[],
+            false,
+            None,
+            false,
+            "verification answer",
+        )
+        .await
+        .unwrap();
+        assert!(
+            manager_messages(&ws_name).await.is_empty(),
+            "verification -> in_sanitation must not wake the Manager"
+        );
+
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let row = insert_stage_row(&stage_conv, &ws_name).await;
+        settle_and_transition(
+            row,
+            &ticket,
+            TicketPhase::InSanitation,
+            TicketPhase::Done,
+            "sanitation",
+            &[],
+            false,
+            None,
+            false,
+            "sanitation answer",
+        )
+        .await
+        .unwrap();
+
+        let messages = manager_messages(&ws_name).await;
+        assert_eq!(messages.len(), 1, "only the Done transition wakes him");
+        let text = &messages[0];
+        assert!(text.contains("<ticket-updates>"), "{text}");
+        assert!(text.contains("in_development → verification"), "{text}");
+        assert!(text.contains("verification → in_sanitation"), "{text}");
+        assert!(
+            text.contains("in_sanitation → done"),
+            "the triggering hop is in <ticket-updates>: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_non_warning_bounce_buffers_its_hop_for_the_manager_turn() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Verification,
+            "/tmp/bounce_buffer_ws",
+            "bounce_buffer_ws",
+        )
+        .await;
+        bounce(
+            stage_row,
+            &ticket,
+            TicketPhase::Verification,
+            "verification",
+            verification::STAGE,
+            None,
+            "first failure",
+            "answer",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::InDevelopment
+        );
+        assert!(
+            manager_messages(&ticket.workspace_name).await.is_empty(),
+            "a bounce off the warning grid must not wake the Manager"
+        );
+        let drained = board::drain_manager_updates(&ticket.workspace_name).await;
+        assert!(
+            drained.contains("verification → in_development"),
+            "the buffered bounce reaches the Manager's next turn: {drained}"
+        );
+    }
+
+    #[tokio::test]
+    async fn bounce_warning_names_the_ticket_title_stage_count_and_feedback() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Verification,
+            "/tmp/bounce_warning_ws",
+            "bounce_warning_ws",
+        )
+        .await;
+        board::store()
+            .conn
+            .execute(
+                "UPDATE tickets SET title = ?1, bounce_count = 1 WHERE id = ?2",
+                params!["Fix the parser", ticket.id.as_str()],
+            )
+            .await
+            .unwrap();
+        board::store()
+            .add_comment(
+                &ticket.id,
+                crate::Role::Engineer.as_str(),
+                None,
+                "changed the parser",
+            )
+            .await
+            .unwrap();
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        bounce(
+            stage_row,
+            &ticket,
+            TicketPhase::Verification,
+            "verification",
+            verification::STAGE,
+            None,
+            "the test still fails",
+            "answer",
+        )
+        .await
+        .unwrap();
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(text.contains("count=\"2\""), "{text}");
+        assert!(text.contains("Fix the parser"), "{text}");
+        assert!(
+            text.contains("came back to development from verification for the 2-th time"),
+            "{text}"
+        );
+        assert!(text.contains("the test still fails"), "{text}");
+        assert!(text.contains("changed the parser"), "{text}");
+    }
+
+    #[tokio::test]
+    async fn bounce_warning_falls_back_when_no_comment_and_no_engineer_summary_exist() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::InSanitation,
+            "/tmp/bounce_warning_fallback_ws",
+            "bounce_warning_fallback_ws",
+        )
+        .await;
+        board::store()
+            .conn
+            .execute(
+                "UPDATE tickets SET bounce_count = 3 WHERE id = ?1",
+                params![ticket.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        bounce(
+            stage_row,
+            &ticket,
+            TicketPhase::InSanitation,
+            "sanitation",
+            sanitation::STAGE,
+            None,
+            "",
+            "answer",
+        )
+        .await
+        .unwrap();
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(
+            text.contains("came back to development from sanitation for the 4-th time"),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                crate::prompt::load_prompt("pipeline/bounce_warning_no_feedback.md").trim()
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                crate::prompt::load_prompt("pipeline/bounce_warning_no_engineer_summary.md").trim()
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn breaker_trip_failure_notification_carries_the_stage_comment_and_breaker_sentence() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) =
+            stage_fixture(TicketPhase::Verification, "/tmp/breaker_ws", "breaker_ws").await;
+        let ws = crate::workspace::get_by_name(&ticket.workspace_name)
+            .await
+            .unwrap()
+            .unwrap();
+        let sibling =
+            crate::util::test::make_ticket(board::store(), &ws, "Sibling", TicketPhase::Queued)
+                .await;
+        board::store()
+            .conn
+            .execute(
+                "UPDATE tickets SET bounce_count = ?1 WHERE id = ?2",
+                params![crate::pipeline::MAX_BOUNCES as i64, ticket.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        bounce(
+            stage_row,
+            &ticket,
+            TicketPhase::Verification,
+            "verification",
+            verification::STAGE,
+            None,
+            "the stage found a real failure",
+            "answer",
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::Failed
+        );
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &sibling).await,
+            TicketPhase::Planning,
+            "the queued sibling moves to Planning as part of the trip"
+        );
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(text.contains("the stage found a real failure"), "{text}");
+        assert!(
+            !text.contains("bounced back too many times"),
+            "the breaker line is not the failure details: {text}"
+        );
+        assert!(
+            text.contains(
+                crate::prompt::load_prompt("pipeline/breaker_budget_exhausted.md").trim()
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn breaker_trip_without_a_stage_comment_uses_the_generic_failure_reason() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Verification,
+            "/tmp/breaker_empty_ws",
+            "breaker_empty_ws",
+        )
+        .await;
+        board::store()
+            .conn
+            .execute(
+                "UPDATE tickets SET bounce_count = ?1 WHERE id = ?2",
+                params![crate::pipeline::MAX_BOUNCES as i64, ticket.id.as_str()],
+            )
+            .await
+            .unwrap();
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        bounce(
+            stage_row,
+            &ticket,
+            TicketPhase::Verification,
+            "verification",
+            verification::STAGE,
+            None,
+            "",
+            "answer",
+        )
+        .await
+        .unwrap();
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(
+            text.contains(crate::prompt::load_prompt("pipeline/unknown_failure_reason.md").trim()),
+            "{text}"
+        );
+        assert!(!text.contains("bounced back too many times"), "{text}");
     }
 }

@@ -777,9 +777,17 @@ impl Agent {
         if fresh.is_empty() {
             return Ok(false);
         }
+        let pending = if self.role == crate::Role::Manager {
+            crate::pipeline::board::drain_manager_updates(&self.workspace.name).await
+        } else {
+            String::new()
+        };
         let mut messages: Vec<ChatMessage> = Vec::with_capacity(fresh.len());
-        for row in &fresh {
-            let content = crate::agent::frame::format_for_model(&self.conversation, row).await;
+        for (index, row) in fresh.iter().enumerate() {
+            let mut content = crate::agent::frame::format_for_model(&self.conversation, row).await;
+            if index == 0 && !pending.is_empty() {
+                content = format!("{pending}\n{content}");
+            }
             let mut message = crate::session::user_msg_with_ts(&content, self.round_ts.as_deref());
             message.message_id = Some(row.id);
             messages.push(message);
@@ -2468,6 +2476,78 @@ mod tests {
             !manager_agent.pause_requested().await,
             "a continuing kind ignores the workspace pause"
         );
+    }
+
+    #[tokio::test]
+    async fn a_manager_turn_carries_the_buffered_ticket_updates() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let ws = crate::util::test::create_test_workspace(
+            "/tmp/manager_pending_ws",
+            "manager_pending_ws",
+        )
+        .await;
+        let conv = crate::conversations::create(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Manager)
+                .scope(ws.name.clone())
+                .workspace(ws.name.clone())
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap();
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "INSERT INTO ticket_chronicle (ticket_id, workspace_name, source_phase, \
+             target_phase, at, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            crate::db::params![
+                "t1",
+                ws.name.as_str(),
+                "in_development",
+                "verification",
+                crate::db::now().as_str(),
+                "engineer"
+            ],
+        )
+        .await
+        .unwrap();
+        {
+            use crate::agent_messages::{NewMessage, SYSTEM, insert_tx};
+            let tx = conn.begin_tx().await.unwrap();
+            insert_tx(
+                &tx,
+                &NewMessage::new(conv.id.clone(), SYSTEM, "any message")
+                    .request(true)
+                    .workspace(ws.name.clone()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let rows = crate::agent_messages::drain(&conv.id).await.unwrap();
+        let mut agent = Agent::new(
+            conv.clone(),
+            crate::Role::Manager,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+            "gui".to_string(),
+            AccountTools::default(),
+            None,
+        );
+        agent.running_rows = rows;
+        assert!(agent.append_running_rows().await.unwrap());
+        let content = agent
+            .session
+            .history()
+            .iter()
+            .map(|message| message.content.clone())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(content.contains("<ticket-updates>"), "{content}");
+        assert!(
+            content.contains("in_development → verification"),
+            "{content}"
+        );
+        assert!(content.contains("any message"), "{content}");
     }
 
     #[tokio::test]

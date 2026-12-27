@@ -9,7 +9,9 @@
 #![cfg(test)]
 
 use crate::db;
-use crate::pipeline::board::{BoardStore, Ticket, TicketLabel, TicketParams, TicketPhase};
+use crate::pipeline::board::{
+    BoardStore, Ticket, TicketComment, TicketLabel, TicketParams, TicketPhase,
+};
 use crate::util::UnwrapPoison;
 use crate::workspace::test_ws_named;
 use std::path::{Path, PathBuf};
@@ -715,6 +717,7 @@ impl TicketFixture {
             title: "Test ticket".into(),
             description: String::new(),
             phase,
+            last_transition_actor: String::new(),
             workspace_name: "test_ws".into(),
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:00Z".into(),
@@ -748,6 +751,21 @@ impl TicketFixture {
 
     pub(crate) fn archived(mut self, archived: bool) -> Self {
         self.0.is_archived = archived;
+        self
+    }
+
+    pub(crate) fn bounce_count(mut self, count: i64) -> Self {
+        self.0.bounce_count = count;
+        self
+    }
+
+    pub(crate) fn last_transition_actor(mut self, actor: &str) -> Self {
+        self.0.last_transition_actor = actor.into();
+        self
+    }
+
+    pub(crate) fn comments(mut self, comments: Vec<TicketComment>) -> Self {
+        self.0.comments = comments;
         self
     }
 

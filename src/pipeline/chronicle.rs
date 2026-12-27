@@ -1,9 +1,11 @@
 //! Persistent per-ticket phase history (`ticket_chronicle`), the Manager's source for grouped
 //! `<ticket-updates>` notifications.
 //!
-//! [`start_subscriber`] is the ONLY write path: a synchronous callback the drainer runs before
+//! [`start_subscriber`] is the main write path: a synchronous callback the drainer runs before
 //! broadcasting, not a lossy channel, so a transition is materialized by the time a [`drain`]
-//! returns.
+//! returns. A transition that wakes the Manager also records its own hop inside the transition
+//! transaction ([`record_transition_tx`]), so the notification's `<ticket-updates>` block includes
+//! it; the CDC materializer ignores the duplicate through the unique index.
 //!
 //! Delivery is at-most-once: `drain` advances the cursor and prunes the workspace's acknowledged
 //! rows before the caller persists or routes the block, so a crash in between loses it. The cursor
@@ -12,12 +14,12 @@
 //! a seeded cursor, so one lagging workspace cannot drop another's history. Consecutive hops of one
 //! ticket share a `• {ticket_id}:` header.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::{Mutex, OnceLock};
 
 use crate::agent::role::SYSTEM_ROLE;
-use crate::db::{Connection, Row, params};
+use crate::db::{Connection, Row, TxGuard, params};
 use crate::pipeline::board::{TicketPhase, store as board};
 use crate::util::UnwrapPoison;
 
@@ -46,6 +48,15 @@ static CURSOR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// RFC 3339 service start, captured once at boot; only later rows are delivered.
 static SERVICE_START: OnceLock<String> = OnceLock::new();
 
+/// Hops a notifying transition recorded synchronously inside its transaction, keyed by their
+/// dedup identity. The CDC materializer removes the key and skips the hop even if its row was
+/// already pruned, so the same transition is never materialized twice.
+static SYNCHRONOUS_HOPS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+
+fn hop_key(ticket_id: &str, workspace_name: &str, source: &str, target: &str, at: &str) -> String {
+    format!("{ticket_id}\0{workspace_name}\0{source}\0{target}\0{at}")
+}
+
 /// Idempotent; must run during startup before any [`drain`].
 pub fn init_global() {
     let _ = SERVICE_START.get_or_init(crate::db::now);
@@ -68,10 +79,102 @@ fn cursor_for(workspace_name: &str) -> Cursor {
 
 fn advance_cursor(workspace_name: &str, last_id: i64) {
     with_cursors(|map| {
-        if let Some(cursor) = map.get_mut(workspace_name) {
-            *cursor = last_id;
-        }
+        map.insert(workspace_name.to_string(), last_id);
     });
+}
+
+/// Serialize a transition notification's chronicle read with a Manager turn's drain, so the same
+/// buffered hops cannot be delivered twice.
+pub(crate) async fn drain_lock() -> tokio::sync::MutexGuard<'static, ()> {
+    CURSOR_LOCK.lock().await
+}
+
+/// Record a transition's own hop inside its transaction so a notification that wakes the Manager
+/// carries it. The CDC materializer later ignores the same hop through the dedup index (the
+/// `at` matches the transition's `updated_at`).
+pub(crate) async fn record_transition_tx(
+    tx: &TxGuard<'_>,
+    ticket_id: &str,
+    workspace_name: &str,
+    source: TicketPhase,
+    target: TicketPhase,
+    at: &str,
+    actor: &str,
+) -> anyhow::Result<()> {
+    tx.execute(
+        "INSERT OR IGNORE INTO ticket_chronicle (ticket_id, workspace_name, source_phase, \
+         target_phase, at, actor) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+        params![
+            ticket_id,
+            workspace_name,
+            source.as_ref(),
+            target.as_ref(),
+            at,
+            attributed_actor(Some(actor))
+        ],
+    )
+    .await?;
+    SYNCHRONOUS_HOPS
+        .get_or_init(|| Mutex::new(HashSet::new()))
+        .lock()
+        .unwrap_poison()
+        .insert(hop_key(
+            ticket_id,
+            workspace_name,
+            source.as_ref(),
+            target.as_ref(),
+            at,
+        ));
+    Ok(())
+}
+
+/// Read the workspace's pending hops inside a transition transaction, including the hop recorded
+/// there, and return the `<ticket-updates>` block with the cursor to advance to after commit. The
+/// caller holds [`drain_lock`].
+pub(crate) async fn pending_tx(
+    tx: &TxGuard<'_>,
+    workspace_name: &str,
+) -> anyhow::Result<(String, i64)> {
+    let mut cursor = cursor_for(workspace_name);
+    if cursor < 0 {
+        let service_start = SERVICE_START.get().cloned().unwrap_or_else(crate::db::now);
+        cursor = tx
+            .execute_one(
+                "SELECT COALESCE(MAX(id), 0) FROM ticket_chronicle \
+                 WHERE workspace_name = ?1 AND at <= ?2",
+                params![workspace_name, service_start],
+                |row| row.get::<i64>(0),
+            )
+            .await?;
+    }
+    let rows = tx
+        .query(
+            "SELECT id, ticket_id, source_phase, target_phase, at, actor \
+             FROM ticket_chronicle \
+             WHERE workspace_name = ?1 AND id > ?2 ORDER BY id",
+            params![workspace_name, cursor],
+        )
+        .await?;
+    if rows.is_empty() {
+        return Ok((String::new(), cursor));
+    }
+    let hops = hops_from_rows(&rows);
+    let last_id = rows
+        .iter()
+        .filter_map(|row| row.get_value(0).ok())
+        .filter_map(|value| value.as_integer().copied())
+        .max()
+        .unwrap_or(cursor);
+    Ok((format_chronicle(&hops), last_id))
+}
+
+/// Advance the workspace cursor after a transition notification committed and prune the acked
+/// rows. The caller holds [`drain_lock`].
+pub(crate) async fn finish_drain(workspace_name: &str, last_id: i64) {
+    advance_cursor(workspace_name, last_id);
+    if let Err(e) = prune_acked(&board().conn).await {
+        tracing::warn!(error = %e, "chronicle prune after notification failed");
+    }
 }
 
 /// Register the CDC subscriber once per process. Synchronous, so a transition is materialized by
@@ -104,8 +207,8 @@ fn after_text<'a>(event: &'a crate::db::cdc::ChangeEvent, column: &str) -> Optio
         .and_then(crate::db::cdc::CdcValue::as_text)
 }
 
-/// Materialize one phase change into a `ticket_chronicle` row — the only write path. Returns
-/// whether a row was actually inserted.
+/// Materialize one phase change into a `ticket_chronicle` row. Returns whether a row was actually
+/// inserted.
 async fn apply_change(
     conn: &Connection,
     event: &crate::db::cdc::ChangeEvent,
@@ -139,6 +242,13 @@ async fn apply_change(
         str::to_string,
     );
     let actor = attributed_actor(after_text(event, "last_transition_actor"));
+    let key = hop_key(ticket_id, workspace, source.as_ref(), target.as_ref(), &at);
+    if let Some(hops) = SYNCHRONOUS_HOPS.get() {
+        let mut guard = hops.lock().unwrap_poison();
+        if guard.remove(&key) {
+            return Ok(false);
+        }
+    }
     let rows = conn
         .execute(
             "INSERT OR IGNORE INTO ticket_chronicle (ticket_id, workspace_name, source_phase, \
@@ -228,19 +338,7 @@ pub(crate) async fn drain(workspace_name: &str) -> String {
     if rows.is_empty() {
         return String::new();
     }
-    let hops: Vec<Hop> = rows
-        .iter()
-        .map(|row| {
-            let actor = text_cell(row, 5);
-            Hop {
-                ticket_id: text_cell(row, 1),
-                source: text_cell(row, 2),
-                target: text_cell(row, 3),
-                at: text_cell(row, 4),
-                actor: attributed_actor(Some(&actor)).to_string(),
-            }
-        })
-        .collect();
+    let hops = hops_from_rows(&rows);
     let last_id = rows
         .iter()
         .filter_map(|row| row.get_value(0).ok())
@@ -262,6 +360,21 @@ struct Hop {
     target: String,
     at: String,
     actor: String,
+}
+
+fn hops_from_rows(rows: &[Row]) -> Vec<Hop> {
+    rows.iter()
+        .map(|row| {
+            let actor = text_cell(row, 5);
+            Hop {
+                ticket_id: text_cell(row, 1),
+                source: text_cell(row, 2),
+                target: text_cell(row, 3),
+                at: text_cell(row, 4),
+                actor: attributed_actor(Some(&actor)).to_string(),
+            }
+        })
+        .collect()
 }
 
 /// Render hops grouped by ticket run, each keeping its full timestamp and actor.
@@ -290,6 +403,9 @@ fn format_chronicle(hops: &[Hop]) -> String {
 pub fn reset() {
     init_global();
     with_cursors(HashMap::clear);
+    if let Some(hops) = SYNCHRONOUS_HOPS.get() {
+        hops.lock().unwrap_poison().clear();
+    }
 }
 
 #[cfg(test)]
@@ -311,6 +427,68 @@ mod tests {
             .as_integer()
             .copied()
             .unwrap_or(0)
+    }
+
+    /// A hop a notifying transition recorded inside its transaction is delivered once: the CDC
+    /// replay after commit must not insert it again even though the delivered row was pruned.
+    #[tokio::test]
+    async fn a_synchronously_recorded_hop_is_not_materialized_again_by_cdc() {
+        crate::util::test::init_test_stores().await;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws =
+            crate::util::test::create_test_workspace(tmp.path().to_str().unwrap(), "sync-hop-ws")
+                .await;
+        let board = crate::pipeline::board::store();
+        let ticket_id =
+            crate::util::test::make_ticket(board, &ws, "Sync hop", TicketPhase::InDevelopment)
+                .await;
+        let ws_name = ws.name.clone();
+        let ticket_id_owned = ticket_id.clone();
+        let now = crate::db::now();
+        let _lock = drain_lock().await;
+        let (block, last_id) = crate::db::write_tx(&board.conn, move |tx| {
+            let ticket_id = ticket_id_owned.clone();
+            let ws_name = ws_name.clone();
+            let now = now.clone();
+            Box::pin(async move {
+                crate::pipeline::board::BoardStore::transition_to_tx_at(
+                    tx,
+                    &ticket_id,
+                    Some(TicketPhase::InDevelopment),
+                    TicketPhase::Verification,
+                    "engineer",
+                    &now,
+                )
+                .await?;
+                record_transition_tx(
+                    tx,
+                    &ticket_id,
+                    &ws_name,
+                    TicketPhase::InDevelopment,
+                    TicketPhase::Verification,
+                    &now,
+                    "engineer",
+                )
+                .await?;
+                pending_tx(tx, &ws_name).await
+            })
+        })
+        .await
+        .unwrap();
+        assert!(block.contains("in_development → verification"), "{block}");
+        finish_drain(&ws.name, last_id).await;
+        drop(_lock);
+
+        crate::db::cdc::drain_once(&board.conn).await.unwrap();
+        assert_eq!(
+            chronicle_rows_for(board, &ticket_id).await,
+            0,
+            "the CDC replay must not re-insert the delivered hop"
+        );
+        assert!(
+            drain(&ws.name).await.is_empty(),
+            "the hop is not delivered twice"
+        );
     }
 
     /// End-to-end: a phase change is captured, the drainer materializes it via the synchronous

@@ -432,6 +432,7 @@ mod tests {
             title: "T".to_string(),
             description: "D".to_string(),
             phase: TicketPhase::Verification,
+            last_transition_actor: String::new(),
             workspace_name: "ws".to_string(),
             created_at: String::new(),
             updated_at: String::new(),

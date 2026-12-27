@@ -64,6 +64,7 @@ crate::columns! {
         TITLE                  => "title",
         DESCRIPTION            => "description",
         PHASE                  => "phase",
+        LAST_TRANSITION_ACTOR  => "last_transition_actor",
         WORKSPACE_NAME         => "workspace_name",
         CREATED_AT             => "created_at",
         UPDATED_AT             => "updated_at",
@@ -219,12 +220,50 @@ pub struct TicketComment {
     pub created_at: String,
 }
 
+impl TicketComment {
+    /// The author label used when listing comments as feedback: the stage word for a stage
+    /// comment, `manager`/`user`/`assistant` for the rest, with the custom role name appended
+    /// when one staffed the comment.
+    #[must_use]
+    pub(crate) fn author_label(&self) -> String {
+        let base = if self.role.starts_with("user:") {
+            "user"
+        } else if self.role == crate::Role::Manager.as_str() {
+            "manager"
+        } else if self.role == crate::Role::Assistant.as_str() {
+            "assistant"
+        } else if self.role == crate::pipeline::analysis::STAGE {
+            "analysis"
+        } else if self.role == crate::pipeline::verification::STAGE {
+            "verification"
+        } else if self.role == crate::pipeline::sanitation::STAGE {
+            "sanitation"
+        } else if self.role == crate::Role::Engineer.as_str() {
+            "engineer"
+        } else {
+            self.role.as_str()
+        };
+        match self
+            .role_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            Some(name) if name != base => format!("{base} ({name})"),
+            _ => base.to_string(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Ticket {
     pub id: String,
     pub title: String,
     pub description: String,
     pub phase: TicketPhase,
+    /// The identity that made the last phase change; on a bounce back to development it names the
+    /// stage the ticket came from.
+    pub last_transition_actor: String,
     pub workspace_name: String,
     pub created_at: String,
     pub updated_at: String,
@@ -783,6 +822,9 @@ impl BoardStore {
             phase: row
                 .get::<String>(COL_TICKET_PHASE)?
                 .parse::<TicketPhase>()?,
+            last_transition_actor: row
+                .get::<Option<String>>(COL_TICKET_LAST_TRANSITION_ACTOR)?
+                .unwrap_or_default(),
             workspace_name: row.get(COL_TICKET_WORKSPACE_NAME)?,
             created_at: row.get(COL_TICKET_CREATED_AT)?,
             updated_at: row.get(COL_TICKET_UPDATED_AT)?,
@@ -1058,8 +1100,8 @@ impl BoardStore {
         expected_phase: Option<TicketPhase>,
         target_phase: TicketPhase,
         actor: &str,
+        now: &str,
     ) -> PreparedUpdate {
-        let now = db::now();
         let guard: Option<&str> = expected_phase.as_ref().map(TicketPhase::as_ref);
         let sql = "UPDATE tickets SET phase = ?1, updated_at = ?2, \
                     last_transition_actor = ?3, \
@@ -1168,7 +1210,22 @@ impl BoardStore {
         target_phase: TicketPhase,
         actor: &str,
     ) -> Result<Option<Vec<String>>> {
-        let prepared = Self::build_transition_sql(ticket_id, expected_phase, target_phase, actor);
+        let now = db::now();
+        Self::transition_to_tx_at(tx, ticket_id, expected_phase, target_phase, actor, &now).await
+    }
+
+    /// [`transition_to_tx`] with the transition timestamp supplied, so a synchronous chronicle row
+    /// can share the exact `updated_at` the CDC materializer later reads from the change event.
+    pub(crate) async fn transition_to_tx_at(
+        tx: &TxGuard<'_>,
+        ticket_id: &str,
+        expected_phase: Option<TicketPhase>,
+        target_phase: TicketPhase,
+        actor: &str,
+        now: &str,
+    ) -> Result<Option<Vec<String>>> {
+        let prepared =
+            Self::build_transition_sql(ticket_id, expected_phase, target_phase, actor, now);
         if tx.execute(&prepared.sql, prepared.params).await? > 0 {
             return Ok(Some(stop_ticket_stage_tx(tx, ticket_id).await?));
         }
@@ -1514,16 +1571,33 @@ impl BoardStore {
         prepared.execute_and_cancel(&self.conn).await
     }
 
-    /// Move all non-archived Queued tickets in the workspace to Planning — the circuit breaker's
-    /// drain. Returns how many moved.
+    /// Move all non-archived Queued tickets in the workspace to Planning. Returns how many moved.
     pub(crate) async fn drain_queued_to_planning(
         &self,
         workspace_name: &str,
         actor: &str,
     ) -> Result<u64> {
+        let workspace_name = workspace_name.to_string();
+        let actor = actor.to_string();
+        crate::db::write_tx(&self.conn, move |tx| {
+            let workspace_name = workspace_name.clone();
+            let actor = actor.clone();
+            Box::pin(
+                async move { Self::drain_queued_to_planning_tx(tx, &workspace_name, &actor).await },
+            )
+        })
+        .await
+    }
+
+    /// Move all non-archived Queued tickets in the workspace to Planning inside the caller's
+    /// transaction — the circuit breaker's drain, atomic with the trip. Returns how many moved.
+    pub(crate) async fn drain_queued_to_planning_tx(
+        tx: &TxGuard<'_>,
+        workspace_name: &str,
+        actor: &str,
+    ) -> Result<u64> {
         let now = db::now();
-        let updated = self
-            .conn
+        let updated = tx
             .execute(
                 "UPDATE tickets SET phase = ?1, updated_at = ?2, \
                  last_transition_actor = ?3 \
@@ -2170,24 +2244,49 @@ pub(crate) async fn after_transition(ticket_id: &str, slots: &[String], manager_
     }
 }
 
-/// Apply a ticket transition, its comments, the optional bounce increment and the Manager's note
-/// (whose context `blocks` were read before the transaction) inside the caller's transaction.
-/// Returns `Some((stopped, slots, manager))` when the transition applied: the conversations whose
-/// rows the transition stopped (to signal after commit), the live slot conversations that received
-/// a comment note and the Manager conversation that received a note (both to wake after commit via
+/// Flush CDC and drain the workspace's buffered transitions for the Manager's next turn, so
+/// routine hops wake nobody yet still reach him when any message does.
+pub(crate) async fn drain_manager_updates(workspace_name: &str) -> String {
+    if let Err(e) = crate::db::cdc::drain_once(&store().conn).await {
+        warn!(
+            workspace = workspace_name,
+            error = %e,
+            "CDC flush before Manager turn failed",
+        );
+    }
+    crate::pipeline::chronicle::drain(workspace_name).await
+}
+
+/// The Manager conversation a notifying transition wrote to, and the chronicle cursor to advance
+/// once the transition commits.
+pub(crate) struct ManagerNotice {
+    pub conversation_id: String,
+    pub workspace_name: String,
+    pub chronicle_last_id: i64,
+}
+
+/// Apply a ticket transition, its comments, the optional bounce increment and — when `notice` is
+/// `Some` — the Manager's note inside the caller's transaction. `notice` carries the non-chronicle
+/// context blocks ([`transition_notice_blocks`]); the `<ticket-updates>` block is read inside this
+/// transaction after the transition's own hop is recorded, so it includes it. Returns
+/// `Some((stopped, slots, manager))` when the transition applied: the conversations whose rows the
+/// transition stopped, the live slot conversations that received a comment note and the Manager
+/// note (the caller advances the chronicle cursor and wakes after commit via
 /// [`after_transition`]). `None` when the guard matched no row.
 #[expect(clippy::too_many_arguments)]
 pub(crate) async fn transition_with_notice_tx(
     tx: &TxGuard<'_>,
     ticket: &Ticket,
-    source: Option<TicketPhase>,
+    source: TicketPhase,
     target: TicketPhase,
     actor: &str,
     comments: &[(&str, Option<&str>, &str)],
     increment_bounce: bool,
-    blocks: &[String],
-) -> Result<Option<(Vec<String>, Vec<String>, Option<String>)>> {
-    let Some(stopped) = BoardStore::transition_to_tx(tx, &ticket.id, source, target, actor).await?
+    notice: Option<&[String]>,
+) -> Result<Option<(Vec<String>, Vec<String>, Option<ManagerNotice>)>> {
+    let now = db::now();
+    let Some(stopped) =
+        BoardStore::transition_to_tx_at(tx, &ticket.id, Some(source), target, actor, &now).await?
     else {
         return Ok(None);
     };
@@ -2198,22 +2297,56 @@ pub(crate) async fn transition_with_notice_tx(
     for (role, role_name, content) in comments {
         slots.extend(BoardStore::add_comment_tx(tx, &ticket.id, role, *role_name, content).await?);
     }
-    let manager_id = notify_transition_tx(tx, ticket, source, target, actor, blocks).await?;
-    Ok(Some((stopped, slots, manager_id)))
+    let manager = match notice {
+        Some(extra_blocks) => {
+            crate::pipeline::chronicle::record_transition_tx(
+                tx,
+                &ticket.id,
+                &ticket.workspace_name,
+                source,
+                target,
+                &now,
+                actor,
+            )
+            .await?;
+            let (drained, chronicle_last_id) =
+                crate::pipeline::chronicle::pending_tx(tx, &ticket.workspace_name).await?;
+            let mut blocks = vec![drained];
+            blocks.extend(extra_blocks.iter().cloned());
+            notify_transition_tx(tx, ticket, source, target, actor, &blocks)
+                .await?
+                .map(|conversation_id| ManagerNotice {
+                    conversation_id,
+                    workspace_name: ticket.workspace_name.clone(),
+                    chronicle_last_id,
+                })
+        }
+        None => None,
+    };
+    Ok(Some((stopped, slots, manager)))
 }
 
-/// The context blocks a transition's Manager note carries, read BEFORE the transition
-/// transaction: the chronicle's `<ticket-updates>` block (CDC flushed first) and, for a `Failed`
-/// target, the failure notification with the failure details and workspace status. A bounce that
-/// lands on the notice grid carries the Manager's bounce warning.
-pub(crate) async fn transition_blocks(
+/// The context blocks a transition's Manager note carries besides `<ticket-updates>`, and whether
+/// the Manager is woken at all. `None` for a routine transition (no note, no wake): the hop is
+/// only buffered in the chronicle for the next notification or Manager turn. `Some(blocks)` when
+/// the Manager is needed — the ticket reached `planning`, `done` or `failed`, or a bounce landed
+/// on the warning grid (every [`BOUNCE_NOTICE_INTERVAL`]-th return). CDC is flushed here so
+/// buffered hops are materialized before the transition transaction reads them.
+pub(crate) async fn transition_notice_blocks(
     ticket: &Ticket,
+    source: TicketPhase,
     target: TicketPhase,
     increment_bounce: bool,
     failure_comment: Option<&str>,
-) -> Vec<String> {
-    if crate::session::SESSIONS.get().is_none() {
-        return Vec::new();
+    breaker_trip: bool,
+) -> Option<Vec<String>> {
+    let bounce_count = bounce_warning_mark(ticket.bounce_count, increment_bounce);
+    let notify = matches!(
+        target,
+        TicketPhase::Planning | TicketPhase::Done | TicketPhase::Failed
+    ) || bounce_count.is_some();
+    if !notify || crate::session::SESSIONS.get().is_none() {
+        return None;
     }
     let Ok(Some(ws)) = crate::workspace::store()
         .get_by_name(&ticket.workspace_name)
@@ -2224,7 +2357,7 @@ pub(crate) async fn transition_blocks(
             workspace_name = %ticket.workspace_name,
             "Workspace resolution failed — notification skipped"
         );
-        return Vec::new();
+        return Some(Vec::new());
     };
     if let Err(e) = crate::db::cdc::drain_once(&store().conn).await {
         warn!(
@@ -2233,14 +2366,26 @@ pub(crate) async fn transition_blocks(
             "CDC flush before Manager notification failed",
         );
     }
-    let drained = crate::pipeline::chronicle::drain(&ws.name).await;
-    let mut blocks = vec![drained];
+    let mut blocks = Vec::new();
     if target == TicketPhase::Failed {
-        let failure_details = match failure_comment {
-            Some(comment) if !comment.is_empty() => comment.to_string(),
-            _ => last_comment_as_failure_details(&ticket.id).await,
-        };
-        let workspace_status = pause_status_sentence(ws.paused);
+        let failure_details = failure_comment
+            .map(str::trim)
+            .filter(|comment| !comment.is_empty())
+            .map_or_else(
+                || {
+                    crate::prompt::load_prompt("pipeline/unknown_failure_reason.md")
+                        .trim()
+                        .to_owned()
+                },
+                str::to_owned,
+            );
+        let mut workspace_status = pause_status_sentence(ws.paused);
+        if breaker_trip {
+            workspace_status = format!(
+                "{} {workspace_status}",
+                crate::prompt::load_prompt("pipeline/breaker_budget_exhausted.md").trim()
+            );
+        }
         blocks.push(crate::prompt::substitute(
             &crate::prompt::load_prompt("pipeline/failure_notification.md"),
             &[
@@ -2249,30 +2394,73 @@ pub(crate) async fn transition_blocks(
             ],
         ));
     }
-    // `bounce_count` is the count before this bounce's increment, so matching on the new count
-    // exactly (never `>=`) keeps each warning once per ticket.
-    if increment_bounce {
-        let next = ticket.bounce_count + 1;
-        if next % BOUNCE_NOTICE_INTERVAL == 0 {
-            blocks.push(crate::prompt::substitute(
-                &crate::prompt::load_prompt("pipeline/bounce_warning.md"),
-                &[
-                    ("{{ticket_id}}", &ticket.id),
-                    ("{{bounce_count}}", &next.to_string()),
-                ],
-            ));
-        }
+    if let Some(next) = bounce_count {
+        let stage = stage_word(source);
+        let feedback = failure_comment
+            .map(str::trim)
+            .filter(|comment| !comment.is_empty())
+            .map_or_else(
+                || {
+                    crate::prompt::load_prompt("pipeline/bounce_warning_no_feedback.md")
+                        .trim()
+                        .to_owned()
+                },
+                |comment| format!("[{stage}]\n{comment}"),
+            );
+        let engineer_summary = ticket
+            .comments
+            .iter()
+            .rev()
+            .find(|comment| comment.role == crate::Role::Engineer.as_str())
+            .map(|comment| comment.content.trim().to_owned())
+            .filter(|summary| !summary.is_empty())
+            .unwrap_or_else(|| {
+                crate::prompt::load_prompt("pipeline/bounce_warning_no_engineer_summary.md")
+                    .trim()
+                    .to_owned()
+            });
+        blocks.push(crate::prompt::substitute(
+            &crate::prompt::load_prompt("pipeline/bounce_warning.md"),
+            &[
+                ("{{ticket_id}}", &ticket.id),
+                ("{{ticket_title}}", &ticket.title),
+                ("{{bounce_count}}", &next.to_string()),
+                ("{{stage}}", stage),
+                ("{{feedback}}", &feedback),
+                ("{{engineer_summary}}", &engineer_summary),
+            ],
+        ));
     }
-    blocks
+    Some(blocks)
+}
+
+/// The return-to-development count for the bounce warning when this bounce lands on the notice
+/// grid: `bounce_count` is the count before the increment, so matching exactly (never `>=`) keeps
+/// each warning once per ticket.
+fn bounce_warning_mark(bounce_count: i64, increment_bounce: bool) -> Option<i64> {
+    if !increment_bounce {
+        return None;
+    }
+    let next = bounce_count.checked_add(1)?;
+    (next % BOUNCE_NOTICE_INTERVAL == 0).then_some(next)
+}
+
+/// The lowercase stage word a bounce came from, for the return-round prompt and bounce warning.
+fn stage_word(source: TicketPhase) -> &'static str {
+    match source {
+        TicketPhase::Verification => "verification",
+        TicketPhase::InSanitation => "sanitation",
+        other => other.into(),
+    }
 }
 
 /// Hand the workspace Manager a note row about a ticket transition inside the caller's
-/// transaction, with the transition digest and the pre-read context blocks. Returns the Manager
+/// transaction, with the transition digest and the context blocks. Returns the Manager
 /// conversation id to wake after commit.
 async fn notify_transition_tx(
     tx: &TxGuard<'_>,
     ticket: &Ticket,
-    source: Option<TicketPhase>,
+    source: TicketPhase,
     target: TicketPhase,
     actor: &str,
     blocks: &[String],
@@ -2280,15 +2468,12 @@ async fn notify_transition_tx(
     if crate::session::SESSIONS.get().is_none() {
         return Ok(None);
     }
-    let transition_log = match source {
-        Some(source) => format!(
-            "[{actor}] {}: {} → {}",
-            ticket.id,
-            source.as_ref(),
-            target.as_ref(),
-        ),
-        None => format!("[{actor}] {}: → {}", ticket.id, target.as_ref()),
-    };
+    let transition_log = format!(
+        "[{actor}] {}: {} → {}",
+        ticket.id,
+        source.as_ref(),
+        target.as_ref(),
+    );
     let template = if carries_header(target) {
         "pipeline/notification.md"
     } else {
@@ -2323,22 +2508,6 @@ async fn notify_transition_tx(
     .account(admin);
     crate::agent_messages::insert_tx(tx, &note).await?;
     Ok(Some(manager.id))
-}
-
-async fn last_comment_as_failure_details(ticket_id: &str) -> String {
-    match store().get_comments(ticket_id).await {
-        Ok(comments) => comments.last().map_or_else(
-            || {
-                crate::prompt::load_prompt("pipeline/unknown_failure_reason.md")
-                    .trim()
-                    .to_string()
-            },
-            |c| c.content.clone(),
-        ),
-        Err(_) => crate::prompt::load_prompt("pipeline/unknown_failure_reason.md")
-            .trim()
-            .to_string(),
-    }
 }
 
 fn envelope_body(blocks: &[String]) -> String {
@@ -2484,5 +2653,15 @@ mod tests {
         assert_eq!(stats.get(&ws.name), Some(&(4, 1)));
         assert!(!stats.contains_key("board_missing_ws"));
         drop(repo_dir);
+    }
+
+    #[test]
+    fn bounce_warning_marks_every_second_bounce_only() {
+        assert_eq!(bounce_warning_mark(0, true), None);
+        assert_eq!(bounce_warning_mark(1, true), Some(2));
+        assert_eq!(bounce_warning_mark(2, true), None);
+        assert_eq!(bounce_warning_mark(3, true), Some(4));
+        assert_eq!(bounce_warning_mark(9, true), Some(10));
+        assert_eq!(bounce_warning_mark(1, false), None);
     }
 }
