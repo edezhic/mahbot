@@ -2922,45 +2922,28 @@ fn process_operand(
         }
     };
 
-    if lmeta.file_type().is_symlink() {
+    let meta = if lmeta.file_type().is_symlink() {
         if spec.flags.r && !op.trailing_slash {
-            return OperandResult::NoMatch; // silent skip
+            return OperandResult::NoMatch; // grep -r skips symlink operands
         }
         match fs::metadata(path) {
             Err(e) => {
                 emit_error(spec, out, display, &e.to_string());
                 return OperandResult::Error;
             }
-            Ok(meta) => {
-                if meta.is_dir() {
-                    if !spec.flags.r {
-                        emit_error(spec, out, display, "Is a directory");
-                        return OperandResult::Error;
-                    }
-                    if dir_excluded(display, &spec.exclude_dir, SHELL_PLATFORM) {
-                        return OperandResult::NoMatch;
-                    }
-                    return walk_dir(op, spec, matcher, out, show_prefix);
-                }
-                if op.trailing_slash {
-                    emit_error(spec, out, display, "Not a directory");
-                    return OperandResult::Error;
-                }
-                if !file_allowed_by_filters(display, spec, SHELL_PLATFORM) {
-                    return OperandResult::NoMatch;
-                }
-                return search_file(path, display, spec, matcher, out, show_prefix);
-            }
+            Ok(meta) => meta,
         }
-    }
+    } else {
+        lmeta
+    };
 
-    if lmeta.is_dir() {
-        if dir_excluded(display, &spec.exclude_dir, SHELL_PLATFORM) {
-            return OperandResult::NoMatch;
-        }
+    if meta.is_dir() {
         if !spec.flags.r {
             emit_error(spec, out, display, "Is a directory");
             return OperandResult::Error;
+        }
+        if dir_excluded(display, &spec.exclude_dir, SHELL_PLATFORM) {
+            return OperandResult::NoMatch;
         }
         return walk_dir(op, spec, matcher, out, show_prefix);
     }
@@ -4192,6 +4175,11 @@ mod parity_tests {
             "grep -rn needle bindir/bin5.dat bindir/bin6.dat",
             "grep -r x plain/dirlink",
             "grep -r x plain/dirlink/",
+            "grep x dirlink",
+            "grep --exclude-dir='d1' x plain/d1",
+            "grep --exclude-dir='plain' x dirlink",
+            "grep x broken",
+            "grep -r x broken",
             "grep -r foo filelink",
             "grep foo filelink a.txt",
             "grep -r x plain/dirlink2",
