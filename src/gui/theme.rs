@@ -1,5 +1,7 @@
-//! Dashboard theme — defines the Flexoki dark color palette, ticket phase colors, role badge
-//! colors, log level colors, and workspace status colors for the native Iced GUI.
+//! The native Iced GUI's shared theme: the Flexoki dark color palette, ticket phase/priority/label,
+//! role badge, log level and workspace status colors, Lucide role icons, typography and
+//! spacing/padding scales, markdown settings, timestamp and token formatters, and shared
+//! widget/container/button/scrollbar styles.
 
 use iced::Background;
 use iced::Color;
@@ -144,9 +146,10 @@ pub fn workspace_profile_icon() -> iced::widget::Text<'static, iced::Theme, iced
 }
 
 /// The role icon and badge foreground for a ticket-comment author label, or `None` when the label
-/// renders as plain muted text. Only the values the pipeline writes resolve: the joint-verdict
-/// stage names (via [`crate::pipeline::verdict::stage_role`]), the canonical agent names and
-/// `diagnostics`.
+/// renders as plain muted text. Resolves the joint-verdict stage names (via
+/// [`crate::pipeline::verdict::stage_role`]: `Analysis` → Analyst, `Verification` → Qa), the
+/// canonical comment-author names `engineer`, `manager`, `sanitation` and `assistant`, and
+/// `diagnostics`. Other labels (custom-role authors, `system`, `user:*`) render as plain text.
 #[must_use]
 pub fn comment_author_icon(
     author: &str,
