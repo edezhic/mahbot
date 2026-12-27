@@ -19,6 +19,7 @@ use crate::conversations::{self, Conversation, Kind, NewConversation};
 use crate::db::{self, Connection, TxGuard, params};
 use crate::pipeline::board::{self, Ticket, TicketPhase};
 use crate::pipeline::{analysis, development, notice, sanitation, verdict, verification};
+use crate::prompt::{load_prompt_sections, substitute};
 use crate::workspace_profile::{Profile, Slot, SlotRole, Staffed};
 
 /// An Analysis pass is retried once when no analyst answer parses; a further unparseable pass is
@@ -89,14 +90,66 @@ enum ParsedOutcome {
     Sanitation(crate::SanitationVerdict),
 }
 
-/// A failed slot's reason and its plain response when one was produced.
+/// A failed slot's reason, its plain response when one was produced, and the details the notice
+/// reports for it.
 #[derive(Debug, Clone)]
 struct SlotFailure {
     reason: String,
     response: Option<String>,
+    outcome: notice::Outcome,
+    class: Option<String>,
+    attempts: Option<usize>,
+    error: String,
 }
 
 impl SlotFailure {
+    /// A slot row that failed: the row's structured details when it carried them, else its reason.
+    fn from_failed_row(row: &AgentMessage, reason: String) -> Self {
+        let response = row.answer.clone();
+        let has_text = response
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty());
+        let outcome = if has_text {
+            notice::Outcome::VerdictUnreadable
+        } else if row.failure_class.is_some() || reason == "no_response" {
+            notice::Outcome::NoAnswer
+        } else {
+            notice::Outcome::DidNotFinish
+        };
+        let error = row
+            .failure_error
+            .clone()
+            .unwrap_or_else(|| crate::util::failure_detail(&reason, "workspace stop"));
+        Self {
+            reason,
+            response,
+            outcome,
+            class: row.failure_class.clone(),
+            attempts: row.failure_attempts,
+            error,
+        }
+    }
+
+    /// A done row whose answer could not be parsed into a verdict.
+    fn unreadable_verdict(reason: String, response: Option<String>) -> Self {
+        let outcome = if response
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty())
+        {
+            notice::Outcome::VerdictUnreadable
+        } else {
+            notice::Outcome::NoAnswer
+        };
+        let error = crate::util::failure_detail(&reason, "workspace stop");
+        Self {
+            reason,
+            response,
+            outcome,
+            class: None,
+            attempts: None,
+            error,
+        }
+    }
     /// The non-empty response text of a failed slot, when one was produced.
     fn parse_text(&self) -> Option<&str> {
         self.response
@@ -354,7 +407,16 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
                 )
         });
         if let Some((_, failure)) = fatal_failure {
-            stage_death(&ticket_id, &ws_name, plan_phase, row_id, &failure.reason).await?;
+            let blocks = participant_blocks(&plan, &failures);
+            stage_death(
+                &ticket_id,
+                &ws_name,
+                plan_phase,
+                row_id,
+                &failure.reason,
+                blocks,
+            )
+            .await?;
             return Ok(());
         }
         if plan_phase == TicketPhase::Analysis {
@@ -598,8 +660,7 @@ async fn evaluate_slot(
                         ws_name,
                         ticket_id,
                         Some(newest),
-                        newest.answer.clone(),
-                        &reason,
+                        SlotFailure::unreadable_verdict(reason, newest.answer.clone()),
                     )
                     .await
                 }
@@ -627,8 +688,7 @@ async fn evaluate_slot(
                 ws_name,
                 ticket_id,
                 None,
-                newest.answer.clone(),
-                &reason,
+                SlotFailure::from_failed_row(newest, reason),
             )
             .await
         }
@@ -638,8 +698,8 @@ async fn evaluate_slot(
 /// Retry a failed slot in the same slot conversation while fewer than three rows exist for it;
 /// otherwise the slot is failed. `failed_done` is a done row whose answer failed parsing: it is
 /// marked failed in the same transaction as the retry placement, and the row count that decides
-/// retry-vs-failed is read inside that transaction too. `response` is the failed participant's
-/// plain response, when the row produced one, for the comment appendix.
+/// retry-vs-failed is read inside that transaction too. `failure` carries the failed participant's
+/// reason, plain response and structured details.
 #[expect(clippy::too_many_arguments)]
 async fn retry_or_fail(
     conn: &Connection,
@@ -650,8 +710,7 @@ async fn retry_or_fail(
     ws_name: &str,
     ticket_id: &str,
     failed_done: Option<&AgentMessage>,
-    response: Option<String>,
-    reason: &str,
+    failure: SlotFailure,
 ) -> anyhow::Result<SlotState> {
     let stage_conv = stage_conv.clone();
     let stage_row_id = stage_row.id;
@@ -660,8 +719,7 @@ async fn retry_or_fail(
     let ws_name = ws_name.to_string();
     let ticket_id = ticket_id.to_string();
     let failed_done_id = failed_done.map(|row| row.id);
-    let reason = reason.to_string();
-    let reason_for_tx = reason.clone();
+    let reason_for_tx = failure.reason.clone();
     let placed = db::write_tx(conn, move |tx| {
         let stage_conv = stage_conv.clone();
         let channel = channel.clone();
@@ -714,7 +772,7 @@ async fn retry_or_fail(
         agent_messages::wake(&addressee);
         Ok(SlotState::Pending)
     } else {
-        Ok(SlotState::Failed(SlotFailure { reason, response }))
+        Ok(SlotState::Failed(failure))
     }
 }
 
@@ -933,6 +991,7 @@ async fn stage_death(
     phase: TicketPhase,
     stage_row_id: i64,
     reason: &str,
+    blocks: Vec<notice::FailureBlock>,
 ) -> anyhow::Result<()> {
     let conn = &crate::session::store().conn;
     let Some(ticket) = board::store().get_ticket(ticket_id).await? else {
@@ -943,10 +1002,19 @@ async fn stage_death(
             let ticket = ticket.clone();
             let ws_name = ws_name.to_string();
             let reason = reason.to_string();
+            let blocks = blocks.clone();
             Box::pin(async move {
-                let (applied, stopped_now) =
-                    stage_death_tx(tx, &ticket, &ws_name, phase, stage_row_id, &reason, true)
-                        .await?;
+                let (applied, stopped_now) = stage_death_tx(
+                    tx,
+                    &ticket,
+                    &ws_name,
+                    phase,
+                    stage_row_id,
+                    &reason,
+                    &blocks,
+                    true,
+                )
+                .await?;
                 Ok(crate::workspace::PauseRecordOutcome {
                     apply: applied,
                     stopped: stopped_now,
@@ -968,10 +1036,19 @@ async fn stage_death(
                 let ticket = ticket.clone();
                 let ws_name = ws_name.clone();
                 let reason = reason.clone();
+                let blocks = blocks.clone();
                 Box::pin(async move {
-                    let (_, stopped_now) =
-                        stage_death_tx(tx, &ticket, &ws_name, phase, stage_row_id, &reason, false)
-                            .await?;
+                    let (_, stopped_now) = stage_death_tx(
+                        tx,
+                        &ticket,
+                        &ws_name,
+                        phase,
+                        stage_row_id,
+                        &reason,
+                        &blocks,
+                        false,
+                    )
+                    .await?;
                     Ok::<Vec<String>, anyhow::Error>(stopped_now)
                 })
             })
@@ -1043,11 +1120,25 @@ pub(crate) async fn sweep_death(row: &AgentMessage, reason: &str) -> anyhow::Res
     } else {
         conversation.workspace.clone()
     };
-    stage_death(&conversation.ticket, &ws_name, phase, row.id, reason).await?;
+    let blocks = vec![notice::FailureBlock::stage(
+        notice::Stage::of_phase(phase).unwrap_or(notice::Stage::Development),
+        notice::Outcome::DidNotFinish,
+        reason,
+    )];
+    stage_death(
+        &conversation.ticket,
+        &ws_name,
+        phase,
+        row.id,
+        reason,
+        blocks,
+    )
+    .await?;
     agent_messages::settle_cleanups().await;
     Ok(())
 }
 
+#[expect(clippy::too_many_arguments)]
 async fn stage_death_tx(
     tx: &TxGuard<'_>,
     ticket: &Ticket,
@@ -1055,6 +1146,7 @@ async fn stage_death_tx(
     phase: TicketPhase,
     stage_row_id: i64,
     reason: &str,
+    blocks: &[notice::FailureBlock],
     paused: bool,
 ) -> anyhow::Result<(bool, Vec<String>)> {
     let now = db::now();
@@ -1092,8 +1184,14 @@ async fn stage_death_tx(
     )
     .await?;
     let stage = notice::Stage::of_phase(phase).unwrap_or(notice::Stage::Development);
-    let text =
-        notice::render_workspace_stop(ws_name, &ticket.id, &ticket.title, stage, reason, paused);
+    let text = notice::render_workspace_stop_blocks(
+        ws_name,
+        &ticket.id,
+        &ticket.title,
+        stage,
+        blocks,
+        paused,
+    );
     let notice_msg = NewMessage::new(manager.id.clone(), agent_messages::SYSTEM, text)
         .request(true)
         .workspace(ws_name.to_string())
@@ -1251,6 +1349,55 @@ fn slot_cohort(plan: &StagePlan, index: usize) -> Option<&str> {
     plan.slots.get(index).map(|slot| slot.cohort.as_str())
 }
 
+/// The notice label of a plan slot: its cohort's human label, numbered per cohort by the slot's
+/// position among its same-cohort peers.
+fn slot_label(plan: &StagePlan, index: usize) -> String {
+    let Some(slot) = plan.slots.get(index) else {
+        return String::new();
+    };
+    let section = match slot.cohort.as_str() {
+        analysis::ANALYST_COHORT => Some(0),
+        analysis::BLOCKER_VERIFIER_COHORT => Some(1),
+        "reviewer" => Some(2),
+        "tester" => Some(3),
+        "engineer" => Some(4),
+        "sanitation" => Some(5),
+        _ => None,
+    };
+    let Some(section) = section else {
+        return slot.cohort.clone();
+    };
+    let template = load_prompt_sections("pipeline/workspace_stop_participant_labels.md")
+        .get(section)
+        .cloned()
+        .unwrap_or_default();
+    if !template.contains("{{n}}") {
+        return template;
+    }
+    let ordinal = plan.slots[..=index]
+        .iter()
+        .filter(|peer| peer.cohort == slot.cohort)
+        .count();
+    substitute(&template, &[("{{n}}", &ordinal.to_string())])
+}
+
+/// One notice failure block per failed participant, in the plan's slot order.
+fn participant_blocks(
+    plan: &StagePlan,
+    failures: &[(usize, SlotFailure)],
+) -> Vec<notice::FailureBlock> {
+    failures
+        .iter()
+        .map(|(index, failure)| notice::FailureBlock {
+            label: slot_label(plan, *index),
+            outcome: failure.outcome,
+            class: failure.class.clone(),
+            attempts: failure.attempts,
+            error: failure.error.clone(),
+        })
+        .collect()
+}
+
 /// Build the analysis pass's grouped comment and escalation entries once, append the verifier
 /// slots, and persist the plan before the slots are placed (so a resume never duplicates them).
 /// Returns whether the escalation cohort was appended.
@@ -1314,6 +1461,7 @@ async fn compute_analysis_escalation(
 /// Consolidate an analysis pass: build the graded round, group it through the shared consensus
 /// pass, escalate whole blocker groups to fresh verifier analysts (persisting the plan before the
 /// slots are placed, so a resume never duplicates them), then settle into Planning.
+#[expect(clippy::too_many_lines)]
 async fn advance_analysis(
     stage_row_id: i64,
     ticket_id: &str,
@@ -1334,12 +1482,23 @@ async fn advance_analysis(
         .collect();
     if base_verdicts.is_empty() {
         if plan.pass >= MAX_ANALYSIS_PASSES {
+            let reason = "the analysis round produced no parseable verdict";
+            let blocks = if failures.is_empty() {
+                vec![notice::FailureBlock::stage(
+                    notice::Stage::Analysis,
+                    notice::Outcome::NoAnswer,
+                    reason,
+                )]
+            } else {
+                participant_blocks(plan, failures)
+            };
             stage_death(
                 ticket_id,
                 ws_name,
                 TicketPhase::Analysis,
                 stage_row_id,
-                "the analysis round produced no parseable verdict",
+                reason,
+                blocks,
             )
             .await?;
         } else {
@@ -1587,12 +1746,18 @@ async fn consolidate_and_advance(
                 ParsedOutcome::Sanitation(verdict) => Some(verdict.clone()),
                 _ => None,
             }) else {
+                let reason = "the sanitation verdict was missing";
                 stage_death(
                     ticket_id,
                     ws_name,
                     phase,
                     stage_row_id,
-                    "the sanitation verdict was missing",
+                    reason,
+                    vec![notice::FailureBlock::stage(
+                        notice::Stage::Sanitation,
+                        notice::Outcome::NoAnswer,
+                        reason,
+                    )],
                 )
                 .await?;
                 return Ok(());
@@ -2198,10 +2363,10 @@ mod tests {
         ));
         let failures = vec![(
             3,
-            SlotFailure {
-                reason: "parse_failed: bad json".to_string(),
-                response: Some("raw verifier answer".to_string()),
-            },
+            SlotFailure::unreadable_verdict(
+                "parse_failed: bad json".to_string(),
+                Some("raw verifier answer".to_string()),
+            ),
         )];
 
         let advance = advance_analysis(
@@ -2274,10 +2439,10 @@ mod tests {
         );
         let failures = vec![(
             0,
-            SlotFailure {
-                reason: "parse_failed: bad json".to_string(),
-                response: Some("raw tester prose".to_string()),
-            },
+            SlotFailure::unreadable_verdict(
+                "parse_failed: bad json".to_string(),
+                Some("raw tester prose".to_string()),
+            ),
         )];
 
         consolidate_and_advance(
@@ -2362,10 +2527,10 @@ mod tests {
         let mut plan = analysis_plan(&ticket);
         let failures = vec![(
             0,
-            SlotFailure {
-                reason: "parse_failed: bad json".to_string(),
-                response: Some("raw analyst prose".to_string()),
-            },
+            SlotFailure::unreadable_verdict(
+                "parse_failed: bad json".to_string(),
+                Some("raw analyst prose".to_string()),
+            ),
         )];
 
         let advance = advance_analysis(
@@ -2415,10 +2580,10 @@ mod tests {
         plan.pass = MAX_ANALYSIS_PASSES;
         let failures = vec![(
             0,
-            SlotFailure {
-                reason: "parse_failed: bad json".to_string(),
-                response: Some("raw analyst prose".to_string()),
-            },
+            SlotFailure::unreadable_verdict(
+                "parse_failed: bad json".to_string(),
+                Some("raw analyst prose".to_string()),
+            ),
         )];
 
         let advance = advance_analysis(
@@ -3024,5 +3189,236 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("bounced back too many times"), "{text}");
+    }
+
+    fn slot_plan(idx: i64, cohort: &str) -> SlotPlan {
+        SlotPlan {
+            idx,
+            role: "worker".to_string(),
+            task: "task".to_string(),
+            cohort: cohort.to_string(),
+        }
+    }
+
+    #[test]
+    fn slot_labels_number_each_cohort_and_keep_unknown_cohorts() {
+        let plan = plan_with(
+            TicketPhase::Verification,
+            vec![
+                slot_plan(0, analysis::ANALYST_COHORT),
+                slot_plan(1, analysis::ANALYST_COHORT),
+                slot_plan(2, analysis::BLOCKER_VERIFIER_COHORT),
+                slot_plan(3, analysis::BLOCKER_VERIFIER_COHORT),
+                slot_plan(4, "reviewer"),
+                slot_plan(5, "tester"),
+                slot_plan(6, "engineer"),
+                slot_plan(7, "sanitation"),
+                slot_plan(8, "custom"),
+            ],
+        );
+        assert_eq!(slot_label(&plan, 0), "analyst 1");
+        assert_eq!(slot_label(&plan, 1), "analyst 2");
+        assert_eq!(
+            slot_label(&plan, 2),
+            "blocker verifier 1",
+            "per-cohort numbering ignores earlier cohorts"
+        );
+        assert_eq!(slot_label(&plan, 3), "blocker verifier 2");
+        assert_eq!(slot_label(&plan, 4), "code reviewer 1");
+        assert_eq!(slot_label(&plan, 5), "functional tester");
+        assert_eq!(slot_label(&plan, 6), "engineer");
+        assert_eq!(slot_label(&plan, 7), "sanitation agent");
+        assert_eq!(slot_label(&plan, 8), "custom");
+    }
+
+    #[test]
+    fn participant_blocks_maps_every_failure_with_its_details() {
+        let plan = plan_with(
+            TicketPhase::Analysis,
+            vec![
+                slot_plan(0, analysis::ANALYST_COHORT),
+                slot_plan(1, analysis::ANALYST_COHORT),
+                slot_plan(2, analysis::BLOCKER_VERIFIER_COHORT),
+            ],
+        );
+        let failures = vec![
+            (
+                0,
+                SlotFailure {
+                    reason: "the provider failed".to_string(),
+                    response: None,
+                    outcome: notice::Outcome::NoAnswer,
+                    class: Some("transport".to_string()),
+                    attempts: Some(2),
+                    error: "the provider call failed".to_string(),
+                },
+            ),
+            (
+                2,
+                SlotFailure::unreadable_verdict(
+                    "parse_failed: bad json".to_string(),
+                    Some("raw verifier prose".to_string()),
+                ),
+            ),
+        ];
+        let blocks = participant_blocks(&plan, &failures);
+        assert_eq!(blocks.len(), 2);
+        assert_eq!(blocks[0].label, "analyst 1");
+        assert_eq!(blocks[0].outcome, notice::Outcome::NoAnswer);
+        assert_eq!(blocks[0].class.as_deref(), Some("transport"));
+        assert_eq!(blocks[0].attempts, Some(2));
+        assert_eq!(blocks[0].error, "the provider call failed");
+        assert_eq!(blocks[1].label, "blocker verifier 1");
+        assert_eq!(blocks[1].outcome, notice::Outcome::VerdictUnreadable);
+        assert_eq!(blocks[1].class, None);
+        assert_eq!(blocks[1].attempts, None);
+        assert!(
+            blocks[1].error.contains("parse_failed: bad json"),
+            "{}",
+            blocks[1].error
+        );
+    }
+
+    #[tokio::test]
+    async fn stage_death_notice_renders_one_block_per_failed_participant() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/stage_death_participants_ws",
+            "stage_death_participants_ws",
+        )
+        .await;
+        let plan = plan_with(
+            TicketPhase::Analysis,
+            vec![
+                slot_plan(0, analysis::ANALYST_COHORT),
+                slot_plan(1, analysis::ANALYST_COHORT),
+            ],
+        );
+        let failures = vec![
+            (
+                0,
+                SlotFailure {
+                    reason: "the provider failed".to_string(),
+                    response: None,
+                    outcome: notice::Outcome::NoAnswer,
+                    class: Some("transport".to_string()),
+                    attempts: Some(2),
+                    error: "the provider call failed".to_string(),
+                },
+            ),
+            (
+                1,
+                SlotFailure::unreadable_verdict(
+                    "parse_failed: bad json".to_string(),
+                    Some("raw analyst prose".to_string()),
+                ),
+            ),
+        ];
+        let blocks = participant_blocks(&plan, &failures);
+        stage_death(
+            &ticket.id,
+            &ticket.workspace_name,
+            TicketPhase::Analysis,
+            stage_row,
+            "the analyst slot failed",
+            blocks,
+        )
+        .await
+        .unwrap();
+        assert!(
+            crate::workspace::paused_now(&ticket.workspace_name)
+                .await
+                .unwrap(),
+            "a stage death pauses the workspace"
+        );
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(
+            text.contains(
+                "analyst 1 — produced no answer\n\
+                 Classification: transport.\n\
+                 Attempts before giving up: 2.\n\
+                 Error: the provider call failed"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "analyst 2 — produced an answer but its verdict could not be read\n\
+                 The product recorded no classification for this failure.\n\
+                 Error: parse_failed: bad json"
+            ),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Attempts before giving up: 2.\nError: parse_failed"),
+            "the second block has no attempts line: {text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn sweep_death_notice_renders_the_stage_block() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::InDevelopment,
+            "/tmp/sweep_death_stage_block_ws",
+            "sweep_death_stage_block_ws",
+        )
+        .await;
+        let row = agent_messages::get(&board::store().conn, stage_row)
+            .await
+            .unwrap()
+            .unwrap();
+        sweep_death(&row, "the work died three times")
+            .await
+            .unwrap();
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(
+            text.contains(
+                "Development stage — did not finish\n\
+                 The product recorded no classification for this failure.\n\
+                 Error: the work died three times"
+            ),
+            "{text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn analysis_death_without_failures_renders_the_stage_block() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/analysis_death_stage_block_ws",
+            "analysis_death_stage_block_ws",
+        )
+        .await;
+        let mut plan = analysis_plan(&ticket);
+        plan.pass = MAX_ANALYSIS_PASSES;
+        let advance = advance_analysis(
+            stage_row,
+            &ticket.id,
+            &ticket.workspace_name,
+            &mut plan,
+            &[],
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(advance == AnalysisAdvance::Finished);
+        let messages = manager_messages(&ticket.workspace_name).await;
+        assert_eq!(messages.len(), 1);
+        let text = &messages[0];
+        assert!(
+            text.contains(
+                "Analysis stage — produced no answer\n\
+                 The product recorded no classification for this failure.\n\
+                 Error: the analysis round produced no parseable verdict"
+            ),
+            "{text}"
+        );
     }
 }

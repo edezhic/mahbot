@@ -63,7 +63,8 @@
 //!   pending work and pause notices, rewriting custom-role grants and references, and dropping
 //!   the legacy job/launch tables; `120` renames `agent_messages` to `messages` (adding `reply_to`
 //!   and `channel_refs`), moves the GUI `chat_history` bubbles into it and drops `chat_history`,
-//!   and renames the old `cli` channel to `agents_api`. Next id: `121`.
+//!   and renames the old `cli` channel to `agents_api`; `122` adds the structured failure details
+//!   (`failure_class`, `failure_attempts`, `failure_error`) to `messages`. Next id: `123`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -845,6 +846,8 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `120` renames `agent_messages` to `messages` (adding `reply_to` and `channel_refs`), moves
 ///   the GUI `chat_history` bubbles into it and drops `chat_history`, and renames the old `cli`
 ///   channel to `agents_api`.
+/// - `122` adds the structured failure details a failed message row carries (`failure_class`,
+///   `failure_attempts`, `failure_error`).
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1046,6 +1049,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_context_provenance),
     },
+    Migration {
+        id: "122",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_message_failure_details),
+    },
 ];
 
 /// Apply the catalog to `conn` for one physical database. Each SQL entry's schema change and
@@ -1230,6 +1238,14 @@ async fn run_add_extract_columns(conn: &Connection) -> anyhow::Result<()> {
 
 fn add_context_provenance(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
     Box::pin(run_add_context_provenance(conn))
+}
+/// Entry `122`: the structured failure details a failed message row carries, when known.
+fn add_message_failure_details(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(async move {
+        add_column_if_missing(conn, "messages", "failure_class", "TEXT").await?;
+        add_column_if_missing(conn, "messages", "failure_attempts", "INTEGER").await?;
+        add_column_if_missing(conn, "messages", "failure_error", "TEXT").await
+    })
 }
 
 /// Entry `121`: when and on which commit the last successful discovery collected the workspace
@@ -5932,6 +5948,9 @@ mod tests {
                 "finished_at",
                 "reply_to",
                 "channel_refs",
+                "failure_class",
+                "failure_attempts",
+                "failure_error",
             ],
         ),
         (
@@ -6238,8 +6257,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "24", "79", "80", "81", "82", "83", "85", "87",
-                "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "117", "118", "119", "120", "121", "122", "24", "79", "80", "81", "82", "83", "85",
+                "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -10310,5 +10329,85 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .get(0)
             .unwrap();
         assert_eq!(after, count, "a re-run duplicates nothing");
+    }
+
+    /// Entry `122`: the three failure-detail columns land nullable, pre-existing rows read NULL,
+    /// a re-run is a no-op, and the upgraded shape matches a fresh store's.
+    #[tokio::test]
+    async fn entry_122_adds_message_failure_details_and_keeps_existing_rows_null() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate122"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-122 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(122))
+            .await
+            .expect("seed the pre-122 catalog");
+        let now = crate::db::now();
+        conn.execute(
+            "INSERT INTO messages (addressee, sender, text, created_at, updated_at) \
+             VALUES ('conv', 'system', 'old', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed a pre-122 message row");
+
+        run_catalog(&conn, TargetDb::Core, &catalog_before(123))
+            .await
+            .expect("apply entry 122");
+
+        for column in ["failure_class", "failure_attempts", "failure_error"] {
+            assert!(
+                column_exists(&conn, "messages", column).await.unwrap(),
+                "entry 122 adds messages.{column}"
+            );
+        }
+        let row = &conn
+            .query(
+                "SELECT failure_class, failure_attempts, failure_error FROM messages WHERE text = 'old'",
+                (),
+            )
+            .await
+            .unwrap()[0];
+        assert!(row.get::<Option<String>>(0).unwrap().is_none());
+        assert!(row.get::<Option<i64>>(1).unwrap().is_none());
+        assert!(row.get::<Option<String>>(2).unwrap().is_none());
+
+        conn.execute("DELETE FROM schema_migrations WHERE id = '122'", ())
+            .await
+            .unwrap();
+        run_catalog(&conn, TargetDb::Core, &catalog_before(123))
+            .await
+            .expect("a re-run is a no-op");
+        let after = &conn
+            .query(
+                "SELECT failure_class, failure_attempts, failure_error FROM messages WHERE text = 'old'",
+                (),
+            )
+            .await
+            .unwrap()[0];
+        assert!(after.get::<Option<String>>(0).unwrap().is_none());
+        assert!(after.get::<Option<i64>>(1).unwrap().is_none());
+        assert!(after.get::<Option<String>>(2).unwrap().is_none());
+
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("fresh store");
+        run_catalog(&fresh, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("fresh catalog");
+        assert_eq!(
+            column_shapes(&conn, "messages").await,
+            column_shapes(&fresh, "messages").await,
+            "the upgraded messages shape equals a fresh store's"
+        );
     }
 }

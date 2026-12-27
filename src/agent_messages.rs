@@ -101,6 +101,10 @@ pub(crate) struct AgentMessage {
     /// The message being replied to (a thread link; a row's thread link is `parent` when present,
     /// else `reply_to`).
     pub reply_to: Option<i64>,
+    /// Structured failure details a failed row carries, when known.
+    pub failure_class: Option<String>,
+    pub failure_attempts: Option<usize>,
+    pub failure_error: Option<String>,
 }
 
 crate::columns! {
@@ -122,7 +126,10 @@ crate::columns! {
         CREATED_AT   => "created_at",
         UPDATED_AT   => "updated_at",
         FINISHED_AT  => "finished_at",
-        REPLY_TO     => "reply_to"
+        REPLY_TO     => "reply_to",
+        FAILURE_CLASS    => "failure_class",
+        FAILURE_ATTEMPTS => "failure_attempts",
+        FAILURE_ERROR    => "failure_error"
     }
 }
 
@@ -156,7 +163,36 @@ pub(crate) fn from_row(row: &Row) -> Result<AgentMessage> {
         updated_at: row.get(COL_AM_UPDATED_AT)?,
         finished_at: row.get(COL_AM_FINISHED_AT)?,
         reply_to: row.get(COL_AM_REPLY_TO)?,
+        failure_class: row.get(COL_AM_FAILURE_CLASS)?,
+        failure_attempts: row
+            .get::<Option<i64>>(COL_AM_FAILURE_ATTEMPTS)?
+            .and_then(|n| usize::try_from(n).ok()),
+        failure_error: row.get(COL_AM_FAILURE_ERROR)?,
     })
+}
+
+/// The structured failure details a failed row carries, when they are known.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct FailureDetails {
+    pub class: Option<crate::retry::FailureClass>,
+    pub attempts: Option<usize>,
+    pub error: Option<String>,
+}
+
+impl FailureDetails {
+    /// Details from an error chain carrying a provider-classified failure; an unclassified
+    /// failure leaves every field empty.
+    #[must_use]
+    pub(crate) fn from_error(error: &anyhow::Error, label: &str) -> Self {
+        let Some(class) = crate::agent::failure_class_from_error(error) else {
+            return Self::default();
+        };
+        Self {
+            class: Some(class),
+            attempts: crate::agent::failure_attempts_from_error(error).filter(|n| *n > 0),
+            error: Some(crate::util::failure_detail(&format!("{error:#}"), label)),
+        }
+    }
 }
 
 /// The sender name of a user.
@@ -811,7 +847,8 @@ async fn requeue_running_where(addressee: &str, workspace: Option<&str>) -> Resu
         Box::pin(async move {
             let rows = tx
                 .query(
-                    "UPDATE messages SET status = 'queued', updated_at = ?1 \
+                    "UPDATE messages SET status = 'queued', updated_at = ?1, \
+                         failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
                      WHERE addressee = ?2 AND status = 'running' \
                        AND (?3 IS NULL OR workspace = ?3 OR (workspace = '' AND EXISTS ( \
                          SELECT 1 FROM conversations c \
@@ -1414,6 +1451,8 @@ pub(crate) struct TurnResult {
     /// Whether the failure was provider-class (a later attempt may clear it) — the discovery pickup
     /// returns the workspace to `pending` instead of failing it.
     pub transient: bool,
+    /// Structured details of a failed turn, when known.
+    pub details: FailureDetails,
 }
 
 impl TurnResult {
@@ -1423,6 +1462,7 @@ impl TurnResult {
             raw_answer: raw_answer.into(),
             failure: None,
             transient: false,
+            details: FailureDetails::default(),
         }
     }
     #[must_use]
@@ -1431,6 +1471,7 @@ impl TurnResult {
             raw_answer: String::new(),
             failure: Some(reason.into()),
             transient: false,
+            details: FailureDetails::default(),
         }
     }
     /// A provider-class failure: the discovery pass returns the workspace to `pending` with the
@@ -1441,7 +1482,14 @@ impl TurnResult {
             raw_answer: String::new(),
             failure: Some(reason.into()),
             transient: true,
+            details: FailureDetails::default(),
         }
+    }
+    /// Attach structured failure details to a failed turn.
+    #[must_use]
+    pub(crate) fn with_details(mut self, details: FailureDetails) -> Self {
+        self.details = details;
+        self
     }
 }
 
@@ -1451,6 +1499,8 @@ struct TransformFailure {
     /// The extraction call itself could not be served (provider-class): a later attempt may clear
     /// it, as opposed to an answer that did not match the schema.
     transient: bool,
+    /// Structured details of a failed extraction, when known.
+    details: FailureDetails,
 }
 
 /// Transform a raw answer by the row's `schema` when it carries one, before the completion
@@ -1500,6 +1550,7 @@ async fn transform_answer(
         return Err(TransformFailure {
             reason: "no_response".to_string(),
             transient: false,
+            details: FailureDetails::default(),
         });
     }
     let extract = match crate::extract::Extract::from_arg(schema_value) {
@@ -1508,6 +1559,7 @@ async fn transform_answer(
             return Err(TransformFailure {
                 reason: format!("parse_failed: {e}"),
                 transient: false,
+                details: FailureDetails::default(),
             });
         }
     };
@@ -1525,6 +1577,7 @@ async fn transform_answer(
         .map_err(|e| TransformFailure {
             reason: format!("parse_failed: {e}"),
             transient: crate::extract::is_provider_failure(&e),
+            details: FailureDetails::from_error(&e, "extraction failure"),
         })
 }
 
@@ -1538,6 +1591,8 @@ struct SettledRow {
     /// The failure was provider-class (a later attempt may clear it): recorded in the row's `work`
     /// so a code body can tell it from a genuine failure.
     transient: bool,
+    /// Structured failure details a failed row carries, when known.
+    failure: FailureDetails,
 }
 
 /// One settled discovery row's own answer and work, persisted after commit.
@@ -1602,6 +1657,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 answer: None,
                 reason: Some(reason),
                 transient: result.transient,
+                failure: result.details.clone(),
             });
             continue;
         }
@@ -1615,6 +1671,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         answer: None,
                         reason: Some("no_response".to_string()),
                         transient: false,
+                        failure: FailureDetails::default(),
                     });
                 } else {
                     settled.push(SettledRow {
@@ -1623,6 +1680,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         answer: Some(answer),
                         reason: None,
                         transient: false,
+                        failure: FailureDetails::default(),
                     });
                 }
             }
@@ -1635,6 +1693,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                     answer,
                     reason: Some(failure.reason),
                     transient: failure.transient,
+                    failure: failure.details,
                 });
             }
         }
@@ -1657,11 +1716,19 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             for settled_row in settled_ref {
                 let row = &settled_row.row;
                 let work = settled_work_json(row, settled_row.status, settled_row.transient);
+                let failure_class = settled_row
+                    .failure
+                    .class
+                    .map(crate::retry::FailureClass::label);
+                let failure_attempts = settled_row
+                    .failure
+                    .attempts
+                    .and_then(|n| i64::try_from(n).ok());
                 let changed = tx
                     .execute(
                         "UPDATE messages \
                      SET status = ?1, answer = ?2, reason = ?3, updated_at = ?4, finished_at = ?4, \
-                         work = ?6 \
+                         work = ?6, failure_class = ?7, failure_attempts = ?8, failure_error = ?9 \
                      WHERE id = ?5 AND status = 'running'",
                         params![
                             settled_row.status.as_str(),
@@ -1669,7 +1736,10 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                             settled_row.reason.as_deref(),
                             now.as_str(),
                             row.id,
-                            work.as_deref()
+                            work.as_deref(),
+                            failure_class,
+                            failure_attempts,
+                            settled_row.failure.error.as_deref()
                         ],
                     )
                     .await
@@ -2204,7 +2274,8 @@ pub(crate) async fn sweep() -> Result<()> {
                     let changed = tx
                         .execute(
                             "UPDATE messages \
-                             SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1 \
+                             SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1, \
+                                 failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
                              WHERE id = ?2 AND status = 'running'",
                             params![now.as_str(), id],
                         )
@@ -2220,7 +2291,8 @@ pub(crate) async fn sweep() -> Result<()> {
                         .execute(
                             "UPDATE messages \
                              SET status = 'failed', reason = 'the work died three times', updated_at = ?1, \
-                                 finished_at = ?1 \
+                                 finished_at = ?1, failure_class = NULL, failure_attempts = NULL, \
+                                 failure_error = NULL \
                              WHERE id = ?2 AND status = 'running'",
                             params![now.as_str(), row.id],
                         )
@@ -2684,7 +2756,8 @@ async fn set_failed_tx(tx: &TxGuard<'_>, id: i64, reason: &str, from: &str) -> R
     let now = db::now();
     let sql = format!(
         "UPDATE messages \
-         SET status = 'failed', reason = ?1, updated_at = ?2, finished_at = ?2 \
+         SET status = 'failed', reason = ?1, updated_at = ?2, finished_at = ?2, \
+             failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
          WHERE id = ?3 AND status IN ({from})"
     );
     let changed = tx.execute(&sql, params![reason, now.as_str(), id]).await?;
@@ -2733,7 +2806,8 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
                 .execute(
                     "UPDATE messages \
                      SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1, \
-                         finished_at = NULL, answer = NULL, reason = NULL, work = ?2 \
+                         finished_at = NULL, answer = NULL, reason = NULL, work = ?2, \
+                         failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
                      WHERE id = ?3 AND status = 'failed' AND retry_count < 2",
                     params![now.as_str(), work.as_deref(), row_id],
                 )
@@ -2848,7 +2922,8 @@ pub(crate) async fn settle_code_row_tx(
         .execute(
             "UPDATE messages \
              SET status = ?1, answer = COALESCE(?2, answer), reason = COALESCE(?3, reason), \
-                 updated_at = ?4, finished_at = ?4 \
+                 updated_at = ?4, finished_at = ?4, failure_class = NULL, failure_attempts = NULL, \
+                 failure_error = NULL \
              WHERE id = ?5 AND status IN ('queued', 'running')",
             params![status.as_str(), answer, reason, now.as_str(), row.id],
         )
@@ -3043,6 +3118,9 @@ mod tests {
             updated_at: String::new(),
             finished_at: None,
             reply_to: None,
+            failure_class: None,
+            failure_attempts: None,
+            failure_error: None,
         }
     }
 
@@ -4224,7 +4302,8 @@ mod tests {
         let conn = &crate::session::store().conn;
         conn.execute(
             "UPDATE messages SET status = 'failed', reason = 'parse_failed', answer = 'stale', \
-             finished_at = ?2, work = ?3 WHERE id = ?1",
+             finished_at = ?2, work = ?3, failure_class = 'transport', failure_attempts = 3, \
+             failure_error = 'stale error' WHERE id = ?1",
             params![
                 row_id,
                 db::now().as_str(),
@@ -4244,6 +4323,12 @@ mod tests {
         );
         assert!(row.answer.is_none(), "stale results are cleared");
         assert!(row.reason.is_none(), "stale reasons are cleared");
+        assert!(
+            row.failure_class.is_none()
+                && row.failure_attempts.is_none()
+                && row.failure_error.is_none(),
+            "stale failure details are cleared"
+        );
         assert!(!row_transient(&row), "the transient mark is cleared");
         assert!(row.work.is_some(), "the row's own work is kept");
         conn.execute(
@@ -4320,6 +4405,224 @@ mod tests {
         remove_conversation(&conv.id).await;
     }
 
+    fn classified_error(
+        failures: usize,
+        class: crate::retry::FailureClass,
+        message: &str,
+    ) -> anyhow::Error {
+        let inner = anyhow::anyhow!("{message}");
+        let record = crate::retry::RetryFailureRecord::new_simple(class, &inner, None);
+        anyhow::Error::new(crate::retry::RetryExhausted::new(
+            vec![record; failures],
+            class,
+        ))
+        .context("the turn failed")
+    }
+
+    #[tokio::test]
+    async fn complete_turn_records_failure_details_on_a_failed_row() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("failure_details_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "work")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone()),
+        )
+        .await;
+        let conn = &crate::session::store().conn;
+        drain(&conv.id).await.expect("drain");
+        let long = "x".repeat(crate::util::FAILURE_DETAIL_CAP + 100);
+        let error = classified_error(
+            2,
+            crate::retry::FailureClass::Unavailable,
+            &format!("provider leaked <|image|> {long}"),
+        );
+        let details = FailureDetails::from_error(&error, "agent failure");
+        complete_turn(
+            &conv.id,
+            TurnResult::failed(format!("{error:#}")).with_details(details),
+        )
+        .await
+        .expect("complete the failed turn");
+        let row = get(conn, row_id).await.unwrap().unwrap();
+        assert_eq!(row.status, Status::Failed);
+        assert_eq!(row.failure_class.as_deref(), Some("provider_unavailable"));
+        assert_eq!(row.failure_attempts, Some(2));
+        let error_text = row.failure_error.as_deref().expect("failure error text");
+        assert!(
+            error_text.contains("[model-control-token]"),
+            "the model control token is masked: {error_text}"
+        );
+        assert!(
+            !error_text.contains("<|model|>"),
+            "no raw control token survives: {error_text}"
+        );
+        assert!(
+            error_text.contains("characters omitted at agent failure truncation"),
+            "the error text is capped: {error_text}"
+        );
+        remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn complete_turn_records_extraction_failure_details_on_the_schema_row() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().err(
+            crate::retry::FailureClass::InvalidRequest,
+            "provider refused the extraction",
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake);
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("extract_failure_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "extract")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone())
+                .work(Some(serde_json::json!({
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } },
+                        "required": ["a"],
+                        "additionalProperties": false,
+                    }
+                }))),
+        )
+        .await;
+        drain(&conv.id).await.expect("drain");
+        complete_turn(&conv.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete the turn");
+        let conn = &crate::session::store().conn;
+        let row = get(conn, row_id).await.unwrap().unwrap();
+        assert_eq!(row.status, Status::Failed);
+        assert!(
+            row.reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with("parse_failed: ")),
+            "the consumer-visible reason keeps its shape: {:?}",
+            row.reason
+        );
+        assert_eq!(row.failure_class.as_deref(), Some("invalid_request"));
+        assert_eq!(row.failure_attempts, Some(1));
+        assert!(
+            row.failure_error
+                .as_deref()
+                .is_some_and(|error| error.contains("provider refused the extraction")),
+            "the extraction error is recorded: {:?}",
+            row.failure_error
+        );
+        remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    async fn generic_failure_paths_leave_failure_details_null() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("generic_failure_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let queued_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "queued work")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone()),
+        )
+        .await;
+        let done_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "done work")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone()),
+        )
+        .await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE messages SET status = 'done', answer = 'the answer', finished_at = ?1 \
+             WHERE id = ?2",
+            params![db::now().as_str(), done_id],
+        )
+        .await
+        .expect("complete the done row");
+        conn.execute(
+            "UPDATE messages SET failure_class = 'transport', failure_attempts = 3, \
+             failure_error = 'stale error' WHERE id IN (?1, ?2)",
+            params![queued_id, done_id],
+        )
+        .await
+        .expect("seed stale failure details");
+        let failed = crate::db::write_tx(conn, move |tx| {
+            Box::pin(async move { fail_row_tx(tx, queued_id, "generic failure").await })
+        })
+        .await
+        .expect("fail the queued row");
+        assert!(failed);
+        let failed_done = crate::db::write_tx(conn, move |tx| {
+            Box::pin(async move { fail_done_row_tx(tx, done_id, "generic failure").await })
+        })
+        .await
+        .expect("fail the done row");
+        assert!(failed_done);
+        for id in [queued_id, done_id] {
+            let row = get(conn, id).await.unwrap().unwrap();
+            assert_eq!(row.status, Status::Failed);
+            assert_eq!(row.failure_class, None);
+            assert_eq!(row.failure_attempts, None);
+            assert_eq!(row.failure_error, None);
+        }
+        remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    async fn a_later_done_clears_stale_failure_details() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("done_clears_failure_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "work")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone()),
+        )
+        .await;
+        let conn = &crate::session::store().conn;
+        conn.execute(
+            "UPDATE messages SET status = 'running', failure_class = 'transport', \
+             failure_attempts = 2, failure_error = 'stale error' WHERE id = ?1",
+            params![row_id],
+        )
+        .await
+        .expect("seed stale failure details");
+        complete_turn(&conv.id, TurnResult::answered("the answer"))
+            .await
+            .expect("complete the turn");
+        let row = get(conn, row_id).await.unwrap().unwrap();
+        assert_eq!(row.status, Status::Done);
+        assert_eq!(row.failure_class, None);
+        assert_eq!(row.failure_attempts, None);
+        assert_eq!(row.failure_error, None);
+        remove_conversation(&conv.id).await;
+    }
+
     #[test]
     fn a_transient_failure_is_recorded_in_the_rows_work() {
         let row = AgentMessage {
@@ -4341,6 +4644,9 @@ mod tests {
             updated_at: String::new(),
             finished_at: None,
             reply_to: None,
+            failure_class: None,
+            failure_attempts: None,
+            failure_error: None,
         };
         let work = settled_work_json(&row, Status::Failed, true)
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())

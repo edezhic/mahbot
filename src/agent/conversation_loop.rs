@@ -317,11 +317,15 @@ async fn run_turn(conv: &Conversation, batch: Vec<AgentMessage>) -> TurnRetry {
                 );
             }
         }
-        crate::agent::TurnOutcome::Failed { reason, transient } => {
+        crate::agent::TurnOutcome::Failed {
+            reason,
+            transient,
+            details,
+        } => {
             let result = if transient {
-                TurnResult::failed_transient(reason)
+                TurnResult::failed_transient(reason).with_details(details)
             } else {
-                TurnResult::failed(reason)
+                TurnResult::failed(reason).with_details(details)
             };
             if let Err(e) = finish_turn(&conv.id, result).await {
                 tracing::error!(

@@ -513,8 +513,12 @@ pub(crate) enum TurnOutcome {
     /// The turn produced an answer (possibly empty).
     Answered(String),
     /// The turn failed with a reason; `transient` marks a provider-class failure a later attempt
-    /// may clear.
-    Failed { reason: String, transient: bool },
+    /// may clear, and `details` carries its structured failure details when known.
+    Failed {
+        reason: String,
+        transient: bool,
+        details: crate::agent_messages::FailureDetails,
+    },
     /// The turn stopped cooperatively (pause, drain, stop): its running rows go back to `queued`
     /// without spending an attempt.
     Requeue,
@@ -2181,6 +2185,7 @@ pub(crate) async fn run_conversation_turn(
                     transient: agent
                         .failure_class
                         .is_some_and(crate::retry::FailureClass::is_transient),
+                    details: crate::agent_messages::FailureDetails::from_error(&e, "agent failure"),
                 }
             }
         }

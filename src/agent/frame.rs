@@ -215,6 +215,9 @@ mod tests {
             updated_at: String::new(),
             finished_at: None,
             reply_to: None,
+            failure_class: None,
+            failure_attempts: None,
+            failure_error: None,
         }
     }
 

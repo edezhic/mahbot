@@ -2423,6 +2423,9 @@ mod tests {
             updated_at: "2026-01-01T00:00:01Z".into(),
             finished_at: Some("2026-01-01T00:00:01Z".into()),
             reply_to: None,
+            failure_class: None,
+            failure_attempts: None,
+            failure_error: None,
         }
     }
 
