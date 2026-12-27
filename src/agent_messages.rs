@@ -2,11 +2,14 @@
 //!
 //! `messages` is the single durable record: the same row is the message the model reads and
 //! — when its sender awaits an answer (`is_request`) — the work record `agents result` reads. One
-//! write path ([`send`] / [`insert_tx`]), one consumption point (the round boundary, [`drain`]), one
-//! answer rule ([`complete_turn`]), one status vocabulary ([`Status`]).
+//! write path ([`send`] / [`insert_tx`]), one status vocabulary ([`Status`]): a model-loop turn
+//! drains its rows at the round boundary ([`drain`]), a code kind marks its row `running`
+//! ([`code_step`]), and a turn settles its rows through [`complete_turn`].
 //!
-//! Statuses are exactly five: `queued` → `running` → `done` / `failed` / `stopped`. Transitions are
-//! conditional updates on the expected status; `stopped` is terminal.
+//! Statuses are exactly five: `queued`, `running`, `done`, `failed`, `stopped`. Transitions are
+//! conditional updates on the expected status; a row may be inserted already `done`, a `done` row
+//! may fail ([`fail_done_row_tx`]), a `failed` row may be requeued ([`requeue_failed_row`]), and
+//! `stopped` is terminal.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
@@ -600,9 +603,10 @@ pub(crate) enum CodeStep {
     ReRead,
 }
 
-/// The prologue every code body (stage, run, chain) runs before each tick: shutdown hands the row
-/// over, a stopped or terminal row ends the body, a paused workspace hands it over with the pause
-/// flag, and a queued row is CAS'd to `running`.
+/// The prologue every code body (stage, run, chain) runs before each tick: a drain or shutdown
+/// hands the row over (a forced cut leaves it `running` for the sweep), a stopped or terminal row
+/// ends the body, a paused workspace hands it over with the pause flag, and a queued row is CAS'd
+/// to `running`.
 pub(crate) async fn code_step(conv: &Conversation, row: &AgentMessage, pause: bool) -> CodeStep {
     if crate::shutdown::aborting() {
         // A forced cut leaves the row `running` so the sweep counts a death; a graceful drain
@@ -775,8 +779,8 @@ pub(crate) async fn children(conn: &Connection, parent: i64) -> Result<Vec<Agent
 }
 
 /// Drain everything `queued` for `addressee` in id order, marking each row `running` with a CAS.
-/// This is the one consumption point: a turn absorbs the returned rows and writes them into its
-/// session.
+/// A model-loop turn absorbs the returned rows and writes them into its session; code kinds
+/// consume their own row through [`code_step`] → [`mark_running`].
 pub(crate) async fn drain(addressee: &str) -> Result<Vec<AgentMessage>> {
     #[cfg(test)]
     if crate::util::test::take_store_failure("drain") {
@@ -826,7 +830,7 @@ pub(crate) async fn drain(addressee: &str) -> Result<Vec<AgentMessage>> {
 }
 
 /// Return the `running` rows addressed to `addressee` to `queued` without growing `retry_count`
-/// (planned handover, pause, sweep lift of a row whose turn did not die). Returns the ids moved.
+/// (planned handover, pause, a turn ending without settling). Returns the ids moved.
 pub(crate) async fn requeue_running(addressee: &str) -> Result<Vec<i64>> {
     requeue_running_where(addressee, None).await
 }
@@ -1345,13 +1349,13 @@ async fn stop_rows_where_tx(
     Ok(stopped)
 }
 
-/// The post-commit cleanup side effects: wake every cleanup conversation with a `queued` row (a
-/// cleanup row is placed inside a transaction and its one-off conversation has no loop yet), and
-/// free the run folder of every cleanup row that ended `stopped` — a deliberate stop or a deletion
-/// does not go through the done/failed paths that free it. Only cleanup conversations are read, so
-/// the scan is bounded by their count, not by the whole journal. Freeing is idempotent; the
-/// in-memory set only keeps a repeated call from re-freeing the same row's folder (a restart
-/// re-frees, which is harmless).
+/// The post-commit cleanup side effects: wake every cleanup conversation with a `queued` row and no
+/// live turn (a cleanup row is placed inside a transaction and its one-off conversation has no loop
+/// yet; a turn in flight drains the row at its next round boundary), and free the run folder of
+/// every cleanup row that ended `stopped` — a deliberate stop or a deletion does not go through the
+/// done/failed paths that free it. Only cleanup conversations are read, so the scan is bounded by
+/// their count, not by the whole journal. Freeing is idempotent; the in-memory set only keeps a
+/// repeated call from re-freeing the same row's folder (a restart re-frees, which is harmless).
 pub(crate) async fn settle_cleanups() {
     static FREED: LazyLock<std::sync::Mutex<std::collections::HashSet<i64>>> =
         LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
@@ -1629,9 +1633,9 @@ enum RowDelivery {
     },
 }
 
-/// Complete a turn in one transaction: settle every `running` row of `addressee`, transform each
-/// row's answer by its own schema, write the turn's deliveries, and return them to perform after
-/// commit.
+/// Complete a turn: transform each `running` row's answer by its own schema, then in one
+/// transaction settle every `running` row of `addressee`, write the turn's deliveries, and return
+/// them to perform after commit.
 ///
 /// The answer belongs to the turn, not to a request row: each destination receives the turn's
 /// answer once, however many request rows the turn settled. A schema row's answer stays on its row
@@ -2061,8 +2065,9 @@ fn delivery_for(
     })
 }
 
-/// The destination a request row's sender names, or `None` for a code kind, `system` or a one-way
-/// guest assistant (the answer stays in the row). Runs inside the completion transaction.
+/// The destination a request row's sender names: a user chat for a `user:<name>` sender, a note row
+/// for a model-loop conversation. `None` for `system`, a code kind, or a sender that no longer
+/// exists — the answer stays in the row. Runs inside the completion transaction.
 async fn sender_destination_tx(
     tx: &TxGuard<'_>,
     row: &AgentMessage,
@@ -2165,9 +2170,9 @@ pub(crate) async fn notify_failed_request_tx(
 
 /// Planned handover for a code body (stage / run / chain): wait until its child rows are no longer
 /// `running` — on a pause the continuing kinds (`run-agent`, a research run of role `manager`, an
-/// analyze round) are not waited for, on a drain/shutdown every child stops — then return the code's
-/// own `running` rows to `queued` without counting an attempt. Bounded by [`HANDOVER_CAP_SECS`] and
-/// interrupted by shutdown; a forced cut leaves the rows `running` so the sweep counts a death.
+/// analyze round) are not waited for — then return the code's own `running` rows to `queued`
+/// without counting an attempt. Bounded by [`HANDOVER_CAP_SECS`]; a shutdown token ends the wait
+/// at once, and a forced cut leaves the rows `running` so the sweep counts a death.
 pub(crate) async fn code_handover(conv_id: &str, row_id: i64, pause: bool) {
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(HANDOVER_CAP_SECS);
     while !crate::shutdown::forced()
@@ -2466,7 +2471,8 @@ async fn workspace_paused(conn: &Connection, workspace: &str) -> Result<bool> {
 }
 
 /// Age cleanup: delete finished rows older than 30 days by `finished_at`; expire and delete
-/// `queued` rows older than 30 days by `created_at`; never touch `running` rows.
+/// `queued` rows older than 30 days by `created_at`; never touch `running` rows. A row with a
+/// child row is kept, so a retained child keeps its true root sender.
 pub(crate) async fn age_cleanup() -> Result<u64> {
     let conn = &crate::session::store().conn;
     let now = chrono::Utc::now();
@@ -3104,7 +3110,7 @@ pub(crate) fn work_exec_dir(work: &Option<Value>) -> Option<&str> {
         .and_then(Value::as_str)
 }
 
-/// Parse a `step` / `parent` query argument as a row id.
+/// Parse a `job_id` argument (`agents stop --job-id` / `agents result --job-id`) as a row id.
 pub(crate) fn parse_row_id(raw: &str) -> Result<i64> {
     raw.parse::<i64>()
         .map_err(|_| anyhow::anyhow!("usage: '{raw}' is not a message id"))
