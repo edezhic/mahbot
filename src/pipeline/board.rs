@@ -2059,9 +2059,13 @@ pub(crate) async fn awaiting_slot_conversations_tx(
     let Some(stage_row_id) = active_stage_row_tx(tx, ticket_id).await? else {
         return Ok(false);
     };
-    let Some(phase) = stage_row_phase_tx(tx, stage_row_id).await? else {
+    let Some(work) = stage_row_work_tx(tx, stage_row_id).await? else {
         return Ok(false);
     };
+    let Some(phase) = phase_from_work(&work) else {
+        return Ok(false);
+    };
+    let rules = crate::pipeline::stage_engine::slot_parse_rules(Some(&work));
     let rows = tx
         .query(
             "SELECT step, status, answer FROM messages \
@@ -2084,23 +2088,35 @@ pub(crate) async fn awaiting_slot_conversations_tx(
             entry.2 = row.get::<Option<String>>(2).ok().flatten();
         }
     }
-    Ok(per_step.values().any(|(count, status, answer)| {
+    Ok(per_step.iter().any(|(step, (count, status, answer))| {
         if status.is_unfinished() || *count >= i64::try_from(MAX_SLOT_ROWS).unwrap_or(i64::MAX) {
             return false;
         }
         match status {
             Status::Failed => true,
-            Status::Done => !crate::pipeline::stage_engine::slot_answer_parses(
-                phase,
-                answer.as_deref().unwrap_or_default(),
-            ),
+            Status::Done => {
+                let rule = rules.get(step);
+                !crate::pipeline::stage_engine::slot_answer_parses(
+                    phase,
+                    rule.map_or("", |rule| rule.cohort.as_str()),
+                    answer.as_deref().unwrap_or_default(),
+                    rule.and_then(|rule| rule.expected_blockers),
+                )
+            }
             _ => false,
         }
     }))
 }
 
 /// The phase a stage row's `work` plan names.
-async fn stage_row_phase_tx(tx: &TxGuard<'_>, row_id: i64) -> Result<Option<TicketPhase>> {
+fn phase_from_work(work: &serde_json::Value) -> Option<TicketPhase> {
+    work.get("phase")
+        .and_then(serde_json::Value::as_str)
+        .and_then(|phase| phase.parse().ok())
+}
+
+/// The `work` JSON of a stage row.
+async fn stage_row_work_tx(tx: &TxGuard<'_>, row_id: i64) -> Result<Option<serde_json::Value>> {
     let rows = tx
         .query(
             "SELECT work FROM messages WHERE id = ?1",
@@ -2110,12 +2126,7 @@ async fn stage_row_phase_tx(tx: &TxGuard<'_>, row_id: i64) -> Result<Option<Tick
     Ok(rows
         .first()
         .and_then(|row| row.get::<Option<String>>(0).ok().flatten())
-        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-        .and_then(|work| {
-            work.get("phase")
-                .and_then(serde_json::Value::as_str)
-                .and_then(|phase| phase.parse().ok())
-        }))
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok()))
 }
 
 /// Stop a ticket's stage conversations inside the caller's transaction: every unfinished row

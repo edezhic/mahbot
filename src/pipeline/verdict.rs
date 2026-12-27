@@ -13,7 +13,7 @@
 
 use std::fmt::Write as _;
 
-use crate::{ChatMessage, ChatRequest, ChatRequestMeta, Role, Verdict, Workspace};
+use crate::{ChatRequest, Role, Verdict, Workspace};
 
 /// The lowest score a verification verdict may carry and still pass.
 pub(crate) const PASS_SCORE: u8 = 9;
@@ -73,27 +73,24 @@ pub(crate) fn verdict_passes(verdict: &Verdict) -> bool {
 
 pub(crate) struct JointRound {
     pub stage: &'static str,
-    pub verdicts: Vec<Verdict>,
+    /// How many participants produced a verdict (failed participants are not counted).
+    pub verdict_count: usize,
     /// Per-agent issue texts, indexed by dispatch index — the text-only input to the grouping core.
     pub issues: Vec<Vec<String>>,
+    /// Per-agent per-issue grades (analysis only; verification leaves every grade `None`).
+    pub grades: Vec<Vec<Option<crate::IssueGrade>>>,
+    /// Failed participants' plain responses, rendered in the comment appendix.
+    pub failures: Vec<String>,
 }
 
 impl JointRound {
     #[must_use]
     pub fn has_no_issues(&self) -> bool {
-        self.verdicts
-            .iter()
-            .all(|verdict| verdict.issues_detected.is_empty())
+        self.issues.iter().all(Vec::is_empty)
     }
 }
 
-/// Max output tokens for the grouping pass: 16K, the floor for claim-length rounds (8K truncated
-/// 36-issue rounds).
-const PIPELINE_GROUPING_MAX_TOKENS: u32 = 16_000;
-
-/// Build the synthesis chat request for a stage role (its own model and reasoning effort — no
-/// separate grouping model). Verdict synthesis has no conversation of its own, so the call picks
-/// its provider from the top of the model's priority list. The system prompt is byte-stable across
+/// Build the synthesis chat request for a stage role. The system prompt is byte-stable across
 /// rounds; repair-round schema selection lives in the appended user section.
 fn synthesis_request(
     round: &JointRound,
@@ -114,27 +111,7 @@ fn synthesis_request(
         round.stage,
         material,
     );
-    let derived = crate::agent::role_chat_params(role);
-    let slot = crate::config::ModelSlot::of(role);
-    let provider = crate::providers::selection::pick(slot, &derived.model);
-    ChatRequest {
-        messages: vec![ChatMessage::system(&system), ChatMessage::user(&user)],
-        tools: None,
-        model: derived.model,
-        slot,
-        max_tokens: Some(PIPELINE_GROUPING_MAX_TOKENS),
-        reasoning_effort: derived.reasoning_effort,
-        provider,
-        meta: Some(ChatRequestMeta {
-            purpose: "synthesis",
-            agent_id: format!("verdict_{}", crate::generate_suffix()),
-            role: role.as_str().to_string(),
-            usage_role: role_name.map(str::to_string),
-            usage_user: String::new(),
-            workspace: ws.name.clone(),
-            ticket_id: None,
-        }),
-    }
+    crate::consensus::grouping_request(ws, role, role_name, &system, &user, "synthesis", "verdict")
 }
 
 async fn run_synthesis(
@@ -162,8 +139,9 @@ async fn run_synthesis(
 
 /// Render the joint comment for a round given the repair-mode synthesis outcome: groups of issue
 /// statements (frozen when synthesis succeeded, raw member dump otherwise; contradiction groups
-/// carry a `— DISPUTED` marker), the ungrouped remainder, and the first-accepted LLM summary (or,
-/// on the fallback path with no issues, a deterministic empty-round summary).
+/// carry a `— DISPUTED` marker), the ungrouped remainder, the first-accepted LLM summary (or,
+/// on the fallback path with no issues, a deterministic empty-round summary), and the failed
+/// participants' plain responses when there are any.
 #[must_use]
 pub(crate) fn render_joint_comment(
     round: &JointRound,
@@ -182,20 +160,20 @@ pub(crate) fn render_joint_comment(
                         out.push_str(" — DISPUTED");
                     }
                     for member in &group.members {
-                        let _ = write!(out, "\n- {}", member_text(table, member));
+                        let _ = write!(out, "\n- {}", member_bullet(round, table, member));
                     }
                 }
                 out.push_str(&crate::consensus::render_ungrouped_section(
                     output,
                     references,
-                    |member, disputed| member_text(table, member) + disputed,
+                    |member, disputed| member_bullet(round, table, member) + disputed,
                 ));
             }
             crate::consensus::RepairOutcome::Fallback => {
                 out.push_str("\n\n**Issues**");
                 for id in 0..table.len() {
                     if let Some((_, text)) = table.resolve(id) {
-                        let _ = write!(out, "\n- {text}");
+                        let _ = write!(out, "\n- {}", graded_text(round, table, id, text));
                     }
                 }
             }
@@ -214,7 +192,7 @@ pub(crate) fn render_joint_comment(
             // Without issues nothing was merged: the synthesis pass was deliberately skipped, so
             // the summary must not imply it failed.
             if !has_issues {
-                let summary = if round.verdicts.is_empty() {
+                let summary = if round.verdict_count == 0 {
                     "\n\n### Summary\nNo issues to merge — no agent produced a verdict."
                 } else {
                     "\n\n### Summary\nNo issues found."
@@ -224,7 +202,30 @@ pub(crate) fn render_joint_comment(
         }
     }
 
+    if !round.failures.is_empty() {
+        append_plain_responses(&mut out, &round.failures, false);
+    }
+
     crate::util::failure_detail(out.trim_start_matches('\n'), "joint verdict comment")
+}
+
+/// Append failed participants' plain responses under one appendix heading. `heading_present`
+/// reports whether the comment already carries the heading (blocker-verifier failures are appended
+/// to a base comment that may already carry the base failures).
+pub(crate) fn append_plain_responses(
+    comment: &mut String,
+    failures: &[String],
+    heading_present: bool,
+) {
+    if failures.is_empty() {
+        return;
+    }
+    if !heading_present {
+        comment.push_str("\n\n### Plain participant responses");
+    }
+    for failure in failures {
+        let _ = write!(comment, "\n- {failure}");
+    }
 }
 
 fn member_text(
@@ -235,6 +236,53 @@ fn member_text(
         || format!("<unknown item id {}>", member.id),
         |(_, text)| text.to_string(),
     )
+}
+
+/// Resolve a flat item id's per-issue grade (analysis only).
+#[must_use]
+pub(crate) fn issue_grade(
+    round: &JointRound,
+    table: &crate::consensus::ItemTable<'_>,
+    id: usize,
+) -> Option<crate::IssueGrade> {
+    let (agent, item) = table.resolve_index(id)?;
+    round.grades.get(agent)?.get(item).copied().flatten()
+}
+
+/// A member's display grade: the highest grade across its representative and collapsed same-fact
+/// ids (analysis only).
+fn member_grade(
+    round: &JointRound,
+    table: &crate::consensus::ItemTable<'_>,
+    member: &crate::consensus::GroupingMember,
+) -> Option<crate::IssueGrade> {
+    member
+        .ids()
+        .filter_map(|id| issue_grade(round, table, id))
+        .max()
+}
+
+fn graded_text(
+    round: &JointRound,
+    table: &crate::consensus::ItemTable<'_>,
+    id: usize,
+    text: &str,
+) -> String {
+    match issue_grade(round, table, id) {
+        Some(grade) => format!("[{}] {text}", grade.as_str()),
+        None => text.to_string(),
+    }
+}
+
+fn member_bullet(
+    round: &JointRound,
+    table: &crate::consensus::ItemTable<'_>,
+    member: &crate::consensus::GroupingMember,
+) -> String {
+    match member_grade(round, table, member) {
+        Some(grade) => format!("[{}] {}", grade.as_str(), member_text(table, member)),
+        None => member_text(table, member),
+    }
 }
 
 /// Run the grouping pass ONCE for a round, returning the round plus its synthesis outcome so the
@@ -253,25 +301,83 @@ pub(crate) async fn build_round_grouping(
     ticket_title: &str,
 ) -> (JointRound, crate::consensus::RepairOutcome) {
     let round = build_joint_round(stage, results);
-    let has_no_issues = round.has_no_issues();
-    if has_no_issues || single_participant_round {
+    if single_participant_round {
         (round, crate::consensus::RepairOutcome::Fallback)
     } else {
-        let outcome = run_synthesis(&round, role, role_name, ws, ticket_id, ticket_title).await;
+        let outcome = group_round(&round, role, role_name, ws, ticket_id, ticket_title).await;
         (round, outcome)
+    }
+}
+
+/// Run the grouping pass for a built round; a clean round skips the LLM call (nothing to merge).
+pub(crate) async fn group_round(
+    round: &JointRound,
+    role: Role,
+    role_name: Option<&str>,
+    ws: &Workspace,
+    ticket_id: &str,
+    ticket_title: &str,
+) -> crate::consensus::RepairOutcome {
+    if round.has_no_issues() {
+        crate::consensus::RepairOutcome::Fallback
+    } else {
+        run_synthesis(round, role, role_name, ws, ticket_id, ticket_title).await
     }
 }
 
 #[must_use]
 pub(crate) fn build_joint_round(stage: &'static str, results: &[Verdict]) -> JointRound {
-    let issues = results
+    let issues: Vec<Vec<String>> = results
         .iter()
         .map(|verdict| verdict.issues_detected.clone())
         .collect();
+    let grades = issues
+        .iter()
+        .map(|issues| vec![None; issues.len()])
+        .collect();
     JointRound {
         stage,
-        verdicts: results.to_vec(),
+        verdict_count: results.len(),
         issues,
+        grades,
+        failures: Vec::new(),
+    }
+}
+
+/// Build the round for a graded analysis stage: per-agent issue texts and grades, plus the failed
+/// participants' plain responses.
+#[must_use]
+pub(crate) fn build_analysis_round(
+    stage: &'static str,
+    results: &[crate::AnalysisVerdict],
+    failures: Vec<String>,
+) -> JointRound {
+    let issues: Vec<Vec<String>> = results
+        .iter()
+        .map(|verdict| {
+            verdict
+                .issues_detected
+                .iter()
+                .map(|issue| issue.text.clone())
+                .collect()
+        })
+        .collect();
+    let grades = results
+        .iter()
+        .map(|verdict| {
+            verdict
+                .issues_detected
+                .iter()
+                .map(|issue| Some(issue.grade))
+                .collect()
+        })
+        .collect();
+    JointRound {
+        stage,
+        verdict_count: results.len(),
+        issues,
+        grades,
+        failures,
     }
 }
 
@@ -363,5 +469,29 @@ mod tests {
             DEFAULT_REVIEW_COUNT_UNMEASURABLE, 2,
             "unmeasurable churn falls back to two reviewers"
         );
+    }
+
+    #[test]
+    fn joint_comment_appends_failed_participants_plain_responses() {
+        let mut round = build_joint_round(
+            crate::pipeline::verification::STAGE,
+            &[Verdict {
+                score: 9,
+                issues_detected: Vec::new(),
+            }],
+        );
+        round.failures =
+            vec!["Raw agent response (last attempt):\n```\nnot a verdict\n```".to_string()];
+        let table = crate::consensus::ItemTable::new(&round.issues);
+
+        let comment =
+            render_joint_comment(&round, &crate::consensus::RepairOutcome::Fallback, &table);
+
+        assert!(comment.contains("No issues found."), "{comment}");
+        assert!(
+            comment.contains("### Plain participant responses"),
+            "{comment}"
+        );
+        assert!(comment.contains("not a verdict"), "{comment}");
     }
 }

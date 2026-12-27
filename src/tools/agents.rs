@@ -1200,7 +1200,8 @@ impl Tool for AgentsTool {
                         "enum": policy.analyses.iter().map(|analysis| analysis.as_str()).collect::<Vec<_>>(),
                         "description": "Start an analysis run instead of addressing a conversation: \
                          `quick` answers the question directly in one round from two analysts' \
-                         key points, `deep` a multi-round investigation."
+                         findings consolidated by a synthesis pass, `deep` a multi-round \
+                         investigation."
                     }),
                 );
             }

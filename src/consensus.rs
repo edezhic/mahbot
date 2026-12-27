@@ -2,8 +2,8 @@
 //!
 //! One LLM pass groups id-referenced items: ids are assigned once per operation, the model refers
 //! to them by id only, and [`ItemTable`] resolves id → (agent, text) for rendering. The model never
-//! produces counts — brackets `[n/N]` and the DISPUTED marker are computed here from distinct cited
-//! agent ids.
+//! produces attribution counts — the DISPUTED marker and the quick-analysis author brackets `[n/N]`
+//! are computed here from distinct cited agent ids.
 //!
 //! Validation is strictly structural — ids in range, no duplicate placement, set completeness,
 //! contradiction only with ≥2 distinct cited agents — so a wrong-but-valid id is accepted by
@@ -17,7 +17,7 @@ use std::fmt::Write as _;
 use std::time::Instant;
 
 use crate::retry::{FailureClass, RetryFailureRecord, RetryLoop, RetryPolicy};
-use crate::{ChatRequest, ChatResponse, Workspace};
+use crate::{ChatMessage, ChatRequest, ChatRequestMeta, ChatResponse, Role, Workspace};
 
 /// One member of a group: a flat global item id (the `{id}: {text}` input numbering), resolved to
 /// (agent, text) by the operation's [`ItemTable`], never by the model. The id raised first is `id`;
@@ -128,6 +128,11 @@ impl<'a> ItemTable<'a> {
     }
 
     #[must_use]
+    pub(crate) fn resolve_index(&self, id: usize) -> Option<(usize, usize)> {
+        self.rows.get(id).copied()
+    }
+
+    #[must_use]
     fn agent(&self, id: usize) -> Option<usize> {
         self.rows.get(id).map(|r| r.0)
     }
@@ -144,6 +149,16 @@ pub(crate) fn distinct_agents(group: &GroupingGroup, table: &ItemTable<'_>) -> V
     agents.sort_unstable();
     agents.dedup();
     agents
+}
+
+/// `[n/N]`, with ` · DISPUTED` appended only for a genuine contradiction.
+#[must_use]
+pub(crate) fn bracket_label(n: usize, n_valid: usize, disputed: bool) -> String {
+    if disputed {
+        format!("[{n}/{n_valid} · DISPUTED]")
+    } else {
+        format!("[{n}/{n_valid}]")
+    }
 }
 
 #[must_use]
@@ -745,36 +760,38 @@ pub(crate) async fn run_grouping_repair(
     }
 }
 
-/// Grouping request with the consumer-supplied system prompt, user material and model settings.
-#[expect(clippy::too_many_arguments)]
-#[cfg(test)]
+/// Max output tokens for a grouping pass: 16K, the floor for claim-length rounds (8K truncated
+/// 36-issue rounds).
+const GROUPING_MAX_TOKENS: u32 = 16_000;
+
+/// Build a grouping/synthesis chat request for a role (its own model and reasoning effort — no
+/// separate grouping model). A grouping pass has no conversation of its own, so the call picks its
+/// provider from the top of the model's priority list.
 pub(crate) fn grouping_request(
     ws: &Workspace,
-    purpose: &'static str,
+    role: Role,
+    role_name: Option<&str>,
     system: &str,
     user: &str,
-    model: String,
-    slot: crate::config::ModelSlot,
-    reasoning_effort: Option<String>,
-    provider: Option<String>,
-    max_tokens: Option<u32>,
+    purpose: &'static str,
+    agent_prefix: &str,
 ) -> ChatRequest {
+    let derived = crate::agent::role_chat_params(role);
+    let slot = crate::config::ModelSlot::of(role);
+    let provider = crate::providers::selection::pick(slot, &derived.model);
     ChatRequest {
-        messages: vec![
-            crate::ChatMessage::system(system),
-            crate::ChatMessage::user(user),
-        ],
+        messages: vec![ChatMessage::system(system), ChatMessage::user(user)],
         tools: None,
-        model,
+        model: derived.model,
         slot,
-        max_tokens,
-        reasoning_effort,
+        max_tokens: Some(GROUPING_MAX_TOKENS),
+        reasoning_effort: derived.reasoning_effort,
         provider,
-        meta: Some(crate::ChatRequestMeta {
+        meta: Some(ChatRequestMeta {
             purpose,
-            agent_id: format!("grouping_{}_{}", ws.name, crate::generate_suffix()),
-            role: "grouping".to_string(),
-            usage_role: None,
+            agent_id: format!("{agent_prefix}_{}", crate::generate_suffix()),
+            role: role.as_str().to_string(),
+            usage_role: role_name.map(str::to_string),
             usage_user: String::new(),
             workspace: ws.name.clone(),
             ticket_id: None,
@@ -903,14 +920,12 @@ mod tests {
         let ws = crate::workspace::test_ws("/tmp/mahbot-test-consensus-reference-progress");
         let request = grouping_request(
             &ws,
-            "test_grouping",
+            crate::Role::Analyst,
+            None,
             "system",
             "user",
-            "model".to_string(),
-            crate::config::ModelSlot::Worker,
-            None,
-            None,
-            None,
+            "test_grouping",
+            "grouping",
         );
         let items = vec![
             vec!["a".to_string()],

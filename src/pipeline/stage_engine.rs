@@ -7,6 +7,7 @@
 //! into the ticket's next transition. A slot that fails after three rows is a stage death: the
 //! workspace pauses and the Manager receives one notice row in the same transaction.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -19,6 +20,10 @@ use crate::db::{self, Connection, TxGuard, params};
 use crate::pipeline::board::{self, Ticket, TicketPhase};
 use crate::pipeline::{analysis, development, notice, sanitation, verdict, verification};
 use crate::workspace_profile::{Profile, Slot, SlotRole, Staffed};
+
+/// An Analysis pass is retried once when no analyst answer parses; a further unparseable pass is
+/// a stage death (pause + Manager notice).
+const MAX_ANALYSIS_PASSES: i64 = 2;
 
 /// The plan persisted on a pass's stage row `work` JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +48,18 @@ struct StagePlan {
     /// The tree identity the reviewers were handed, read before the slots ran.
     #[serde(default)]
     review_tree: Option<String>,
+    /// The analysis pass's consolidation result and escalation entries, once computed; absent on
+    /// plans created before blocker escalation existed (the pass computes it on resume).
+    #[serde(default)]
+    escalation: Option<PlanEscalation>,
+}
+
+/// The analysis pass's consolidation state: the base comment and the whole deduplicated blocker
+/// groups handed to the escalation cohort (empty when no group flagged a blocker).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PlanEscalation {
+    base_comment: String,
+    entries: Vec<String>,
 }
 
 /// The project-commands result persisted in a verification pass's plan.
@@ -66,16 +83,53 @@ struct SlotPlan {
 #[derive(Debug, Clone)]
 enum ParsedOutcome {
     Analysis(crate::AnalysisVerdict),
+    BlockerVerification(analysis::BlockerVerificationVerdict),
     Engineer(String),
     Verdict(crate::Verdict),
     Sanitation(crate::SanitationVerdict),
+}
+
+/// A failed slot's reason and its plain response when one was produced.
+#[derive(Debug, Clone)]
+struct SlotFailure {
+    reason: String,
+    response: Option<String>,
+}
+
+impl SlotFailure {
+    /// The non-empty response text of a failed slot, when one was produced.
+    fn parse_text(&self) -> Option<&str> {
+        self.response
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+
+    /// Whether the slot produced an answer that could not be parsed into a verdict (fail-open:
+    /// its plain response goes into the comment appendix). A failure without an answer is a
+    /// technical failure and stays a stage death.
+    fn is_parse_failed(&self) -> bool {
+        self.parse_text().is_some()
+    }
+
+    /// The failed participant's plain response for the comment appendix.
+    fn plain_response(&self) -> Option<String> {
+        let text = self.parse_text()?;
+        Some(format!(
+            "Raw agent response (last attempt):\n```\n{}\n```",
+            crate::util::truncate_sandwich(
+                text,
+                crate::util::FAILURE_DETAIL_CAP,
+                "verdict response"
+            )
+        ))
+    }
 }
 
 /// One slot's state on a tick.
 enum SlotState {
     Pending,
     Done(ParsedOutcome),
-    Failed(String),
+    Failed(SlotFailure),
     /// The slot row was deliberately stopped: the pass ends without a death.
     Ended,
 }
@@ -121,7 +175,7 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
         conv.workspace.clone()
     };
 
-    let plan = if let Some(plan) = row
+    let mut plan = if let Some(plan) = row
         .work
         .as_ref()
         .and_then(|work| serde_json::from_value::<StagePlan>(work.clone()).ok())
@@ -182,22 +236,10 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
                 return Ok(());
             }
         }
-        let plan_json = serde_json::to_string(&plan)?;
-        db::write_tx(connection, move |tx| {
-            let plan_json = plan_json.clone();
-            Box::pin(async move {
-                tx.execute(
-                    "UPDATE messages SET work = ?1 WHERE id = ?2",
-                    params![plan_json.as_str(), row_id],
-                )
-                .await?;
-                agent_messages::touch_addressee_tx(tx, row_id).await?;
-                Ok(())
-            })
-        })
-        .await?;
+        save_plan(row_id, &plan).await?;
         plan
     };
+
     let plan_phase: TicketPhase = plan
         .phase
         .parse()
@@ -244,6 +286,7 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
             ),
         }
 
+        let expected_blockers = plan.escalation.as_ref().map(|e| e.entries.len());
         let mut states = Vec::with_capacity(plan.slots.len());
         let mut any_pending = false;
         let mut ended = false;
@@ -253,7 +296,14 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
                 return Ok(());
             }
             match evaluate_slot(
-                connection, conv, &current, slot, plan_phase, &ws_name, &ticket_id,
+                connection,
+                conv,
+                &current,
+                slot,
+                plan_phase,
+                &ws_name,
+                &ticket_id,
+                expected_blockers,
             )
             .await?
             {
@@ -262,7 +312,7 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
                     states.push(None);
                 }
                 SlotState::Done(outcome) => states.push(Some(Ok(outcome))),
-                SlotState::Failed(reason) => states.push(Some(Err(reason))),
+                SlotState::Failed(failure) => states.push(Some(Err(failure))),
                 SlotState::Ended => ended = true,
             }
         }
@@ -285,30 +335,54 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
             agent_messages::code_handover(&conv.id, row_id, true).await;
             return Ok(());
         }
-        if let Some(reason) = states.iter().find_map(|state| match state {
-            Some(Err(reason)) => Some(reason.clone()),
-            _ => None,
-        }) {
-            stage_death(&ticket_id, &ws_name, plan_phase, row_id, &reason).await?;
+        let mut outcomes = Vec::new();
+        let mut failures: Vec<(usize, SlotFailure)> = Vec::new();
+        for (i, state) in states.into_iter().enumerate() {
+            match state {
+                Some(Ok(outcome)) => outcomes.push(outcome),
+                Some(Err(failure)) => failures.push((i, failure)),
+                None => {}
+            }
+        }
+        // A technical participant failure stays a stage death; only an answer that arrived but
+        // could not be parsed into a verdict fails open into the comment appendix.
+        let fatal_failure = failures.iter().find(|(_, failure)| {
+            !failure.is_parse_failed()
+                || !matches!(
+                    plan_phase,
+                    TicketPhase::Analysis | TicketPhase::Verification
+                )
+        });
+        if let Some((_, failure)) = fatal_failure {
+            stage_death(&ticket_id, &ws_name, plan_phase, row_id, &failure.reason).await?;
             return Ok(());
         }
-
-        let outcomes: Vec<ParsedOutcome> = states
-            .into_iter()
-            .filter_map(|state| match state {
-                Some(Ok(outcome)) => Some(outcome),
-                _ => None,
-            })
-            .collect();
-        consolidate_and_advance(row_id, &ticket_id, &ws_name, plan_phase, &plan, &outcomes).await?;
+        if plan_phase == TicketPhase::Analysis {
+            if advance_analysis(
+                row_id, &ticket_id, &ws_name, &mut plan, &outcomes, &failures,
+            )
+            .await?
+                == AnalysisAdvance::Continue
+            {
+                continue;
+            }
+            return Ok(());
+        }
+        consolidate_and_advance(
+            row_id, &ticket_id, &ws_name, plan_phase, &plan, &outcomes, &failures,
+        )
+        .await?;
         return Ok(());
     }
 }
 
 /// The `extract` schema a slot row of `phase` carries: the answer is transformed into the phase's
 /// verdict before the row settles. Every working phase's answer is extracted after the round, so
-/// no slot prompt ever asks for JSON.
-fn slot_schema(phase: TicketPhase) -> Option<serde_json::Value> {
+/// no slot prompt ever asks for JSON. A blocker-verification slot carries its own schema.
+fn slot_schema(phase: TicketPhase, cohort: &str) -> Option<serde_json::Value> {
+    if cohort == analysis::BLOCKER_VERIFIER_COHORT {
+        return Some(analysis::blocker_schema());
+    }
     match phase {
         TicketPhase::Analysis => Some(analysis::schema()),
         TicketPhase::InDevelopment => Some(development::schema()),
@@ -322,7 +396,7 @@ fn slot_schema(phase: TicketPhase) -> Option<serde_json::Value> {
 /// the engineer's summary — which fails open — the flag that leaves the raw answer when the
 /// extraction cannot be read.
 fn slot_work(phase: TicketPhase, cohort: &str) -> Option<serde_json::Value> {
-    slot_schema(phase).map(|schema| {
+    slot_schema(phase, cohort).map(|schema| {
         let mut work = serde_json::json!({ "schema": schema });
         if let Some(guidance) = extraction_guidance(cohort) {
             work["guidance"] = serde_json::Value::String(guidance);
@@ -338,7 +412,8 @@ fn slot_work(phase: TicketPhase, cohort: &str) -> Option<serde_json::Value> {
 /// graded, handed to the extraction call after the round — never to the working prompt.
 fn extraction_guidance(cohort: &str) -> Option<String> {
     let prompt = match cohort {
-        "analyst" => "extraction/analyst.md",
+        analysis::ANALYST_COHORT => "extraction/analyst.md",
+        analysis::BLOCKER_VERIFIER_COHORT => "extraction/blocker_verification.md",
         "engineer" => "extraction/engineer.md",
         "reviewer" => "extraction/reviewer.md",
         "tester" => "extraction/qa.md",
@@ -432,7 +507,27 @@ async fn build_plan(
         review_skipped,
         review_head,
         review_tree,
+        escalation: None,
     }
+}
+
+/// Persist a pass's updated plan on its stage row.
+async fn save_plan(row_id: i64, plan: &StagePlan) -> anyhow::Result<()> {
+    let plan_json = serde_json::to_string(plan)?;
+    db::write_tx(&crate::session::store().conn, move |tx| {
+        let plan_json = plan_json.clone();
+        Box::pin(async move {
+            tx.execute(
+                "UPDATE messages SET work = ?1 WHERE id = ?2",
+                params![plan_json.as_str(), row_id],
+            )
+            .await?;
+            agent_messages::touch_addressee_tx(tx, row_id).await?;
+            Ok(())
+        })
+    })
+    .await?;
+    Ok(())
 }
 
 async fn staffed_for(profile: &Profile, slot: Slot) -> Option<Staffed> {
@@ -456,6 +551,7 @@ fn staffing_role_name(plan: &StagePlan, slot: &str, shipped: &str) -> Option<Str
 /// Evaluate one slot: place its first row when it has none, retry a failed row while fewer than
 /// three rows exist for it, parse a done row, and wait on a queued/running row. A stopped row ends
 /// the pass without a death.
+#[expect(clippy::too_many_arguments)]
 async fn evaluate_slot(
     conn: &Connection,
     stage_conv: &Conversation,
@@ -464,6 +560,7 @@ async fn evaluate_slot(
     plan_phase: TicketPhase,
     ws_name: &str,
     ticket_id: &str,
+    expected_blockers: Option<usize>,
 ) -> anyhow::Result<SlotState> {
     let rows = agent_messages::slot_rows(conn, stage_row.id, slot.idx).await?;
     let Some(newest) = rows.first() else {
@@ -485,7 +582,7 @@ async fn evaluate_slot(
         Status::Stopped => Ok(SlotState::Ended),
         Status::Done => {
             let answer = newest.answer.clone().unwrap_or_default();
-            match parse_outcome(plan_phase, &answer) {
+            match parse_outcome(plan_phase, &slot.cohort, &answer, expected_blockers) {
                 Ok(outcome) => Ok(SlotState::Done(outcome)),
                 Err(reason) => {
                     let reason = format!("parse_failed: {reason}");
@@ -500,6 +597,7 @@ async fn evaluate_slot(
                         ws_name,
                         ticket_id,
                         Some(newest),
+                        newest.answer.clone(),
                         &reason,
                     )
                     .await
@@ -520,7 +618,16 @@ async fn evaluate_slot(
                 .clone()
                 .unwrap_or_else(|| "the slot failed".to_string());
             retry_or_fail(
-                conn, stage_conv, stage_row, slot, plan_phase, ws_name, ticket_id, None, &reason,
+                conn,
+                stage_conv,
+                stage_row,
+                slot,
+                plan_phase,
+                ws_name,
+                ticket_id,
+                None,
+                newest.answer.clone(),
+                &reason,
             )
             .await
         }
@@ -530,7 +637,8 @@ async fn evaluate_slot(
 /// Retry a failed slot in the same slot conversation while fewer than three rows exist for it;
 /// otherwise the slot is failed. `failed_done` is a done row whose answer failed parsing: it is
 /// marked failed in the same transaction as the retry placement, and the row count that decides
-/// retry-vs-failed is read inside that transaction too.
+/// retry-vs-failed is read inside that transaction too. `response` is the failed participant's
+/// plain response, when the row produced one, for the comment appendix.
 #[expect(clippy::too_many_arguments)]
 async fn retry_or_fail(
     conn: &Connection,
@@ -541,6 +649,7 @@ async fn retry_or_fail(
     ws_name: &str,
     ticket_id: &str,
     failed_done: Option<&AgentMessage>,
+    response: Option<String>,
     reason: &str,
 ) -> anyhow::Result<SlotState> {
     let stage_conv = stage_conv.clone();
@@ -604,13 +713,22 @@ async fn retry_or_fail(
         agent_messages::wake(&addressee);
         Ok(SlotState::Pending)
     } else {
-        Ok(SlotState::Failed(reason))
+        Ok(SlotState::Failed(SlotFailure { reason, response }))
     }
 }
 
 /// Parse a slot's `done` answer as the phase's verdict — the one definition of which phase's
-/// answer must parse.
-fn parse_outcome(phase: TicketPhase, answer: &str) -> Result<ParsedOutcome, String> {
+/// answer must parse. A blocker-verification slot parses as its own verdict.
+fn parse_outcome(
+    phase: TicketPhase,
+    cohort: &str,
+    answer: &str,
+    expected_blockers: Option<usize>,
+) -> Result<ParsedOutcome, String> {
+    if cohort == analysis::BLOCKER_VERIFIER_COHORT {
+        return analysis::parse_blocker_verdict(answer, expected_blockers)
+            .map(ParsedOutcome::BlockerVerification);
+    }
     match phase {
         TicketPhase::Analysis => analysis::parse_verdict(answer).map(ParsedOutcome::Analysis),
         TicketPhase::InDevelopment => {
@@ -626,8 +744,43 @@ fn parse_outcome(phase: TicketPhase, answer: &str) -> Result<ParsedOutcome, Stri
 
 /// Whether a slot's `done` answer parses as `phase`'s verdict — the board's comment-delivery rule
 /// reads the same definition [`parse_outcome`] applies.
-pub(crate) fn slot_answer_parses(phase: TicketPhase, answer: &str) -> bool {
-    parse_outcome(phase, answer).is_ok()
+pub(crate) fn slot_answer_parses(
+    phase: TicketPhase,
+    cohort: &str,
+    answer: &str,
+    expected_blockers: Option<usize>,
+) -> bool {
+    parse_outcome(phase, cohort, answer, expected_blockers).is_ok()
+}
+
+/// The per-slot parsing rule a stage plan's `work` JSON names: the slot's cohort and the blocker
+/// count an escalation pass expects.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SlotParseRule {
+    pub cohort: String,
+    pub expected_blockers: Option<usize>,
+}
+
+/// The parse rules of a stage plan, keyed by slot index; empty when the plan is absent or
+/// unreadable.
+pub(crate) fn slot_parse_rules(work: Option<&serde_json::Value>) -> HashMap<i64, SlotParseRule> {
+    let Some(plan) = work.and_then(|work| serde_json::from_value::<StagePlan>(work.clone()).ok())
+    else {
+        return HashMap::new();
+    };
+    let expected_blockers = plan.escalation.as_ref().map(|e| e.entries.len());
+    plan.slots
+        .into_iter()
+        .map(|slot| {
+            (
+                slot.idx,
+                SlotParseRule {
+                    cohort: slot.cohort,
+                    expected_blockers,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Place one slot row: a new slot conversation for a fresh pass, or the same conversation for a
@@ -1046,6 +1199,182 @@ async fn settle_and_transition(
     Ok(board::store().get_ticket_phase(&ticket_id).await? == Some(target))
 }
 
+/// What an analysis pass's terminal step asks the engine to do next.
+#[derive(PartialEq, Eq)]
+enum AnalysisAdvance {
+    /// The escalation cohort was appended — the engine evaluates its slots next.
+    Continue,
+    /// The pass settled.
+    Finished,
+}
+
+/// The cohort of a plan slot by index, when the index names a slot.
+fn slot_cohort(plan: &StagePlan, index: usize) -> Option<&str> {
+    plan.slots.get(index).map(|slot| slot.cohort.as_str())
+}
+
+/// Build the analysis pass's grouped comment and escalation entries once, append the verifier
+/// slots, and persist the plan before the slots are placed (so a resume never duplicates them).
+/// Returns whether the escalation cohort was appended.
+async fn compute_analysis_escalation(
+    stage_row_id: i64,
+    ticket: &Ticket,
+    ws_name: &str,
+    plan: &mut StagePlan,
+    base_verdicts: &[crate::AnalysisVerdict],
+    failures: &[(usize, SlotFailure)],
+) -> anyhow::Result<bool> {
+    let base_failures: Vec<String> = failures
+        .iter()
+        .filter(|(i, _)| slot_cohort(plan, *i) == Some(analysis::ANALYST_COHORT))
+        .filter_map(|(_, failure)| failure.plain_response())
+        .collect();
+    let ws = crate::workspace::get_by_name(ws_name).await.ok().flatten();
+    let round = verdict::build_analysis_round(analysis::STAGE, base_verdicts, base_failures);
+    let outcome = match ws.as_ref() {
+        Some(ws) => {
+            verdict::group_round(
+                &round,
+                crate::Role::Analyst,
+                None,
+                ws,
+                &ticket.id,
+                &ticket.title,
+            )
+            .await
+        }
+        None => crate::consensus::RepairOutcome::Fallback,
+    };
+    let table = crate::consensus::ItemTable::new(&round.issues);
+    let base_comment = if round.has_no_issues() && round.failures.is_empty() {
+        String::new()
+    } else {
+        verdict::render_joint_comment(&round, &outcome, &table)
+    };
+    let entries = analysis::escalation_groups(&round, &outcome);
+    let escalate = !entries.is_empty();
+    if escalate {
+        let next_idx = plan.slots.iter().map(|slot| slot.idx).max().unwrap_or(-1) + 1;
+        let task = analysis::blocker_verification_task(&entries);
+        for k in 0..analysis::ESCALATION_ANALYST_COUNT {
+            plan.slots.push(SlotPlan {
+                idx: next_idx + i64::try_from(k).unwrap_or(i64::MAX),
+                role: crate::Role::Analyst.as_str().to_string(),
+                task: task.clone(),
+                cohort: analysis::BLOCKER_VERIFIER_COHORT.to_string(),
+            });
+        }
+    }
+    plan.escalation = Some(PlanEscalation {
+        base_comment,
+        entries,
+    });
+    save_plan(stage_row_id, plan).await?;
+    Ok(escalate)
+}
+
+/// Consolidate an analysis pass: build the graded round, group it through the shared consensus
+/// pass, escalate whole blocker groups to fresh verifier analysts (persisting the plan before the
+/// slots are placed, so a resume never duplicates them), then settle into Planning.
+async fn advance_analysis(
+    stage_row_id: i64,
+    ticket_id: &str,
+    ws_name: &str,
+    plan: &mut StagePlan,
+    outcomes: &[ParsedOutcome],
+    failures: &[(usize, SlotFailure)],
+) -> anyhow::Result<AnalysisAdvance> {
+    let Some(ticket) = board::store().get_ticket(ticket_id).await? else {
+        return Ok(AnalysisAdvance::Finished);
+    };
+    let base_verdicts: Vec<crate::AnalysisVerdict> = outcomes
+        .iter()
+        .filter_map(|outcome| match outcome {
+            ParsedOutcome::Analysis(verdict) => Some(verdict.clone()),
+            _ => None,
+        })
+        .collect();
+    if base_verdicts.is_empty() {
+        if plan.pass >= MAX_ANALYSIS_PASSES {
+            stage_death(
+                ticket_id,
+                ws_name,
+                TicketPhase::Analysis,
+                stage_row_id,
+                "the analysis round produced no parseable verdict",
+            )
+            .await?;
+        } else {
+            stop_pass(
+                stage_row_id,
+                "the analysis round produced no parseable verdict",
+            )
+            .await?;
+        }
+        return Ok(AnalysisAdvance::Finished);
+    }
+    if plan.escalation.is_none() {
+        let escalate = compute_analysis_escalation(
+            stage_row_id,
+            &ticket,
+            ws_name,
+            plan,
+            &base_verdicts,
+            failures,
+        )
+        .await?;
+        if escalate {
+            return Ok(AnalysisAdvance::Continue);
+        }
+    }
+    let escalation = plan
+        .escalation
+        .as_ref()
+        .expect("analysis escalation is computed above");
+    let mut comment = escalation.base_comment.clone();
+    let blocker_failures: Vec<String> = failures
+        .iter()
+        .filter(|(i, _)| slot_cohort(plan, *i) == Some(analysis::BLOCKER_VERIFIER_COHORT))
+        .filter_map(|(_, failure)| failure.plain_response())
+        .collect();
+    let base_failures_present = failures
+        .iter()
+        .any(|(i, _)| slot_cohort(plan, *i) == Some(analysis::ANALYST_COHORT));
+    verdict::append_plain_responses(&mut comment, &blocker_failures, base_failures_present);
+    if !escalation.entries.is_empty() {
+        let blocker_verdicts: Vec<analysis::BlockerVerificationVerdict> = outcomes
+            .iter()
+            .filter_map(|outcome| match outcome {
+                ParsedOutcome::BlockerVerification(verdict) => Some(verdict.clone()),
+                _ => None,
+            })
+            .collect();
+        analysis::append_escalation_report(&mut comment, &escalation.entries, &blocker_verdicts);
+    }
+    let answer = if comment.is_empty() {
+        serde_json::to_string(&base_verdicts)?
+    } else {
+        comment.clone()
+    };
+    let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
+        Vec::new()
+    } else {
+        vec![(analysis::STAGE, None, comment.as_str())]
+    };
+    settle_and_transition(
+        stage_row_id,
+        &ticket,
+        TicketPhase::Analysis,
+        TicketPhase::Planning,
+        "analysis",
+        &comments,
+        false,
+        &answer,
+    )
+    .await?;
+    Ok(AnalysisAdvance::Finished)
+}
+
 /// Consolidate the terminal outcomes into the ticket's next transition and complete the pass.
 #[expect(clippy::too_many_lines)]
 async fn consolidate_and_advance(
@@ -1055,42 +1384,12 @@ async fn consolidate_and_advance(
     phase: TicketPhase,
     plan: &StagePlan,
     outcomes: &[ParsedOutcome],
+    failures: &[(usize, SlotFailure)],
 ) -> anyhow::Result<()> {
     let Some(ticket) = board::store().get_ticket(ticket_id).await? else {
         return Ok(());
     };
     match phase {
-        TicketPhase::Analysis => {
-            let verdicts: Vec<crate::AnalysisVerdict> = outcomes
-                .iter()
-                .filter_map(|outcome| match outcome {
-                    ParsedOutcome::Analysis(verdict) => Some(verdict.clone()),
-                    _ => None,
-                })
-                .collect();
-            let comment = analysis::comment(&verdicts);
-            let answer = if comment.is_empty() {
-                serde_json::to_string(&verdicts)?
-            } else {
-                comment.clone()
-            };
-            let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
-                Vec::new()
-            } else {
-                vec![(analysis::STAGE, None, comment.as_str())]
-            };
-            settle_and_transition(
-                stage_row_id,
-                &ticket,
-                TicketPhase::Analysis,
-                TicketPhase::Planning,
-                "analysis",
-                &comments,
-                false,
-                &answer,
-            )
-            .await?;
-        }
         TicketPhase::InDevelopment => {
             let comment = outcomes
                 .iter()
@@ -1142,14 +1441,14 @@ async fn consolidate_and_advance(
                     _ => None,
                 })
                 .collect();
-            let all_pass = verdicts.iter().all(verdict::verdict_passes);
+            let all_pass = !verdicts.is_empty() && verdicts.iter().all(verdict::verdict_passes);
             // The synthesis runs as the staffed tester: a custom tester's model and usage role.
             let (synth_role, synth_role_name) = match tester_name.as_deref() {
                 Some(custom) => (crate::Role::Custom, Some(custom)),
                 None => (crate::Role::Qa, None),
             };
             let ws = crate::workspace::get_by_name(ws_name).await.ok().flatten();
-            let (round, outcome) = match ws.as_ref() {
+            let (mut round, outcome) = match ws.as_ref() {
                 Some(ws) => {
                     verdict::build_round_grouping(
                         verification::STAGE,
@@ -1168,6 +1467,10 @@ async fn consolidate_and_advance(
                     crate::consensus::RepairOutcome::Fallback,
                 ),
             };
+            round.failures = failures
+                .iter()
+                .filter_map(|(_, failure)| failure.plain_response())
+                .collect();
             let mut verdict_comment = verdict::render_joint_comment(
                 &round,
                 &outcome,
@@ -1426,22 +1729,128 @@ async fn bounce(
 mod tests {
     use super::*;
 
+    async fn stage_fixture(
+        phase: TicketPhase,
+        dir: &str,
+        name: &str,
+    ) -> (Ticket, Conversation, i64) {
+        use crate::agent_messages::SYSTEM;
+        use crate::conversations::NewConversation;
+        let ws = crate::util::test::create_test_workspace(dir, name).await;
+        let store = board::store();
+        let ticket_id = crate::util::test::TicketBuilder::new(store, &ws)
+            .title("T")
+            .desc("D")
+            .phase(phase)
+            .create()
+            .await
+            .unwrap();
+        let ticket = store.get_ticket(&ticket_id).await.unwrap().unwrap();
+        let stage_conv = conversations::ensure_named(
+            &NewConversation::new(Kind::Stage)
+                .ticket(ticket_id.clone())
+                .workspace(ws.name.clone())
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap();
+        let stage_row = {
+            let tx = store.conn.begin_tx().await.unwrap();
+            let id = agent_messages::insert_tx(
+                &tx,
+                &NewMessage::new(stage_conv.id.clone(), SYSTEM, "pass")
+                    .request(true)
+                    .workspace(ws.name.clone()),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tx.commit().await.unwrap();
+            id
+        };
+        (ticket, stage_conv, stage_row)
+    }
+
+    fn plan_with(phase: TicketPhase, slots: Vec<SlotPlan>) -> StagePlan {
+        StagePlan {
+            phase: phase.as_ref().to_string(),
+            pass: 1,
+            staffing: serde_json::json!({}),
+            slots,
+            commands: None,
+            review_ran: false,
+            review_skipped: false,
+            review_head: None,
+            review_tree: None,
+            escalation: None,
+        }
+    }
+
+    fn analysis_plan(ticket: &Ticket) -> StagePlan {
+        let slots = analysis::slots(ticket)
+            .into_iter()
+            .enumerate()
+            .map(|(i, spec)| SlotPlan {
+                idx: i64::try_from(i).unwrap_or(i64::MAX),
+                role: spec.role,
+                task: spec.task,
+                cohort: spec.cohort,
+            })
+            .collect();
+        plan_with(TicketPhase::Analysis, slots)
+    }
+
+    async fn insert_done_slot_row(
+        conn: &Connection,
+        stage_row: i64,
+        addressee: &str,
+        step: i64,
+        answer: &str,
+    ) {
+        let tx = conn.begin_tx().await.unwrap();
+        let id = agent_messages::insert_tx(
+            &tx,
+            &NewMessage::new(addressee.to_string(), "stage", "slot")
+                .parent(Some(stage_row))
+                .step(Some(step))
+                .request(true)
+                .account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.execute(
+            "UPDATE messages SET status = 'done', answer = ?1, finished_at = ?2 WHERE id = ?3",
+            params![answer, db::now().as_str(), id],
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+
     #[test]
     fn slot_schema_matches_each_working_phase() {
-        assert_eq!(slot_schema(TicketPhase::Analysis), Some(analysis::schema()));
         assert_eq!(
-            slot_schema(TicketPhase::InDevelopment),
+            slot_schema(TicketPhase::Analysis, "analyst"),
+            Some(analysis::schema())
+        );
+        assert_eq!(
+            slot_schema(TicketPhase::Analysis, "blocker_verifier"),
+            Some(analysis::blocker_schema())
+        );
+        assert_eq!(
+            slot_schema(TicketPhase::InDevelopment, "engineer"),
             Some(development::schema())
         );
         assert_eq!(
-            slot_schema(TicketPhase::Verification),
+            slot_schema(TicketPhase::Verification, "reviewer"),
             Some(verdict::schema())
         );
         assert_eq!(
-            slot_schema(TicketPhase::InSanitation),
+            slot_schema(TicketPhase::InSanitation, "sanitation"),
             Some(sanitation::schema())
         );
-        assert_eq!(slot_schema(TicketPhase::Done), None);
+        assert_eq!(slot_schema(TicketPhase::Done, "engineer"), None);
         assert_eq!(
             slot_work(TicketPhase::InDevelopment, "engineer")
                 .and_then(|work| work.get("fail_open").and_then(serde_json::Value::as_bool)),
@@ -1454,6 +1863,7 @@ mod tests {
         );
         for (phase, cohort) in [
             (TicketPhase::Analysis, "analyst"),
+            (TicketPhase::Analysis, "blocker_verifier"),
             (TicketPhase::InDevelopment, "engineer"),
             (TicketPhase::Verification, "reviewer"),
             (TicketPhase::Verification, "tester"),
@@ -1474,33 +1884,80 @@ mod tests {
     fn parse_outcome_parses_each_working_phase_and_rejects_unknown_phases() {
         let analysis_answer =
             "```json\n{\"issues\":[{\"text\":\"missing test\",\"grade\":\"major\"}]}\n```";
-        let outcome = parse_outcome(TicketPhase::Analysis, analysis_answer).unwrap();
+        let outcome =
+            parse_outcome(TicketPhase::Analysis, "analyst", analysis_answer, None).unwrap();
         assert!(
             matches!(outcome, ParsedOutcome::Analysis(verdict) if verdict.issues_detected.len() == 1)
         );
 
-        let outcome = parse_outcome(TicketPhase::InDevelopment, "Implemented the change.").unwrap();
+        let blocker_answer = r#"{"verdicts":[{"index":0,"kind":"main_path_blocker","severity":"high","impact":"blocks","reasoning":"because"}]}"#;
+        let outcome = parse_outcome(
+            TicketPhase::Analysis,
+            "blocker_verifier",
+            blocker_answer,
+            Some(1),
+        )
+        .unwrap();
+        assert!(matches!(
+            outcome,
+            ParsedOutcome::BlockerVerification(verdict) if verdict.verdicts.len() == 1
+        ));
+        assert!(slot_answer_parses(
+            TicketPhase::Analysis,
+            "blocker_verifier",
+            blocker_answer,
+            Some(1)
+        ));
+        assert!(!slot_answer_parses(
+            TicketPhase::Analysis,
+            "blocker_verifier",
+            blocker_answer,
+            Some(2)
+        ));
+        assert!(
+            parse_outcome(
+                TicketPhase::Analysis,
+                "blocker_verifier",
+                blocker_answer,
+                Some(2)
+            )
+            .is_err()
+        );
+
+        let outcome = parse_outcome(
+            TicketPhase::InDevelopment,
+            "engineer",
+            "Implemented the change.",
+            None,
+        )
+        .unwrap();
         assert!(
             matches!(outcome, ParsedOutcome::Engineer(text) if text == "Implemented the change.")
         );
 
         let outcome = parse_outcome(
             TicketPhase::Verification,
+            "reviewer",
             r#"{"score": 8, "issues": ["nit"]}"#,
+            None,
         )
         .unwrap();
         assert!(matches!(outcome, ParsedOutcome::Verdict(verdict) if verdict.score == 8));
 
         let outcome = parse_outcome(
             TicketPhase::InSanitation,
+            "sanitation",
             r#"{"pass": true, "garbage_files": [], "rationale": "clean"}"#,
+            None,
         )
         .unwrap();
         assert!(matches!(outcome, ParsedOutcome::Sanitation(verdict) if verdict.pass));
 
-        assert!(parse_outcome(TicketPhase::Queued, "anything").is_err());
-        assert!(parse_outcome(TicketPhase::Done, "anything").is_err());
-        assert!(parse_outcome(TicketPhase::Verification, "not a verdict").is_err());
+        assert!(parse_outcome(TicketPhase::Queued, "", "anything", None).is_err());
+        assert!(parse_outcome(TicketPhase::Done, "", "anything", None).is_err());
+        assert!(
+            parse_outcome(TicketPhase::Verification, "reviewer", "not a verdict", None).is_err()
+        );
     }
 
     #[test]
@@ -1523,6 +1980,7 @@ mod tests {
             review_skipped: false,
             review_head: Some("abc".to_string()),
             review_tree: Some("def".to_string()),
+            escalation: None,
         };
         let json = serde_json::to_string(&plan).unwrap();
         let restored: StagePlan = serde_json::from_str(&json).unwrap();
@@ -1560,6 +2018,41 @@ mod tests {
         assert!(!plan.review_skipped);
         assert!(plan.review_head.is_none());
         assert!(plan.review_tree.is_none());
+        assert!(plan.escalation.is_none());
+    }
+
+    #[test]
+    fn slot_parse_rules_reads_cohorts_and_expected_blockers() {
+        let mut plan = plan_with(
+            TicketPhase::Analysis,
+            vec![
+                SlotPlan {
+                    idx: 0,
+                    role: "analyst".to_string(),
+                    task: "t".to_string(),
+                    cohort: analysis::ANALYST_COHORT.to_string(),
+                },
+                SlotPlan {
+                    idx: 1,
+                    role: "analyst".to_string(),
+                    task: "t".to_string(),
+                    cohort: analysis::BLOCKER_VERIFIER_COHORT.to_string(),
+                },
+            ],
+        );
+        plan.escalation = Some(PlanEscalation {
+            base_comment: String::new(),
+            entries: vec!["b".to_string()],
+        });
+        let work = serde_json::to_value(&plan).unwrap();
+        let rules = slot_parse_rules(Some(&work));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[&0].cohort, analysis::ANALYST_COHORT);
+        assert_eq!(rules[&0].expected_blockers, Some(1));
+        assert_eq!(rules[&1].cohort, analysis::BLOCKER_VERIFIER_COHORT);
+        assert_eq!(rules[&1].expected_blockers, Some(1));
+        assert!(slot_parse_rules(None).is_empty());
+        assert!(slot_parse_rules(Some(&serde_json::json!({ "bogus": true }))).is_empty());
     }
 
     #[test]
@@ -1572,6 +2065,447 @@ mod tests {
         let restored: PlanCommands = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.section, "cargo clippy: passed");
         assert!(!restored.passed);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn analysis_stage_groups_escalates_blockers_and_merges_verifier_verdicts() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(
+            r#"{"summary":"One blocker and one minor concern.","groups":[{"heading":"The blocker","members":[{"id":0,"collapsed_ids":[2]}]},{"heading":"A minor concern","members":[{"id":1}]}],"ungrouped":[]}"#,
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/analysis_stage_e2e_ws",
+            "analysis_stage_e2e_ws",
+        )
+        .await;
+        let store = board::store();
+        let ticket_id = ticket.id.clone();
+        let mut plan = analysis_plan(&ticket);
+        let verdict = |issues: &[(&str, crate::IssueGrade)]| crate::AnalysisVerdict {
+            issues_detected: issues
+                .iter()
+                .map(|(text, grade)| crate::AnalysisIssue {
+                    text: (*text).to_string(),
+                    grade: *grade,
+                })
+                .collect(),
+        };
+        let base = vec![
+            ParsedOutcome::Analysis(verdict(&[
+                ("same blocker", crate::IssueGrade::Blocker),
+                ("minor nit", crate::IssueGrade::Minor),
+            ])),
+            ParsedOutcome::Analysis(verdict(&[(
+                "same blocker restated",
+                crate::IssueGrade::Minor,
+            )])),
+        ];
+
+        let advance = advance_analysis(
+            stage_row,
+            &ticket_id,
+            &ticket.workspace_name,
+            &mut plan,
+            &base,
+            &[],
+        )
+        .await
+        .unwrap();
+        assert!(advance == AnalysisAdvance::Continue);
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 1);
+        assert_eq!(
+            plan.slots.len(),
+            4,
+            "two base analysts + two blocker verifiers"
+        );
+        assert_eq!(
+            plan.escalation.as_ref().unwrap().entries,
+            ["The blocker: same blocker"]
+        );
+        assert!(
+            plan.slots[2]
+                .task
+                .contains("Blocker list:\n0. The blocker: same blocker"),
+            "{}",
+            plan.slots[2].task
+        );
+
+        let verifier = |index: usize,
+                        kind: analysis::BlockerKind,
+                        severity: analysis::BlockerSeverity,
+                        impact: &str,
+                        reasoning: &str| {
+            ParsedOutcome::BlockerVerification(analysis::BlockerVerificationVerdict {
+                verdicts: vec![analysis::BlockerVerificationItem {
+                    index,
+                    kind,
+                    severity,
+                    impact: impact.to_string(),
+                    reasoning: reasoning.to_string(),
+                }],
+            })
+        };
+        let mut outcomes = base;
+        outcomes.push(verifier(
+            0,
+            analysis::BlockerKind::MainPathBlocker,
+            analysis::BlockerSeverity::High,
+            "blocks the main path",
+            "code confirms it",
+        ));
+        let failures = vec![(
+            3,
+            SlotFailure {
+                reason: "parse_failed: bad json".to_string(),
+                response: Some("raw verifier answer".to_string()),
+            },
+        )];
+
+        let advance = advance_analysis(
+            stage_row,
+            &ticket_id,
+            &ticket.workspace_name,
+            &mut plan,
+            &outcomes,
+            &failures,
+        )
+        .await
+        .unwrap();
+        assert!(advance == AnalysisAdvance::Finished);
+        assert_eq!(
+            fake.request_messages.lock().unwrap().len(),
+            1,
+            "a resumed escalation pass never re-runs grouping"
+        );
+        assert_eq!(
+            plan.slots.len(),
+            4,
+            "a resumed pass never duplicates escalation slots"
+        );
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(store, &ticket_id).await,
+            TicketPhase::Planning
+        );
+        let ticket = store.get_ticket(&ticket_id).await.unwrap().unwrap();
+        let comment = ticket
+            .comments
+            .iter()
+            .find(|c| c.role == analysis::STAGE)
+            .map(|c| c.content.clone())
+            .expect("the consolidated Analysis comment");
+        assert!(
+            comment.contains("### Summary\nOne blocker and one minor concern."),
+            "{comment}"
+        );
+        assert!(comment.contains("**The blocker**"), "{comment}");
+        assert!(comment.contains("- [blocker] same blocker"), "{comment}");
+        assert!(comment.contains("### Blocker verification"), "{comment}");
+        assert!(comment.contains("main-path blocker"), "{comment}");
+        assert!(comment.contains("severity: high"), "{comment}");
+        assert!(comment.contains("blocks the main path"), "{comment}");
+        assert!(
+            comment.contains("### Plain participant responses"),
+            "{comment}"
+        );
+        assert!(comment.contains("raw verifier answer"), "{comment}");
+    }
+
+    #[tokio::test]
+    async fn verification_with_only_unparseable_answers_bounces_with_the_plain_appendix() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Verification,
+            "/tmp/verification_unparseable_ws",
+            "verification_unparseable_ws",
+        )
+        .await;
+        let store = board::store();
+        let plan = plan_with(
+            TicketPhase::Verification,
+            vec![SlotPlan {
+                idx: 0,
+                role: "qa".to_string(),
+                task: "verify".to_string(),
+                cohort: "tester".to_string(),
+            }],
+        );
+        let failures = vec![(
+            0,
+            SlotFailure {
+                reason: "parse_failed: bad json".to_string(),
+                response: Some("raw tester prose".to_string()),
+            },
+        )];
+
+        consolidate_and_advance(
+            stage_row,
+            &ticket.id,
+            &ticket.workspace_name,
+            TicketPhase::Verification,
+            &plan,
+            &[],
+            &failures,
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(store, &ticket.id).await,
+            TicketPhase::InDevelopment,
+            "an empty verdict list must never pass verification"
+        );
+        let ticket = store.get_ticket(&ticket.id).await.unwrap().unwrap();
+        let comment = ticket
+            .comments
+            .iter()
+            .find(|c| c.role == verification::STAGE)
+            .map(|c| c.content.clone())
+            .expect("the verification comment");
+        assert!(
+            comment.contains("### Plain participant responses"),
+            "{comment}"
+        );
+        assert!(comment.contains("raw tester prose"), "{comment}");
+    }
+
+    #[tokio::test]
+    async fn clean_analysis_writes_no_comment() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, _stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/analysis_clean_ws",
+            "analysis_clean_ws",
+        )
+        .await;
+        let store = board::store();
+        let mut plan = analysis_plan(&ticket);
+        let outcomes = vec![ParsedOutcome::Analysis(crate::AnalysisVerdict {
+            issues_detected: Vec::new(),
+        })];
+
+        let advance = advance_analysis(
+            stage_row,
+            &ticket.id,
+            &ticket.workspace_name,
+            &mut plan,
+            &outcomes,
+            &[],
+        )
+        .await
+        .unwrap();
+
+        assert!(advance == AnalysisAdvance::Finished);
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(store, &ticket.id).await,
+            TicketPhase::Planning
+        );
+        let ticket = store.get_ticket(&ticket.id).await.unwrap().unwrap();
+        assert!(
+            !ticket.comments.iter().any(|c| c.role == analysis::STAGE),
+            "a clean analysis pass writes no comment"
+        );
+    }
+
+    #[tokio::test]
+    async fn all_unparseable_analysis_answers_stop_the_pass_without_transition() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/analysis_unparseable_ws",
+            "analysis_unparseable_ws",
+        )
+        .await;
+        let store = board::store();
+        let mut plan = analysis_plan(&ticket);
+        let failures = vec![(
+            0,
+            SlotFailure {
+                reason: "parse_failed: bad json".to_string(),
+                response: Some("raw analyst prose".to_string()),
+            },
+        )];
+
+        let advance = advance_analysis(
+            stage_row,
+            &ticket.id,
+            &ticket.workspace_name,
+            &mut plan,
+            &[],
+            &failures,
+        )
+        .await
+        .unwrap();
+
+        assert!(advance == AnalysisAdvance::Finished);
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(store, &ticket.id).await,
+            TicketPhase::Analysis
+        );
+        assert!(
+            agent_messages::active_top_level_row(&store.conn, &stage_conv.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the stopped pass leaves no active row"
+        );
+        assert_eq!(
+            agent_messages::get(&store.conn, stage_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::agent_messages::Status::Stopped
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_unparseable_analysis_pass_is_a_stage_death() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let (ticket, stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/analysis_unparseable_pass_two_ws",
+            "analysis_unparseable_pass_two_ws",
+        )
+        .await;
+        let store = board::store();
+        let mut plan = analysis_plan(&ticket);
+        plan.pass = MAX_ANALYSIS_PASSES;
+        let failures = vec![(
+            0,
+            SlotFailure {
+                reason: "parse_failed: bad json".to_string(),
+                response: Some("raw analyst prose".to_string()),
+            },
+        )];
+
+        let advance = advance_analysis(
+            stage_row,
+            &ticket.id,
+            &ticket.workspace_name,
+            &mut plan,
+            &[],
+            &failures,
+        )
+        .await
+        .unwrap();
+
+        assert!(advance == AnalysisAdvance::Finished);
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(store, &ticket.id).await,
+            TicketPhase::Analysis
+        );
+        assert!(
+            crate::workspace::paused_now(&ticket.workspace_name)
+                .await
+                .unwrap(),
+            "the second unparseable pass pauses the workspace"
+        );
+        assert_eq!(
+            agent_messages::get(&store.conn, stage_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            crate::agent_messages::Status::Failed
+        );
+        assert!(
+            agent_messages::active_top_level_row(&store.conn, &stage_conv.id)
+                .await
+                .unwrap()
+                .is_none(),
+            "the failed pass leaves no active row"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn run_inner_analysis_groups_escalates_and_settles_into_planning() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(
+            r#"{"summary":"One blocker and one minor concern.","groups":[{"heading":"The blocker","members":[{"id":0,"collapsed_ids":[2]}]},{"heading":"A minor concern","members":[{"id":1}]}],"ungrouped":[]}"#,
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (ticket, stage_conv, stage_row) = stage_fixture(
+            TicketPhase::Analysis,
+            "/tmp/run_inner_analysis_ws",
+            "run_inner_analysis_ws",
+        )
+        .await;
+        let store = board::store();
+        let plan = analysis_plan(&ticket);
+        save_plan(stage_row, &plan).await.unwrap();
+        let conn = &crate::session::store().conn;
+        let analyst_verdicts = [
+            r#"{"issues":[{"text":"same blocker","grade":"blocker"},{"text":"minor nit","grade":"minor"}]}"#,
+            r#"{"issues":[{"text":"same blocker restated","grade":"minor"}]}"#,
+        ];
+        for (step, answer) in analyst_verdicts.iter().enumerate() {
+            insert_done_slot_row(
+                conn,
+                stage_row,
+                &stage_conv.id,
+                i64::try_from(step).unwrap(),
+                answer,
+            )
+            .await;
+        }
+        let blocker_verdict = r#"{"verdicts":[{"index":0,"kind":"main_path_blocker","severity":"high","impact":"blocks the main path","reasoning":"code confirms it"}]}"#;
+        for step in 2..4 {
+            insert_done_slot_row(conn, stage_row, &stage_conv.id, step, blocker_verdict).await;
+        }
+
+        run_inner(&stage_conv).await.unwrap();
+
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(store, &ticket.id).await,
+            TicketPhase::Planning
+        );
+        let ticket = store.get_ticket(&ticket.id).await.unwrap().unwrap();
+        let comment = ticket
+            .comments
+            .iter()
+            .find(|c| c.role == analysis::STAGE)
+            .map(|c| c.content.clone())
+            .expect("the consolidated Analysis comment");
+        assert!(
+            comment.contains("One blocker and one minor concern."),
+            "{comment}"
+        );
+        assert!(comment.contains("**The blocker**"), "{comment}");
+        assert!(comment.contains("- [blocker] same blocker"), "{comment}");
+        assert!(comment.contains("### Blocker verification"), "{comment}");
+        assert!(comment.contains("main-path blocker"), "{comment}");
+        assert!(comment.contains("severity: high"), "{comment}");
+        assert_eq!(
+            fake.request_messages.lock().unwrap().len(),
+            1,
+            "pre-settled slots need only the grouping request"
+        );
+        let saved: StagePlan = serde_json::from_value(
+            agent_messages::get(&store.conn, stage_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .work
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(saved.slots.len(), 4);
+        assert_eq!(
+            saved
+                .slots
+                .iter()
+                .filter(|slot| slot.cohort == analysis::BLOCKER_VERIFIER_COHORT)
+                .count(),
+            2
+        );
     }
 
     #[tokio::test]

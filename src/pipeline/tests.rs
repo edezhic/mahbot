@@ -749,7 +749,7 @@ fn analysis_slots_deal_the_angles_and_leave_the_verdict_to_the_schema() {
             .iter()
             .all(|slot| !slot.task.contains("Do NOT call any tools"))
     );
-    let angles = crate::prompt::load_prompt_sections("analyze/angles.md");
+    let angles = crate::prompt::load_prompt_sections("analyze/ticket_angles.md");
     assert!(slots[0].task.contains(angles[0].trim()));
     assert!(slots[1].task.contains(angles[1].trim()));
 }

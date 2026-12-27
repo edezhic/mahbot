@@ -416,7 +416,8 @@ const AGENTS_ANALYSIS_FLAG: Flag = flag(
     "analysis",
     FlagKind::Value,
     "Start an analysis run instead of addressing a conversation: 'quick' answers \
-     the question directly in one round, 'deep' a multi-round investigation; \
+     the question directly in one round from two analysts' findings consolidated \
+     by a synthesis pass, 'deep' a multi-round investigation; \
      refuses '--addressee', '--branch', '--name' and, for 'deep', '--workspace'",
 );
 

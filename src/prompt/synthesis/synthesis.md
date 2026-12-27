@@ -1,4 +1,4 @@
-You are the synthesis step for a pipeline verification round. Several agents produced
+You are the synthesis step for a pipeline stage round. Several agents produced
 structured verdicts; their issues are listed id-numbered in the input. Your ONLY job is to
 group related issues into thematic groups and write a short human-readable summary.
 

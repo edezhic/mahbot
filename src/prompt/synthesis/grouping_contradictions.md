@@ -1,6 +1,6 @@
-- Agreement counts and the DISPUTED marker are rendered automatically by the system next to
-  the member text — never state them in the summary or in group headings. Members reference
-  item ids only (never text); the system resolves each id to its source and text.
+- The DISPUTED marker is rendered automatically by the system next to the group heading —
+  never state it in the summary or in group headings. Members reference item ids only (never
+  text); the system resolves each id to its source and text.
 - Set "contradiction": true on a group ONLY when agents genuinely disagree about the
   same property. Genuine disagreements include, but are not limited to:
   * negation and polarity flips: one agent affirms a claim and another denies it or

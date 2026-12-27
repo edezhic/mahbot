@@ -26,6 +26,10 @@ const MAX_GAP_ROUNDS: usize = 2;
 /// The synthesis answer's target character band.
 const SYNTHESIS_MIN_CHARS: usize = 800;
 const SYNTHESIS_MAX_CHARS: usize = 2400;
+/// The `work` key of the quick analyze checkpoint.
+const QUICK_WORK_KEY: &str = "quick";
+/// The `work` key of the deep research checkpoint.
+const RESEARCH_WORK_KEY: &str = "research";
 
 /// One sub-agent slot of a run stage.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,7 +86,7 @@ impl ResearchState {
 
     #[expect(clippy::ref_option)]
     fn from_work(work: &Option<Value>) -> Option<Self> {
-        let value = work.as_ref()?.get("research")?.clone();
+        let value = work.as_ref()?.get(RESEARCH_WORK_KEY)?.clone();
         serde_json::from_value(value).ok()
     }
 
@@ -104,7 +108,10 @@ enum Outcome {
 /// What a slot join produced.
 enum SlotOutcome {
     Pending,
-    Done(String),
+    Done {
+        answer: String,
+        conversation: String,
+    },
     Failed,
     Stopped,
 }
@@ -112,7 +119,6 @@ enum SlotOutcome {
 /// Run the run conversation's code body.
 #[expect(clippy::similar_names)]
 pub(crate) async fn run(conv: &Conversation) {
-    let mut quick: Option<Vec<String>> = None;
     loop {
         let conn = &crate::session::store().conn;
         let Ok(Some(row)) = agent_messages::top_level_row(conn, &conv.id).await else {
@@ -133,9 +139,7 @@ pub(crate) async fn run(conv: &Conversation) {
         let outcome = if analysis == "deep" {
             run_deep(conv, &row).await
         } else {
-            // Build the quick slots once per engine run: the 500 ms poll ticks reuse them.
-            let slots = quick.get_or_insert_with(|| quick_slots(&row.text));
-            run_quick(conv, &row, slots).await
+            run_quick(conv, &row).await
         };
         let outcome = match outcome {
             Ok(outcome) => outcome,
@@ -192,9 +196,93 @@ async fn finish_run(
     }
 }
 
-/// The quick-analyze slots: the question and one dealt analysis angle, answered directly. The run
-/// consolidates the analysts' own answers itself; no extraction schema is attached.
-fn quick_slots(text: &str) -> Vec<String> {
+/// How many disputed-group verification analysts a quick round may dispatch at once.
+const QUICK_VERIFY_MAX_ANALYSTS: usize = 4;
+
+/// One quick-analyze analyst slot plus its settled answer, extraction outcome and failure reason.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuickAnalyst {
+    slot: ResearchSlot,
+    #[serde(default)]
+    answer: Option<String>,
+    #[serde(default)]
+    conversation: Option<String>,
+    #[serde(default)]
+    failure: Option<String>,
+    #[serde(default)]
+    extracted: bool,
+    #[serde(default)]
+    findings: Option<FindingsDoc>,
+}
+
+impl QuickAnalyst {
+    fn answered(&self) -> Option<&str> {
+        self.answer
+            .as_deref()
+            .filter(|text| !text.trim().is_empty())
+    }
+}
+
+/// One annotation-only verifier of a disputed group.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuickVerifier {
+    slot: ResearchSlot,
+    claim: String,
+}
+
+/// The quick-analyze run's checkpoint, stored in `work.quick`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct QuickState {
+    /// `analysts`, `consolidate` or `verify`.
+    stage: String,
+    #[serde(default)]
+    next_step: i64,
+    #[serde(default)]
+    analysts: Vec<QuickAnalyst>,
+    /// The consolidated answer body, once synthesis ran.
+    #[serde(default)]
+    consolidated: Option<String>,
+    #[serde(default)]
+    verifiers: Vec<QuickVerifier>,
+}
+
+impl QuickState {
+    fn new(question: &str) -> Self {
+        let analysts: Vec<QuickAnalyst> = quick_slots(question)
+            .into_iter()
+            .map(|slot| QuickAnalyst {
+                slot,
+                answer: None,
+                conversation: None,
+                failure: None,
+                extracted: false,
+                findings: None,
+            })
+            .collect();
+        let next_step = i64::try_from(analysts.len()).unwrap_or(0);
+        Self {
+            stage: "analysts".to_string(),
+            next_step,
+            analysts,
+            consolidated: None,
+            verifiers: Vec::new(),
+        }
+    }
+
+    #[expect(clippy::ref_option)]
+    fn from_work(work: &Option<Value>) -> Option<Self> {
+        let value = work.as_ref()?.get(QUICK_WORK_KEY)?.clone();
+        let state: Self = serde_json::from_value(value).ok()?;
+        match state.stage.as_str() {
+            "analysts" | "consolidate" => Some(state),
+            "verify" if state.consolidated.is_some() => Some(state),
+            _ => None,
+        }
+    }
+}
+
+/// The quick-analyze slots: the question and one dealt analysis angle, answered directly.
+fn quick_slots(text: &str) -> Vec<ResearchSlot> {
     let angles = crate::prompt::load_prompt_sections("analyze/angles.md");
     let count = QUICK_SLOTS.min(angles.len().max(1));
     let template = crate::prompt::load_prompt("analyze/quick.md");
@@ -206,15 +294,710 @@ fn quick_slots(text: &str) -> Vec<String> {
     (0..count)
         .map(|k| {
             let assigned = crate::prompt::deal_sections(&angles, count, k);
-            if assigned.is_empty() {
+            let task = if assigned.is_empty() {
                 base.clone()
             } else {
                 format!("{base}\n\n{assigned}")
+            };
+            ResearchSlot {
+                step: i64::try_from(k).unwrap_or(0),
+                role: "analyst".to_string(),
+                task,
+                work: None,
             }
         })
         .collect()
 }
 
+/// Merge a checkpoint into a row's `work` JSON under `key` (preserving sibling keys).
+fn checkpoint_work<T: Serialize>(
+    base: Option<&Value>,
+    key: &str,
+    state: &T,
+) -> anyhow::Result<Value> {
+    let mut work = base.cloned().unwrap_or_else(|| json!({}));
+    let object = work
+        .as_object_mut()
+        .context("the run work must be a JSON object")?;
+    object.insert(
+        key.to_string(),
+        serde_json::to_value(state).context("serialize the checkpoint")?,
+    );
+    Ok(work)
+}
+
+/// Persist a run checkpoint in the row's `work` JSON in one transaction.
+async fn save_checkpoint<T: Serialize>(
+    row_id: i64,
+    base: Option<&Value>,
+    key: &str,
+    state: &T,
+) -> anyhow::Result<()> {
+    let conn = &crate::session::store().conn;
+    let work = checkpoint_work(base, key, state)?;
+    let serialized = serde_json::to_string(&work).context("serialize the work")?;
+    crate::db::write_tx(conn, move |tx| {
+        let serialized = serialized.clone();
+        Box::pin(async move {
+            tx.execute(
+                "UPDATE messages SET work = ?1, updated_at = ?2 WHERE id = ?3",
+                params![serialized.as_str(), crate::db::now().as_str(), row_id],
+            )
+            .await?;
+            crate::agent_messages::touch_addressee_tx(tx, row_id).await?;
+            Ok::<(), anyhow::Error>(())
+        })
+    })
+    .await
+    .context("save the run checkpoint")?;
+    Ok(())
+}
+
+/// Run one tick of a quick analyze round.
+async fn run_quick(conv: &Conversation, row: &AgentMessage) -> anyhow::Result<Outcome> {
+    let mut state = QuickState::from_work(&row.work).unwrap_or_else(|| QuickState::new(&row.text));
+    if state.analysts.is_empty() {
+        state = QuickState::new(&row.text);
+    }
+    match state.stage.as_str() {
+        "consolidate" => run_quick_consolidate(conv, row, &mut state).await,
+        "verify" => run_quick_verify(conv, row, &mut state).await,
+        _ => run_quick_analysts(conv, row, &mut state).await,
+    }
+}
+
+/// Join the analyst slots; a failed slot does not end the run while another analyst answered.
+async fn run_quick_analysts(
+    conv: &Conversation,
+    row: &AgentMessage,
+    state: &mut QuickState,
+) -> anyhow::Result<Outcome> {
+    let mut pending = false;
+    let mut changed = false;
+    for i in 0..state.analysts.len() {
+        if state.analysts[i].answer.is_some() || state.analysts[i].failure.is_some() {
+            continue;
+        }
+        let slot = state.analysts[i].slot.clone();
+        match join_slot(
+            row,
+            conv,
+            slot.step,
+            &slot.role,
+            &slot.task,
+            slot.work.as_ref(),
+        )
+        .await?
+        {
+            SlotOutcome::Pending => pending = true,
+            SlotOutcome::Stopped => return Ok(Outcome::Stopped),
+            SlotOutcome::Done {
+                answer,
+                conversation,
+            } => {
+                state.analysts[i].answer = Some(answer);
+                state.analysts[i].conversation = Some(conversation);
+                changed = true;
+            }
+            SlotOutcome::Failed => {
+                state.analysts[i].failure = Some(format!(
+                    "analyst slot {} failed after {MAX_SLOT_ROWS} attempts",
+                    i + 1
+                ));
+                changed = true;
+            }
+        }
+    }
+    if changed {
+        save_checkpoint(row.id, row.work.as_ref(), QUICK_WORK_KEY, state).await?;
+    }
+    if pending {
+        return Ok(Outcome::Pending);
+    }
+    let answers: Vec<&str> = state
+        .analysts
+        .iter()
+        .filter_map(QuickAnalyst::answered)
+        .collect();
+    match answers.as_slice() {
+        [] => Ok(Outcome::Failed(
+            "the analysts returned no answer".to_string(),
+        )),
+        [answer] => Ok(Outcome::Done((*answer).to_string())),
+        _ => {
+            state.stage = "consolidate".to_string();
+            save_checkpoint(row.id, row.work.as_ref(), QUICK_WORK_KEY, state).await?;
+            run_quick_consolidate(conv, row, state).await
+        }
+    }
+}
+
+/// One quick-analysis consolidation outcome: a final answer, or a grouped answer plus the
+/// disputed-group verifiers still to dispatch.
+enum QuickConsolidation {
+    Answer(String),
+    Verify {
+        base: String,
+        targets: Vec<QuickVerificationTarget>,
+    },
+}
+
+struct QuickVerificationTarget {
+    claim: String,
+    task: String,
+}
+
+/// Extract one analyst's claims fail-open (the raw answer stays when extraction fails), then
+/// consolidate the findings through the shared grouping core.
+async fn run_quick_consolidate(
+    conv: &Conversation,
+    row: &AgentMessage,
+    state: &mut QuickState,
+) -> anyhow::Result<Outcome> {
+    let ws_name = if conv.workspace.is_empty() {
+        row.workspace.clone()
+    } else {
+        conv.workspace.clone()
+    };
+    let parent = Some(crate::work_unit::WorkUnit::Research {
+        id: conv.id.clone(),
+        label: row.text.clone(),
+    });
+    let mut extracted_now = false;
+    for analyst in &mut state.analysts {
+        if analyst.extracted || analyst.answered().is_none() {
+            continue;
+        }
+        analyst.findings = extract_quick_findings(&ws_name, analyst, parent.clone()).await;
+        analyst.extracted = true;
+        extracted_now = true;
+    }
+    if extracted_now {
+        save_checkpoint(row.id, row.work.as_ref(), QUICK_WORK_KEY, state).await?;
+    }
+    let outcome = match crate::users::resolve_workspace(&ws_name)
+        .await
+        .ok()
+        .flatten()
+    {
+        Some(ws) => consolidate_quick_findings(&ws, &row.text, state, parent).await,
+        None => QuickConsolidation::Answer(render_quick_fallback(
+            "unconsolidated — consolidation failed",
+            state,
+        )),
+    };
+    match outcome {
+        QuickConsolidation::Answer(text) => {
+            state.consolidated = Some(text.clone());
+            state.stage = "verify".to_string();
+            save_checkpoint(row.id, row.work.as_ref(), QUICK_WORK_KEY, state).await?;
+            Ok(Outcome::Done(text))
+        }
+        QuickConsolidation::Verify { base, targets } => {
+            state.consolidated = Some(base);
+            let mut verifiers = Vec::with_capacity(targets.len());
+            for target in targets {
+                let step = state.next_step;
+                state.next_step += 1;
+                verifiers.push(QuickVerifier {
+                    slot: ResearchSlot {
+                        step,
+                        role: "analyst".to_string(),
+                        task: target.task,
+                        work: Some(extraction_work(
+                            &verification_schema(),
+                            "extraction/verify.md",
+                            true,
+                        )),
+                    },
+                    claim: target.claim,
+                });
+            }
+            state.verifiers = verifiers;
+            state.stage = "verify".to_string();
+            save_checkpoint(row.id, row.work.as_ref(), QUICK_WORK_KEY, state).await?;
+            run_quick_verify(conv, row, state).await
+        }
+    }
+}
+
+/// Extract findings from one analyst's raw answer; fail-open `None` when the extraction fails.
+async fn extract_quick_findings(
+    ws_name: &str,
+    analyst: &QuickAnalyst,
+    parent: Option<crate::work_unit::WorkUnit>,
+) -> Option<FindingsDoc> {
+    let answer = analyst.answered()?;
+    let schema = crate::extract::Extract::from_arg(&findings_schema()).ok()?;
+    let guidance = crate::prompt::load_prompt("extraction/findings.md");
+    let step = crate::extract::StepContext {
+        role: crate::Role::Analyst,
+        usage_role: None,
+        usage_user: None,
+        workspace: ws_name,
+        conversation: analyst.conversation.as_deref(),
+        parent,
+    };
+    match crate::extract::transform(&schema, &step, Some(&guidance), answer).await {
+        Ok(json) => parse_quick_findings(&json),
+        Err(e) => {
+            tracing::warn!(
+                workspace = ws_name,
+                error = %e,
+                "Quick analysis findings extraction failed — keeping the raw answer"
+            );
+            None
+        }
+    }
+}
+
+/// Parse the extraction JSON and drop empty claim texts so claim indices match the rendered items.
+fn parse_quick_findings(json: &str) -> Option<FindingsDoc> {
+    let mut doc = parse_fenced_json::<FindingsDoc>(json).ok()?;
+    doc.claims.retain(|claim| !claim.claim.trim().is_empty());
+    Some(doc)
+}
+
+/// Each analyst's extracted claim texts, indexed by analyst.
+fn quick_items_by_agent(state: &QuickState) -> Vec<Vec<String>> {
+    state
+        .analysts
+        .iter()
+        .map(|analyst| {
+            analyst
+                .findings
+                .as_ref()
+                .map(|findings| {
+                    findings
+                        .claims
+                        .iter()
+                        .map(|claim| claim.claim.clone())
+                        .collect()
+                })
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Consolidate the analysts' findings with an LLM grouping pass; a failed or skipped grouping
+/// fails open to the analysts' own answers.
+async fn consolidate_quick_findings(
+    ws: &crate::Workspace,
+    question: &str,
+    state: &QuickState,
+    parent: Option<crate::work_unit::WorkUnit>,
+) -> QuickConsolidation {
+    let items_by_agent = quick_items_by_agent(state);
+    let n_valid = items_by_agent
+        .iter()
+        .filter(|items| !items.is_empty())
+        .count();
+    if n_valid == 0 {
+        let extraction_failed = state
+            .analysts
+            .iter()
+            .any(|analyst| analyst.findings.is_none() && analyst.answered().is_some());
+        let marker = if extraction_failed {
+            "unconsolidated — findings extraction failed"
+        } else {
+            "unconsolidated — no extractable claims from any analyst"
+        };
+        return QuickConsolidation::Answer(render_quick_fallback(marker, state));
+    }
+    let material = crate::consensus::numbered_items_material(&items_by_agent);
+    let user = crate::prompt::substitute(
+        &crate::prompt::load_prompt("synthesis/analyst_input.md"),
+        &[("{{question}}", question), ("{{material}}", &material)],
+    );
+    let system = crate::prompt::load_prompt("synthesis/analyst.md");
+    let request = crate::consensus::grouping_request(
+        ws,
+        crate::Role::Analyst,
+        None,
+        &system,
+        &user,
+        "consolidate",
+        "consolidate",
+    );
+    let table = crate::consensus::ItemTable::new(&items_by_agent);
+    match crate::consensus::run_grouping_repair(ws, "consolidate", request, &items_by_agent, parent)
+        .await
+    {
+        crate::consensus::RepairOutcome::Repaired { output, references } => {
+            let base = render_quick_groups(&output, &references, &table, n_valid, state);
+            let targets = quick_verification_targets(&output, &table, state);
+            if targets.is_empty() {
+                QuickConsolidation::Answer(base)
+            } else {
+                QuickConsolidation::Verify { base, targets }
+            }
+        }
+        crate::consensus::RepairOutcome::Fallback => {
+            tracing::warn!(
+                workspace = %ws.name,
+                "Quick analysis consolidation failed — delivering the analysts' answers"
+            );
+            QuickConsolidation::Answer(render_quick_fallback(
+                "unconsolidated — consolidation failed",
+                state,
+            ))
+        }
+    }
+}
+
+/// The grouped quick-analysis answer: the summary first, then each group with its author bracket
+/// `[n/N]` and member caveats, then the ungrouped remainder.
+fn render_quick_groups(
+    output: &crate::consensus::GroupingOutput,
+    references: &[crate::consensus::GroupingReference],
+    table: &crate::consensus::ItemTable<'_>,
+    n_valid: usize,
+    state: &QuickState,
+) -> String {
+    let mut out = String::new();
+    let summary = output.summary.trim();
+    if summary.is_empty() {
+        out.push_str("LLM summary unavailable — deterministic member render.");
+    } else {
+        out.push_str(summary);
+    }
+    for group in &output.groups {
+        let n = crate::consensus::distinct_agents(group, table).len();
+        let bracket = crate::consensus::bracket_label(n, n_valid, group.contradiction);
+        let _ = write!(out, "\n\n**{}** {bracket}", group.heading);
+        for member in &group.members {
+            let _ = write!(
+                out,
+                "\n- {}",
+                crate::consensus::render_member_line(member, table)
+            );
+            if let Some(caveat) = member_caveat(member, table, state) {
+                let _ = write!(out, " — caveat: {caveat}");
+            }
+        }
+    }
+    out.push_str(&crate::consensus::render_ungrouped_section(
+        output,
+        references,
+        |member, disputed| {
+            let mut line = crate::consensus::render_member_line(member, table);
+            line.push_str(disputed);
+            if let Some(caveat) = member_caveat(member, table, state) {
+                let _ = write!(line, " — caveat: {caveat}");
+            }
+            line
+        },
+    ));
+    out.push_str(&render_unstructured_reports(state));
+    out
+}
+
+/// A cited claim's self-reported caveats (its `contradictions` field), aggregated across the
+/// member's representative and collapsed same-fact ids.
+fn member_caveat(
+    member: &crate::consensus::GroupingMember,
+    table: &crate::consensus::ItemTable<'_>,
+    state: &QuickState,
+) -> Option<String> {
+    let mut caveats: Vec<String> = Vec::new();
+    for id in member.ids() {
+        let Some((agent, item)) = table.resolve_index(id) else {
+            continue;
+        };
+        let Some(claim) = state
+            .analysts
+            .get(agent)
+            .and_then(|analyst| analyst.findings.as_ref())
+            .and_then(|findings| findings.claims.get(item))
+        else {
+            continue;
+        };
+        for caveat in &claim.contradictions {
+            let caveat = caveat.trim();
+            if !caveat.is_empty() && !caveats.iter().any(|seen| seen == caveat) {
+                caveats.push(caveat.to_string());
+            }
+        }
+    }
+    (!caveats.is_empty()).then(|| caveats.join("; "))
+}
+
+/// The fail-open deliverable: the flat claim list plus the raw analyst reports, headed by the
+/// marker naming why no groups were produced.
+fn render_quick_fallback(marker: &str, state: &QuickState) -> String {
+    let claims = render_flat_claim_list(&quick_items_by_agent(state));
+    let reports = render_raw_analyst_dump(state);
+    if claims.is_empty() {
+        format!("## Analyst Reports\n\n({marker})\n\n{reports}")
+    } else {
+        format!("## Analyst Reports\n\n({marker})\n\n{claims}\n\n{reports}")
+    }
+}
+
+fn render_flat_claim_list(items_by_agent: &[Vec<String>]) -> String {
+    let mut body = String::new();
+    let mut id = 1usize;
+    for (agent_idx, claims) in items_by_agent.iter().enumerate() {
+        for claim in claims {
+            let _ = writeln!(body, "{id}. [Agent {agent_idx}] {claim}");
+            id += 1;
+        }
+    }
+    if body.is_empty() {
+        String::new()
+    } else {
+        format!("### Claims (grouping input)\n{body}")
+    }
+}
+
+fn analyst_report(index: usize, body: &str) -> String {
+    format!(
+        "### Report from Analyst {}\n{}",
+        index + 1,
+        escape_fences(body)
+    )
+}
+
+fn render_raw_analyst_dump(state: &QuickState) -> String {
+    let sections: Vec<String> = state
+        .analysts
+        .iter()
+        .enumerate()
+        .map(|(i, analyst)| {
+            let body = match analyst.answered() {
+                Some(text) => text.to_string(),
+                None => match &analyst.failure {
+                    Some(reason) => format!("no response: {reason}"),
+                    None => "no response".to_string(),
+                },
+            };
+            analyst_report(i, &body)
+        })
+        .collect();
+    sections.join("\n\n")
+}
+
+fn escape_fences(s: &str) -> String {
+    s.replace("```", "\\`\\`\\`")
+}
+
+/// The raw reports of analysts whose answer produced no claim items (extraction failed or yielded
+/// zero claims), appended so their answer is not lost from the delivered consolidated answer.
+fn render_unstructured_reports(state: &QuickState) -> String {
+    let sections: Vec<String> = state
+        .analysts
+        .iter()
+        .enumerate()
+        .filter_map(|(i, analyst)| {
+            let has_claims = analyst
+                .findings
+                .as_ref()
+                .is_some_and(|findings| !findings.claims.is_empty());
+            if has_claims {
+                return None;
+            }
+            let answer = analyst.answered()?;
+            Some(analyst_report(i, answer))
+        })
+        .collect();
+    if sections.is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", sections.join("\n\n"))
+    }
+}
+
+/// One verifier per disputed group, capped at [`QUICK_VERIFY_MAX_ANALYSTS`]; any extra groups are
+/// folded into the last verifier's target.
+fn verification_units<'a>(
+    disputed: &[&'a crate::consensus::GroupingGroup],
+) -> Vec<Vec<&'a crate::consensus::GroupingGroup>> {
+    let mut units: Vec<Vec<&'a crate::consensus::GroupingGroup>> = disputed
+        .iter()
+        .take(QUICK_VERIFY_MAX_ANALYSTS)
+        .map(|group| vec![*group])
+        .collect();
+    if disputed.len() > QUICK_VERIFY_MAX_ANALYSTS
+        && let Some(last) = units.last_mut()
+    {
+        last.extend(disputed[QUICK_VERIFY_MAX_ANALYSTS..].iter().copied());
+    }
+    units
+}
+
+/// Build the verifier targets for groups flagged `contradiction: true`.
+fn quick_verification_targets(
+    output: &crate::consensus::GroupingOutput,
+    table: &crate::consensus::ItemTable<'_>,
+    state: &QuickState,
+) -> Vec<QuickVerificationTarget> {
+    let disputed: Vec<&crate::consensus::GroupingGroup> = output
+        .groups
+        .iter()
+        .filter(|group| group.contradiction)
+        .collect();
+    if disputed.is_empty() {
+        return Vec::new();
+    }
+    verification_units(&disputed)
+        .into_iter()
+        .map(|unit| {
+            let (claim, sources, contradictions) =
+                synthesize_verification_target(&unit, table, state);
+            let task = verify_task_for(&claim, &sources, &contradictions);
+            QuickVerificationTarget { claim, task }
+        })
+        .collect()
+}
+
+/// ONE verifiable proposition for a unit: the group's heading plus its member claims, with sources
+/// and contradictions aggregated from every cited claim.
+fn synthesize_verification_target(
+    unit: &[&crate::consensus::GroupingGroup],
+    table: &crate::consensus::ItemTable<'_>,
+    state: &QuickState,
+) -> (String, String, String) {
+    let mut claim_parts = Vec::new();
+    let mut sources: Vec<String> = Vec::new();
+    let mut contradictions: Vec<String> = Vec::new();
+    for group in unit {
+        let mut group_claims = Vec::new();
+        for member in &group.members {
+            if let Some((_, text)) = table.resolve(member.id) {
+                group_claims.push(text.to_string());
+            }
+            for id in member.ids() {
+                if let Some((agent_idx, item_idx)) = table.resolve_index(id)
+                    && let Some(findings) = state
+                        .analysts
+                        .get(agent_idx)
+                        .and_then(|analyst| analyst.findings.as_ref())
+                    && let Some(claim) = findings.claims.get(item_idx)
+                {
+                    if !claim.source.trim().is_empty() {
+                        push_unique(&mut sources, claim.source.trim());
+                    }
+                    for contradiction in &claim.contradictions {
+                        if !contradiction.trim().is_empty() {
+                            push_unique(&mut contradictions, contradiction.trim());
+                        }
+                    }
+                }
+            }
+        }
+        let claim = if group_claims.is_empty() {
+            group.heading.clone()
+        } else {
+            format!("{}: {}", group.heading, group_claims.join("; "))
+        };
+        claim_parts.push(claim);
+    }
+    (
+        claim_parts.join("\n"),
+        sources.join("; "),
+        contradictions.join("; "),
+    )
+}
+
+fn push_unique(target: &mut Vec<String>, text: &str) {
+    if !target.iter().any(|seen| seen == text) {
+        target.push(text.to_string());
+    }
+}
+
+/// Join the annotation-only verifiers of disputed groups and append the verification section.
+async fn run_quick_verify(
+    conv: &Conversation,
+    row: &AgentMessage,
+    state: &mut QuickState,
+) -> anyhow::Result<Outcome> {
+    if state.verifiers.is_empty() {
+        return Ok(Outcome::Done(
+            state.consolidated.clone().unwrap_or_default(),
+        ));
+    }
+    let mut pending = false;
+    let mut results: Vec<(String, String, String)> = Vec::new();
+    for verifier in &state.verifiers {
+        let slot = verifier.slot.clone();
+        match join_slot(
+            row,
+            conv,
+            slot.step,
+            &slot.role,
+            &slot.task,
+            slot.work.as_ref(),
+        )
+        .await?
+        {
+            SlotOutcome::Pending => pending = true,
+            SlotOutcome::Stopped => return Ok(Outcome::Stopped),
+            SlotOutcome::Done { answer, .. } => {
+                let (verdict, evidence) = verification_outcome(&answer);
+                results.push((verifier.claim.clone(), verdict, evidence));
+            }
+            SlotOutcome::Failed => results.push((
+                verifier.claim.clone(),
+                "unresolved".to_string(),
+                "verifier failed to produce a response".to_string(),
+            )),
+        }
+    }
+    if pending {
+        return Ok(Outcome::Pending);
+    }
+    let base = state.consolidated.clone().unwrap_or_default();
+    let section = render_verification_section(&results);
+    let answer = if section.is_empty() {
+        base
+    } else {
+        format!("{base}\n\n{section}")
+    };
+    Ok(Outcome::Done(answer))
+}
+
+fn verification_outcome(answer: &str) -> (String, String) {
+    match parse_fenced_json::<VerificationVerdict>(answer) {
+        Ok(parsed) => {
+            let verdict = parsed.verdict.trim();
+            let verdict = if verdict.is_empty() {
+                "unresolved".to_string()
+            } else {
+                verdict.to_string()
+            };
+            let evidence = parsed.evidence.trim();
+            let evidence = if evidence.is_empty() {
+                "verifier produced no evidence".to_string()
+            } else {
+                evidence.to_string()
+            };
+            (verdict, evidence)
+        }
+        Err(_) => (
+            "unresolved".to_string(),
+            if answer.trim().is_empty() {
+                "verifier produced no verdict".to_string()
+            } else {
+                answer.trim().to_string()
+            },
+        ),
+    }
+}
+
+/// The `## Verification` section, empty without a verdict. Newlines become semicolons so each
+/// bullet stays on one line.
+fn render_verification_section(results: &[(String, String, String)]) -> String {
+    if results.is_empty() {
+        return String::new();
+    }
+    let mut out = String::from("## Verification");
+    for (claim, verdict, evidence) in results {
+        let claim_line = escape_fences(claim).replace('\n', "; ");
+        let evidence_line = escape_fences(evidence).replace('\n', "; ");
+        let _ = write!(out, "\n- {claim_line} → **{verdict}** — {evidence_line}");
+    }
+    out
+}
 /// The `work` of a slot row whose answer is turned into JSON after the round: the shape, the
 /// instruction of what the answer means, and whether a failed extraction keeps the raw answer.
 fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
@@ -226,261 +1009,6 @@ fn extraction_work(schema: &Value, guidance: &str, fail_open: bool) -> Value {
         work["fail_open"] = Value::Bool(true);
     }
     work
-}
-
-/// Run one tick of a quick analyze round.
-async fn run_quick(
-    conv: &Conversation,
-    row: &AgentMessage,
-    slots: &[String],
-) -> anyhow::Result<Outcome> {
-    let mut answers = Vec::new();
-    let mut pending = false;
-    for (idx, task) in slots.iter().enumerate() {
-        let step = i64::try_from(idx).unwrap_or(0);
-        match join_slot(row, conv, step, "analyst", task, None).await? {
-            SlotOutcome::Done(answer) => answers.push(answer),
-            SlotOutcome::Pending => pending = true,
-            SlotOutcome::Stopped => return Ok(Outcome::Stopped),
-            SlotOutcome::Failed => {
-                return Ok(Outcome::Failed(format!(
-                    "analyst slot {} failed after {MAX_SLOT_ROWS} attempts",
-                    idx + 1
-                )));
-            }
-        }
-    }
-    if pending {
-        return Ok(Outcome::Pending);
-    }
-    let report = consolidate_quick(&answers);
-    if report.is_empty() {
-        return Ok(Outcome::Failed(
-            "the analysts returned no answer".to_string(),
-        ));
-    }
-    Ok(Outcome::Done(report))
-}
-
-/// One analyst's quick answer, split into its direct answer, key points and disagreement note.
-#[derive(Debug, Default)]
-struct QuickReport {
-    answer: String,
-    points: Vec<String>,
-    disagreement: String,
-}
-
-/// The section a line of a quick analyst's answer belongs to.
-#[derive(Clone, Copy)]
-enum QuickSection {
-    Answer,
-    Points,
-    Disagreement,
-}
-
-/// Parse one quick analyst's answer; prose without the labels keeps its first line as the direct
-/// answer and its remaining lines as key points.
-fn parse_quick_answer(answer: &str) -> QuickReport {
-    let mut report = QuickReport::default();
-    let mut section = None;
-    for line in answer.lines() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
-        // A bulleted line is a list item, never a section heading.
-        if !is_bullet(line)
-            && let Some((next, rest)) = quick_label(line)
-        {
-            section = Some(next);
-            match next {
-                QuickSection::Answer => report.answer = rest.to_string(),
-                QuickSection::Points => push_point(&mut report.points, rest),
-                QuickSection::Disagreement => report.disagreement = rest.to_string(),
-            }
-            continue;
-        }
-        match section {
-            Some(QuickSection::Answer) => push_space(&mut report.answer, line),
-            Some(QuickSection::Points) => push_point(&mut report.points, line),
-            Some(QuickSection::Disagreement) => push_space(&mut report.disagreement, line),
-            None => {
-                if report.answer.is_empty() {
-                    report.answer = line.to_string();
-                } else {
-                    push_point(&mut report.points, line);
-                }
-            }
-        }
-    }
-    if report.answer.is_empty() && !report.points.is_empty() {
-        report.answer = report.points.remove(0);
-    }
-    report
-}
-
-fn is_bullet(line: &str) -> bool {
-    ['-', '+', '*', '•'].iter().any(|mark| {
-        line.strip_prefix(*mark)
-            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
-    })
-}
-
-/// The section and text after `label:` on a line, tolerating markdown heading/emphasis decoration;
-/// a bare heading (`## Answer`) matches with an empty rest.
-fn quick_label(line: &str) -> Option<(QuickSection, &str)> {
-    let cleaned = line.trim_start_matches(|c: char| matches!(c, '#' | '*') || c.is_whitespace());
-    let (head, rest) = match cleaned.split_once(':') {
-        Some((head, rest)) => (head, rest.trim_matches('*').trim()),
-        None => (cleaned, ""),
-    };
-    let label = head.trim().trim_matches('*');
-    let section = if label.eq_ignore_ascii_case("answer") {
-        QuickSection::Answer
-    } else if label.eq_ignore_ascii_case("key points") {
-        QuickSection::Points
-    } else if label.eq_ignore_ascii_case("disagreement") {
-        QuickSection::Disagreement
-    } else {
-        return None;
-    };
-    Some((section, rest))
-}
-
-fn push_point(points: &mut Vec<String>, text: &str) {
-    let point = text
-        .trim_start_matches(|c: char| matches!(c, '-' | '*' | '+' | '•') || c.is_whitespace())
-        .trim();
-    if !point.is_empty() {
-        points.push(point.to_string());
-    }
-}
-
-fn push_space(target: &mut String, line: &str) {
-    if !target.is_empty() {
-        target.push(' ');
-    }
-    target.push_str(line);
-}
-
-/// The consolidated quick-analysis answer, built deterministically from the analysts' own answers:
-/// the direct answer first, then their key points, and any disagreement between them.
-fn consolidate_quick(answers: &[String]) -> String {
-    let reports: Vec<(usize, QuickReport)> = answers
-        .iter()
-        .enumerate()
-        .map(|(idx, answer)| (idx, parse_quick_answer(answer)))
-        .filter(|(_, report)| !report.answer.is_empty() || !report.points.is_empty())
-        .collect();
-    if reports.is_empty() {
-        return String::new();
-    }
-
-    let mut sections: Vec<String> = Vec::new();
-    let mut distinct: Vec<&str> = Vec::new();
-    for (_, report) in &reports {
-        if !report.answer.is_empty()
-            && !distinct
-                .iter()
-                .any(|seen| normalize_quick_text(seen) == normalize_quick_text(&report.answer))
-        {
-            distinct.push(&report.answer);
-        }
-    }
-    match distinct.as_slice() {
-        [] => {}
-        [answer] => sections.push(answer.trim().to_string()),
-        _ => {
-            let mut block = String::from("Analyst answers:");
-            for (idx, report) in &reports {
-                if !report.answer.is_empty() {
-                    let _ = write!(block, "\n- Analyst {}: {}", idx + 1, report.answer.trim());
-                }
-            }
-            sections.push(block);
-        }
-    }
-
-    let mut points: Vec<String> = Vec::new();
-    for (_, report) in &reports {
-        for point in &report.points {
-            let point = point.trim();
-            if !point.is_empty()
-                && !points
-                    .iter()
-                    .any(|seen| normalize_quick_text(seen) == normalize_quick_text(point))
-            {
-                points.push(point.to_string());
-            }
-        }
-    }
-    if !points.is_empty() {
-        let mut block = String::from("Key points:");
-        for point in &points {
-            let _ = write!(block, "\n- {point}");
-        }
-        sections.push(block);
-    }
-
-    let mut notes: Vec<(Vec<usize>, String)> = Vec::new();
-    for (idx, report) in &reports {
-        let note = report.disagreement.trim();
-        if is_no_disagreement(note) {
-            continue;
-        }
-        match notes
-            .iter_mut()
-            .find(|(_, seen)| normalize_quick_text(seen) == normalize_quick_text(note))
-        {
-            Some((analysts, _)) => analysts.push(idx + 1),
-            None => notes.push((vec![idx + 1], note.to_string())),
-        }
-    }
-    if !notes.is_empty() {
-        let mut block = String::from("Disagreement notes:");
-        for (analysts, note) in &notes {
-            let who = if analysts.len() == 1 {
-                "Analyst"
-            } else {
-                "Analysts"
-            };
-            let list = analysts
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = write!(block, "\n- {who} {list}: {note}");
-        }
-        sections.push(block);
-    }
-
-    sections.join("\n\n")
-}
-
-fn normalize_quick_text(text: &str) -> String {
-    text.split_whitespace()
-        .collect::<Vec<_>>()
-        .join(" ")
-        .trim_end_matches(|c: char| matches!(c, '.' | '!' | '?') || c.is_whitespace())
-        .to_lowercase()
-}
-
-fn is_no_disagreement(text: &str) -> bool {
-    let normalized = text
-        .trim()
-        .trim_matches(|c: char| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '"' | '\'' | '`' | '*' | '_' | '«' | '»' | '.' | '!' | '?' | ':'
-                )
-        })
-        .to_lowercase();
-    normalized.is_empty()
-        || matches!(
-            normalized.as_str(),
-            "none" | "n/a" | "no" | "no disagreement" | "no disagreements"
-        )
 }
 
 /// The findings a research round's answer is turned into: the claims the synthesis and the open
@@ -496,10 +1024,9 @@ fn findings_schema() -> Value {
                     "properties": {
                         "claim": { "type": "string" },
                         "source": { "type": "string" },
-                        "confidence": { "type": "string", "enum": ["low", "medium", "high"] },
                         "contradictions": { "type": "array", "items": { "type": "string" } }
                     },
-                    "required": ["claim", "source", "confidence", "contradictions"],
+                    "required": ["claim", "source", "contradictions"],
                     "additionalProperties": false
                 }
             },
@@ -552,7 +1079,10 @@ async fn join_slot(
         return Ok(SlotOutcome::Pending);
     };
     match last.status {
-        Status::Done => Ok(SlotOutcome::Done(last.answer.clone().unwrap_or_default())),
+        Status::Done => Ok(SlotOutcome::Done {
+            answer: last.answer.clone().unwrap_or_default(),
+            conversation: last.addressee.clone(),
+        }),
         Status::Stopped => Ok(SlotOutcome::Stopped),
         Status::Queued | Status::Running => Ok(SlotOutcome::Pending),
         Status::Failed => {
@@ -694,7 +1224,7 @@ async fn deep_round1(
                 work: Some(work.clone()),
             });
         }
-        save_research(row.id, row.work.as_ref(), state).await?;
+        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
     }
     let mut answers = Vec::new();
     let mut pending = false;
@@ -709,7 +1239,7 @@ async fn deep_round1(
         )
         .await?
         {
-            SlotOutcome::Done(answer) => answers.push(answer),
+            SlotOutcome::Done { answer, .. } => answers.push(answer),
             SlotOutcome::Pending => pending = true,
             SlotOutcome::Stopped => return Ok(Outcome::Stopped),
             SlotOutcome::Failed => {
@@ -730,7 +1260,7 @@ async fn deep_round1(
     state.stage = "gap".to_string();
     state.round = 0;
     state.slots.clear();
-    save_research(row.id, row.work.as_ref(), state).await?;
+    save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
     Ok(Outcome::Pending)
 }
 
@@ -758,7 +1288,7 @@ async fn deep_gap(
                 )),
             });
         }
-        save_research(row.id, row.work.as_ref(), state).await?;
+        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
     }
     if let Some(verifier) = state.verifier.clone() {
         match join_slot(
@@ -771,7 +1301,7 @@ async fn deep_gap(
         )
         .await?
         {
-            SlotOutcome::Done(answer) => {
+            SlotOutcome::Done { answer, .. } => {
                 let evidence = match parse_fenced_json::<VerificationVerdict>(&answer) {
                     Ok(verdict) => format!(
                         "Claim verification ({}): {}",
@@ -782,7 +1312,7 @@ async fn deep_gap(
                 };
                 state.findings.push(evidence);
                 state.verifier = None;
-                save_research(row.id, row.work.as_ref(), state).await?;
+                save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
             }
             SlotOutcome::Pending => return Ok(Outcome::Pending),
             SlotOutcome::Stopped => return Ok(Outcome::Stopped),
@@ -793,14 +1323,14 @@ async fn deep_gap(
                     "Run engine: claim verifier failed; dropping it"
                 );
                 state.verifier = None;
-                save_research(row.id, row.work.as_ref(), state).await?;
+                save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
             }
         }
     }
     if state.round >= MAX_GAP_ROUNDS {
         state.stage = "synthesis".to_string();
         state.slots.clear();
-        save_research(row.id, row.work.as_ref(), state).await?;
+        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
         return Ok(Outcome::Pending);
     }
     if state.slots.is_empty() {
@@ -828,7 +1358,7 @@ async fn deep_gap(
             task,
             work: Some(findings_work()),
         });
-        save_research(row.id, row.work.as_ref(), state).await?;
+        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
     }
     let Some(slot) = state.slots.first().cloned() else {
         return Ok(Outcome::Pending);
@@ -843,7 +1373,7 @@ async fn deep_gap(
     )
     .await?
     {
-        SlotOutcome::Done(answer) => {
+        SlotOutcome::Done { answer, .. } => {
             state.findings.push(answer);
             update_open_questions(state);
             state.round += 1;
@@ -851,7 +1381,7 @@ async fn deep_gap(
             if state.round >= MAX_GAP_ROUNDS {
                 state.stage = "synthesis".to_string();
             }
-            save_research(row.id, row.work.as_ref(), state).await?;
+            save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
             Ok(Outcome::Pending)
         }
         SlotOutcome::Pending => Ok(Outcome::Pending),
@@ -864,7 +1394,7 @@ async fn deep_gap(
             );
             state.stage = "synthesis".to_string();
             state.slots.clear();
-            save_research(row.id, row.work.as_ref(), state).await?;
+            save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
             Ok(Outcome::Pending)
         }
     }
@@ -908,7 +1438,7 @@ async fn deep_synthesis(
             task,
             work: None,
         });
-        save_research(row.id, row.work.as_ref(), state).await?;
+        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
     }
     let Some(slot) = state.slots.first().cloned() else {
         return Ok(Outcome::Pending);
@@ -923,7 +1453,7 @@ async fn deep_synthesis(
     )
     .await?
     {
-        SlotOutcome::Done(answer) => Ok(Outcome::Done(with_open_questions(
+        SlotOutcome::Done { answer, .. } => Ok(Outcome::Done(with_open_questions(
             &answer,
             &state.open_questions,
         ))),
@@ -956,45 +1486,7 @@ fn with_open_questions(answer: &str, open: &[String]) -> String {
     out.trim_end().to_string()
 }
 
-/// Merge a research checkpoint into a row's `work` JSON (preserving sibling keys).
-fn research_work(base: Option<&Value>, state: &ResearchState) -> anyhow::Result<Value> {
-    let mut work = base.cloned().unwrap_or_else(|| json!({}));
-    if let Some(object) = work.as_object_mut() {
-        object.insert(
-            "research".to_string(),
-            serde_json::to_value(state).context("serialize the research checkpoint")?,
-        );
-    }
-    Ok(work)
-}
-
-/// Persist the deep research checkpoint in `work.research` in one transaction.
-async fn save_research(
-    row_id: i64,
-    base: Option<&Value>,
-    state: &ResearchState,
-) -> anyhow::Result<()> {
-    let conn = &crate::session::store().conn;
-    let work = research_work(base, state)?;
-    let serialized = serde_json::to_string(&work).context("serialize the research work")?;
-    crate::db::write_tx(conn, move |tx| {
-        let serialized = serialized.clone();
-        Box::pin(async move {
-            tx.execute(
-                "UPDATE messages SET work = ?1, updated_at = ?2 WHERE id = ?3",
-                params![serialized.as_str(), crate::db::now().as_str(), row_id],
-            )
-            .await?;
-            crate::agent_messages::touch_addressee_tx(tx, row_id).await?;
-            Ok::<(), anyhow::Error>(())
-        })
-    })
-    .await
-    .context("save the research checkpoint")?;
-    Ok(())
-}
-
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct FindingsDoc {
     #[serde(default)]
     claims: Vec<FindingClaim>,
@@ -1002,7 +1494,7 @@ struct FindingsDoc {
     unanswered: Vec<String>,
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct FindingClaim {
     #[serde(default)]
     claim: String,
@@ -1055,21 +1547,29 @@ fn first_claim(findings: &[String]) -> Option<FindingClaim> {
 }
 
 fn verify_task(claim: &FindingClaim) -> String {
-    let sources = if claim.source.trim().is_empty() {
+    verify_task_for(
+        &claim.claim,
+        &claim.source,
+        &claim.contradictions.join("; "),
+    )
+}
+
+fn verify_task_for(claim: &str, sources: &str, contradictions: &str) -> String {
+    let sources = if sources.trim().is_empty() {
         "none".to_string()
     } else {
-        claim.source.trim().to_string()
+        sources.trim().to_string()
     };
-    let contradictions = if claim.contradictions.is_empty() {
+    let contradictions = if contradictions.trim().is_empty() {
         "none".to_string()
     } else {
-        claim.contradictions.join("; ")
+        contradictions.trim().to_string()
     };
     let template = crate::prompt::load_prompt("analyze/verify.md");
     crate::prompt::substitute(
         &template,
         &[
-            ("{{claim}}", claim.claim.trim()),
+            ("{{claim}}", claim.trim()),
             ("{{sources}}", &sources),
             ("{{contradictions}}", &contradictions),
         ],
@@ -1121,7 +1621,7 @@ mod tests {
             work: Some(json!({ "type": "object" })),
         });
         let base = json!({ "analysis": "deep", "exec_dir": "/tmp/run" });
-        let work = research_work(Some(&base), &state).unwrap();
+        let work = checkpoint_work(Some(&base), "research", &state).unwrap();
         assert_eq!(work["analysis"], "deep");
         assert_eq!(work["exec_dir"], "/tmp/run");
 
@@ -1182,89 +1682,23 @@ mod tests {
         );
     }
 
-    #[test]
-    fn consolidate_quick_leads_with_the_answer_and_key_points() {
-        let answers = vec![
-            "Answer: 4\nKey points:\n- 2 + 2 = 4.\n- Arithmetic is exact.\nDisagreement: none"
-                .to_string(),
-            "Answer: 4.\nKey points:\n- Twice two is four.\nDisagreement: none".to_string(),
-        ];
+    #[tokio::test]
+    async fn resolve_workspace_resolves_personal_and_absolute_addresses() {
+        crate::util::test::init_test_stores().await;
+        let personal = crate::users::resolve_workspace("personal:alice")
+            .await
+            .unwrap()
+            .expect("personal workspace");
+        assert_eq!(personal.name, "personal:alice");
 
-        let report = consolidate_quick(&answers);
-
-        assert_eq!(
-            report,
-            "4\n\nKey points:\n- 2 + 2 = 4.\n- Arithmetic is exact.\n- Twice two is four."
-        );
-        assert!(!report.contains("issue"));
-        assert!(!report.contains("blocker"));
-    }
-
-    #[test]
-    fn consolidate_quick_lists_different_answers_and_disagreement_notes() {
-        let answers = vec![
-            "Answer: 4\nKey points:\n- 2 + 2 = 4\nDisagreement: none".to_string(),
-            "Answer: 5\nKey points:\n- arithmetic error\nDisagreement: in base 3 it differs"
-                .to_string(),
-        ];
-
-        let report = consolidate_quick(&answers);
-
-        assert!(report.starts_with("Analyst answers:"));
-        assert!(report.contains("- Analyst 1: 4"));
-        assert!(report.contains("- Analyst 2: 5"));
-        assert!(report.contains("Key points:\n- 2 + 2 = 4\n- arithmetic error"));
-        assert!(report.contains("Disagreement notes:\n- Analyst 2: in base 3 it differs"));
-    }
-
-    #[test]
-    fn consolidate_quick_ignores_decorated_none_and_duplicate_notes() {
-        let answers = vec![
-            "Answer: 4\nKey points:\n- exact\nDisagreement: **none**".to_string(),
-            "Answer: 4\nKey points:\n- exact\nDisagreement: \"none\"".to_string(),
-        ];
-
-        assert_eq!(consolidate_quick(&answers), "4\n\nKey points:\n- exact");
-    }
-
-    #[test]
-    fn consolidate_quick_keeps_original_analyst_numbers() {
-        let answers = vec![
-            "  ".to_string(),
-            "Answer: 4\nDisagreement: maybe 5".to_string(),
-        ];
-
-        assert_eq!(
-            consolidate_quick(&answers),
-            "4\n\nDisagreement notes:\n- Analyst 2: maybe 5"
-        );
-    }
-
-    #[test]
-    fn consolidate_quick_keeps_unlabelled_prose_and_fails_on_no_answers() {
-        let answers = vec!["Четыре.\n2 + 2 = 4.".to_string(), "  ".to_string()];
-
-        let report = consolidate_quick(&answers);
-
-        assert_eq!(report, "Четыре.\n\nKey points:\n- 2 + 2 = 4.");
-        assert_eq!(consolidate_quick(&[]), "");
-        assert_eq!(consolidate_quick(&[String::new(), "   ".to_string()]), "");
-    }
-
-    #[test]
-    fn parse_quick_answer_accepts_markdown_headings_without_a_colon() {
-        let report = parse_quick_answer("## Answer\n4\n## Key points\n- exact arithmetic\n");
-
-        assert_eq!(report.answer, "4");
-        assert_eq!(report.points, vec!["exact arithmetic".to_string()]);
-    }
-
-    #[test]
-    fn parse_quick_answer_does_not_let_a_bulleted_point_reset_the_answer() {
-        let report = parse_quick_answer("Answer: 4\nKey points:\n- Answer: a key point\n");
-
-        assert_eq!(report.answer, "4");
-        assert_eq!(report.points, vec!["Answer: a key point".to_string()]);
+        let dir = tempfile::tempdir().unwrap();
+        let address = dir.path().to_string_lossy().to_string();
+        let absolute = crate::users::resolve_workspace(&address)
+            .await
+            .unwrap()
+            .expect("absolute workspace");
+        assert_eq!(absolute.path, absolute.name);
+        assert!(std::path::Path::new(&absolute.path).is_dir());
     }
 
     #[test]
@@ -1272,14 +1706,396 @@ mod tests {
         let slots = quick_slots("How many is 2+2?");
 
         assert_eq!(slots.len(), QUICK_SLOTS);
-        for task in &slots {
-            assert!(task.contains("How many is 2+2?"));
-            assert!(task.contains("Answer the question below directly"));
-            assert!(task.contains(&format!("one of {QUICK_SLOTS} independent analysts")));
-            assert!(!task.contains("{{"));
-            assert!(!task.contains("readiness"));
+        for slot in &slots {
+            assert_eq!(slot.role, "analyst");
+            assert!(slot.task.contains("How many is 2+2?"));
+            assert!(slot.task.contains("Answer the question below directly"));
+            assert!(
+                slot.task
+                    .contains(&format!("one of {QUICK_SLOTS} independent analysts"))
+            );
+            assert!(!slot.task.contains("{{"));
+            assert!(!slot.task.contains("readiness"));
+            assert!(slot.work.is_none());
         }
-        assert_ne!(slots[0], slots[1]);
+        assert_ne!(slots[0].task, slots[1].task);
+    }
+
+    fn analyst(answer: &str, claims: &[(&str, &str, &[&str])]) -> QuickAnalyst {
+        QuickAnalyst {
+            slot: ResearchSlot {
+                step: 0,
+                role: "analyst".to_string(),
+                task: "answer".to_string(),
+                work: None,
+            },
+            answer: Some(answer.to_string()),
+            conversation: None,
+            failure: None,
+            extracted: true,
+            findings: Some(FindingsDoc {
+                claims: claims
+                    .iter()
+                    .map(|(claim, source, contradictions)| FindingClaim {
+                        claim: (*claim).to_string(),
+                        source: (*source).to_string(),
+                        contradictions: contradictions
+                            .iter()
+                            .map(|value| (*value).to_string())
+                            .collect(),
+                    })
+                    .collect(),
+                unanswered: Vec::new(),
+            }),
+        }
+    }
+
+    fn quick_state(analysts: Vec<QuickAnalyst>) -> QuickState {
+        QuickState {
+            stage: "consolidate".to_string(),
+            next_step: i64::try_from(analysts.len()).unwrap_or(0),
+            analysts,
+            consolidated: None,
+            verifiers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn render_quick_groups_shows_the_summary_bracket_and_caveats() {
+        let state = quick_state(vec![
+            analyst(
+                "Answer: 4",
+                &[
+                    ("4", "arithmetic", &["a rounding caveat"]),
+                    ("two plus two is four", "math", &[]),
+                ],
+            ),
+            analyst("Четыре", &[("Четыре", "math", &[])]),
+        ]);
+        let items = vec![
+            vec!["4".to_string(), "two plus two is four".to_string()],
+            vec!["Четыре".to_string()],
+        ];
+        let table = crate::consensus::ItemTable::new(&items);
+        let output = crate::consensus::GroupingOutput {
+            summary: "2 + 2 = 4.".to_string(),
+            groups: vec![crate::consensus::GroupingGroup {
+                heading: "The answer".to_string(),
+                contradiction: false,
+                members: vec![crate::consensus::GroupingMember {
+                    id: 0,
+                    collapsed_ids: vec![1, 2],
+                }],
+            }],
+            ungrouped: Vec::new(),
+        };
+
+        let text = render_quick_groups(&output, &[], &table, 2, &state);
+
+        assert!(text.starts_with("2 + 2 = 4."));
+        assert!(text.contains("**The answer** [2/2]"), "{text}");
+        assert!(
+            text.contains("- Agent 0: 4 — caveat: a rounding caveat"),
+            "{text}"
+        );
+        assert!(!text.contains("blocker"));
+    }
+
+    #[test]
+    fn disputed_groups_mark_disputed_and_build_verification_targets() {
+        let state = quick_state(vec![
+            analyst("4", &[("4", "math", &[])]),
+            analyst("5", &[("5", "math", &["contradicts arithmetic"])]),
+        ]);
+        let items = vec![vec!["4".to_string()], vec!["5".to_string()]];
+        let table = crate::consensus::ItemTable::new(&items);
+        let output = crate::consensus::GroupingOutput {
+            summary: "The analysts disagree.".to_string(),
+            groups: vec![crate::consensus::GroupingGroup {
+                heading: "The answer".to_string(),
+                contradiction: true,
+                members: vec![
+                    crate::consensus::GroupingMember {
+                        id: 0,
+                        collapsed_ids: Vec::new(),
+                    },
+                    crate::consensus::GroupingMember {
+                        id: 1,
+                        collapsed_ids: Vec::new(),
+                    },
+                ],
+            }],
+            ungrouped: Vec::new(),
+        };
+
+        let text = render_quick_groups(&output, &[], &table, 2, &state);
+        assert!(text.contains("**The answer** [2/2 · DISPUTED]"), "{text}");
+
+        let targets = quick_verification_targets(&output, &table, &state);
+        assert_eq!(targets.len(), 1);
+        assert!(
+            targets[0].claim.contains("The answer: 4; 5"),
+            "{}",
+            targets[0].claim
+        );
+        assert!(targets[0].task.contains("Verify the following claim"));
+        assert!(targets[0].task.contains("contradicts arithmetic"));
+    }
+
+    #[test]
+    fn render_quick_fallback_keeps_the_raw_analyst_reports() {
+        let state = quick_state(vec![
+            analyst("Четыре. 2 + 2 = 4.", &[]),
+            QuickAnalyst {
+                slot: ResearchSlot {
+                    step: 1,
+                    role: "analyst".to_string(),
+                    task: "answer".to_string(),
+                    work: None,
+                },
+                answer: None,
+                conversation: None,
+                failure: Some("analyst slot 2 failed after 3 attempts".to_string()),
+                extracted: true,
+                findings: None,
+            },
+        ]);
+
+        let text = render_quick_fallback("unconsolidated — consolidation failed", &state);
+
+        assert!(text.contains("(unconsolidated — consolidation failed)"));
+        assert!(text.contains("### Report from Analyst 1"));
+        assert!(text.contains("Четыре. 2 + 2 = 4."));
+        assert!(text.contains("### Report from Analyst 2"));
+        assert!(text.contains("no response: analyst slot 2 failed after 3 attempts"));
+        assert!(!text.contains("### Claims (grouping input)"));
+    }
+
+    #[tokio::test]
+    async fn run_quick_analysts_tolerates_one_failed_slot_when_the_other_answered() {
+        let conv = Conversation {
+            id: "conv".to_string(),
+            kind: Kind::Run,
+            role: String::new(),
+            name: String::new(),
+            workspace: String::new(),
+            scope: String::new(),
+            account: String::new(),
+            ticket: String::new(),
+            activity_at: String::new(),
+        };
+        let row = AgentMessage {
+            id: 1,
+            parent: None,
+            addressee: "conv".to_string(),
+            sender: String::new(),
+            text: "question".to_string(),
+            workspace: String::new(),
+            account: String::new(),
+            channel: String::new(),
+            is_request: true,
+            work: None,
+            status: Status::Done,
+            answer: None,
+            reason: None,
+            retry_count: 0,
+            created_at: String::new(),
+            updated_at: String::new(),
+            finished_at: None,
+            reply_to: None,
+        };
+        let mut state = quick_state(vec![
+            QuickAnalyst {
+                slot: ResearchSlot {
+                    step: 0,
+                    role: "analyst".to_string(),
+                    task: "answer".to_string(),
+                    work: None,
+                },
+                answer: Some("Четыре.".to_string()),
+                conversation: None,
+                failure: None,
+                extracted: false,
+                findings: None,
+            },
+            QuickAnalyst {
+                slot: ResearchSlot {
+                    step: 1,
+                    role: "analyst".to_string(),
+                    task: "answer".to_string(),
+                    work: None,
+                },
+                answer: None,
+                conversation: None,
+                failure: Some("analyst slot 2 failed after 3 attempts".to_string()),
+                extracted: false,
+                findings: None,
+            },
+        ]);
+
+        let outcome = run_quick_analysts(&conv, &row, &mut state).await.unwrap();
+
+        match outcome {
+            Outcome::Done(text) => assert_eq!(text, "Четыре."),
+            _ => panic!("a failed slot must not fail the run while the other analyst answered"),
+        }
+    }
+
+    #[test]
+    fn render_quick_groups_appends_the_unstructured_report_only_for_claimless_analysts() {
+        let state = quick_state(vec![
+            analyst("Answer: 4", &[("4", "math", &[])]),
+            QuickAnalyst {
+                slot: ResearchSlot {
+                    step: 1,
+                    role: "analyst".to_string(),
+                    task: "answer".to_string(),
+                    work: None,
+                },
+                answer: Some("raw analyst prose".to_string()),
+                conversation: None,
+                failure: None,
+                extracted: true,
+                findings: None,
+            },
+        ]);
+        let items = vec![vec!["4".to_string()], Vec::new()];
+        let table = crate::consensus::ItemTable::new(&items);
+        let output = crate::consensus::GroupingOutput {
+            summary: "2 + 2 = 4.".to_string(),
+            groups: vec![crate::consensus::GroupingGroup {
+                heading: "The answer".to_string(),
+                contradiction: false,
+                members: vec![crate::consensus::GroupingMember {
+                    id: 0,
+                    collapsed_ids: Vec::new(),
+                }],
+            }],
+            ungrouped: Vec::new(),
+        };
+
+        let text = render_quick_groups(&output, &[], &table, 1, &state);
+
+        assert!(
+            text.contains("### Report from Analyst 2\nraw analyst prose"),
+            "{text}"
+        );
+
+        let all_structured = quick_state(vec![
+            analyst("Answer: 4", &[("4", "math", &[])]),
+            analyst("Answer: Четыре", &[("Четыре", "math", &[])]),
+        ]);
+        let items = vec![vec!["4".to_string()], vec!["Четыре".to_string()]];
+        let table = crate::consensus::ItemTable::new(&items);
+        let text = render_quick_groups(&output, &[], &table, 2, &all_structured);
+        assert!(!text.contains("### Report from Analyst"), "{text}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn consolidate_quick_findings_groups_when_only_one_analyst_produced_claims() {
+        crate::util::test::init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(
+            r#"{"summary":"2 + 2 = 4.","groups":[{"heading":"The answer","members":[{"id":0,"collapsed_ids":[]}]}],"ungrouped":[]}"#,
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let ws = crate::workspace::test_ws("/tmp/mahbot-test-quick-one-claim");
+        let state = quick_state(vec![
+            analyst("Answer: 4", &[("4", "math", &[])]),
+            QuickAnalyst {
+                slot: ResearchSlot {
+                    step: 1,
+                    role: "analyst".to_string(),
+                    task: "answer".to_string(),
+                    work: None,
+                },
+                answer: Some("raw analyst prose".to_string()),
+                conversation: None,
+                failure: None,
+                extracted: true,
+                findings: None,
+            },
+        ]);
+
+        let outcome = consolidate_quick_findings(&ws, "2+2?", &state, None).await;
+
+        let QuickConsolidation::Answer(text) = outcome else {
+            panic!("a single claim with no disputed group needs no verifiers");
+        };
+        assert!(text.starts_with("2 + 2 = 4."), "{text}");
+        assert!(
+            text.contains("### Report from Analyst 2\nraw analyst prose"),
+            "{text}"
+        );
+        assert_eq!(
+            fake.request_messages.lock().unwrap().len(),
+            1,
+            "grouping runs even when only one analyst produced claims"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn consolidate_quick_findings_groups_semantically_equal_claims_with_a_summary() {
+        crate::util::test::init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().ok(
+            r#"{"summary":"2 + 2 = 4.","groups":[{"heading":"The answer","members":[{"id":0,"collapsed_ids":[1]}]}],"ungrouped":[]}"#,
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let ws = crate::workspace::test_ws("/tmp/mahbot-test-quick-consolidate");
+        let state = quick_state(vec![
+            analyst("Answer: 4", &[("4", "math", &[])]),
+            analyst("Answer: Четыре", &[("Четыре", "math", &[])]),
+        ]);
+
+        let outcome = consolidate_quick_findings(&ws, "сколько будет 2+2?", &state, None).await;
+
+        let QuickConsolidation::Answer(text) = outcome else {
+            panic!("no disputed group means no verifiers");
+        };
+        assert!(text.starts_with("2 + 2 = 4."), "{text}");
+        assert!(text.contains("**The answer** [2/2]"), "{text}");
+        let sent = fake.request_messages.lock().unwrap();
+        assert!(sent[0].contains("сколько будет 2+2?"), "{}", sent[0]);
+        assert!(
+            sent[0].contains("grouping is semantic, not textual"),
+            "{}",
+            sent[0]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn consolidate_quick_findings_fails_open_to_the_analysts_answers() {
+        crate::util::test::init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new().err(
+            crate::retry::FailureClass::InvalidRequest,
+            "provider refused",
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake);
+        let ws = crate::workspace::test_ws("/tmp/mahbot-test-quick-fallback");
+        let state = quick_state(vec![
+            analyst("Четыре.", &[("4", "math", &[])]),
+            analyst("Four.", &[("4", "math", &[])]),
+        ]);
+
+        let outcome = consolidate_quick_findings(&ws, "2+2?", &state, None).await;
+
+        let QuickConsolidation::Answer(text) = outcome else {
+            panic!("a failed synthesis must fail open");
+        };
+        assert!(
+            text.contains("(unconsolidated — consolidation failed)"),
+            "{text}"
+        );
+        assert!(text.contains("Четыре."), "{text}");
+        assert!(text.contains("Four."), "{text}");
     }
 
     #[test]
@@ -1293,5 +2109,152 @@ mod tests {
         assert!(task.contains("X holds"));
         assert!(task.contains("doc"));
         assert!(task.contains("Y; Z"));
+    }
+
+    #[test]
+    fn parse_quick_findings_drops_empty_claim_texts() {
+        let json = r#"{"claims":[
+            {"claim":"4","source":"math","contradictions":[]},
+            {"claim":"  ","source":"math","contradictions":[]},
+            {"claim":"Четыре","source":"math","contradictions":[]}
+        ],"unanswered":[]}"#;
+        let doc = parse_quick_findings(json).unwrap();
+        assert_eq!(doc.claims.len(), 2);
+        assert_eq!(doc.claims[0].claim, "4");
+        assert_eq!(doc.claims[1].claim, "Четыре");
+    }
+
+    #[test]
+    fn verification_outcome_reads_json_prose_and_empty_answers() {
+        let (verdict, evidence) =
+            verification_outcome(r#"{"verdict":"supported","evidence":"2 + 2 = 4"}"#);
+        assert_eq!(verdict, "supported");
+        assert_eq!(evidence, "2 + 2 = 4");
+
+        let (verdict, evidence) = verification_outcome("the claim checks out");
+        assert_eq!(verdict, "unresolved");
+        assert_eq!(evidence, "the claim checks out");
+
+        let (verdict, evidence) = verification_outcome("");
+        assert_eq!(verdict, "unresolved");
+        assert_eq!(evidence, "verifier produced no verdict");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn quick_analysis_runs_analysts_consolidates_verifies_and_completes() {
+        crate::util::test::init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(r#"{"claims":[{"claim":"4","source":"math","contradictions":[]}],"unanswered":[]}"#)
+                .ok(r#"{"claims":[{"claim":"Четыре","source":"math","contradictions":[]}],"unanswered":[]}"#)
+                .ok(r#"{"summary":"2 + 2 = 4.","groups":[{"heading":"The answer","contradiction":true,"members":[{"id":0},{"id":1}]}],"ungrouped":[]}"#),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let ws = crate::util::test::create_test_workspace(
+            "/tmp/mahbot-test-quick-e2e",
+            "mahbot-test-quick-e2e",
+        )
+        .await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conv = crate::conversations::create(
+            &NewConversation::new(Kind::Run)
+                .role("assistant")
+                .workspace(ws.name.clone())
+                .account(admin),
+        )
+        .await
+        .unwrap();
+        let conn = &crate::session::store().conn;
+        let row_id = {
+            let tx = conn.begin_tx().await.unwrap();
+            let id = agent_messages::insert_tx(
+                &tx,
+                &NewMessage::new(
+                    conv.id.clone(),
+                    "user:admin",
+                    "сколько будет 2+2? Ответь одним словом.",
+                )
+                .request(true)
+                .workspace(ws.name.clone())
+                .account(admin)
+                .work(Some(run_work("quick", None))),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tx.commit().await.unwrap();
+            id
+        };
+        let slot_conv = crate::conversations::create(
+            &NewConversation::new(Kind::RunAgent)
+                .role("analyst")
+                .workspace(ws.name.clone())
+                .account(admin),
+        )
+        .await
+        .unwrap();
+        for (step, answer) in [(0, "Четыре."), (1, "4")] {
+            let tx = conn.begin_tx().await.unwrap();
+            let id = agent_messages::insert_tx(
+                &tx,
+                &NewMessage::new(slot_conv.id.clone(), conv.id.clone(), "task")
+                    .parent(Some(row_id))
+                    .step(Some(step))
+                    .request(true)
+                    .workspace(ws.name.clone())
+                    .account(admin),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            tx.execute(
+                "UPDATE messages SET status = 'done', answer = ?1, finished_at = ?2 WHERE id = ?3",
+                params![answer, crate::db::now().as_str(), id],
+            )
+            .await
+            .unwrap();
+            tx.commit().await.unwrap();
+        }
+        let row = agent_messages::get(conn, row_id).await.unwrap().unwrap();
+
+        let outcome = run_quick(&conv, &row).await.unwrap();
+        assert!(matches!(outcome, Outcome::Pending));
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 3);
+        let row = agent_messages::get(conn, row_id).await.unwrap().unwrap();
+        let state = QuickState::from_work(&row.work).unwrap();
+        assert_eq!(state.stage, "verify");
+        assert!(state.consolidated.is_some());
+        assert_eq!(state.verifiers.len(), 1);
+        let step = state.verifiers[0].slot.step;
+        assert_eq!(step, 2);
+        let slot_row = agent_messages::slot_rows(conn, row_id, step)
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .expect("the placed verifier slot row");
+        conn.execute(
+            "UPDATE messages SET status = 'done', answer = ?1, finished_at = ?2 WHERE id = ?3",
+            params![
+                r#"{"verdict":"supported","evidence":"2 + 2 = 4"}"#,
+                crate::db::now().as_str(),
+                slot_row.id
+            ],
+        )
+        .await
+        .unwrap();
+
+        let row = agent_messages::get(conn, row_id).await.unwrap().unwrap();
+        let outcome = run_quick(&conv, &row).await.unwrap();
+        let Outcome::Done(answer) = outcome else {
+            panic!("the verified quick analysis must complete");
+        };
+        assert!(answer.starts_with("2 + 2 = 4."), "{answer}");
+        assert!(answer.contains("## Verification"), "{answer}");
+        assert!(answer.contains("**supported**"), "{answer}");
+        assert!(!answer.contains("Analyst answers:"), "{answer}");
     }
 }
