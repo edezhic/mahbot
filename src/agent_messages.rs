@@ -703,18 +703,16 @@ pub(crate) async fn last_finished_for(
     conn: &Connection,
     addressee: &str,
 ) -> Result<Option<AgentMessage>> {
-    let rows = conn
-        .query_map_strict(
-            &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages \
-                 WHERE addressee = ?1 AND status IN ('done', 'failed', 'stopped') \
-                 ORDER BY id DESC LIMIT 1"
-            ),
-            params![addressee],
-            from_row,
-        )
-        .await?;
-    Ok(rows.into_iter().next())
+    conn.query_optional(
+        &format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE addressee = ?1 AND status IN ('done', 'failed', 'stopped') \
+             ORDER BY id DESC LIMIT 1"
+        ),
+        params![addressee],
+        from_row,
+    )
+    .await
 }
 
 /// The unfinished (`queued` / `running`) rows addressed to `addressee`, oldest first.
@@ -2042,6 +2040,27 @@ fn pick_source(rows: &[AgentMessage]) -> Option<&AgentMessage> {
         .or_else(|| rows.first())
 }
 
+/// A delivery anchored on `source` with no written row yet; `workspaces` starts as the source's
+/// own workspace.
+fn delivery_anchored(
+    role: &str,
+    destination: Destination,
+    text: String,
+    source: &AgentMessage,
+) -> Delivery {
+    Delivery {
+        destination,
+        text,
+        role: Some(role.to_string()),
+        parent: Some(source.id),
+        workspace: source.workspace.clone(),
+        workspaces: one_workspace(&source.workspace),
+        account: source.account.clone(),
+        channel: source.channel.clone(),
+        row_id: None,
+    }
+}
+
 /// One delivery anchored on `source`, or `None` when its text is blank.
 fn delivery_for(
     role: &str,
@@ -2052,17 +2071,7 @@ fn delivery_for(
     if text.trim().is_empty() {
         return None;
     }
-    Some(Delivery {
-        destination,
-        text,
-        role: Some(role.to_string()),
-        parent: Some(source.id),
-        workspace: source.workspace.clone(),
-        workspaces: Vec::new(),
-        account: source.account.clone(),
-        channel: source.channel.clone(),
-        row_id: None,
-    })
+    Some(delivery_anchored(role, destination, text, source))
 }
 
 /// The destination a request row's sender names: a user chat for a `user:<name>` sender, a note row
@@ -2154,17 +2163,7 @@ pub(crate) async fn notify_failed_request_tx(
     let Some(destination) = sender_destination_tx(tx, row).await? else {
         return Ok(None);
     };
-    let delivery = Delivery {
-        destination,
-        text: reason.to_string(),
-        role: Some(role_label.to_string()),
-        parent: Some(row.id),
-        workspace: row.workspace.clone(),
-        workspaces: one_workspace(&row.workspace),
-        account: row.account.clone(),
-        channel: row.channel.clone(),
-        row_id: None,
-    };
+    let delivery = delivery_anchored(role_label, destination, reason.to_string(), row);
     write_delivery_tx(tx, &delivery, &row.addressee).await
 }
 
@@ -3020,17 +3019,7 @@ async fn deliver_code_answer_tx(
     let Some(destination) = sender_destination_tx(tx, row).await? else {
         return Ok(Vec::new());
     };
-    let delivery = Delivery {
-        destination,
-        text: text.to_string(),
-        role: Some(role_label.to_string()),
-        parent: Some(row.id),
-        workspace: row.workspace.clone(),
-        workspaces: one_workspace(&row.workspace),
-        account: row.account.clone(),
-        channel: row.channel.clone(),
-        row_id: None,
-    };
+    let delivery = delivery_anchored(role_label, destination, text.to_string(), row);
     let Some(written) = write_delivery_tx(tx, &delivery, &row.addressee).await? else {
         return Ok(Vec::new());
     };
@@ -3042,17 +3031,15 @@ pub(crate) async fn top_level_row(
     conn: &Connection,
     conversation: &str,
 ) -> Result<Option<AgentMessage>> {
-    let rows = conn
-        .query_map_strict(
-            &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages \
+    conn.query_optional(
+        &format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE addressee = ?1 AND parent IS NULL ORDER BY id DESC LIMIT 1"
-            ),
-            params![conversation],
-            from_row,
-        )
-        .await?;
-    Ok(rows.into_iter().next())
+        ),
+        params![conversation],
+        from_row,
+    )
+    .await
 }
 
 /// The active (unfinished) top-level row of a conversation, inside the caller's transaction.
@@ -3078,18 +3065,16 @@ pub(crate) async fn active_top_level_row(
     conn: &Connection,
     conversation: &str,
 ) -> Result<Option<AgentMessage>> {
-    let rows = conn
-        .query_map_strict(
-            &format!(
-                "SELECT {MESSAGE_COLUMNS} FROM messages \
+    conn.query_optional(
+        &format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
              WHERE addressee = ?1 AND parent IS NULL AND status IN ('queued', 'running') \
              ORDER BY id DESC LIMIT 1"
-            ),
-            params![conversation],
-            from_row,
-        )
-        .await?;
-    Ok(rows.into_iter().next())
+        ),
+        params![conversation],
+        from_row,
+    )
+    .await
 }
 
 /// The work JSON's `analysis` field (`quick` / `deep`), if any.
