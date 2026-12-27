@@ -118,8 +118,7 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
         workspace: ws.name.clone(),
         ticket_id: None,
     });
-    let _visible =
-        crate::agent::registry::NON_AGENT_CALLS.register(OPERATION, &ws.name, None, false);
+    let _visible = crate::agent::registry::NON_AGENT_CALLS.register();
     let response = match answer_of(&mut request, &mut selection).await {
         Ok(response) => response,
         Err(reason) => return Ok(Answer::Failed(reason)),
@@ -153,7 +152,6 @@ pub(crate) async fn run(ws: &Workspace, args: &Value) -> anyhow::Result<Answer> 
         usage_user: None,
         workspace: &ws.name,
         conversation: None,
-        parent: None,
     };
     // The extraction is STRICT here, unlike a handover's: a caller that asked for JSON must be told
     // it did not get it.

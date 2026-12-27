@@ -392,16 +392,12 @@ async fn run_quick_consolidate(
     } else {
         conv.workspace.clone()
     };
-    let parent = Some(crate::work_unit::WorkUnit::Research {
-        id: conv.id.clone(),
-        label: row.text.clone(),
-    });
     let mut extracted_now = false;
     for analyst in &mut state.analysts {
         if analyst.extracted || analyst.answered().is_none() {
             continue;
         }
-        analyst.findings = extract_quick_findings(&ws_name, analyst, parent.clone()).await;
+        analyst.findings = extract_quick_findings(&ws_name, analyst).await;
         analyst.extracted = true;
         extracted_now = true;
     }
@@ -413,7 +409,7 @@ async fn run_quick_consolidate(
         .ok()
         .flatten()
     {
-        Some(ws) => consolidate_quick_findings(&ws, &row.text, state, parent).await,
+        Some(ws) => consolidate_quick_findings(&ws, &row.text, state).await,
         None => QuickConsolidation::Answer(render_quick_fallback(
             "unconsolidated — consolidation failed",
             state,
@@ -456,11 +452,7 @@ async fn run_quick_consolidate(
 }
 
 /// Extract findings from one analyst's raw answer; fail-open `None` when the extraction fails.
-async fn extract_quick_findings(
-    ws_name: &str,
-    analyst: &QuickAnalyst,
-    parent: Option<crate::work_unit::WorkUnit>,
-) -> Option<FindingsDoc> {
+async fn extract_quick_findings(ws_name: &str, analyst: &QuickAnalyst) -> Option<FindingsDoc> {
     let answer = analyst.answered()?;
     let schema = crate::extract::Extract::from_arg(&findings_schema()).ok()?;
     let guidance = crate::prompt::load_prompt("extraction/findings.md");
@@ -470,7 +462,6 @@ async fn extract_quick_findings(
         usage_user: None,
         workspace: ws_name,
         conversation: analyst.conversation.as_deref(),
-        parent,
     };
     match crate::extract::transform(&schema, &step, Some(&guidance), answer).await {
         Ok(json) => parse_quick_findings(&json),
@@ -519,7 +510,6 @@ async fn consolidate_quick_findings(
     ws: &crate::Workspace,
     question: &str,
     state: &QuickState,
-    parent: Option<crate::work_unit::WorkUnit>,
 ) -> QuickConsolidation {
     let items_by_agent = quick_items_by_agent(state);
     let n_valid = items_by_agent
@@ -554,9 +544,7 @@ async fn consolidate_quick_findings(
         "consolidate",
     );
     let table = crate::consensus::ItemTable::new(&items_by_agent);
-    match crate::consensus::run_grouping_repair(ws, "consolidate", request, &items_by_agent, parent)
-        .await
-    {
+    match crate::consensus::run_grouping_repair(ws, "consolidate", request, &items_by_agent).await {
         crate::consensus::RepairOutcome::Repaired { output, references } => {
             let base = render_quick_groups(&output, &references, &table, n_valid, state);
             let targets = quick_verification_targets(&output, &table, state);
@@ -1546,7 +1534,7 @@ mod tests {
             },
         ]);
 
-        let outcome = consolidate_quick_findings(&ws, "2+2?", &state, None).await;
+        let outcome = consolidate_quick_findings(&ws, "2+2?", &state).await;
 
         let QuickConsolidation::Answer(text) = outcome else {
             panic!("a single claim with no disputed group needs no verifiers");
@@ -1579,7 +1567,7 @@ mod tests {
             analyst("Answer: Четыре", &[("Четыре", "math", &[])]),
         ]);
 
-        let outcome = consolidate_quick_findings(&ws, "сколько будет 2+2?", &state, None).await;
+        let outcome = consolidate_quick_findings(&ws, "сколько будет 2+2?", &state).await;
 
         let QuickConsolidation::Answer(text) = outcome else {
             panic!("no disputed group means no verifiers");
@@ -1612,7 +1600,7 @@ mod tests {
             analyst("Four.", &[("4", "math", &[])]),
         ]);
 
-        let outcome = consolidate_quick_findings(&ws, "2+2?", &state, None).await;
+        let outcome = consolidate_quick_findings(&ws, "2+2?", &state).await;
 
         let QuickConsolidation::Answer(text) = outcome else {
             panic!("a failed synthesis must fail open");

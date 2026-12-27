@@ -304,6 +304,19 @@ const INSERT_SESSION_ROW: &str = "INSERT INTO sessions \
      (agent_id, role, content, created_at, message_id) \
      VALUES (?1, ?2, ?3, ?4, ?5)";
 
+/// Whether a conversation exists in the same consolidated store, inside the caller's transaction.
+/// A session write for a deleted conversation is a no-op: an in-flight model call finishing after
+/// the conversation or role was deleted must not recreate a stray session record.
+async fn conversation_exists_tx(tx: &TxGuard<'_>, agent_id: &str) -> Result<bool> {
+    let rows = tx
+        .query(
+            "SELECT 1 FROM conversations WHERE id = ?1 LIMIT 1",
+            params![agent_id],
+        )
+        .await?;
+    Ok(!rows.is_empty())
+}
+
 /// Insert messages into `sessions` and upsert `session_metadata` in an existing transaction.
 async fn insert_messages_in_transaction(
     tx: &TxGuard<'_>,
@@ -312,6 +325,9 @@ async fn insert_messages_in_transaction(
     meta: BatchMetadata,
     replace: bool,
 ) -> Result<()> {
+    if !conversation_exists_tx(tx, agent_id).await? {
+        return Ok(());
+    }
     let now = db::now();
     for msg in messages {
         tx.execute(
@@ -359,7 +375,8 @@ async fn insert_messages_in_transaction(
     Ok(())
 }
 
-/// Upsert one `session_metadata` column in a caller-owned transaction.
+/// Upsert one `session_metadata` column in a caller-owned transaction whose conversation was
+/// already verified.
 async fn set_metadata_value_in_tx(
     tx: &TxGuard<'_>,
     agent_id: &str,
@@ -606,6 +623,9 @@ impl SessionStore {
         pairs: &[(String, String)],
         follow_up: &[ChatMessage],
     ) -> Result<Vec<SettledRow>> {
+        if !conversation_exists_tx(tx, agent_id).await? {
+            return Ok(Vec::new());
+        }
         let now = db::now();
         let mut settled = Vec::new();
         for (call_id, content) in pairs {
@@ -706,13 +726,14 @@ impl SessionStore {
         Ok(removed)
     }
 
-    /// Checked session list.
+    /// Checked session list: stored sessions joined to their conversation, so orphan metadata rows
+    /// with no conversation are hidden.
     pub(crate) async fn list_sessions_with_metadata_checked(&self) -> Result<Vec<SessionMetadata>> {
         self.conn
             .query_map_strict(
                 &format!(
                     "SELECT {SESSION_LIST_COLUMNS} FROM session_metadata sm \
-                 LEFT JOIN conversations c ON c.id = sm.agent_id \
+                 JOIN conversations c ON c.id = sm.agent_id \
                  ORDER BY sm.last_activity DESC"
                 ),
                 (),
@@ -841,6 +862,9 @@ impl SessionStore {
             let agent_id = agent_id.clone();
             let state = state.clone();
             Box::pin(async move {
+                if !conversation_exists_tx(tx, &agent_id).await? {
+                    return Ok(());
+                }
                 tx.upsert_row(
                     "UPDATE session_personal_changes SET baseline = ?2 WHERE agent_id = ?1",
                     || params![agent_id.as_str(), state.as_str()],
@@ -912,6 +936,9 @@ impl SessionStore {
             let agent_id = agent_id.clone();
             let value = value.clone();
             Box::pin(async move {
+                if !conversation_exists_tx(tx, &agent_id).await? {
+                    return Ok(false);
+                }
                 let before = tx
                     .execute(
                         &format!(
@@ -1096,6 +1123,18 @@ mod tests {
         }
     }
 
+    /// Create a fresh conversation row for a test session write.
+    async fn seed_conversation() -> String {
+        let account = format!("session_test_{}", crate::generate_id());
+        crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(&account),
+        )
+        .await
+        .expect("conversation")
+        .id
+    }
+
     #[test]
     fn retention_window_keeps_the_latest_three_per_side_and_the_in_flight_turn() {
         let mut history = vec![ChatMessage::system("system")];
@@ -1216,7 +1255,7 @@ mod tests {
     #[tokio::test]
     async fn message_id_round_trips_through_batch_append() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("session_roundtrip_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let store = crate::session::store();
         let messages = vec![
             ChatMessage {
@@ -1243,7 +1282,7 @@ mod tests {
     #[tokio::test]
     async fn batch_append_accumulates_rows_and_metadata_count() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("session_batch_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let store = crate::session::store();
         store
             .batch_append(&agent_id, &[ChatMessage::user("one")])
@@ -1279,7 +1318,7 @@ mod tests {
     #[tokio::test]
     async fn token_length_reads_the_integer_column_and_clears_with_compaction() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("session_tokens_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let store = crate::session::store();
         store
             .batch_append(&agent_id, &[ChatMessage::user("old")])
@@ -1323,7 +1362,7 @@ mod tests {
     #[tokio::test]
     async fn rewrite_message_at_changes_only_the_addressed_row() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("session_rewrite_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let store = crate::session::store();
         store
             .batch_append(
@@ -1359,7 +1398,7 @@ mod tests {
     #[tokio::test]
     async fn settle_tool_results_tx_appends_results_and_follow_up_rows() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("session_settle_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let store = crate::session::store();
         store
             .batch_append(&agent_id, &[ChatMessage::user("task")])
@@ -1500,7 +1539,7 @@ mod tests {
     async fn an_active_session_keeps_its_pinned_provider() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = crate::session::store();
-        let agent_id = format!("session_pin_active_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         store
             .batch_append(&agent_id, &[ChatMessage::user("hi")])
             .await
@@ -1527,7 +1566,7 @@ mod tests {
     async fn an_idle_session_drops_its_pinned_provider_and_outage_marks() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = crate::session::store();
-        let agent_id = format!("session_pin_idle_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         store
             .batch_append(&agent_id, &[ChatMessage::user("hi")])
             .await
@@ -1572,7 +1611,7 @@ mod tests {
     async fn an_unreadable_last_activity_counts_as_idle() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let store = crate::session::store();
-        let agent_id = format!("session_pin_unreadable_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         store
             .batch_append(&agent_id, &[ChatMessage::user("hi")])
             .await
@@ -1664,5 +1703,109 @@ mod tests {
         assert_eq!(contents[0], "first running");
         assert_eq!(contents[1], "second running");
         assert!(is_tool_call_frame(&retained[2]));
+    }
+    #[tokio::test]
+    async fn writes_for_a_deleted_conversation_leave_no_session_rows() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+        let agent_id = seed_conversation().await;
+        let tx = store.conn.begin_tx().await.expect("begin tx");
+        crate::conversations::delete_tx(&tx, &agent_id)
+            .await
+            .expect("delete conversation");
+        tx.commit().await.expect("commit");
+
+        store
+            .batch_append(&agent_id, &[ChatMessage::user("late")])
+            .await
+            .expect("batch append");
+        store
+            .set_token_length(&agent_id, Some(42))
+            .await
+            .expect("set token length");
+        let pin = crate::providers::selection::StoredProvider {
+            model: format!("deleted-conversation/{}", crate::generate_id()),
+            provider: "first".to_string(),
+        };
+        assert!(
+            !store
+                .set_provider(&agent_id, Some(&pin))
+                .await
+                .expect("set provider")
+        );
+        store
+            .update_personal_changes(&agent_id, "baseline")
+            .await
+            .expect("personal changes");
+        let tx = store.conn.begin_tx().await.expect("begin settle tx");
+        let settled = store
+            .settle_tool_results_tx(
+                &tx,
+                &agent_id,
+                &[("call_1".to_string(), "res".to_string())],
+                &[ChatMessage::assistant("done")],
+            )
+            .await
+            .expect("settle");
+        tx.commit().await.expect("commit");
+
+        assert!(
+            settled.is_empty(),
+            "nothing settles for a deleted conversation"
+        );
+        for table in ["sessions", "session_metadata", "session_personal_changes"] {
+            let rows = store
+                .conn
+                .query(
+                    &format!("SELECT COUNT(*) FROM {table} WHERE agent_id = ?1"),
+                    params![agent_id.clone()],
+                )
+                .await
+                .expect("count rows");
+            assert_eq!(
+                rows[0].get::<i64>(0).expect("count"),
+                0,
+                "{table} stays empty"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn the_session_list_hides_orphan_metadata_rows() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+        let real = seed_conversation().await;
+        store
+            .batch_append(&real, &[ChatMessage::user("hi")])
+            .await
+            .expect("seed session");
+        let orphan = format!("session_orphan_{}", crate::generate_id());
+        store
+            .conn
+            .execute(
+                "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+                 VALUES (?1, ?2, 1)",
+                params![orphan.clone(), crate::db::now()],
+            )
+            .await
+            .expect("seed orphan metadata");
+
+        let listed = store
+            .list_sessions_with_metadata_checked()
+            .await
+            .expect("list sessions");
+        let ids: Vec<&str> = listed.iter().map(|s| s.agent_id.as_str()).collect();
+        assert!(ids.contains(&real.as_str()), "{ids:?}");
+        assert!(!ids.contains(&orphan.as_str()), "{ids:?}");
+
+        store.delete(&real).await.expect("cleanup session");
+        store
+            .conn
+            .execute(
+                "DELETE FROM session_metadata WHERE agent_id = ?1",
+                params![orphan],
+            )
+            .await
+            .expect("cleanup orphan");
     }
 }

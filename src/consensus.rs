@@ -582,9 +582,8 @@ pub(crate) async fn run_grouping_repair(
     purpose: &'static str,
     mut request: ChatRequest,
     items_by_agent: &[Vec<String>],
-    work: Option<crate::work_unit::WorkUnit>,
 ) -> RepairOutcome {
-    let _call = crate::agent::registry::NON_AGENT_CALLS.register(purpose, &ws.name, work, false);
+    let _call = crate::agent::registry::NON_AGENT_CALLS.register();
     crate::prompt::prepend_general_context(&mut request.messages, ws).await;
     let policy = RetryPolicy::synthesis();
     let mut loop_state = RetryLoop::new_scoped(&policy, &request);
@@ -931,7 +930,7 @@ mod tests {
             vec!["a".to_string()],
             vec!["b".to_string(), "c".to_string()],
         ];
-        let outcome = run_grouping_repair(&ws, "test_grouping", request, &items, None).await;
+        let outcome = run_grouping_repair(&ws, "test_grouping", request, &items).await;
         let RepairOutcome::Repaired { output, references } = outcome else {
             panic!("a repaired grouping is expected");
         };

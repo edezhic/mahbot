@@ -132,8 +132,7 @@ pub fn init_recording_tx() {
 pub enum Page {
     /// The chat and the board's ticket column; Escape returns here.
     Home,
-    /// Running agents and in-flight non-agent LLM work above stored sessions, with the selected
-    /// transcript.
+    /// Running agents above stored sessions, with the selected conversation's transcript.
     Agents,
     Logs,
     /// Reached from the floating corner group's Settings entry.

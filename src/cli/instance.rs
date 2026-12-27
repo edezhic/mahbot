@@ -339,13 +339,7 @@ async fn carry_out<T>(
 /// Hold the registry guard that keeps a graceful drain (or an update hand-off) from ending while
 /// one operation is in flight, until its answer is written.
 pub(crate) fn hold_flight() -> crate::agent::registry::NonAgentCallGuard {
-    let ws = crate::users::personal_workspace_struct(crate::users::ADMIN_USER_NAME);
-    crate::agent::registry::NON_AGENT_CALLS.register(
-        crate::agent::registry::COMMAND_LINE_CALL,
-        &ws.name,
-        None,
-        false,
-    )
+    crate::agent::registry::NON_AGENT_CALLS.register()
 }
 
 /// The answer for a tool this command line does not serve: [`Unavailable`](CallReply::unavailable),

@@ -11,7 +11,7 @@ use super::media_markers;
 pub(crate) mod preview;
 mod render;
 
-pub(crate) use render::{MAX_TOOL_TOOLTIP_WIDTH, ToolBlockView, tool_block, truncate_at_boundary};
+pub(crate) use render::{MAX_TOOL_TOOLTIP_WIDTH, ToolBlockView, tool_block};
 
 /// A transcript body parsed for display: its markdown items and the attachments in body order
 /// (drawn as one block above the text, a file row's click revealing it).

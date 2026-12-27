@@ -119,22 +119,9 @@ async fn run_synthesis(
     role: Role,
     role_name: Option<&str>,
     ws: &Workspace,
-    ticket_id: &str,
-    ticket_title: &str,
 ) -> crate::consensus::RepairOutcome {
     let request = synthesis_request(round, role, role_name, ws);
-    crate::consensus::run_grouping_repair(
-        ws,
-        "synthesis",
-        request,
-        &round.issues,
-        Some(crate::work_unit::WorkUnit::Ticket {
-            id: ticket_id.to_string(),
-            title: Some(ticket_title.to_string()),
-            board: None,
-        }),
-    )
-    .await
+    crate::consensus::run_grouping_repair(ws, "synthesis", request, &round.issues).await
 }
 
 /// Render the joint comment for a round given the repair-mode synthesis outcome: groups of issue
@@ -289,7 +276,6 @@ fn member_bullet(
 /// caller can reuse both. Skips the LLM pass when every verdict is clean, or for a round the caller
 /// declares single-participant: there is nothing to merge, so the deterministic dump is the honest
 /// artifact. Only the merged verification stage can declare one.
-#[expect(clippy::too_many_arguments)] // stage, verdicts, role, round kind, workspace, ticket
 pub(crate) async fn build_round_grouping(
     stage: &'static str,
     results: &[Verdict],
@@ -297,14 +283,12 @@ pub(crate) async fn build_round_grouping(
     role_name: Option<&str>,
     single_participant_round: bool,
     ws: &Workspace,
-    ticket_id: &str,
-    ticket_title: &str,
 ) -> (JointRound, crate::consensus::RepairOutcome) {
     let round = build_joint_round(stage, results);
     if single_participant_round {
         (round, crate::consensus::RepairOutcome::Fallback)
     } else {
-        let outcome = group_round(&round, role, role_name, ws, ticket_id, ticket_title).await;
+        let outcome = group_round(&round, role, role_name, ws).await;
         (round, outcome)
     }
 }
@@ -315,13 +299,11 @@ pub(crate) async fn group_round(
     role: Role,
     role_name: Option<&str>,
     ws: &Workspace,
-    ticket_id: &str,
-    ticket_title: &str,
 ) -> crate::consensus::RepairOutcome {
     if round.has_no_issues() {
         crate::consensus::RepairOutcome::Fallback
     } else {
-        run_synthesis(round, role, role_name, ws, ticket_id, ticket_title).await
+        run_synthesis(round, role, role_name, ws).await
     }
 }
 

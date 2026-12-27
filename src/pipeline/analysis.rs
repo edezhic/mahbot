@@ -456,15 +456,8 @@ mod tests {
         let round = super::super::verdict::build_analysis_round(STAGE, &verdicts, Vec::new());
         let table = crate::consensus::ItemTable::new(&round.issues);
 
-        let outcome = super::super::verdict::group_round(
-            &round,
-            crate::Role::Analyst,
-            None,
-            &ws,
-            "ticket-1",
-            "T",
-        )
-        .await;
+        let outcome =
+            super::super::verdict::group_round(&round, crate::Role::Analyst, None, &ws).await;
 
         let comment = super::super::verdict::render_joint_comment(&round, &outcome, &table);
         assert!(

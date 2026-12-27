@@ -135,6 +135,14 @@ pub(crate) fn title(conv: &ConversationRef) -> String {
             }
         }
         Some(Kind::Stage) => stage_title(conv.ticket, conv.phase.unwrap_or("")),
+        // A shipped role shows the workspace it worked in; a custom role has no icon of its own,
+        // so its name stays the title.
+        Some(Kind::StageSlot | Kind::RunAgent)
+            if role(conv).is_some_and(|r| r != crate::Role::Custom)
+                && !conv.workspace.is_empty() =>
+        {
+            conv.workspace.to_string()
+        }
         Some(Kind::StageSlot | Kind::RunAgent) => first(&[
             conv.name,
             conv.role,
@@ -235,20 +243,15 @@ mod tests {
         ActiveRow {
             id: 1,
             parent: None,
-            step: None,
             addressee: "conv-1".to_string(),
-            sender: "system".to_string(),
             text: String::new(),
             workspace: workspace.to_string(),
-            status: "running".to_string(),
             kind: kind.to_string(),
             role: String::new(),
             name: name.to_string(),
             ticket: String::new(),
             account: account.to_string(),
             work: None,
-            has_conversation: true,
-            sender_conversation: None,
         }
     }
 
@@ -301,8 +304,10 @@ mod tests {
                 "project",
                 "admin",
                 "t-7",
-                "slot",
+                "project",
             ),
+            ("stage-slot", "engineer", "slot", "", "admin", "", "slot"),
+            ("stage-slot", "writer", "", "project", "admin", "", "writer"),
             ("stage-slot", "", "", "", "", "", "stage-slot"),
             (
                 "run-agent",
@@ -311,8 +316,9 @@ mod tests {
                 "project",
                 "admin",
                 "",
-                "agent",
+                "project",
             ),
+            ("run-agent", "analyst", "agent", "", "admin", "", "agent"),
             ("run-agent", "", "", "", "", "", "run-agent"),
             ("chain", "", "", "project", "admin", "", "Chain"),
             ("cleanup", "", "", "project", "admin", "", "Cleanup"),

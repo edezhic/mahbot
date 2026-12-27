@@ -328,9 +328,8 @@ async fn extract_pass<T: DeserializeOwned + Send>(
     purpose: &'static str,
     prompt: &str,
     validate: Option<&crate::ExtractionValidator<T>>,
-    parent: Option<crate::work_unit::WorkUnit>,
 ) -> anyhow::Result<T> {
-    let _call = crate::agent::registry::NON_AGENT_CALLS.register(purpose, ws_name, parent, false);
+    let _call = crate::agent::registry::NON_AGENT_CALLS.register();
     let mut request = crate::agent::chat_request(crate::Role::Analyst, None, Vec::new());
     request.provider = crate::providers::selection::pick(request.slot, &request.model);
     request.meta = Some(crate::ChatRequestMeta {
@@ -393,13 +392,6 @@ fn workspace_name(conv: &Conversation, row: &AgentMessage) -> String {
         row.workspace.clone()
     } else {
         conv.workspace.clone()
-    }
-}
-
-fn research_parent(conv: &Conversation, row: &AgentMessage) -> crate::work_unit::WorkUnit {
-    crate::work_unit::WorkUnit::Research {
-        id: conv.id.clone(),
-        label: row.text.clone(),
     }
 }
 
@@ -732,33 +724,27 @@ async fn deep_decompose(
         return Ok(Outcome::Pending);
     }
     let ws_name = workspace_name(conv, row);
-    let parent = Some(research_parent(conv, row));
     let prompt = merge_task(&row.text, &plans);
     let captured = plans.clone();
     let validator =
         move |candidate: &MergedPlan| validate_merged_plan(candidate, &captured, MAX_SUB_QUESTIONS);
-    let merged = match extract_pass::<MergedPlan>(
-        &ws_name,
-        "decompose_merge",
-        &prompt,
-        Some(&validator),
-        parent,
-    )
-    .await
-    {
-        Ok(mut merged) => {
-            resolve_merged_plan_ids(&mut merged, &plans);
-            merged
-        }
-        Err(e) => {
-            tracing::warn!(
-                workspace = %ws_name,
-                error = %e,
-                "Research engine: plan merge failed — using the unmerged plans"
-            );
-            concatenated_plan(&plans)
-        }
-    };
+    let merged =
+        match extract_pass::<MergedPlan>(&ws_name, "decompose_merge", &prompt, Some(&validator))
+            .await
+        {
+            Ok(mut merged) => {
+                resolve_merged_plan_ids(&mut merged, &plans);
+                merged
+            }
+            Err(e) => {
+                tracing::warn!(
+                    workspace = %ws_name,
+                    error = %e,
+                    "Research engine: plan merge failed — using the unmerged plans"
+                );
+                concatenated_plan(&plans)
+            }
+        };
     state.plan = Some(merged);
     state.stage = "round1".to_string();
     state.slots.clear();
@@ -873,13 +859,7 @@ async fn deep_round1(
     for answer in answers {
         absorb_answer(&mut state.evidence, &answer, Some(&mut pending));
     }
-    annotate_round(
-        &ws_name,
-        &mut state.evidence,
-        pending,
-        Some(research_parent(conv, row)),
-    )
-    .await;
+    annotate_round(&ws_name, &mut state.evidence, pending).await;
     state.stage = "gap".to_string();
     state.round = 0;
     state.gaps_extracted = false;
@@ -1019,7 +999,6 @@ fn worker_slot(state: &mut ResearchState, question: &str, exec_dir: &str) -> Opt
     })
 }
 
-#[expect(clippy::too_many_lines)]
 async fn deep_gap(
     conv: &Conversation,
     row: &AgentMessage,
@@ -1038,13 +1017,7 @@ async fn deep_gap(
         for answer in answers {
             absorb_answer(&mut state.evidence, &answer, Some(&mut pending));
         }
-        annotate_round(
-            &ws_name,
-            &mut state.evidence,
-            pending,
-            Some(research_parent(conv, row)),
-        )
-        .await;
+        annotate_round(&ws_name, &mut state.evidence, pending).await;
         state.round += 1;
         state.slots.clear();
         state.gaps_extracted = false;
@@ -1066,15 +1039,7 @@ async fn deep_gap(
         let evidence = render_accumulated_evidence(&state.evidence, &state.worker_reports, true);
         let prompt = gap_extract_task(&row.text, &plan_text, &evidence);
         let validator = move |list: &GapList| validate_gap_list(list, plan_len);
-        match extract_pass::<GapList>(
-            &ws_name,
-            "gap_extract",
-            &prompt,
-            Some(&validator),
-            Some(research_parent(conv, row)),
-        )
-        .await
-        {
+        match extract_pass::<GapList>(&ws_name, "gap_extract", &prompt, Some(&validator)).await {
             Ok(list) => state.gaps = list.gaps,
             Err(e) => {
                 tracing::warn!(
@@ -1410,7 +1375,6 @@ async fn annotate_round(
     ws_name: &str,
     evidence: &mut AccumulatedEvidence,
     pending: Vec<FindingClaim>,
-    parent: Option<crate::work_unit::WorkUnit>,
 ) {
     if pending.is_empty() {
         return;
@@ -1424,26 +1388,21 @@ async fn annotate_round(
     let prompt = annotate_prompt(evidence, &pending);
     let validator =
         move |pass: &AnnotationPass| validate_annotations(pass, existing_len, pending_len);
-    let pass = match extract_pass::<AnnotationPass>(
-        ws_name,
-        "claim_annotate",
-        &prompt,
-        Some(&validator),
-        parent.clone(),
-    )
-    .await
-    {
-        Ok(pass) => pass,
-        Err(e) => {
-            tracing::warn!(
-                workspace = ws_name,
-                error = %e,
-                "Research engine: claim annotation failed — treating all new claims as novel"
-            );
-            evidence.claims.extend(pending);
-            return;
-        }
-    };
+    let pass =
+        match extract_pass::<AnnotationPass>(ws_name, "claim_annotate", &prompt, Some(&validator))
+            .await
+        {
+            Ok(pass) => pass,
+            Err(e) => {
+                tracing::warn!(
+                    workspace = ws_name,
+                    error = %e,
+                    "Research engine: claim annotation failed — treating all new claims as novel"
+                );
+                evidence.claims.extend(pending);
+                return;
+            }
+        };
     let mutating: Vec<&ClaimAnnotation> = pass
         .annotations
         .iter()
@@ -1456,14 +1415,7 @@ async fn annotate_round(
         let mut expected: Vec<usize> = mutating.iter().map(|a| a.new_id).collect();
         expected.sort_unstable();
         let validator = move |conf: &ConfirmPass| validate_confirm(conf, &expected);
-        match extract_pass::<ConfirmPass>(
-            ws_name,
-            "confirm_links",
-            &prompt,
-            Some(&validator),
-            parent,
-        )
-        .await
+        match extract_pass::<ConfirmPass>(ws_name, "confirm_links", &prompt, Some(&validator)).await
         {
             Ok(conf) => ConfirmOutcome::Confirmed(conf),
             Err(e) => {
@@ -1542,7 +1494,6 @@ async fn verify_claims(
     ws_name: &str,
     evidence: &AccumulatedEvidence,
     worker_reports: &[String],
-    parent: Option<crate::work_unit::WorkUnit>,
 ) -> Vec<ClaimVerification> {
     let targets = verification_targets(evidence);
     if targets.is_empty() {
@@ -1553,7 +1504,6 @@ async fn verify_claims(
     let futures = targets.into_iter().map(|idx| {
         let ws_name = ws_name.to_string();
         let rendered = rendered.clone();
-        let parent = parent.clone();
         let claim = claims.get(idx).cloned();
         async move {
             let claim = claim?;
@@ -1580,7 +1530,6 @@ async fn verify_claims(
                 "abstain_check",
                 &prompt,
                 Some(validator),
-                parent,
             )
             .await
             {
@@ -1613,24 +1562,15 @@ async fn deep_wrap_up(
     state: &mut ResearchState,
 ) -> anyhow::Result<Outcome> {
     let ws_name = workspace_name(conv, row);
-    let parent = Some(research_parent(conv, row));
     if !state.wrapped_up {
         let evidence = render_accumulated_evidence(&state.evidence, &state.worker_reports, true);
         let prompt = wrap_up_task(&row.text, &evidence);
-        match extract_pass::<FindingsDoc>(
-            &ws_name,
-            "research_wrap_up",
-            &prompt,
-            None,
-            parent.clone(),
-        )
-        .await
-        {
+        match extract_pass::<FindingsDoc>(&ws_name, "research_wrap_up", &prompt, None).await {
             Ok(doc) => {
                 let mut pending = Vec::new();
                 absorb_findings_doc(&mut state.evidence, doc, Some(&mut pending));
                 if !pending.is_empty() {
-                    annotate_round(&ws_name, &mut state.evidence, pending, parent.clone()).await;
+                    annotate_round(&ws_name, &mut state.evidence, pending).await;
                 }
             }
             Err(e) => {
@@ -1645,8 +1585,7 @@ async fn deep_wrap_up(
         save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
     }
     if !state.verified {
-        let verifications =
-            verify_claims(&ws_name, &state.evidence, &state.worker_reports, parent).await;
+        let verifications = verify_claims(&ws_name, &state.evidence, &state.worker_reports).await;
         state.evidence.verifications.extend(verifications);
         state.verified = true;
         save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, state).await?;
@@ -2639,7 +2578,6 @@ mod tests {
                 claim("A", "doc", "medium", &[]),
                 claim("B", "doc", "low", &[]),
             ],
-            None,
         )
         .await;
         assert_eq!(evidence.claims.len(), 2);
@@ -2665,7 +2603,6 @@ mod tests {
             "/tmp/mahbot-test-research-annotate-fail",
             &mut evidence,
             vec![claim("Y holds", "doc", "medium", &[])],
-            None,
         )
         .await;
         assert_eq!(evidence.claims.len(), 2);
@@ -2694,7 +2631,6 @@ mod tests {
             "/tmp/mahbot-test-research-confirm-fail",
             &mut evidence,
             vec![claim("X holds!", "doc2", "medium", &[])],
-            None,
         )
         .await;
         assert_eq!(evidence.claims.len(), 2);

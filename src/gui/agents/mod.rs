@@ -1,8 +1,9 @@
 //! Agents page — the one page for every running agent and every stored conversation session.
 //!
-//! Two columns: the left lists the Active section (live running work, re-read on its own clock)
-//! above the Sessions list (stored sessions, newest first), and the right shows the selected
-//! conversation's transcript. Cmd/Ctrl+K and the corner running indicator are the ways in.
+//! The list spans the full width until a session is selected: it lists the Active section (live
+//! agent cards, re-read on its own clock) above the Sessions list (stored sessions, newest first);
+//! selecting a session splits the page into the list on the left and the transcript on the right.
+//! Cmd/Ctrl+K and the corner running indicator are the ways in.
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -95,7 +96,7 @@ pub(crate) enum AgentsMessage {
         deleted: usize,
     },
 
-    /// Stop pressed on an active group header; the target's key is never rendered.
+    /// Stop pressed on an agent card; the target's key is never rendered.
     StopRequest(active::StopTarget),
     /// The stop dialog's danger button — start the async stop.
     StopConfirmed,
@@ -740,19 +741,14 @@ impl AgentsState {
             .iter()
             .map(|session| session.agent_id.clone())
             .collect();
-        let mut active_ids: HashSet<String> = crate::agent::registry::AGENT_REGISTRY
+        let active_ids: HashSet<String> = crate::agent::registry::AGENT_REGISTRY
             .list()
             .into_iter()
             .map(|handle| handle.agent_id)
             .collect();
-        active_ids.extend(
-            self.active_rows
-                .entries()
-                .iter()
-                .map(|row| row.addressee.clone()),
-        );
 
         // Left column: the Active section above the Sessions list.
+        let compact = self.selected_session.is_some();
         let mut left = Column::new().spacing(theme::SPACE_8);
         left = left.push(widgets::secondary_text("Active", theme::TEXT_11));
         left = widgets::push_error_banner(left, self.active_rows.error());
@@ -763,12 +759,10 @@ impl AgentsState {
             self.selected_session.as_deref(),
             &stored,
             self.active_placeholder_allowed(),
+            compact,
         ));
         // Live registry work renders immediately; the loading line only covers an empty first read.
-        if !self.active_rows.loaded()
-            && crate::agent::registry::AGENT_REGISTRY.list().is_empty()
-            && crate::agent::registry::NON_AGENT_CALLS.list().is_empty()
-        {
+        if !self.active_rows.loaded() && crate::agent::registry::AGENT_REGISTRY.list().is_empty() {
             left = left.push(widgets::scroll_h_inset(widgets::loading_text()));
         }
         left = left.push(Space::new().height(theme::SPACE_12));
@@ -859,72 +853,71 @@ impl AgentsState {
                 left = left.push(session_list);
             }
         }
-        let left_scroll = widgets::vscroll_sized(left, Length::Fixed(350.0), Length::Shrink);
+        let left_scroll = widgets::vscroll_sized(
+            left,
+            if compact {
+                Length::Fixed(350.0)
+            } else {
+                Length::Fill
+            },
+            Length::Shrink,
+        );
 
-        // Transcript on the right side, wrapped in `responsive` so the bubble width is measured.
-        let workspace_root = self.workspace_root.as_deref();
-        let transcript: iced::Element<'_, AgentsMessage> = if self.selected_loading {
-            iced::widget::container(widgets::loading_text())
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(theme::PAD_16)
-                .into()
-        } else if let Some(err) = self.selected_error.as_deref() {
-            container(widgets::error_banner_fill(err))
-                .width(Length::Fill)
-                .height(Length::Fill)
-                .padding(theme::PAD_16)
-                .into()
-        } else if self.selected_session.is_some() {
-            // Truncate targets stored rows and is offered only on an idle session.
-            let truncatable = self.entry_rows.is_some()
-                && self
-                    .selected_session
-                    .as_deref()
-                    .is_some_and(|key| !crate::agent::registry::AGENT_REGISTRY.contains(key));
-            let entries = &self.entries;
-            let entry_md = &self.entry_md;
-            let expanded = &self.expanded;
-            let measure_cache = &self.measure_cache;
-            let scrollable_id = self.scrollable_id.clone();
-            responsive(move |size| {
-                // The transcript scrollable wrapper adds 8px padding per side, so the content
-                // width is narrower.
-                let text_width = ((size.width - 16.0) * BUBBLE_BODY_RATIO - 24.0).max(0.0);
-                let ctx = TranscriptCtx {
-                    entries,
-                    entry_md,
-                    workspace_root,
-                    expanded,
-                    measure_cache,
-                    text_width,
-                    truncatable,
-                };
-                container(render_transcript(&ctx, &scrollable_id))
+        let content: Element<'_, AgentsMessage> = if compact {
+            // Transcript on the right side, wrapped in `responsive` so the bubble width is
+            // measured.
+            let workspace_root = self.workspace_root.as_deref();
+            let transcript: iced::Element<'_, AgentsMessage> = if self.selected_loading {
+                iced::widget::container(widgets::loading_text())
                     .width(Length::Fill)
                     .height(Length::Fill)
-                    .padding([theme::PAD_8, 0.0])
+                    .padding(theme::PAD_16)
                     .into()
-            })
-            .into()
-        } else {
-            container(
-                text("Select a session to view transcript.")
-                    .size(theme::TEXT_13)
-                    .color(theme::TEXT_MUTED),
-            )
-            .width(Length::Fill)
-            .height(Length::Fill)
-            .padding(theme::PAD_16)
-            .center_x(Length::Fill)
-            .center_y(Length::Fill)
-            .into()
-        };
-
-        let content: Element<'_, AgentsMessage> =
+            } else if let Some(err) = self.selected_error.as_deref() {
+                container(widgets::error_banner_fill(err))
+                    .width(Length::Fill)
+                    .height(Length::Fill)
+                    .padding(theme::PAD_16)
+                    .into()
+            } else {
+                // Truncate targets stored rows and is offered only on an idle session.
+                let truncatable = self.entry_rows.is_some()
+                    && self
+                        .selected_session
+                        .as_deref()
+                        .is_some_and(|key| !crate::agent::registry::AGENT_REGISTRY.contains(key));
+                let entries = &self.entries;
+                let entry_md = &self.entry_md;
+                let expanded = &self.expanded;
+                let measure_cache = &self.measure_cache;
+                let scrollable_id = self.scrollable_id.clone();
+                responsive(move |size| {
+                    // The transcript scrollable wrapper adds 8px padding per side, so the content
+                    // width is narrower.
+                    let text_width = ((size.width - 16.0) * BUBBLE_BODY_RATIO - 24.0).max(0.0);
+                    let ctx = TranscriptCtx {
+                        entries,
+                        entry_md,
+                        workspace_root,
+                        expanded,
+                        measure_cache,
+                        text_width,
+                        truncatable,
+                    };
+                    container(render_transcript(&ctx, &scrollable_id))
+                        .width(Length::Fill)
+                        .height(Length::Fill)
+                        .padding([theme::PAD_8, 0.0])
+                        .into()
+                })
+                .into()
+            };
             row![left_scroll, Space::new().width(theme::SPACE_12), transcript]
                 .height(Length::Fill)
-                .into();
+                .into()
+        } else {
+            left_scroll
+        };
         let confirm_layer = if let Some(target) = self.pending_stop.as_ref() {
             active::stop_confirm_dialog(target)
         } else {

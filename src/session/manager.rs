@@ -1148,6 +1148,18 @@ mod tests {
         )
     }
 
+    /// Create a fresh conversation row for a test session write.
+    async fn seed_conversation() -> String {
+        let account = format!("manager_test_{}", crate::generate_id());
+        crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(&account),
+        )
+        .await
+        .expect("conversation")
+        .id
+    }
+
     #[test]
     fn assistant_context_blocks_renders_personal_notes_independently() {
         let blocks = assistant_context_blocks(
@@ -1272,7 +1284,7 @@ mod tests {
     #[tokio::test]
     async fn rewrite_message_persists_then_swaps_the_addressed_index() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("manager_rewrite_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let seed = vec![
             ChatMessage::system("role"),
             ChatMessage::user("[IMAGE:/tmp/a.png] first"),
@@ -1327,7 +1339,7 @@ mod tests {
     #[tokio::test]
     async fn finalize_appends_only_new_assistant_answer() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
-        let agent_id = format!("manager_finalize_{}", crate::generate_id());
+        let agent_id = seed_conversation().await;
         let store = crate::session::store();
         store
             .batch_append(

@@ -2283,7 +2283,7 @@ pub async fn run_drain_watch() {
         let busy = !registry::AGENT_REGISTRY.list().is_empty()
             || conversation_loop::any_code_live()
             || conversation_loop::any_turn_live()
-            || !registry::NON_AGENT_CALLS.list().is_empty();
+            || !registry::NON_AGENT_CALLS.is_empty();
         if !busy {
             tracing::info!("Drain complete — no in-flight work; exiting");
             crate::shutdown::force_cancel();

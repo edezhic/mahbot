@@ -268,8 +268,7 @@ pub(crate) async fn extract_recommendations_after_round(
             return;
         }
     };
-    let _visible =
-        crate::agent::registry::NON_AGENT_CALLS.register(EXTRACTION_PURPOSE, ws_name, None, false);
+    let _call = crate::agent::registry::NON_AGENT_CALLS.register();
     let request = recommendations_request(conversation, ws_name, &ws).await;
     let prompt = crate::prompt::load_prompt("extraction/maintainer.md");
     let policy = crate::retry::RetryPolicy::extract();

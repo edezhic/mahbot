@@ -15,8 +15,6 @@ use anyhow::{Context as _, Result, bail};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::work_unit::WorkUnit;
-
 /// The `agents` `send` `extract` argument carrying the schema, declared by the Assistant and its
 /// CLI twin.
 pub(crate) const ARG: &str = "extract";
@@ -168,8 +166,6 @@ pub(crate) struct StepContext<'a> {
     pub workspace: &'a str,
     /// The conversation that produced the answer: its provider and model run the call.
     pub conversation: Option<&'a str>,
-    /// The active group on the Agents page this call appears under.
-    pub parent: Option<WorkUnit>,
 }
 
 /// Turn one finished answer into JSON matching `extract`; `Err` is why it could not be produced,
@@ -182,13 +178,7 @@ pub(crate) async fn transform(
     guidance: Option<&str>,
     answer: &str,
 ) -> Result<String> {
-    // Visible for the whole call, so the Agents page shows it under its purpose.
-    let _visible = crate::agent::registry::NON_AGENT_CALLS.register(
-        PURPOSE,
-        step.workspace,
-        step.parent.clone(),
-        false,
-    );
+    let _call = crate::agent::registry::NON_AGENT_CALLS.register();
     // ONE user turn carrying the answer and the schema: some model families refuse a conversation
     // whose first non-system message is not `user`, and the failure would be silent.
     let prompt = crate::prompt::substitute(
@@ -675,7 +665,6 @@ mod tests {
             usage_user: None,
             workspace: "ws",
             conversation: None,
-            parent: None,
         };
         transform(
             &schema,
@@ -716,7 +705,6 @@ mod tests {
             usage_user: None,
             workspace: "ws",
             conversation: None,
-            parent: None,
         };
         let out = transform(&schema, &step, None, "the whole answer")
             .await
@@ -757,7 +745,14 @@ mod tests {
             &model,
             "first, second",
         );
-        let conversation = format!("extract_idle_{}", crate::generate_id());
+        let account = format!("extract_idle_{}", crate::generate_id());
+        let conversation = crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(&account),
+        )
+        .await
+        .expect("conversation")
+        .id;
         let store = crate::session::store();
         store
             .batch_append(&conversation, &[crate::ChatMessage::user("q")])
@@ -800,7 +795,6 @@ mod tests {
             usage_user: None,
             workspace: "ws",
             conversation: Some(&conversation),
-            parent: None,
         };
         transform(&schema, &step, None, "the answer")
             .await
@@ -843,7 +837,6 @@ mod tests {
             usage_user: None,
             workspace: "ws",
             conversation: None,
-            parent: None,
         };
         let err = transform(&schema, &step, None, "the whole answer")
             .await

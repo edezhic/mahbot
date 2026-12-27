@@ -1572,7 +1572,6 @@ async fn transform_answer(
         usage_user: (role == crate::Role::Assistant).then_some(row.account.as_str()),
         workspace: &row.workspace,
         conversation: Some(&conv.id),
-        parent: None,
     };
     crate::extract::transform(&extract, &step, guidance, raw)
         .await

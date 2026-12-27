@@ -1,12 +1,13 @@
 //! Global registry of live agent runs with cancellation support and their transcript snapshots,
-//! plus in-flight non-agent (single-shot utility) LLM calls — consolidation, research
-//! orchestration, joint-verdict synthesis — which register on start and remove themselves through
-//! a RAII guard. Calls made inside an agent run never register: agents are tracked separately in
-//! [`AGENT_REGISTRY`], and such a call shows on the agent's card as an activity label
-//! ([`AgentRegistry::activity_started`]). Every mutation that changes the live view or a transcript
-//! snapshot calls [`publish`](crate::runtime_events::publish) so the GUI re-renders.
+//! plus a liveness marker for in-flight non-agent (single-shot utility) LLM calls —
+//! consolidation, research orchestration, joint-verdict synthesis — which register on start and
+//! remove themselves through a RAII guard. Calls made inside an agent run never register: agents
+//! are tracked separately in [`AGENT_REGISTRY`], and such a call shows on the agent's card as an
+//! activity label ([`AgentRegistry::activity_started`]). Every mutation that changes the live view
+//! or a transcript snapshot calls [`publish`](crate::runtime_events::publish) so the GUI
+//! re-renders.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::LazyLock;
 use std::sync::Mutex;
@@ -418,69 +419,33 @@ impl Drop for ActivityGuard<'_> {
 
 pub static AGENT_REGISTRY: LazyLock<AgentRegistry> = LazyLock::new(AgentRegistry::default);
 
-/// Monotonically increasing entry id — a guard removes its own entry on drop, unless
-/// [`NonAgentCallRegistry::remove_by_work`] already removed it.
+/// Monotonically increasing entry id — a guard removes its own entry on drop.
 static NEXT_ENTRY_ID: AtomicU64 = AtomicU64::new(1);
 
-#[derive(Clone, Debug)]
-pub(crate) struct NonAgentCallHandle {
-    /// Call kind — the purpose string the call's `ChatRequestMeta` uses.
-    pub kind: &'static str,
-    pub workspace: String,
-    pub started_at: DateTime<Utc>,
-    /// The DIRECT PARENT INVOCATION this call belongs to; `None` means unattributable.
-    pub work: Option<WorkUnit>,
-    /// True for a whole-operation lifetime guard, which renders as a run-lifetime indicator.
-    pub run_lifetime: bool,
-}
-
+/// In-flight non-agent (single-shot utility) LLM calls. A liveness marker only: the drain and
+/// busy checks wait for it to empty; the Agents page lists live agents alone.
 #[derive(Default)]
 pub(crate) struct NonAgentCallRegistry {
-    inner: Mutex<HashMap<u64, NonAgentCallHandle>>,
+    inner: Mutex<HashSet<u64>>,
 }
 
 impl NonAgentCallRegistry {
     /// Register an in-flight non-agent LLM call and return the RAII guard that removes it on drop.
-    /// `work` attaches it to its DIRECT PARENT INVOCATION; `run_lifetime` marks whole-operation
-    /// guards.
-    pub fn register(
-        &'static self,
-        kind: &'static str,
-        workspace: &str,
-        work: Option<WorkUnit>,
-        run_lifetime: bool,
-    ) -> NonAgentCallGuard {
+    pub fn register(&'static self) -> NonAgentCallGuard {
         let id = NEXT_ENTRY_ID.fetch_add(1, Ordering::Relaxed);
-        self.inner.lock().unwrap_poison().insert(
-            id,
-            NonAgentCallHandle {
-                kind,
-                workspace: workspace.to_string(),
-                started_at: Utc::now(),
-                work,
-                run_lifetime,
-            },
-        );
-        publish();
+        self.inner.lock().unwrap_poison().insert(id);
         NonAgentCallGuard { id, registry: self }
     }
 
+    /// Whether any non-agent call is in flight.
     #[must_use]
-    pub fn list(&self) -> Vec<NonAgentCallHandle> {
-        self.inner
-            .lock()
-            .unwrap_poison()
-            .values()
-            .cloned()
-            .collect()
+    pub fn is_empty(&self) -> bool {
+        self.inner.lock().unwrap_poison().is_empty()
     }
 
     /// Remove a single in-flight call by id — the guard drop's sole removal point.
     fn remove_one(&self, id: u64) {
-        let removed = self.inner.lock().unwrap_poison().remove(&id).is_some();
-        if removed {
-            publish();
-        }
+        self.inner.lock().unwrap_poison().remove(&id);
     }
 }
 
@@ -498,32 +463,6 @@ impl Drop for NonAgentCallGuard {
 
 pub(crate) static NON_AGENT_CALLS: LazyLock<NonAgentCallRegistry> =
     LazyLock::new(NonAgentCallRegistry::default);
-
-/// The kind the command line's own call registers under: it is the caller itself, not an agent.
-pub(crate) const COMMAND_LINE_CALL: &str = "cli_command";
-
-/// Static label for a non-agent call kind. EXHAUSTIVE over every kind registered today, with an
-/// `"Other LLM work"` fallback, so a raw snake_case name never leaks.
-#[must_use]
-pub(crate) fn call_kind_label(kind: &str) -> &'static str {
-    match kind {
-        "consolidate" => "Analyze consolidation",
-        "synthesis" => "Ticket synthesis",
-        "synthesize" => "Research synthesis",
-        "decompose_merge" => "Research plan merge",
-        "gap_extract" => "Research gap extraction",
-        "abstain_check" => "Research claim verification",
-        "claim_annotate" => "Research claim annotation",
-        "confirm_links" => "Research link confirmation",
-        "research_wrap_up" => "Research wrap-up",
-        "research_orchestrator" => "Research orchestrator",
-        "extract" => "Answer extraction",
-        "maintainer_recommendations" => "Maintainer recommendations",
-        "ask" => "Command-line question",
-        COMMAND_LINE_CALL => "Command line",
-        _ => "Other LLM work",
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -638,13 +577,12 @@ mod tests {
     fn non_agent_call_guard_registers_and_removes_itself() {
         let registry: &'static NonAgentCallRegistry =
             Box::leak(Box::new(NonAgentCallRegistry::default()));
+        assert!(registry.is_empty());
         {
-            let _guard = registry.register("consolidate", "ws", None, false);
-            let listed = registry.list();
-            assert_eq!(listed.len(), 1);
-            assert_eq!(listed[0].kind, "consolidate");
+            let _guard = registry.register();
+            assert!(!registry.is_empty());
         }
-        assert!(registry.list().is_empty());
+        assert!(registry.is_empty());
     }
 
     #[tokio::test]
@@ -691,16 +629,5 @@ mod tests {
         );
         registry.deregister("covered", covered_gen);
         registry.deregister("other", other_gen);
-    }
-
-    #[test]
-    fn call_kind_labels_never_leak_raw_names() {
-        assert_eq!(call_kind_label("consolidate"), "Analyze consolidation");
-        assert_eq!(
-            call_kind_label("abstain_check"),
-            "Research claim verification"
-        );
-        assert_eq!(call_kind_label(COMMAND_LINE_CALL), "Command line");
-        assert_eq!(call_kind_label("some_future_kind"), "Other LLM work");
     }
 }

@@ -1403,7 +1403,6 @@ fn participant_blocks(
 /// Returns whether the escalation cohort was appended.
 async fn compute_analysis_escalation(
     stage_row_id: i64,
-    ticket: &Ticket,
     ws_name: &str,
     plan: &mut StagePlan,
     base_verdicts: &[crate::AnalysisVerdict],
@@ -1417,17 +1416,7 @@ async fn compute_analysis_escalation(
     let ws = crate::workspace::get_by_name(ws_name).await.ok().flatten();
     let round = verdict::build_analysis_round(analysis::STAGE, base_verdicts, base_failures);
     let outcome = match ws.as_ref() {
-        Some(ws) => {
-            verdict::group_round(
-                &round,
-                crate::Role::Analyst,
-                None,
-                ws,
-                &ticket.id,
-                &ticket.title,
-            )
-            .await
-        }
+        Some(ws) => verdict::group_round(&round, crate::Role::Analyst, None, ws).await,
         None => crate::consensus::RepairOutcome::Fallback,
     };
     let table = crate::consensus::ItemTable::new(&round.issues);
@@ -1461,7 +1450,6 @@ async fn compute_analysis_escalation(
 /// Consolidate an analysis pass: build the graded round, group it through the shared consensus
 /// pass, escalate whole blocker groups to fresh verifier analysts (persisting the plan before the
 /// slots are placed, so a resume never duplicates them), then settle into Planning.
-#[expect(clippy::too_many_lines)]
 async fn advance_analysis(
     stage_row_id: i64,
     ticket_id: &str,
@@ -1511,15 +1499,9 @@ async fn advance_analysis(
         return Ok(AnalysisAdvance::Finished);
     }
     if plan.escalation.is_none() {
-        let escalate = compute_analysis_escalation(
-            stage_row_id,
-            &ticket,
-            ws_name,
-            plan,
-            &base_verdicts,
-            failures,
-        )
-        .await?;
+        let escalate =
+            compute_analysis_escalation(stage_row_id, ws_name, plan, &base_verdicts, failures)
+                .await?;
         if escalate {
             return Ok(AnalysisAdvance::Continue);
         }
@@ -1658,8 +1640,6 @@ async fn consolidate_and_advance(
                         synth_role_name,
                         !plan.review_ran,
                         ws,
-                        &ticket.id,
-                        &ticket.title,
                     )
                     .await
                 }
