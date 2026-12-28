@@ -7,9 +7,9 @@
 //! decides whether this channel can run at all; the control plane is [`commands`].
 //!
 //! An article-formatted message (Bot API 10.1's `rich_message`) is flattened by [`rich`] and
-//! delivered as text. No update is closed silently: one that ends without a delivered message
-//! leaves a warning naming the update, chat, sender and why it ended — never the sender's text,
-//! since warnings are never pruned.
+//! delivered as text. A message update that ends unreadable leaves a warning naming the update,
+//! chat and sender when known and why it ended — never the sender's text (warnings are never
+//! pruned); a callback press with nothing to hand on settles silently, a parse failure warns.
 
 pub(crate) mod commands;
 pub(crate) mod group;
@@ -382,8 +382,8 @@ impl Unreadable {
         }
     }
 
-    /// The warning every update that closed without a message leaves: update number, chat, sender
-    /// when known, and why it ended — never the sender's text, since warnings are never pruned.
+    /// The warning a message update that closes without a message leaves: update number, chat and
+    /// sender when known, and why it ended — never the sender's text (warnings are never pruned).
     fn warn(&self, update_id: i64) {
         match self {
             Self::UnknownSender {
@@ -397,7 +397,7 @@ impl Unreadable {
             ),
             Self::NoMessage => tracing::warn!(
                 update_id,
-                "Telegram update closed without a message: the update carries no message"
+                "Telegram update closed without a message: the update carries no message field"
             ),
             Self::NothingReadable {
                 reply_target,
@@ -1009,9 +1009,9 @@ fn record_marker_repair(
     operations.record_repaired_marker(&written, repaired, file_roots);
 }
 
-/// Resolve an outbound `[FILE:...]` target within its authorizing roots: canonicalized, and
-/// contained in a root BEFORE the existence, directory and size checks, so a refusal discloses none
-/// of them. `Err` is why.
+/// Resolve an outbound `[FILE:...]` target within its authorizing roots: canonicalized first (so
+/// existence is checked before containment), then contained in a root before the directory and
+/// size checks, so a path outside a root has neither disclosed. `Err` is why.
 fn resolve_file_target(
     staging: &dyn Staging,
     path: &Path,

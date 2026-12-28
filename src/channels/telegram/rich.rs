@@ -6,8 +6,9 @@
 //! **Invariant:** nothing emitted here is mistaken for a delivered file: an article's picture is
 //! described in words — `(picture: A cat)` — never as `[IMAGE: …]` / `[FILE: …]`.
 //!
-//! An unrendered block type or malformed shape is skipped silently: a message must never fail to
-//! arrive because one block came from a newer Bot API.
+//! An unrendered block type or malformed shape is skipped silently, so one block from a newer Bot
+//! API never fails the whole message; an article with no readable block yields `None` and falls
+//! through to the normal nothing-readable handling when it is the message's only content.
 
 use crate::channels::contract::none_if_empty;
 use serde_json::{Map, Value};
