@@ -696,24 +696,15 @@ impl LogsState {
                 .width(Length::Fill);
 
         if fade_progress < 1.0 {
+            let fade = 0.6 + 0.4 * fade_progress;
             container(rich)
                 .padding(theme::PAD_6)
                 .style(move |_theme: &iced::Theme| container::Style {
-                    background: Some(iced::Background::Color(iced::Color::from_rgba(
-                        theme::BG_SURFACE.r,
-                        theme::BG_SURFACE.g,
-                        theme::BG_SURFACE.b,
-                        0.6 + 0.4 * fade_progress,
-                    ))),
+                    background: Some(iced::Background::Color(theme::BG_SURFACE.scale_alpha(fade))),
                     border: iced::Border {
                         radius: 4.0.into(),
                         width: 1.0,
-                        color: iced::Color::from_rgba(
-                            theme::BORDER.r,
-                            theme::BORDER.g,
-                            theme::BORDER.b,
-                            0.6 + 0.4 * fade_progress,
-                        ),
+                        color: theme::BORDER.scale_alpha(fade),
                     },
                     ..container::Style::default()
                 })
