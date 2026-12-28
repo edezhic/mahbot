@@ -1115,13 +1115,9 @@ fn group_delta(segment: &str) -> isize {
     let mut delta = 0isize;
     let mut in_single = false;
     let mut in_double = false;
-    let mut chars = segment.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '\\' && !in_single {
-            chars.next();
-            continue;
-        }
-        if !super::check_outside_quotes(c, &mut in_single, &mut in_double) {
+    let mut escaped = false;
+    for c in segment.chars() {
+        if !super::track_char_context(c, &mut in_single, &mut in_double, &mut escaped) {
             continue;
         }
         match c {
@@ -1165,15 +1161,15 @@ fn list_key(verb: &str, platform: ShellPlatform) -> String {
     }
 }
 
+/// cmd.exe's cwd-changing builtins: `cd`/`chdir`, `pushd`, `popd`.
+const CD_FAMILY: &[&str] = &["cd", "chdir", "popd", "pushd"];
+
 /// True when the segment's first word names a cwd-changing builtin: `cd` on unix, cmd.exe's whole
-/// family (`cd`/`chdir`, `pushd`, `popd`) on Windows. Tracking only `cd` leaves the cwd stale.
+/// family ([`CD_FAMILY`]) on Windows. Tracking only `cd` leaves the cwd stale.
 pub(super) fn is_cd_segment(verb: &str, platform: ShellPlatform) -> bool {
     match platform {
         ShellPlatform::Unix => verb == "cd",
-        ShellPlatform::Windows => matches!(
-            list_key(verb, platform).as_str(),
-            "cd" | "chdir" | "popd" | "pushd"
-        ),
+        ShellPlatform::Windows => CD_FAMILY.contains(&list_key(verb, platform).as_str()),
     }
 }
 
@@ -1187,10 +1183,7 @@ pub(super) fn is_cd_spelling(word: &str, platform: ShellPlatform) -> bool {
     }
     let word = word.strip_prefix('@').unwrap_or(word);
     let name = word.split(['\\', '/', '.']).next().unwrap_or("");
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "cd" | "chdir" | "popd" | "pushd"
-    )
+    CD_FAMILY.iter().any(|cd| name.eq_ignore_ascii_case(cd))
 }
 
 /// Command-introducer verbs whose argument list may contain a nested grep, matched through

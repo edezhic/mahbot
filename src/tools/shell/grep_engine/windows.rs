@@ -128,11 +128,11 @@ pub(in crate::tools::shell) fn segment_command(command: &str) -> Option<Vec<(Str
     Some(out)
 }
 
-/// True when a `;` appears outside double quotes: cmd.exe never splits a command on it.
-#[must_use]
-pub(super) fn unquoted_semicolon(command: &str) -> bool {
+/// True when `tok` holds a character matching `predicate` outside cmd.exe double quotes, where a
+/// doubled `""` inside a quoted span is one literal `"`.
+fn unquoted_contains(tok: &str, predicate: impl Fn(char) -> bool) -> bool {
     let mut in_double = false;
-    let mut chars = command.chars().peekable();
+    let mut chars = tok.chars().peekable();
     while let Some(c) = chars.next() {
         if c == '"' {
             if in_double && chars.peek() == Some(&'"') {
@@ -142,11 +142,17 @@ pub(super) fn unquoted_semicolon(command: &str) -> bool {
             in_double = !in_double;
             continue;
         }
-        if !in_double && c == ';' {
+        if !in_double && predicate(c) {
             return true;
         }
     }
     false
+}
+
+/// True when a `;` appears outside double quotes: cmd.exe never splits a command on it.
+#[must_use]
+pub(super) fn unquoted_semicolon(command: &str) -> bool {
+    unquoted_contains(command, |c| c == ';')
 }
 
 /// The delivered text of a word: the inner text of a balanced quote pair, `None` for an unbalanced
@@ -428,22 +434,7 @@ pub(super) fn split_components(pattern: &str) -> Option<(String, Vec<String>)> {
 /// True when the token carries a glob metacharacter (`*`, `?`, `[`) outside double quotes.
 #[must_use]
 pub(super) fn has_unquoted_glob(tok: &str) -> bool {
-    let mut in_double = false;
-    let mut chars = tok.chars().peekable();
-    while let Some(c) = chars.next() {
-        if c == '"' {
-            if in_double && chars.peek() == Some(&'"') {
-                chars.next();
-                continue;
-            }
-            in_double = !in_double;
-            continue;
-        }
-        if !in_double && matches!(c, '*' | '?' | '[') {
-            return true;
-        }
-    }
-    false
+    unquoted_contains(tok, |c| matches!(c, '*' | '?' | '['))
 }
 
 /// True when the word holds two or more `%` characters — the per-word approximation of cmd.exe's

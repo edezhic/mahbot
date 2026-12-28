@@ -55,8 +55,9 @@ pub(super) enum CdScan<'a> {
 }
 
 /// Skip `cd` option flags (`-P`/`-L`/`--`) and return the quote-stripped target plus the index
-/// after it. Option detection uses the raw word; `-` alone is `$OLDPWD`. Call sites fail closed on
-/// `Bare` and `BadOption`.
+/// after it. Option detection uses the raw word; `-` alone is `$OLDPWD`. Call sites interpret
+/// `Bare` and `BadOption` themselves: the grep engine resolves `Bare` to `$HOME` and refuses
+/// `BadOption`, while the read-only guard resets its tracked cwd on either.
 pub(super) fn cd_target_after_options<'a>(words: &[&'a str], start: usize) -> CdScan<'a> {
     let mut i = start;
     let mut options_ended = false;

@@ -793,9 +793,14 @@ fn glued_args<'x, 'a>(glue: &'x [&'a str], rest: &'x [&'a str]) -> Cow<'x, [&'a 
     Cow::Owned(glue.iter().copied().chain(rest.iter().copied()).collect())
 }
 
+/// The body of a cmd.exe switch or unix-style flag: the word after its leading `/` or `-`.
+fn switch_body(tok: &str) -> Option<&str> {
+    cmd_token(tok).and_then(|tok| tok.strip_prefix(['/', '-']))
+}
+
 /// A cmd.exe switch or unix-style flag — never a path argument.
 fn is_switch(tok: &str) -> bool {
-    cmd_token(tok).is_some_and(|tok| tok.starts_with('/') || tok.starts_with('-'))
+    switch_body(tok).is_some()
 }
 
 /// A bare drive switch (`D:`), which moves the process cwd to that drive's current directory.
@@ -809,10 +814,7 @@ fn is_drive_switch(word: &str) -> bool {
 
 /// A copy verb's switch from [`COPY_DENIED_SWITCHES`]: its name stops at the first `:` or `+`.
 fn denied_copy_switch(token: &str) -> bool {
-    let Some(tok) = cmd_token(token) else {
-        return false;
-    };
-    let Some(name) = tok.strip_prefix(['/', '-']) else {
+    let Some(name) = switch_body(token) else {
         return false;
     };
     let name = name.split([':', '+']).next().unwrap_or_default();
@@ -825,10 +827,7 @@ fn denied_copy_switch(token: &str) -> bool {
 /// so `/ws/b.txt` names a file. A token carrying a `:` is a switch with its argument (`/R:1`), and
 /// one carrying no path signal is an ordinary switch (`/s`, `/-Y`).
 fn switch_is_operand(tok: &str) -> bool {
-    let Some(tok) = cmd_token(tok) else {
-        return false;
-    };
-    let Some(rest) = tok.strip_prefix(['/', '-']) else {
+    let Some(rest) = switch_body(tok) else {
         return false;
     };
     !rest.contains(':') && rest.contains(['.', '\\', '/'])
@@ -837,9 +836,7 @@ fn switch_is_operand(tok: &str) -> bool {
 /// A switch-shaped token carrying cmd's parameter delimiter (`/f,C:\ws\x.txt`): neither a switch to
 /// drop nor a path.
 fn glued_delimiter_switch(tok: &str) -> bool {
-    cmd_token(tok)
-        .and_then(|tok| tok.strip_prefix(['/', '-']))
-        .is_some_and(|rest| rest.contains([',', '=']))
+    switch_body(tok).is_some_and(|rest| rest.contains([',', '=']))
 }
 
 /// Every non-switch word, plus a switch-shaped spelling carrying a path signal.
