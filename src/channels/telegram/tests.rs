@@ -3515,6 +3515,28 @@ async fn a_decode_failure_never_names_the_token() {
     );
 }
 
+/// The same rule beyond `getMe`: every Bot API request carries the token in its URL, so a transport
+/// failure on the send path (whose text becomes a logged failed call) must not name it either.
+#[tokio::test]
+async fn a_send_transport_failure_never_names_the_token() {
+    let port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let (store, _dir) = test_store().await;
+    let base = format!("http://127.0.0.1:{port}");
+    let telegram = TelegramChannel::for_test(
+        "123:secret".into(),
+        base.clone(),
+        test_services(&store, &base, None),
+    );
+    let (_, error) = telegram
+        .post_telegram_json("sendMessage", serde_json::json!({}), "sendMessage error")
+        .await
+        .expect_err("nothing listens on that port");
+    assert!(!error.contains("123:secret"), "{error}");
+}
+
 // --- The control plane hands every decision to the product -------------------------------------
 
 /// The product's control-plane answers, recording what a handler asked it and returning the reply

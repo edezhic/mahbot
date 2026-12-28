@@ -1276,6 +1276,8 @@ impl TransferLimits {
     }
 }
 
+/// The URL of a Bot API method: it carries the bot token, so every error derived from a request to
+/// it must have its URL stripped (`reqwest::Error::without_url`) before it is logged or returned.
 fn bot_api_url(api_base: &str, token: &str, method: &str) -> String {
     format!("{api_base}/bot{token}/{method}")
 }
@@ -2164,7 +2166,8 @@ impl TelegramChannel {
                 Ok(resp) => resp,
                 Err(err) => {
                     tracing::warn!(
-                        "Telegram: failed to add ACK reaction to chat_id={chat_id}, message_id={message_id}: {err}"
+                        "Telegram: failed to add ACK reaction to chat_id={chat_id}, message_id={message_id}: {}",
+                        err.without_url()
                     );
                     return;
                 }
@@ -2295,6 +2298,7 @@ impl TelegramChannel {
             .post(bot_api_url(api_base, token, "logOut"))
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("the Bot API could not be reached")?;
         let data: serde_json::Value = response.json().await.unwrap_or_default();
         if data["ok"].as_bool() == Some(true) {
@@ -2321,9 +2325,10 @@ impl TelegramChannel {
         let resp = request
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed to call Telegram getFile")?;
 
-        let data: serde_json::Value = resp.json().await?;
+        let data: serde_json::Value = resp.json().await.map_err(reqwest::Error::without_url)?;
         let result = data
             .get("result")
             .context("Telegram getFile: missing result in response")?;
@@ -2395,6 +2400,7 @@ impl TelegramChannel {
         let resp = request
             .send()
             .await
+            .map_err(reqwest::Error::without_url)
             .context("Failed to download Telegram file")?;
 
         if !resp.status().is_success() {
@@ -2652,7 +2658,12 @@ impl TelegramChannel {
             .json(&body)
             .send()
             .await
-            .map_err(|e| (reqwest::StatusCode::BAD_GATEWAY, e.to_string()))?;
+            .map_err(|e| {
+                (
+                    reqwest::StatusCode::BAD_GATEWAY,
+                    e.without_url().to_string(),
+                )
+            })?;
 
         let status = resp.status();
         if status.is_success() {
@@ -2885,9 +2896,9 @@ impl TelegramChannel {
         api_method: &'static str,
         request: reqwest::RequestBuilder,
     ) -> anyhow::Result<Option<i64>> {
-        let resp = request.send().await?;
+        let resp = request.send().await.map_err(reqwest::Error::without_url)?;
         let status = resp.status();
-        let text = resp.text().await?;
+        let text = resp.text().await.map_err(reqwest::Error::without_url)?;
         if !status.is_success() {
             anyhow::bail!("Telegram {api_method} failed: {text}");
         }
@@ -3102,7 +3113,7 @@ impl TelegramChannel {
         let resp = match self.http_client().post(&url).json(&body).send().await {
             Ok(r) => r,
             Err(e) => {
-                tracing::info!("Telegram poll error: {e}");
+                tracing::info!("Telegram poll error: {}", e.without_url());
                 self.intake_pause(Duration::from_secs(5)).await;
                 return PollOutcome::Transport;
             }
@@ -3111,7 +3122,7 @@ impl TelegramChannel {
         let data: serde_json::Value = match resp.json().await {
             Ok(d) => d,
             Err(e) => {
-                tracing::warn!("Telegram parse error: {e}");
+                tracing::warn!("Telegram parse error: {}", e.without_url());
                 self.intake_pause(Duration::from_secs(5)).await;
                 return PollOutcome::Transport;
             }
@@ -4136,7 +4147,12 @@ impl Channel for TelegramChannel {
             "action": "typing"
         });
         set_thread_id_on_json(&mut body, thread_id);
-        self.http_client().post(&url).json(&body).send().await?;
+        self.http_client()
+            .post(&url)
+            .json(&body)
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
         Ok(())
     }
 }
@@ -4312,7 +4328,10 @@ async fn post_my_commands(client: &reqwest::Client, url: &str, body: &serde_json
             false
         }
         Err(e) => {
-            tracing::warn!(error = %e, "Failed to call Telegram command menu API");
+            tracing::warn!(
+                error = %e.without_url(),
+                "Failed to call Telegram command menu API"
+            );
             false
         }
     }

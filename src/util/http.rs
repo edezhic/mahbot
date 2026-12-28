@@ -54,7 +54,11 @@ pub fn bearer_auth_header() -> Option<String> {
 
 pub(crate) async fn read_error_body(response: reqwest::Response, context: &str) -> String {
     response.text().await.unwrap_or_else(|e| {
-        tracing::warn!(?e, "Failed to read {context} response body");
+        // The error names the request URL, which may carry a credential (a Bot API path, for one).
+        tracing::warn!(
+            error = ?e.without_url(),
+            "Failed to read {context} response body"
+        );
         "failed to read response body".to_string()
     })
 }
