@@ -63,15 +63,6 @@ pub(crate) fn is_tool_call_frame(msg: &ChatMessage) -> bool {
     decoded_tool_calls(msg).is_some()
 }
 
-/// A throwaway message carrying only the fields the history decoders read.
-fn plain_message(role: ChatRole, content: impl Into<String>) -> ChatMessage {
-    ChatMessage {
-        role,
-        content: content.into(),
-        message_id: None,
-    }
-}
-
 /// Latest [`RETENTION_PER_SIDE`] user and assistant messages, merged chronologically, plus
 /// everything from `keep_from` on — where the in-flight turn starts.
 #[must_use]
@@ -163,7 +154,7 @@ pub(crate) fn user_msg_with_ts(content: &str, round_ts: Option<&str>) -> ChatMes
 
 /// Normalize a user name for routing (trim, fall back to the admin).
 #[must_use]
-pub(crate) fn normalize_user_name<'a>(user_name: &'a str, _context: &str) -> &'a str {
+pub(crate) fn normalize_user_name(user_name: &str) -> &str {
     let trimmed = user_name.trim();
     if trimmed.is_empty() {
         crate::users::ADMIN_USER_NAME
@@ -705,25 +696,17 @@ impl SessionStore {
 
     /// Delete every message from zero-based `index` on.
     pub(crate) async fn truncate_from(&self, agent_id: &str, index: usize) -> Result<usize> {
-        let ids = self
+        let offset = i64::try_from(index).context("session index exceeds i64")?;
+        let removed = self
             .conn
-            .query(
-                "SELECT id FROM sessions WHERE agent_id = ?1 ORDER BY id ASC",
-                params![agent_id],
+            .execute(
+                "DELETE FROM sessions WHERE agent_id = ?1 AND id >= \
+                 (SELECT id FROM sessions WHERE agent_id = ?1 ORDER BY id ASC LIMIT 1 OFFSET ?2)",
+                params![agent_id, offset],
             )
             .await
-            .context("list session rows to truncate")?;
-        let mut removed = 0usize;
-        for row in ids.iter().skip(index) {
-            let id: i64 = row.get(0)?;
-            removed += usize::try_from(
-                self.conn
-                    .execute("DELETE FROM sessions WHERE id = ?1", params![id])
-                    .await?,
-            )
-            .unwrap_or(0);
-        }
-        Ok(removed)
+            .context("truncate session rows")?;
+        Ok(usize::try_from(removed).unwrap_or(0))
     }
 
     /// Checked session list: stored sessions joined to their conversation, so orphan metadata rows
@@ -740,20 +723,6 @@ impl SessionStore {
                 session_metadata_row,
             )
             .await
-    }
-
-    /// The answer text of an assistant row: decodes the native frame or returns the plain text.
-    #[must_use]
-    pub(crate) fn assistant_answer_text(role: ChatRole, content: &str) -> Option<String> {
-        if role != ChatRole::Assistant {
-            return None;
-        }
-        if let Some(DecodedNativeHistoryMessage::Assistant { content, .. }) =
-            decode_native_history_message(&plain_message(role, content))
-        {
-            return content;
-        }
-        Some(content.to_string())
     }
 
     /// The provider recorded for a conversation.
@@ -1020,8 +989,7 @@ pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
     )
 }
 
-/// The legacy `/clear` entry point by user: resolves the account's Assistant conversation and
-/// clears it.
+/// The `/clear` entry point by user: resolves the account's Assistant conversation and clears it.
 pub async fn clear_session(user_name: &str) -> anyhow::Result<String> {
     let conv = crate::conversations::ensure_named(
         &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
@@ -1049,10 +1017,8 @@ pub(crate) enum DecodedNativeHistoryMessage {
 pub(crate) fn decode_native_history_message(
     message: &ChatMessage,
 ) -> Option<DecodedNativeHistoryMessage> {
-    let parsed = serde_json::from_str::<serde_json::Value>(&message.content).ok();
-
     if message.role == ChatRole::Assistant
-        && let Some(value) = parsed.as_ref()
+        && let Ok(value) = serde_json::from_str::<serde_json::Value>(&message.content)
         && (value.get("content").is_some() || value.get("tool_calls").is_some())
     {
         let content = value
@@ -1061,7 +1027,7 @@ pub(crate) fn decode_native_history_message(
             .map(ToString::to_string);
 
         let (r, rc, rd) =
-            crate::providers::reasoning::json_lossless_assistant_reasoning_fields(value);
+            crate::providers::reasoning::json_lossless_assistant_reasoning_fields(&value);
         let reasoning = Reasoning::from_optional_parts(r, rc, rd);
 
         let tool_calls = value
@@ -1392,6 +1358,40 @@ mod tests {
             .await
             .expect("out-of-range is a no-op");
         assert_eq!(store.load(&agent_id).await, loaded);
+        store.delete(&agent_id).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn truncate_from_deletes_the_tail_and_ignores_an_out_of_range_cut() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let agent_id = seed_conversation().await;
+        let store = crate::session::store();
+        store
+            .batch_append(
+                &agent_id,
+                &[
+                    ChatMessage::user("one"),
+                    ChatMessage::assistant("two"),
+                    ChatMessage::user("three"),
+                    ChatMessage::assistant("four"),
+                ],
+            )
+            .await
+            .expect("seed rows");
+        assert_eq!(store.truncate_from(&agent_id, 99).await.expect("no-op"), 0);
+        assert_eq!(store.load(&agent_id).await.len(), 4);
+        assert_eq!(
+            store.truncate_from(&agent_id, 2).await.expect("truncate"),
+            2
+        );
+        let loaded = store.load(&agent_id).await;
+        assert_eq!(
+            loaded
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            ["one", "two"]
+        );
         store.delete(&agent_id).await.expect("cleanup");
     }
 

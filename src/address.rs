@@ -226,7 +226,7 @@ impl AgentAddress {
             } => {
                 // The routed user identity is never empty, and no bare "_ws_role" key may be
                 // produced.
-                let user = crate::session::normalize_user_name(user, "AgentAddress::Direct");
+                let user = crate::session::normalize_user_name(user);
                 // The leading segment stays escaped, comparing the embedded user raw so reserved
                 // names like `manager` yield `user_manager_personal:{role}`.
                 if crate::users::personal_user_name(workspace) == Some(user) {
@@ -236,10 +236,7 @@ impl AgentAddress {
             }
             Self::Assistant { user } => format!(
                 "{}_personal:{}",
-                safe_user_segment(crate::session::normalize_user_name(
-                    user,
-                    "AgentAddress::Assistant",
-                )),
+                safe_user_segment(crate::session::normalize_user_name(user)),
                 crate::Role::Assistant.as_str()
             ),
             Self::Manager { workspace } => format!("manager_{workspace}"),

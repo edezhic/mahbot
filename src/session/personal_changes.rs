@@ -472,11 +472,6 @@ fn freeze(previous: Option<&Snapshot>, rel: &str, out: &mut Snapshot) {
     }
 }
 
-fn personal_user_of(workspace: &Workspace) -> Option<String> {
-    personal_account_in(Path::new(&workspace.path))
-        .or_else(|| crate::users::personal_user_name(&workspace.name).map(str::to_string))
-}
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Scan {
     Report,
@@ -807,7 +802,8 @@ pub(crate) async fn refresh_after_turn(
 }
 
 fn personal_account_of(workspace: &Workspace) -> Option<String> {
-    let user_name = personal_user_of(workspace)?;
+    let user_name = personal_account_in(Path::new(&workspace.path))
+        .or_else(|| crate::users::personal_user_name(&workspace.name).map(str::to_string))?;
     crate::users::is_valid_personal_user_name(&user_name).then_some(user_name)
 }
 

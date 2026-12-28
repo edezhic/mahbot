@@ -690,7 +690,7 @@ impl Agent {
         self.turn_recorded = false;
         // Load the session WITHOUT the turn message: completion below must settle dangling calls
         // BEFORE the new message lands.
-        self.session.init(&self.agent_id).await?;
+        self.session.init(&self.agent_id).await;
 
         // The provider this conversation holds: the one stored with the session, kept while it
         // serves the model and its outage is young, re-selected otherwise.

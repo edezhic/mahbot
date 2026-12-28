@@ -111,13 +111,12 @@ impl Session {
     /// Begin a turn: load the persisted history, token length and provider (dropping a pin whose
     /// session has been idle long enough), record the persisted prefix and publish the initial
     /// transcript snapshot.
-    pub(crate) async fn init(&mut self, agent_id: &str) -> Result<()> {
+    pub(crate) async fn init(&mut self, agent_id: &str) {
         self.history = crate::session::store().load(agent_id).await;
         self.token_length = crate::session::store().get_token_length(agent_id).await;
         self.provider = crate::session::store().provider_for_resume(agent_id).await;
         self.persisted_len = self.history.len();
         self.publish_transcript();
-        Ok(())
     }
 
     /// Append the drained rows' user frames. The first turn also writes the opening context block
@@ -146,7 +145,6 @@ impl Session {
                 role,
                 &self.account,
                 is_new,
-                true,
                 &conv.id,
             )
             .await;
@@ -222,10 +220,18 @@ impl Session {
     #[must_use]
     pub(crate) fn last_final_answer(&self) -> Option<String> {
         let last = self.history.last()?;
-        if last.role != ChatRole::Assistant || super::is_tool_call_frame(last) {
+        if last.role != ChatRole::Assistant {
             return None;
         }
-        crate::session::SessionStore::assistant_answer_text(last.role, &last.content)
+        match super::decode_native_history_message(last) {
+            Some(super::DecodedNativeHistoryMessage::Assistant {
+                content,
+                tool_calls: None,
+                ..
+            }) => content,
+            Some(super::DecodedNativeHistoryMessage::Assistant { .. }) => None,
+            _ => Some(last.content.clone()),
+        }
     }
 
     #[must_use]
@@ -736,7 +742,6 @@ impl Session {
     /// The message one turn writes with the blocks it carries, from the top: the activity note, the
     /// personal-workspace report, an unreadable-message note and, nearest the user's text, a later
     /// Assistant turn's machine change-info. Only a turn's first message carries them.
-    #[expect(clippy::too_many_arguments)]
     async fn turn_blocks(
         agent_id: &str,
         msg: &str,
@@ -744,15 +749,8 @@ impl Session {
         role: &Role,
         account: &AccountTools,
         is_new: bool,
-        turn_first: bool,
         conversation_id: &str,
     ) -> TurnBlocks {
-        if !turn_first {
-            return TurnBlocks {
-                content: msg.to_string(),
-                ..TurnBlocks::default()
-            };
-        }
         let unreadable = super::unreadable::drain(agent_id);
         let (content, snapshot) = if !is_new && matches!(role, Role::Assistant) {
             Self::prepend_model_change(agent_id, msg, account).await

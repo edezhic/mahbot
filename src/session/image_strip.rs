@@ -57,11 +57,9 @@ pub(crate) fn detect_input_image_rejection(
     has_image_marker(&history[idx].content).then_some(idx)
 }
 
-/// True when the content carries an IMAGE marker [`strip_image_markers`] would strip — the SAME
-/// predicate, so a detected rejection always changes the content: a no-change rewrite would report
-/// success while the caller's `continue` skips the iteration counter, an unbounded retry loop.
-/// This and [`strip_image_markers`] apply the same regex+kind filter — the latter keeps its own
-/// capture loop because it needs match positions — so the two cannot drift. Empty `[IMAGE:]` or
+/// True when the content carries an IMAGE marker [`strip_image_markers`] would strip. Both scan
+/// [`MEDIA_MARKER_RE`] and keep only [`MediaMarkerKind::Image`] matches through
+/// [`parse_media_marker`], so a detected rejection always changes the content. Empty `[IMAGE:]` or
 /// unclosed `[IMAGE:...` fragments never match, as the provider-layer parser ignores them too.
 fn has_image_marker(content: &str) -> bool {
     image_marker_targets(content).next().is_some()
@@ -90,8 +88,9 @@ fn reason_from_chain(chain: &str) -> Option<String> {
 /// Build the corrected content: every `[IMAGE:...]` marker goes, replaced by one explanatory phrase
 /// at the position of the first, with the user's text preserved around it; non-image markers are
 /// untouched, and empty `[IMAGE:]` markers do not match. Later markers are deleted, the error not
-/// saying which image was rejected, so `see [IMAGE:a] and [IMAGE:b] here` becomes `see <phrase> and
-/// here` — the user's text verbatim, with no separator trimming.
+/// saying which image was rejected, so `see [IMAGE:a] and [IMAGE:b] here` becomes
+/// `see <phrase> and  here` — the user's text verbatim, doubled space included, with no separator
+/// trimming.
 #[must_use]
 pub(crate) fn strip_image_markers(content: &str, reason: Option<&str>) -> String {
     let reason = reason.unwrap_or(REASON_FALLBACK);
@@ -172,9 +171,8 @@ mod tests {
 
     #[test]
     fn malformed_or_empty_marker_does_not_trigger_strip() {
-        // Pins the gate: both share ONE predicate, so fragments the regex leaves verbatim and
-        // non-IMAGE markers must NOT trigger — a no-op rewrite plus the caller's `continue` would
-        // form an unbounded retry loop.
+        // Pins the gate: only a well-formed IMAGE marker triggers detection; fragments the regex
+        // leaves verbatim and non-IMAGE markers must not.
         for content in [
             "hello [IMAGE:] world",
             "unclosed [IMAGE:foo",
