@@ -1,7 +1,7 @@
 //! Clipboard attachments for the desktop chat composer: Iced's clipboard is text-only, so copied
 //! files and images come through NSPasteboard on macOS; elsewhere the composer says so.
 
-use super::attachment::Attachment;
+use super::attachment::PendingAttachment;
 
 pub(crate) const UNSUPPORTED: &str = "Reading copied files or images from the clipboard is not available on this platform. Drag the file onto the chat instead.";
 
@@ -17,7 +17,7 @@ pub(crate) const fn can_read() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-pub(crate) fn read_files() -> (Vec<Attachment>, Vec<String>) {
+pub(crate) fn read_files() -> (Vec<PendingAttachment>, Vec<String>) {
     if !can_read() {
         return (Vec::new(), Vec::new());
     }
@@ -25,13 +25,13 @@ pub(crate) fn read_files() -> (Vec<Attachment>, Vec<String>) {
 }
 
 #[cfg(not(target_os = "macos"))]
-pub(crate) const fn read_files() -> (Vec<Attachment>, Vec<String>) {
+pub(crate) const fn read_files() -> (Vec<PendingAttachment>, Vec<String>) {
     (Vec::new(), Vec::new())
 }
 
 /// The clipboard's image as PNG, or the warning for one past the size cap.
 #[cfg(target_os = "macos")]
-pub(crate) fn read_image() -> Result<Option<Attachment>, String> {
+pub(crate) fn read_image() -> Result<Option<PendingAttachment>, String> {
     if !can_read() {
         return Ok(None);
     }
@@ -40,12 +40,12 @@ pub(crate) fn read_image() -> Result<Option<Attachment>, String> {
 
 #[cfg(not(target_os = "macos"))]
 #[expect(clippy::unnecessary_wraps)] // one signature; only macOS refuses
-pub(crate) const fn read_image() -> Result<Option<Attachment>, String> {
+pub(crate) const fn read_image() -> Result<Option<PendingAttachment>, String> {
     Ok(None)
 }
 
 #[cfg(target_os = "macos")]
-fn files(pasteboard: &objc2_app_kit::NSPasteboard) -> (Vec<Attachment>, Vec<String>) {
+fn files(pasteboard: &objc2_app_kit::NSPasteboard) -> (Vec<PendingAttachment>, Vec<String>) {
     use objc2::ClassType;
     use objc2::rc::Retained;
     use objc2::runtime::AnyObject;
@@ -74,7 +74,7 @@ fn files(pasteboard: &objc2_app_kit::NSPasteboard) -> (Vec<Attachment>, Vec<Stri
 
 /// The clipboard's image as PNG, whichever flavour the copier offered.
 #[cfg(target_os = "macos")]
-fn image(pasteboard: &objc2_app_kit::NSPasteboard) -> Result<Option<Attachment>, String> {
+fn image(pasteboard: &objc2_app_kit::NSPasteboard) -> Result<Option<PendingAttachment>, String> {
     use objc2::AnyThread;
     use objc2_app_kit::{NSImage, NSPasteboardTypePNG, NSPasteboardTypeTIFF};
 
@@ -95,8 +95,11 @@ fn image(pasteboard: &objc2_app_kit::NSPasteboard) -> Result<Option<Attachment>,
     let Some(png) = png.filter(|png| !png.is_empty()) else {
         return Ok(None);
     };
-    Attachment::from_image_bytes(format!("clipboard-{}.png", crate::util::unix_millis()), png)
-        .map(Some)
+    PendingAttachment::from_image_bytes(
+        format!("clipboard-{}.png", crate::util::unix_millis()),
+        png,
+    )
+    .map(Some)
 }
 
 #[cfg(target_os = "macos")]

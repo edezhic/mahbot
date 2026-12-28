@@ -5,7 +5,7 @@ use super::string_property;
 use crate::Role;
 use crate::Workspace;
 use crate::pipeline::board::store as board_store;
-use crate::pipeline::board::{TicketLabel, TicketParams, TicketPhase};
+use crate::pipeline::board::{TicketLabel, TicketParams, TicketPhase, parse_ticket_id};
 use crate::tools::Tool;
 use anyhow::Result;
 use async_trait::async_trait;
@@ -36,26 +36,6 @@ fn resolve_any_ticket_id(ws_name: &str, raw: &str) -> Result<String> {
         None => Ok(format!("{ws_name}-{seq}")),
         Some(_) => Ok(id.to_string()),
     }
-}
-
-/// `None` for a bare number, `Some(prefix)` for `{prefix}-{seq}`; the shape mirrors
-/// `workspace::validate_name`. Shared with the admin's `workspace` tool. The second element is
-/// always the digit sequence; a prefixed id's full form is the trimmed raw text.
-pub(crate) fn parse_ticket_id(raw: &str) -> Result<(Option<&str>, &str)> {
-    let id = raw.trim();
-    anyhow::ensure!(!id.is_empty(), "Ticket ID must not be empty");
-    let seq_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    if seq_ok(id) {
-        return Ok((None, id));
-    }
-    if let Some((prefix, seq)) = id.rsplit_once('-') {
-        let prefix_ok = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
-            && prefix.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
-        if prefix_ok && seq_ok(seq) {
-            return Ok((Some(prefix), seq));
-        }
-    }
-    anyhow::bail!("Invalid ticket ID '{id}' — expected a bare number or '<workspace>-<number>'")
 }
 
 /// The `reporter` is fixed at construction; bound to one workspace.

@@ -2974,9 +2974,6 @@ impl SettingsState {
             crate::audio::voice::VoiceStatus::RecordingWakeWord => {
                 status_label("Recording command")
             }
-            crate::audio::voice::VoiceStatus::RecordingButton => {
-                status_label("Recording voice message")
-            }
             crate::audio::voice::VoiceStatus::Transcribing => status_label("Transcribing…"),
             crate::audio::voice::VoiceStatus::MicPermissionDenied => {
                 status_label("Microphone permission denied")

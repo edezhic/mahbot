@@ -1,8 +1,10 @@
 use std::collections::HashSet;
-use std::path::Path;
 
-use crate::git::commands::{parse_numstat_lines, run_git_output};
-use crate::pipeline::board::{Ticket, TicketComment, TicketLabel, TicketPhase};
+use crate::pipeline::board::{TicketComment, TicketLabel};
+use crate::surface::{
+    BoardFilter, BoardSnapshot, CommitStats, SubscriptionTopic, SurfaceEvent, SurfaceOp,
+    SurfaceSnapshot, Ticket, TicketPhase,
+};
 
 use iced::widget::{Column, Row, Space, button, column, container, markdown, row, text, tooltip};
 use iced::{Alignment, Element, Length, Task};
@@ -18,18 +20,6 @@ use super::widgets::{
 };
 
 #[derive(Debug, Clone)]
-struct FileStat {
-    path: String,
-    additions: i64,
-    deletions: i64,
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct CommitStats {
-    files: Vec<FileStat>,
-}
-
-#[derive(Debug, Clone)]
 #[expect(clippy::large_enum_variant)]
 pub(crate) enum BoardMessage {
     Refreshed {
@@ -42,12 +32,12 @@ pub(crate) enum BoardMessage {
         error: String,
         generation: u64,
     },
-    /// A ticket change delivered by the CDC change stream; the board applies it idempotently by
-    /// ticket id.
-    TicketChanged(Box<crate::db::cdc::ChangeEvent>),
-    /// The change stream lagged — force a full board refresh, since the delta was lost.
-    BoardRefreshNeeded,
-    TicketUpserted(Ticket),
+    /// The subscription's snapshot: replaces on recovery, otherwise merges by freshness.
+    Snapshot(BoardSnapshot),
+    /// The subscription could not be started; shown as the board load error.
+    SubscriptionError(String),
+    /// A live event from the board subscription.
+    SurfaceEvent(SurfaceEvent),
     TicketDetails(Box<Ticket>),
     DetailError(String),
     /// CDC-driven re-fetch of the open ticket detail ([`BoardState::refresh_selected_ticket`]).
@@ -77,10 +67,6 @@ pub(crate) enum BoardMessage {
     ArchiveAllCompleted,
 
     ArchiveAllCompletedResult(Result<u64, String>),
-
-    PauseAllQueued,
-
-    PauseAllQueuedResult(Result<u64, String>),
 
     ArchiveTicket(String),
 
@@ -120,6 +106,9 @@ pub struct BoardState {
     pub(crate) delta_removed_ids: HashSet<String>,
     /// True on a lag recovery, so the snapshot replaces the board. Cleared on the first snapshot.
     pub(crate) replace_on_refresh: bool,
+    /// True after a subscription failure, until the recovery snapshot arrives: that snapshot is
+    /// authoritative and replaces the board, so tickets deleted during the outage cannot remain.
+    subscription_recovering: bool,
     commit_stats: Option<CommitStats>,
     commit_stats_error: Option<String>,
     commit_stats_loading: bool,
@@ -162,6 +151,7 @@ impl BoardState {
             board_generation: 0,
             delta_removed_ids: HashSet::new(),
             replace_on_refresh: false,
+            subscription_recovering: false,
             commit_stats: None,
             commit_stats_error: None,
             commit_stats_loading: false,
@@ -242,10 +232,11 @@ impl BoardState {
         let generation = self.board_generation;
         Task::perform(
             async move {
-                crate::pipeline::board::store()
-                    .list_all_tickets(None, None)
-                    .await
-                    .map_err(|e| e.to_string())
+                super::surface_client::request(SurfaceOp::BoardList {
+                    filter: BoardFilter::default(),
+                })
+                .await?
+                .into_board_list()
             },
             move |res| match res {
                 Ok(tickets) => BoardMessage::Refreshed {
@@ -257,16 +248,9 @@ impl BoardState {
         )
     }
 
-    /// Non-archived queued tickets in the listed board — the bulk pause's scope, never narrowed by
-    /// a search.
-    fn queued_tickets(&self) -> impl Iterator<Item = &Ticket> {
-        self.tickets
-            .iter()
-            .filter(|t| !t.is_archived && t.phase == TicketPhase::Queued)
-    }
-
-    pub(crate) fn has_queued_tickets(&self) -> bool {
-        self.queued_tickets().next().is_some()
+    /// The board subscription: the initial snapshot, then every live ticket event.
+    pub fn subscription() -> iced::Subscription<BoardMessage> {
+        iced::Subscription::run(board_surface_stream)
     }
 
     /// Whether the board has been read and holds no ticket — the one state in which the Home page
@@ -292,85 +276,61 @@ impl BoardState {
         }
     }
 
-    fn queued_workspaces(&self) -> Vec<String> {
-        let mut workspaces: Vec<String> = Vec::new();
-        for ticket in self.queued_tickets() {
-            if !workspaces.contains(&ticket.workspace_name) {
-                workspaces.push(ticket.workspace_name.clone());
+    /// Apply one board subscription event idempotently.
+    fn apply_surface_event(&mut self, event: SurfaceEvent) -> Task<BoardMessage> {
+        match event {
+            SurfaceEvent::TicketUpserted { ticket } => self.apply_surface_upsert(ticket),
+            SurfaceEvent::TicketDeleted { ticket_id } => {
+                let detail = if self
+                    .selected_ticket
+                    .as_ref()
+                    .is_some_and(|t| t.id == ticket_id)
+                {
+                    self.refresh_selected_ticket()
+                } else {
+                    Task::none()
+                };
+                self.tickets.retain(|t| t.id != ticket_id);
+                self.delta_removed_ids.insert(ticket_id);
+                detail
             }
+            SurfaceEvent::BoardResync => {
+                // The stream lagged, so our delta-derived state may be wrong: mark a replace so
+                // the recovery snapshot is authoritative.
+                self.replace_on_refresh = true;
+                self.refresh()
+            }
+            SurfaceEvent::ChatMessage { .. }
+            | SurfaceEvent::ChatTyping { .. }
+            | SurfaceEvent::ChatResync
+            | SurfaceEvent::VoiceStatus { .. } => Task::none(),
         }
-        workspaces
     }
 
-    /// Apply a CDC ticket change delta, idempotently by ticket id.
-    ///
-    /// A DELETE (or archived row) removes the ticket and records it in `delta_removed_ids`, so a
-    /// stale snapshot cannot re-add it; an INSERT/UPDATE re-fetches the ticket by id and upserts
-    /// it. There is deliberately no global `change_id` watermark: it is a WAL `NewRowid` that
-    /// restarts after `turso_cdc` is fully pruned, so a watermark would silently drop deltas.
-    /// Comment inserts bump `tickets.updated_at`, so a tickets delta fires for comment activity;
-    /// the board LIST does not load comment content (`LoadComments::No`).
-    fn apply_ticket_change(&mut self, event: &crate::db::cdc::ChangeEvent) -> Task<BoardMessage> {
-        use crate::db::cdc::ChangeType;
-        let Some(id) = event.ticket_id().map(str::to_string) else {
-            return Task::none();
-        };
-        let detail_refresh = if self.selected_ticket.as_ref().is_some_and(|t| t.id == id) {
-            let changed = match &event.after {
-                Some(after) => {
-                    let new_at = after
-                        .get("updated_at")
-                        .and_then(crate::db::cdc::CdcValue::as_text);
-                    new_at != self.selected_ticket.as_ref().map(|t| t.updated_at.as_str())
-                }
-                None => true,
-            };
-            if changed {
-                self.refresh_selected_ticket()
-            } else {
-                Task::none()
-            }
+    /// Apply one live ticket: the ticket is accepted only when it is at least as fresh as the
+    /// cached copy. An open detail whose ticket changed refreshes from the head.
+    fn apply_surface_upsert(&mut self, ticket: Ticket) -> Task<BoardMessage> {
+        let detail = if self
+            .selected_ticket
+            .as_ref()
+            .is_some_and(|t| t.id == ticket.id && t.updated_at != ticket.updated_at)
+        {
+            self.refresh_selected_ticket()
         } else {
             Task::none()
         };
-        let is_removed = match event.change_type {
-            ChangeType::Delete => true,
-            _ => {
-                event
-                    .after
-                    .as_ref()
-                    .and_then(|r| r.get("is_archived"))
-                    .and_then(crate::db::cdc::CdcValue::as_integer)
-                    == Some(1)
-            }
-        };
-        let upsert = if is_removed {
-            self.tickets.retain(|t| t.id != id);
-            self.delta_removed_ids.insert(id.clone());
-            Task::none()
+        if let Some(cached) = self.tickets.iter().find(|t| t.id == ticket.id)
+            && Self::is_at_least_as_fresh(cached, &ticket)
+        {
+            return detail;
+        }
+        self.delta_removed_ids.remove(&ticket.id);
+        if let Some(pos) = self.tickets.iter().position(|t| t.id == ticket.id) {
+            self.tickets[pos] = ticket;
         } else {
-            self.delta_removed_ids.remove(&id);
-            // Re-fetch current state: the render path re-sorts each frame, so a re-fetch always
-            // returns the freshest snapshot.
-            Task::perform(
-                async move {
-                    let board = crate::pipeline::board::store();
-                    match board
-                        .get_tickets_by_ids(&[id])
-                        .await
-                        .map_err(|e| e.to_string())
-                    {
-                        Ok(mut v) => match v.pop() {
-                            Some(ticket) => BoardMessage::TicketUpserted(ticket),
-                            None => BoardMessage::BoardRefreshNeeded,
-                        },
-                        Err(_) => BoardMessage::BoardRefreshNeeded,
-                    }
-                },
-                |msg| msg,
-            )
-        };
-        Task::batch([upsert, detail_refresh])
+            self.tickets.push(ticket);
+        }
+        detail
     }
 
     /// Apply a baseline snapshot: authoritative on a lag recovery (`replace_on_refresh`), which
@@ -418,19 +378,6 @@ impl BoardState {
         match (a, b) {
             (Ok(a), Ok(b)) => a >= b,
             _ => cached.updated_at >= snap.updated_at,
-        }
-    }
-
-    fn apply_ticket_upsert(&mut self, ticket: Ticket) {
-        if ticket.is_archived {
-            self.tickets.retain(|t| t.id != ticket.id);
-            self.delta_removed_ids.insert(ticket.id.clone());
-            return;
-        }
-        if let Some(pos) = self.tickets.iter().position(|t| t.id == ticket.id) {
-            self.tickets[pos] = ticket;
-        } else {
-            self.tickets.push(ticket);
         }
     }
 
@@ -677,10 +624,12 @@ impl BoardState {
     }
 
     async fn load_ticket(id: String) -> Result<Option<Ticket>, String> {
-        crate::pipeline::board::store()
-            .get_ticket(&id)
-            .await
-            .map_err(|e| e.to_string())
+        super::surface_client::request(SurfaceOp::BoardGet {
+            ticket_id: id,
+            managed_only: false,
+        })
+        .await?
+        .into_board_get()
     }
 
     fn fetch_ticket(id: String) -> Task<BoardMessage> {
@@ -711,17 +660,33 @@ impl BoardState {
                 }
                 Task::none()
             }
-            BoardMessage::TicketChanged(event) => self.apply_ticket_change(&event),
-            BoardMessage::BoardRefreshNeeded => {
-                // The CDC stream lagged, so our delta-derived state may be wrong: mark a replace so
-                // the recovery snapshot is authoritative.
-                self.replace_on_refresh = true;
-                self.refresh()
-            }
-            BoardMessage::TicketUpserted(ticket) => {
-                self.apply_ticket_upsert(ticket);
+            BoardMessage::Snapshot(snapshot) => {
+                let authoritative = self.subscription_recovering || self.replace_on_refresh;
+                if self.subscription_recovering {
+                    // The snapshot taken when the subscription came back is authoritative: replace
+                    // so tickets deleted during the outage cannot remain on the board.
+                    self.subscription_recovering = false;
+                    self.replace_on_refresh = true;
+                }
+                if authoritative {
+                    // A refresh started before this authoritative baseline must not land after it
+                    // and merge back a ticket archived during the outage.
+                    self.board_generation += 1;
+                }
+                // Otherwise merged by freshness like any baseline, so an older snapshot cannot
+                // clobber a newer refresh.
+                self.apply_refreshed(snapshot.tickets);
                 Task::none()
             }
+            BoardMessage::SubscriptionError(error) => {
+                self.load_state.fail(error);
+                self.subscription_recovering = true;
+                self.replace_on_refresh = true;
+                // The stream resubscribes with backoff on its own; refresh the board snapshot so
+                // the page is not left stale until the next snapshot.
+                self.refresh()
+            }
+            BoardMessage::SurfaceEvent(event) => self.apply_surface_event(event),
             BoardMessage::OpenModal(id) => {
                 self.selected_loading = true;
                 self.detail_error = None;
@@ -769,34 +734,12 @@ impl BoardState {
                 self.action_loading = Some(ticket_id.clone());
                 Task::perform(
                     async move {
-                        let board = crate::pipeline::board::store();
-                        let ticket = board
-                            .get_ticket(&ticket_id)
-                            .await
-                            .map_err(|e| e.to_string())?
-                            .ok_or_else(|| format!("Ticket {ticket_id} not found"))?;
-                        let source = ticket.phase;
-                        // Cancelling an implementation-phase ticket pauses the workspace so queued
-                        // development tickets don't cascade — a phase gate, independent of whether
-                        // an agent is in flight.
-                        if phase == TicketPhase::Cancelled && source.is_pipeline_occupied() {
-                            crate::pipeline::pause_workspace_on_failure(
-                                &ticket,
-                                "user cancelled a ticket in the development pipeline",
-                            )
-                            .await;
-                        }
-                        // The authoritative user-cancel signal: stop any in-flight ticket agents.
-                        // The `transition_to(Cancelled)` below is the single source of the terminal
-                        // state.
-                        if phase == TicketPhase::Cancelled {
-                            crate::agent::registry::AGENT_REGISTRY.cancel_by_ticket_id(&ticket_id);
-                        }
-                        board
-                            .transition_to(&ticket_id, phase, "user")
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(())
+                        let op = if phase == TicketPhase::Cancelled {
+                            SurfaceOp::TicketCancel { ticket_id }
+                        } else {
+                            SurfaceOp::TicketTransition { ticket_id, phase }
+                        };
+                        super::surface_client::request(op).await.map(|_| ())
                     },
                     BoardMessage::ActionResult,
                 )
@@ -876,7 +819,7 @@ impl BoardState {
                     return Task::none();
                 };
 
-                let role = format!("user:{}", crate::users::ADMIN_USER_NAME);
+                let role = crate::agent_messages::user_sender(crate::users::ADMIN_USER_NAME);
                 let now = crate::db::now();
                 let content = trimmed;
 
@@ -897,11 +840,13 @@ impl BoardState {
 
                 Task::perform(
                     async move {
-                        let board = crate::pipeline::board::store();
-                        let result = board
-                            .add_comment(&ticket_id, &role, None, &content)
-                            .await
-                            .map_err(|e| e.to_string());
+                        let result = super::surface_client::request(SurfaceOp::TicketComment {
+                            ticket_id,
+                            content,
+                            managed_only: false,
+                        })
+                        .await
+                        .map(|_| ());
                         (generation, result)
                     },
                     |(g, result)| BoardMessage::CommentSent(g, result),
@@ -940,10 +885,9 @@ impl BoardState {
             }
             BoardMessage::ArchiveAllCompleted => Task::perform(
                 async move {
-                    crate::pipeline::board::store()
-                        .archive_all_done_and_cancelled()
-                        .await
-                        .map_err(|e| e.to_string())
+                    super::surface_client::request(SurfaceOp::TicketArchiveAllCompleted)
+                        .await?
+                        .into_archive_all_count()
                 },
                 BoardMessage::ArchiveAllCompletedResult,
             ),
@@ -956,46 +900,16 @@ impl BoardState {
                 )));
                 Task::batch([self.refresh(), toast])
             }
-            BoardMessage::ArchiveAllCompletedResult(Err(e))
-            | BoardMessage::PauseAllQueuedResult(Err(e)) => {
+            BoardMessage::ArchiveAllCompletedResult(Err(e)) => {
                 Task::done(BoardMessage::Toast(super::ToastMessage::Error(e)))
-            }
-            BoardMessage::PauseAllQueued => {
-                let workspaces = self.queued_workspaces();
-                Task::perform(
-                    async move {
-                        let board = crate::pipeline::board::store();
-                        let mut total = 0u64;
-                        for ws in &workspaces {
-                            match board.drain_queued_to_planning(ws, "user").await {
-                                Ok(moved) => total += moved,
-                                Err(e) => return Err(e.to_string()),
-                            }
-                        }
-                        Ok(total)
-                    },
-                    BoardMessage::PauseAllQueuedResult,
-                )
-            }
-            BoardMessage::PauseAllQueuedResult(Ok(count)) => {
-                let toast = Task::done(BoardMessage::Toast(super::ToastMessage::SuccessMsg(
-                    format!(
-                        "Paused {count} ticket{} across all workspaces",
-                        if count == 1 { "" } else { "s" }
-                    ),
-                )));
-                Task::batch([self.refresh(), toast])
             }
             BoardMessage::ArchiveTicket(ticket_id) => {
                 self.action_loading = Some(ticket_id.clone());
                 Task::perform(
                     async move {
-                        let board = crate::pipeline::board::store();
-                        board
-                            .set_archived(&ticket_id)
+                        super::surface_client::request(SurfaceOp::TicketArchive { ticket_id })
                             .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(())
+                            .map(|_| ())
                     },
                     BoardMessage::ActionResult,
                 )
@@ -1004,29 +918,21 @@ impl BoardState {
                 let Some(ticket) = &self.selected_ticket else {
                     return Task::none();
                 };
-                let Some(ref commit_hash) = ticket.commit_hash else {
+                if ticket.commit_hash.is_none() {
                     return Task::none();
-                };
+                }
                 let generation = self.commit_stats_generation;
-                let ws_name = ticket.workspace_name.clone();
-                let hash = commit_hash.clone();
-                let id = ticket_id;
+                let request_id = ticket_id.clone();
+                let msg_id = ticket_id;
                 Task::perform(
                     async move {
-                        let ws_path = match crate::workspace::get_by_name(&ws_name).await {
-                            Ok(Some(ws)) => ws.path,
-                            Ok(None) => {
-                                return Err(format!("Workspace '{ws_name}' not found"));
-                            }
-                            Err(e) => {
-                                return Err(format!("{e:#}"));
-                            }
-                        };
-                        Self::run_git_numstat(&ws_path, &hash)
-                            .await
-                            .map_err(|e| e.to_string())
+                        super::surface_client::request(SurfaceOp::CommitStats {
+                            ticket_id: request_id,
+                        })
+                        .await?
+                        .into_commit_stats()
                     },
-                    move |res| BoardMessage::CommitStatsLoaded(id.clone(), generation, res),
+                    move |res| BoardMessage::CommitStatsLoaded(msg_id.clone(), generation, res),
                 )
             }
             BoardMessage::CommitStatsLoaded(id, generation, result) => {
@@ -1074,11 +980,9 @@ impl BoardState {
                         // In-flight tasks from earlier keystrokes are NOT cancelled — they run to
                         // completion and their results are discarded by the generation guard.
                         tokio::time::sleep(std::time::Duration::from_millis(300)).await;
-                        let board = crate::pipeline::board::store();
-                        board
-                            .search_by_fts(&query, 20)
-                            .await
-                            .map_err(|e| e.to_string())
+                        super::surface_client::request(SurfaceOp::BoardSearch { query, limit: 20 })
+                            .await?
+                            .into_board_search()
                     },
                     move |res| match res {
                         Ok(tickets) => BoardMessage::SearchResults(tickets, generation),
@@ -1108,65 +1012,6 @@ impl BoardState {
                 Task::none()
             }
         }
-    }
-
-    async fn run_git_numstat(
-        ws_path: &str,
-        commit_hash: &str,
-    ) -> Result<CommitStats, anyhow::Error> {
-        let is_merge = match run_git_output(
-            Path::new(ws_path),
-            &["rev-list", "--parents", "-n", "1", commit_hash],
-        )
-        .await
-        {
-            Ok(output) => {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                let parts: Vec<&str> = stdout.split_whitespace().collect();
-                parts.len() > 2 // hash + parent1 + parent2... = merge
-            }
-            Err(_) => false, // if rev-list fails, assume non-merge
-        };
-
-        let mut args: Vec<&str> = vec!["show", "--numstat", "--format="];
-        if is_merge {
-            args.push("-m");
-        }
-        args.push(commit_hash);
-
-        let output = run_git_output(Path::new(ws_path), &args)
-            .await
-            .map_err(|e| anyhow::anyhow!("git show failed: {e}"))?;
-
-        if !output.status.success() {
-            anyhow::bail!(
-                "git show failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
-            );
-        }
-
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        let mut files: Vec<FileStat> = Vec::new();
-
-        for entry in parse_numstat_lines(&stdout) {
-            let Some(additions) = entry.additions else {
-                continue;
-            };
-            let Some(deletions) = entry.deletions else {
-                continue;
-            };
-            if additions == 0 && deletions == 0 {
-                continue;
-            }
-
-            files.push(FileStat {
-                path: entry.path,
-                additions,
-                deletions,
-            });
-        }
-
-        Ok(CommitStats { files })
     }
 
     pub(crate) fn board_sections(tickets: &[Ticket]) -> [Vec<&Ticket>; 4] {
@@ -1801,6 +1646,18 @@ impl BoardState {
     }
 }
 
+/// Stream producer for the board subscription: its snapshot first, then every surface event. A
+/// subscribe failure becomes a message that shows the error.
+fn board_surface_stream() -> impl futures_util::Stream<Item = BoardMessage> {
+    super::surface_client::subscribe(
+        SubscriptionTopic::Board,
+        SurfaceSnapshot::into_board,
+        BoardMessage::Snapshot,
+        BoardMessage::SurfaceEvent,
+        BoardMessage::SubscriptionError,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1816,19 +1673,12 @@ mod tests {
         TicketFixture::new(id, phase).build()
     }
 
-    fn ticket_in(workspace: &str, id: &str, phase: TicketPhase, archived: bool) -> Ticket {
-        TicketFixture::new(id, phase)
-            .workspace(workspace)
-            .archived(archived)
-            .build()
-    }
-
     #[test]
     fn ticket_upsert_accepts_other_workspaces_and_dedupes_by_id() {
         let mut state = BoardState::new();
         let mut other = make_ticket("T-a", TicketPhase::Backlog);
         other.workspace_name = "other_ws".into();
-        state.apply_ticket_upsert(other);
+        let _ = state.apply_surface_upsert(other);
         assert_eq!(
             state.tickets.len(),
             1,
@@ -1836,16 +1686,93 @@ mod tests {
         );
 
         let ticket = make_ticket("T-1", TicketPhase::InDevelopment);
-        state.apply_ticket_upsert(ticket.clone());
+        let _ = state.apply_surface_upsert(ticket.clone());
         assert_eq!(state.tickets.len(), 2);
-        state.apply_ticket_upsert(ticket);
+        let _ = state.apply_surface_upsert(ticket);
         assert_eq!(state.tickets.len(), 2);
+    }
 
-        let mut archived = make_ticket("T-1", TicketPhase::Done);
-        archived.is_archived = true;
-        state.apply_ticket_upsert(archived);
+    #[test]
+    fn an_older_upsert_never_clobbers_a_newer_cached_ticket() {
+        let mut state = BoardState::new();
+        let mut fresh = make_ticket("T-1", TicketPhase::InDevelopment);
+        fresh.updated_at = "2026-01-01T10:00:05+00:00".to_string();
+        let _ = state.apply_surface_upsert(fresh);
+        let mut outdated = make_ticket("T-1", TicketPhase::Backlog);
+        outdated.updated_at = "2026-01-01T10:00:00+00:00".to_string();
+        let _ = state.apply_surface_upsert(outdated);
+        assert_eq!(state.tickets[0].phase, TicketPhase::InDevelopment);
+
+        let mut newer = make_ticket("T-1", TicketPhase::Done);
+        newer.updated_at = "2026-01-01T10:00:09+00:00".to_string();
+        let _ = state.apply_surface_upsert(newer);
+        assert_eq!(state.tickets[0].phase, TicketPhase::Done);
+    }
+
+    #[test]
+    fn ticket_deleted_removes_and_records_the_id() {
+        let mut state = BoardState::new();
+        let _ = state.apply_surface_upsert(make_ticket("T-1", TicketPhase::Backlog));
+        let _ = state.update(BoardMessage::SurfaceEvent(SurfaceEvent::TicketDeleted {
+            ticket_id: "T-1".to_string(),
+        }));
+        assert!(state.tickets.is_empty());
+        assert!(state.delta_removed_ids.contains("T-1"));
+    }
+
+    #[test]
+    fn an_older_snapshot_never_clobbers_a_newer_refresh() {
+        let mut state = BoardState::new();
+        let mut fresh = make_ticket("T-1", TicketPhase::Queued);
+        fresh.updated_at = "2026-01-01T10:00:05+00:00".to_string();
+        let generation = state.board_generation;
+        let _ = state.update(BoardMessage::Refreshed {
+            tickets: vec![fresh],
+            generation,
+        });
+        let mut stale = make_ticket("T-1", TicketPhase::Backlog);
+        stale.updated_at = "2026-01-01T10:00:00+00:00".to_string();
+        let _ = state.update(BoardMessage::Snapshot(BoardSnapshot {
+            tickets: vec![stale],
+        }));
         assert_eq!(state.tickets.len(), 1);
-        assert!(state.tickets.iter().all(|t| t.id != "T-1"));
+        assert_eq!(state.tickets[0].phase, TicketPhase::Queued);
+        assert!(state.load_state.has_loaded());
+    }
+
+    #[test]
+    fn a_lag_recovery_snapshot_replaces_and_clears_removed_ids() {
+        let mut state = BoardState::new();
+        state.delta_removed_ids.insert("T-old".to_string());
+        state.replace_on_refresh = true;
+        let _ = state.update(BoardMessage::Snapshot(BoardSnapshot {
+            tickets: vec![make_ticket("T-1", TicketPhase::Queued)],
+        }));
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.tickets[0].id, "T-1");
+        assert!(state.delta_removed_ids.is_empty());
+        assert!(!state.replace_on_refresh);
+        assert!(state.load_state.has_loaded());
+    }
+
+    #[test]
+    fn a_subscription_recovery_snapshot_replaces_the_board() {
+        let mut state = BoardState::new();
+        let _ = state.apply_surface_upsert(make_ticket("T-gone", TicketPhase::Queued));
+        let _ = state.update(BoardMessage::SubscriptionError("stream lost".to_string()));
+        let in_flight = state.board_generation;
+        let _ = state.update(BoardMessage::Snapshot(BoardSnapshot {
+            tickets: vec![make_ticket("T-kept", TicketPhase::Queued)],
+        }));
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.tickets[0].id, "T-kept");
+        // A refresh started before the authoritative snapshot must not land after it.
+        let _ = state.update(BoardMessage::Refreshed {
+            tickets: vec![make_ticket("T-gone", TicketPhase::Queued)],
+            generation: in_flight,
+        });
+        assert_eq!(state.tickets.len(), 1);
+        assert_eq!(state.tickets[0].id, "T-kept");
     }
 
     #[test]
@@ -1873,50 +1800,5 @@ mod tests {
         });
         assert!(state.load_state.error().is_none());
         assert!(state.load_state.has_loaded());
-    }
-
-    #[test]
-    fn queued_workspaces_come_from_the_listed_board() {
-        let cases = [
-            (
-                "derived from the listed queued tickets",
-                vec![ticket_in("ws1", "t1", TicketPhase::Queued, false)],
-                false,
-                vec!["ws1"],
-            ),
-            (
-                "derived and deduped across workspaces",
-                vec![
-                    ticket_in("ws1", "t1", TicketPhase::Queued, false),
-                    ticket_in("ws1", "t2", TicketPhase::Queued, false),
-                    ticket_in("ws2", "t3", TicketPhase::Queued, false),
-                    ticket_in("ws3", "t4", TicketPhase::Planning, false),
-                ],
-                false,
-                vec!["ws1", "ws2"],
-            ),
-            (
-                "an active search never contributes its workspaces",
-                vec![ticket_in("hidden", "t1", TicketPhase::Queued, false)],
-                true,
-                vec!["hidden"],
-            ),
-        ];
-
-        for (name, tickets, searching, expected) in cases {
-            let mut state = make_board_state();
-            state.tickets = tickets;
-            if searching {
-                // The bulk pause covers the listed board: the workspace set comes from
-                // `state.tickets`, never the search results.
-                state.search_query = super::super::common::SingleLineEditorState::new("foo");
-                state.search_results = vec![
-                    ticket_in("ws1", "t2", TicketPhase::Queued, false),
-                    ticket_in("ws2", "t3", TicketPhase::Queued, false),
-                ];
-            }
-            let workspaces: Vec<String> = state.queued_workspaces();
-            assert_eq!(workspaces, expected, "case {name}");
-        }
     }
 }

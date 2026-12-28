@@ -1,8 +1,8 @@
 //! Files the desktop chat composer attaches to a message.
 //!
-//! A send stages them as inbound media is staged — bytes copied into one directory under
-//! [`crate::staging::root`] — so the message carries the same `[IMAGE:…]` / `[VIDEO:…]` /
-//! `[FILE:…]` markers and `attachment_dirs` entry, with no channel-side special case.
+//! A picked, dropped or pasted file is held locally as a pending attachment until its bytes are
+//! uploaded to the head as a media object; the message then carries only the [`MediaRef`]. The
+//! preview stays a client-local detail.
 
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
@@ -14,7 +14,7 @@ use iced::{Alignment, ContentFit, Element, Length};
 
 use super::media_markers::{BoundedLruCache, CachedImage, cached_image};
 use super::theme;
-use crate::channels::MediaMarkerKind;
+use crate::surface::{MediaKind, MediaRef, MediaUpload, SurfaceOp};
 
 const CHIP_THUMB: f32 = 28.0;
 
@@ -39,46 +39,46 @@ pub(crate) enum Refusal {
     TooLarge(String),
 }
 
+/// An attachment already uploaded to the head: its media reference and the local preview.
 #[derive(Debug, Clone)]
 pub struct Attachment {
+    pub media: MediaRef,
+    pub preview: Preview,
+}
+
+/// A client-local preview of an attachment; never crosses the surface.
+#[derive(Debug, Clone)]
+pub enum Preview {
+    ImagePath(PathBuf),
+    #[cfg(target_os = "macos")]
+    ImageBytes(image::Handle),
+    None,
+}
+
+/// A file the user offered, before its bytes reach the head as a media object.
+#[derive(Debug, Clone)]
+pub struct PendingAttachment {
     pub name: String,
-    pub source: Source,
-    pub kind: Kind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
-    Image,
-    Video,
-    File,
-}
-
-impl Kind {
-    fn marker(self) -> MediaMarkerKind {
-        match self {
-            Self::Image => MediaMarkerKind::Image,
-            Self::Video => MediaMarkerKind::Video,
-            Self::File => MediaMarkerKind::File,
-        }
-    }
+    pub kind: MediaKind,
+    source: PendingSource,
 }
 
 #[derive(Debug, Clone)]
-pub enum Source {
+enum PendingSource {
     File(PathBuf),
-    /// Encoded image bytes with no file behind them — a pasted image, which only the macOS
-    /// pasteboard can hand over.
     #[cfg(target_os = "macos")]
-    Bytes(image::Handle),
+    Bytes(Vec<u8>),
 }
 
-/// Turn dropped or copied paths into attachments, naming the ones the size cap turned away; a
-/// folder, a device or a nameless path is skipped.
-pub(crate) fn intake(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<Attachment>, Vec<String>) {
+/// Turn dropped or copied paths into pending attachments, naming the ones the size cap turned away;
+/// a folder, a device or a nameless path is skipped.
+pub(crate) fn intake(
+    paths: impl IntoIterator<Item = PathBuf>,
+) -> (Vec<PendingAttachment>, Vec<String>) {
     let mut attachments = Vec::new();
     let mut refused = Vec::new();
     for path in paths {
-        match Attachment::from_path(&path) {
+        match PendingAttachment::from_path(&path) {
             Ok(attachment) => attachments.push(attachment),
             Err(Refusal::Ignored) => {}
             Err(Refusal::TooLarge(warning)) => refused.push(warning),
@@ -87,9 +87,9 @@ pub(crate) fn intake(paths: impl IntoIterator<Item = PathBuf>) -> (Vec<Attachmen
     (attachments, refused)
 }
 
-impl Attachment {
-    /// An attachment for a regular file; it can grow before the send, so [`stage`] re-applies the
-    /// cap.
+impl PendingAttachment {
+    /// A pending attachment for a regular file; it can grow before the upload, so [`upload`]
+    /// re-applies the cap.
     pub(crate) fn from_path(path: &Path) -> Result<Self, Refusal> {
         let (Some(metadata), Some(name)) = (
             path.metadata().ok().filter(std::fs::Metadata::is_file),
@@ -103,19 +103,21 @@ impl Attachment {
         // The delivery picture set decides, as on the receive path: an image here must be one
         // there.
         let kind = if crate::util::has_extension(path, crate::util::DELIVERABLE_IMAGE_EXTENSIONS) {
-            Kind::Image
+            MediaKind::Image
         } else if crate::util::is_video_extension(path) {
-            Kind::Video
+            MediaKind::Video
         } else {
-            Kind::File
+            MediaKind::File
         };
         Ok(Self {
             name: name.to_string(),
-            source: Source::File(path.to_path_buf()),
             kind,
+            source: PendingSource::File(path.to_path_buf()),
         })
     }
 
+    /// Encoded image bytes with no file behind them — a pasted image, which only the macOS
+    /// pasteboard can hand over.
     #[cfg(target_os = "macos")]
     pub(crate) fn from_image_bytes(name: String, bytes: Vec<u8>) -> Result<Self, String> {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > crate::util::FILE_MAX_BYTES {
@@ -123,94 +125,65 @@ impl Attachment {
         }
         Ok(Self {
             name,
-            source: Source::Bytes(image::Handle::from_bytes(bytes)),
-            kind: Kind::Image,
+            kind: MediaKind::Image,
+            source: PendingSource::Bytes(bytes),
         })
     }
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct Staged {
-    pub dirs: Vec<String>,
-    pub markers: String,
-}
-
-pub(crate) async fn stage(attachments: &[Attachment]) -> Result<Staged, String> {
-    let (dir, dir_name) = crate::staging::create_dir("gui")
-        .await
-        .map_err(|error| format!("Could not create the attachment folder: {error}"))?;
-    let mut markers = Vec::with_capacity(attachments.len());
-    for attachment in attachments {
-        match write_attachment(&dir, attachment).await {
-            Ok(path) => markers.push(format!(
-                "[{}:{}]",
-                attachment.kind.marker().token(),
-                path.display()
-            )),
-            Err(message) => {
-                let _ = tokio::fs::remove_dir_all(&dir).await;
-                return Err(message);
-            }
+/// Read and upload every pending attachment to the head, returning the ready attachments and the
+/// refusal messages for the ones that could not be read or uploaded.
+pub(crate) async fn upload(pending: Vec<PendingAttachment>) -> (Vec<Attachment>, Vec<String>) {
+    let mut ready = Vec::with_capacity(pending.len());
+    let mut refused = Vec::new();
+    for item in pending {
+        match upload_one(item).await {
+            Ok(attachment) => ready.push(attachment),
+            Err(message) => refused.push(message),
         }
     }
-    Ok(Staged {
-        dirs: vec![dir_name],
-        markers: markers.join("\n"),
-    })
+    (ready, refused)
 }
 
-/// Remove the staging directories of a send that never reached the pipeline, so a retry leaves no
-/// copy.
-pub(crate) async fn discard(dirs: &[String]) {
-    let root = crate::staging::root();
-    for dir in dirs {
-        let _ = tokio::fs::remove_dir_all(root.join(dir)).await;
-    }
-}
-
-/// Copy one attachment into `dir`, refusing anything over the file cap; the path is what the marker
-/// names.
-#[cfg(target_os = "macos")]
-async fn write_attachment(dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
-    match &attachment.source {
-        Source::File(source) => copy_file(dir, attachment, source).await,
-        Source::Bytes(image::Handle::Bytes(_, bytes)) => write_bytes(dir, attachment, bytes).await,
-        Source::Bytes(_) => Err("a pasted image is held as encoded bytes".to_string()),
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-async fn write_attachment(dir: &Path, attachment: &Attachment) -> Result<PathBuf, String> {
-    let Source::File(source) = &attachment.source;
-    copy_file(dir, attachment, source).await
-}
-
-async fn copy_file(dir: &Path, attachment: &Attachment, source: &Path) -> Result<PathBuf, String> {
-    let size = tokio::fs::metadata(source)
-        .await
-        .map_err(|error| format!("Could not read {}: {error}", attachment.name))?
-        .len();
-    if size > crate::util::FILE_MAX_BYTES {
-        return Err(too_large(&attachment.name));
-    }
-    let (file, path) = crate::util::create_unique_file(dir, &leaf_name(&attachment.name))
-        .await
-        .map_err(|error| format!("Could not attach {}: {error}", attachment.name))?;
-    drop(file);
-    tokio::fs::copy(source, &path)
-        .await
-        .map(|_| path)
-        .map_err(|error| format!("Could not attach {}: {error}", attachment.name))
-}
-
-#[cfg(target_os = "macos")]
-async fn write_bytes(dir: &Path, attachment: &Attachment, bytes: &[u8]) -> Result<PathBuf, String> {
+async fn upload_one(pending: PendingAttachment) -> Result<Attachment, String> {
+    let PendingAttachment { name, kind, source } = pending;
+    let bytes = match &source {
+        PendingSource::File(path) => {
+            let metadata = tokio::fs::metadata(path)
+                .await
+                .map_err(|error| format!("Could not read {name}: {error}"))?;
+            if metadata.len() > crate::util::FILE_MAX_BYTES {
+                return Err(too_large(&name));
+            }
+            tokio::fs::read(path)
+                .await
+                .map_err(|error| format!("Could not attach {name}: {error}"))?
+        }
+        #[cfg(target_os = "macos")]
+        PendingSource::Bytes(bytes) => bytes.clone(),
+    };
     if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > crate::util::FILE_MAX_BYTES {
-        return Err(too_large(&attachment.name));
+        return Err(too_large(&name));
     }
-    crate::util::write_unique_file(dir, &leaf_name(&attachment.name), bytes)
-        .await
-        .map_err(|error| format!("Could not attach {}: {error}", attachment.name))
+    let preview = match (&source, kind) {
+        (PendingSource::File(path), MediaKind::Image) => Preview::ImagePath(path.clone()),
+        #[cfg(target_os = "macos")]
+        (PendingSource::Bytes(bytes), MediaKind::Image) => {
+            Preview::ImageBytes(image::Handle::from_bytes(bytes.clone()))
+        }
+        _ => Preview::None,
+    };
+    let media = super::surface_client::request(SurfaceOp::MediaUpload(MediaUpload {
+        kind,
+        name: name.clone(),
+        mime: None,
+        bytes,
+    }))
+    .await
+    .map_err(|error| format!("Could not attach {name}: {error}"))?
+    .into_media_upload()
+    .map_err(|error| format!("Could not attach {name}: {error}"))?;
+    Ok(Attachment { media, preview })
 }
 
 fn too_large(name: &str) -> String {
@@ -218,16 +191,6 @@ fn too_large(name: &str) -> String {
         "{name} is too large to attach (maximum {} MB)",
         crate::util::FILE_MAX_BYTES / (1024 * 1024)
     )
-}
-
-/// A single plain path component for `raw`: marker- and path-safe, never a directory step.
-fn leaf_name(raw: &str) -> String {
-    let sanitized = crate::util::neutralized_name(raw);
-    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
-        "attachment".to_string()
-    } else {
-        sanitized
-    }
 }
 
 static FILE_PREVIEWS: LazyLock<Mutex<BoundedLruCache<PathBuf, CachedImage>>> =
@@ -245,11 +208,11 @@ static PASTED_PREVIEWS: LazyLock<Mutex<BoundedLruCache<iced::advanced::image::Id
     reason = "a tile is a couple of hundred pixels wide"
 )]
 fn preview(attachment: &Attachment) -> Option<(image::Handle, f32)> {
-    if attachment.kind != Kind::Image {
+    if attachment.media.kind != MediaKind::Image {
         return None;
     }
-    let handle = match &attachment.source {
-        Source::File(path) => {
+    let handle = match &attachment.preview {
+        Preview::ImagePath(path) => {
             // It can move or grow before the send, so the cap is read again.
             let metadata = std::fs::metadata(path).ok()?;
             if !metadata.is_file() || metadata.len() > crate::util::FILE_MAX_BYTES {
@@ -260,12 +223,13 @@ fn preview(attachment: &Attachment) -> Option<(image::Handle, f32)> {
             })
         }
         #[cfg(target_os = "macos")]
-        Source::Bytes(handle) => {
+        Preview::ImageBytes(handle) => {
             let image::Handle::Bytes(_, bytes) = handle else {
                 return None;
             };
             cached_image(&PASTED_PREVIEWS, &handle.id(), || decode(bytes))
         }
+        Preview::None => return None,
     }?;
     let width = match &handle {
         image::Handle::Rgba { width, .. } => *width,
@@ -300,9 +264,10 @@ fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 /// The composer chip for one attachment: a picture tile when it can be previewed, else the file
 /// chip.
 pub(crate) fn chip<'a, M: Clone + 'a>(attachment: &'a Attachment, remove: M) -> Element<'a, M> {
+    let name = attachment.media.name.as_str();
     match preview(attachment) {
-        Some((handle, width)) => picture_tile(handle, width, &attachment.name, remove),
-        None => file_chip(&attachment.name, remove),
+        Some((handle, width)) => picture_tile(handle, width, name, remove),
+        None => file_chip(name, remove),
     }
 }
 
@@ -384,13 +349,13 @@ mod tests {
         let attach = |name: &str| {
             let path = dir.path().join(name);
             std::fs::write(&path, b"x").unwrap();
-            Attachment::from_path(&path).unwrap().kind
+            PendingAttachment::from_path(&path).unwrap().kind
         };
         for ext in crate::util::DELIVERABLE_IMAGE_EXTENSIONS {
-            assert_eq!(attach(&format!("photo.{ext}")), Kind::Image, "{ext}");
+            assert_eq!(attach(&format!("photo.{ext}")), MediaKind::Image, "{ext}");
         }
         for ext in ["gif", "bmp", "heic", "heif"] {
-            assert_eq!(attach(&format!("picture.{ext}")), Kind::File, "{ext}");
+            assert_eq!(attach(&format!("picture.{ext}")), MediaKind::File, "{ext}");
         }
     }
 

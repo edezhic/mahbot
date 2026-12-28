@@ -210,6 +210,7 @@ pub async fn check_once() {
         "Speech model integrity checked in {:.1}s",
         started.elapsed().as_secs_f64()
     );
+    crate::runtime_events::publish_voice();
 }
 
 /// A file at its pinned size and not known wrong is kept; the missing, mis-sized or known-wrong

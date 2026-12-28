@@ -142,6 +142,8 @@ pub mod window_requests;
 
 // The operation channel a `mahbot` command line carries into the live instance.
 pub mod cli;
+
+pub(crate) mod surface;
 // Loading and substitution for the embedded prompt assets.
 pub(crate) mod prompt;
 
@@ -471,12 +473,14 @@ pub enum ChatEvent {
         direction: ChatDirection,
         timestamp: String,
         channel: String,
+        /// The row's stored status (`queued`, `done`, …), matching a history read.
+        status: String,
         /// The sender conversation's role (`Conversation::role()`), absent for user/system rows.
         role: Option<String>,
         workspace: String,
-        /// Optional local optimistic bubble id the GUI sender generated (a negative number in a
-        /// separate local range, so it never collides with a stored row id).
-        optimistic_id: Option<i64>,
+        /// The sender's correlation key (the surface's idempotency key) when this message answers
+        /// an optimistic bubble, so the subscriber can reconcile it.
+        correlation: Option<String>,
         /// The message being replied to (a thread link), if any.
         reply_to: Option<i64>,
     },
@@ -493,10 +497,6 @@ pub static CHAT_BROADCAST: OnceLock<broadcast::Sender<ChatEvent>> = OnceLock::ne
 
 /// Global sender for the pipeline message channel, set by `init_message_pipeline`.
 pub static MESSAGE_TX: OnceLock<tokio::sync::mpsc::Sender<channels::ChannelMessage>> =
-    OnceLock::new();
-
-/// Global sender for GUI-to-channel messages, drained by `GuiChannel::listen()` into the pipeline.
-pub static GUI_MESSAGE_TX: OnceLock<tokio::sync::mpsc::UnboundedSender<channels::ChannelMessage>> =
     OnceLock::new();
 
 #[derive(

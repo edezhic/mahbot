@@ -190,13 +190,6 @@ pub(crate) fn ticket_sender() -> &'static tokio::sync::broadcast::Sender<ChangeE
     })
 }
 
-/// For `gui::common::broadcast_stream_producer`.
-#[must_use]
-pub(crate) fn ticket_sender_lock() -> &'static OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>>
-{
-    &TICKET_SENDER
-}
-
 // Dedicated per-table sender slots for the GUI subscription helper, each on the SAME channel as its
 // [`TABLES`] entry (see [`init_table_sender`]).
 static WORKSPACE_SENDER: OnceLock<tokio::sync::broadcast::Sender<ChangeEvent>> = OnceLock::new();

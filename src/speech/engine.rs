@@ -192,8 +192,9 @@ pub(crate) fn is_transcriber_failed() -> bool {
     TRANSCRIBER.is_failed()
 }
 
-pub(crate) fn retry_transcription() {
-    TRANSCRIBER.retry();
+/// Whether the full recognition engine is currently loaded.
+pub(crate) fn is_transcriber_loaded() -> bool {
+    TRANSCRIBER.is_loaded()
 }
 
 /// Demand the full engine now: its load overlaps the recording instead of delaying the end.

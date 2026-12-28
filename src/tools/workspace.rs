@@ -10,18 +10,13 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
-use crate::pipeline::board::{TicketPhase, store as board_store};
+use crate::pipeline::board::{
+    add_ticket_comment, managed_board_ticket, managed_board_tickets, managed_workspace,
+};
 use crate::tools::ToolAnswer;
 use crate::workspace_profile;
 use crate::workspace_profile::{Profile, Runs, Slot, SlotRole};
 use crate::{Role, Tool, Workspace, WorkspaceStatus};
-
-/// The tool's own character budget, because the framework's ~5000-character truncation is off for
-/// it: `board` and the shortened `ticket` view bound themselves, and a character cap is needed
-/// alongside [`BOARD_LINE_LIMIT`] since a title, a description and a comment are all unbounded.
-/// `ticket` with `full: true` is exempt.
-const OUTPUT_CHAR_LIMIT: usize = 24_000;
-const BOARD_LINE_LIMIT: usize = 100;
 
 /// The most of one criteria text the read-back prints, in characters; a longer one is omitted with
 /// a pointer.
@@ -222,52 +217,6 @@ fn write_address<'a>(args: &'a serde_json::Value, action: &str) -> anyhow::Resul
         ));
     }
     Ok(None)
-}
-
-/// Resolve `name` to a managed workspace — never a personal or `personal:*` row. A miss names the
-/// live set, since the admin's context block may predate an add or a delete.
-async fn managed_workspace(name: &str) -> anyhow::Result<Workspace> {
-    let name = name.trim();
-    let workspaces = crate::users::managed_workspaces().await?;
-    if let Some(ws) = workspaces.iter().find(|ws| ws.name == name) {
-        return Ok(ws.clone());
-    }
-    let managed = if workspaces.is_empty() {
-        "none".to_string()
-    } else {
-        workspaces
-            .iter()
-            .map(|ws| ws.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    Err(if crate::users::is_personal_workspace(name) {
-        anyhow!(
-            "'{name}' is a personal space, not a managed workspace — personal spaces have \
-             no pipeline and no board; managed workspaces: {managed}"
-        )
-    } else {
-        anyhow!(
-            "No managed workspace exists under the name '{name}' — managed workspaces: {managed}"
-        )
-    })
-}
-
-/// Resolve a full `<workspace>-<number>` ticket id, refusing other spellings with the expected
-/// form.
-async fn managed_ticket_id(raw: &str) -> anyhow::Result<String> {
-    // Only the full spelling works here: this tool is bound to no workspace, unlike the manager's
-    // own ticket tools.
-    let id = raw.trim();
-    let Ok((Some(prefix), _)) = crate::tools::ticket::parse_ticket_id(id) else {
-        return Err(anyhow!(
-            "Ticket id '{id}' is not a full '<workspace>-<number>' id — `ticket` and `comment` \
-             are addressed by a ticket's full id, which already carries its workspace."
-        ));
-    };
-    // A prefix that is not a managed workspace is refused as an unknown workspace.
-    managed_workspace(prefix).await?;
-    Ok(id.to_string())
 }
 
 /// The managed workspaces, one line each.
@@ -861,105 +810,31 @@ async fn set_pipelines_paused(
 /// List the live tickets of the managed workspaces, optionally narrowed to one workspace and/or
 /// phase.
 async fn list_board(only: Option<&str>, phase: Option<&str>) -> anyhow::Result<String> {
-    let workspaces = crate::users::managed_workspaces().await?;
-    let phase_filter = match phase {
-        Some(s) if s.eq_ignore_ascii_case("archived") => {
-            anyhow::bail!(
-                "Archived tickets are never listed — archiving is a one-way visibility switch that hides a ticket from every listing, and a single archived ticket stays readable with `ticket` by its id."
-            );
-        }
-        // `TicketPhase::from_str`'s error already lists the valid phases.
-        Some(s) => Some(s.parse::<TicketPhase>()?),
-        None => None,
-    };
-    let only = match only {
-        Some(name) => Some(managed_workspace(name).await?.name),
-        None => None,
-    };
-    let mut tickets = board_store().list_all_tickets(None, phase_filter).await?;
-    tickets.retain(|t| {
-        workspaces.iter().any(|ws| ws.name == t.workspace_name)
-            && only.as_ref().is_none_or(|name| name == &t.workspace_name)
-    });
-    if tickets.is_empty() {
-        return Ok("No tickets found.".to_string());
-    }
-    let total = tickets.len();
-    let mut lines = Vec::new();
-    let mut chars = 0;
-    for t in &tickets {
-        let mut line = t.short_display();
-        let line_chars = line.chars().count();
-        if !lines.is_empty()
-            && (lines.len() == BOARD_LINE_LIMIT || chars + line_chars > OUTPUT_CHAR_LIMIT)
-        {
-            break;
-        }
-        // The first line is always shown — never "the first 0 of N tickets" — so a line over the
-        // whole budget is cut.
-        if line_chars > OUTPUT_CHAR_LIMIT {
-            line = crate::util::cut_chars(&line, OUTPUT_CHAR_LIMIT);
-            chars += OUTPUT_CHAR_LIMIT + 1;
-        } else {
-            chars += line_chars + 1;
-        }
-        lines.push(line);
-    }
-    let shown = lines.len();
-    let mut out = String::from("Tickets:\n");
-    for line in &lines {
-        let _ = writeln!(out, "{line}");
-    }
-    if shown < total {
-        let _ = write!(
-            out,
-            "\n(partial listing: showing the first {shown} of {total} tickets — \
-             narrow it with `phase`, name a single `workspace`, or read one ticket with `ticket`.)"
-        );
-    }
-    Ok(out)
+    let phase_filter = crate::pipeline::board::parse_board_phase(phase)?;
+    let tickets = managed_board_tickets(only, phase_filter).await?;
+    Ok(crate::pipeline::board::render_board_listing(&tickets))
 }
 
 /// Read one ticket by its full id. The default is the shortened form, whoever filed it.
 async fn show_ticket(ticket_id: &str, full: bool) -> anyhow::Result<String> {
-    let id = managed_ticket_id(ticket_id).await?;
-    let Some(ticket) = board_store().get_ticket(&id).await? else {
+    let (id, ticket) = managed_board_ticket(ticket_id).await?;
+    let Some(ticket) = ticket else {
         return Err(anyhow!("Ticket {id} not found."));
     };
-    if full {
-        return Ok(ticket.detailed_display());
-    }
-    let shortened = ticket.detailed_display_limited();
-    // The newest comments come back in full, so this still bounds a huge one; `full: true` is the
-    // unbounded read.
-    if shortened.chars().count() <= OUTPUT_CHAR_LIMIT {
-        return Ok(shortened);
-    }
-    Ok(format!(
-        "{}\n(shortened view cut short — pass `full: true` for the ticket whole and unclipped.)",
-        crate::util::cut_chars(&shortened, OUTPUT_CHAR_LIMIT)
-    ))
+    Ok(crate::pipeline::board::render_ticket(&ticket, full))
 }
 
 /// Leave a clarification note on a ticket. Refused when the ticket does not exist.
 async fn add_note(ticket_id: &str, content: &str) -> anyhow::Result<String> {
-    anyhow::ensure!(
-        !content.trim().is_empty(),
-        "usage: \"content\" is empty — hint: pass the note's text to leave on the ticket"
-    );
-    let id = managed_ticket_id(ticket_id).await?;
-    if board_store().get_ticket_phase(&id).await?.is_none() {
-        return Err(anyhow!("Ticket {id} not found — no note was left."));
-    }
-    board_store()
-        .add_comment(&id, Role::Assistant.as_str(), None, content)
-        .await?;
+    let id = add_ticket_comment(ticket_id, content, Role::Assistant.as_str(), true).await?;
     Ok(format!("Note added to ticket {id} as 'assistant'."))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::pipeline::board::TicketPhase;
+    use crate::pipeline::board::store as board_store;
 
     fn tool_args(action: &str, name: Option<&str>) -> serde_json::Value {
         match name {

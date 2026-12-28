@@ -371,6 +371,7 @@ fn read_config_kv_inner(
                 params: vec![crate::db::ipc::WireValue::Text(key.to_string())],
                 call: None,
                 takeover: false,
+                surface: None,
             };
             let resp = crate::db::ipc::ipc_query_sync(storage_root, &req, read)?;
             if let Some(err) = &resp.error {

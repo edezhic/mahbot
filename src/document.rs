@@ -89,9 +89,23 @@ pub(crate) fn left_out_pictures_note(delivered: usize, total: usize, cap: usize)
 /// Body of the note pointing at the file `path` holding extracted text too long to inline.
 #[must_use]
 pub(crate) fn spilled_text_note(chars: usize, path: &Path) -> String {
+    spilled_text_sentence(chars, &format!("to {}", path.display()))
+}
+/// The same note naming only the sidecar's file name, for the chat bubble: no head path crosses
+/// the surface.
+#[must_use]
+pub(crate) fn spilled_text_display_note(chars: usize, path: &Path) -> String {
+    spilled_text_sentence(
+        chars,
+        &format!(
+            "as {}",
+            crate::util::file_name_or_path(&path.to_string_lossy())
+        ),
+    )
+}
+fn spilled_text_sentence(chars: usize, location: &str) -> String {
     format!(
-        "the extracted text is too long to inline ({chars} characters); the full text was saved to {} — read that file.",
-        path.display()
+        "the extracted text is too long to inline ({chars} characters); the full text was saved {location} — read that file."
     )
 }
 

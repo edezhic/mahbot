@@ -5,7 +5,7 @@ use crate::db::{self, IntoParams, TxGuard, Value};
 use anyhow::{Context, Result};
 use chrono::{Duration, Utc};
 use futures_util::future::join_all;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write;
 use std::sync::LazyLock;
@@ -211,7 +211,7 @@ pub(crate) struct TicketParams {
     pub label: TicketLabel,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TicketComment {
     pub role: String,
     /// The custom role that left the comment, snapshotted at work time; `None` is the shipped role.
@@ -255,7 +255,7 @@ impl TicketComment {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Ticket {
     pub id: String,
     pub title: String,
@@ -427,7 +427,18 @@ impl Ticket {
 ///
 /// Stated once at creation and never updated. Prefixed to every pipeline commit subject and stored
 /// as lowercase snake_case matching the DB column values.
-#[derive(Debug, Clone, Copy, PartialEq, strum::Display, strum::AsRefStr, strum::EnumIter)]
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Serialize,
+    Deserialize,
+    strum::Display,
+    strum::AsRefStr,
+    strum::EnumIter,
+)]
+#[serde(rename_all = "snake_case")]
 #[strum(serialize_all = "snake_case")]
 pub enum TicketLabel {
     Feat,
@@ -442,6 +453,84 @@ impl TicketLabel {
     pub(crate) fn commit_prefix(self) -> String {
         format!("[{self}] ")
     }
+}
+
+/// The board output's character budget: `board` and the shortened `ticket` view bound themselves,
+/// alongside [`BOARD_LINE_LIMIT`] since a title, a description and a comment are all unbounded.
+/// `ticket` with `full: true` is exempt.
+const OUTPUT_CHAR_LIMIT: usize = 24_000;
+const BOARD_LINE_LIMIT: usize = 100;
+
+/// Parse a board `--phase` value: `archived` is refused, any other word must be a phase token.
+pub(crate) fn parse_board_phase(phase: Option<&str>) -> Result<Option<TicketPhase>> {
+    match phase {
+        Some(s) if s.eq_ignore_ascii_case("archived") => {
+            anyhow::bail!(
+                "Archived tickets are never listed — archiving is a one-way visibility switch that hides a ticket from every listing, and a single archived ticket stays readable with `ticket` by its id."
+            );
+        }
+        // `TicketPhase::from_str`'s error already lists the valid phases.
+        Some(s) => Ok(Some(s.parse::<TicketPhase>()?)),
+        None => Ok(None),
+    }
+}
+
+/// Render the board listing from the tickets the head returned.
+pub(crate) fn render_board_listing(tickets: &[Ticket]) -> String {
+    if tickets.is_empty() {
+        return "No tickets found.".to_string();
+    }
+    let total = tickets.len();
+    let mut lines = Vec::new();
+    let mut chars = 0;
+    for t in tickets {
+        let mut line = t.short_display();
+        let line_chars = line.chars().count();
+        if !lines.is_empty()
+            && (lines.len() == BOARD_LINE_LIMIT || chars + line_chars > OUTPUT_CHAR_LIMIT)
+        {
+            break;
+        }
+        // The first line is always shown — never "the first 0 of N tickets" — so a line over the
+        // whole budget is cut.
+        if line_chars > OUTPUT_CHAR_LIMIT {
+            line = crate::util::cut_chars(&line, OUTPUT_CHAR_LIMIT);
+            chars += OUTPUT_CHAR_LIMIT + 1;
+        } else {
+            chars += line_chars + 1;
+        }
+        lines.push(line);
+    }
+    let shown = lines.len();
+    let mut out = String::from("Tickets:\n");
+    for line in &lines {
+        let _ = writeln!(out, "{line}");
+    }
+    if shown < total {
+        let _ = write!(
+            out,
+            "\n(partial listing: showing the first {shown} of {total} tickets — \
+             narrow it with `phase`, name a single `workspace`, or read one ticket with `ticket`.)"
+        );
+    }
+    out
+}
+
+/// Render one ticket in the CLI's `ticket` form.
+pub(crate) fn render_ticket(ticket: &Ticket, full: bool) -> String {
+    if full {
+        return ticket.detailed_display();
+    }
+    let shortened = ticket.detailed_display_limited();
+    // The newest comments come back in full, so this still bounds a huge one; `full: true` is the
+    // unbounded read.
+    if shortened.chars().count() <= OUTPUT_CHAR_LIMIT {
+        return shortened;
+    }
+    format!(
+        "{}\n(shortened view cut short — pass `full: true` for the ticket whole and unclipped.)",
+        crate::util::cut_chars(&shortened, OUTPUT_CHAR_LIMIT)
+    )
 }
 
 /// Comma-joined display names of every enum variant, for `FromStr` refusal messages.
@@ -485,6 +574,7 @@ impl std::str::FromStr for TicketLabel {
     Copy,
     PartialEq,
     Serialize,
+    Deserialize,
     strum::Display,
     strum::AsRefStr,
     strum::IntoStaticStr,
@@ -1571,24 +1661,6 @@ impl BoardStore {
         prepared.execute_and_cancel(&self.conn).await
     }
 
-    /// Move all non-archived Queued tickets in the workspace to Planning. Returns how many moved.
-    pub(crate) async fn drain_queued_to_planning(
-        &self,
-        workspace_name: &str,
-        actor: &str,
-    ) -> Result<u64> {
-        let workspace_name = workspace_name.to_string();
-        let actor = actor.to_string();
-        crate::db::write_tx(&self.conn, move |tx| {
-            let workspace_name = workspace_name.clone();
-            let actor = actor.clone();
-            Box::pin(
-                async move { Self::drain_queued_to_planning_tx(tx, &workspace_name, &actor).await },
-            )
-        })
-        .await
-    }
-
     /// Move all non-archived Queued tickets in the workspace to Planning inside the caller's
     /// transaction — the circuit breaker's drain, atomic with the trip. Returns how many moved.
     pub(crate) async fn drain_queued_to_planning_tx(
@@ -1840,6 +1912,121 @@ fn board_diff_stat(ticket: &Ticket, wip_stats: &HashMap<String, (i64, i64)>) -> 
     } else {
         None
     }
+}
+
+/// `None` for a bare number, `Some(prefix)` for `{prefix}-{seq}`; the shape mirrors
+/// `workspace::validate_name`. The second element is always the digit sequence; a prefixed id's
+/// full form is the trimmed raw text.
+pub(crate) fn parse_ticket_id(raw: &str) -> Result<(Option<&str>, &str)> {
+    let id = raw.trim();
+    anyhow::ensure!(!id.is_empty(), "Ticket ID must not be empty");
+    let seq_ok = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    if seq_ok(id) {
+        return Ok((None, id));
+    }
+    if let Some((prefix, seq)) = id.rsplit_once('-') {
+        let prefix_ok = prefix.starts_with(|c: char| c.is_ascii_alphabetic())
+            && prefix.chars().all(|c| c.is_ascii_alphabetic() || c == '_');
+        if prefix_ok && seq_ok(seq) {
+            return Ok((Some(prefix), seq));
+        }
+    }
+    anyhow::bail!("Invalid ticket ID '{id}' — expected a bare number or '<workspace>-<number>'")
+}
+
+/// Resolve `name` to a managed workspace — never a personal or `personal:*` row. A miss names the
+/// live set, since the admin's context block may predate an add or a delete.
+pub(crate) async fn managed_workspace(name: &str) -> Result<crate::Workspace> {
+    let name = name.trim();
+    let workspaces = crate::users::managed_workspaces().await?;
+    if let Some(ws) = workspaces.iter().find(|ws| ws.name == name) {
+        return Ok(ws.clone());
+    }
+    let managed = if workspaces.is_empty() {
+        "none".to_string()
+    } else {
+        workspaces
+            .iter()
+            .map(|ws| ws.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(if crate::users::is_personal_workspace(name) {
+        anyhow::anyhow!(
+            "'{name}' is a personal space, not a managed workspace — personal spaces have \
+             no pipeline and no board; managed workspaces: {managed}"
+        )
+    } else {
+        anyhow::anyhow!(
+            "No managed workspace exists under the name '{name}' — managed workspaces: {managed}"
+        )
+    })
+}
+
+/// Resolve a full `<workspace>-<number>` ticket id, refusing other spellings with the expected
+/// form.
+pub(crate) async fn managed_ticket_id(raw: &str) -> Result<String> {
+    let id = raw.trim();
+    let Ok((Some(prefix), _)) = parse_ticket_id(id) else {
+        return Err(anyhow::anyhow!(
+            "Ticket id '{id}' is not a full '<workspace>-<number>' id — `ticket` and `comment` \
+             are addressed by a ticket's full id, which already carries its workspace."
+        ));
+    };
+    managed_workspace(prefix).await?;
+    Ok(id.to_string())
+}
+
+/// The live tickets of the managed workspaces, optionally narrowed to one workspace and/or phase.
+pub(crate) async fn managed_board_tickets(
+    only: Option<&str>,
+    phase: Option<TicketPhase>,
+) -> Result<Vec<Ticket>> {
+    let workspaces = crate::users::managed_workspaces().await?;
+    let only = match only {
+        Some(name) => Some(managed_workspace(name).await?.name),
+        None => None,
+    };
+    let mut tickets = store().list_all_tickets(None, phase).await?;
+    tickets.retain(|t| {
+        workspaces.iter().any(|ws| ws.name == t.workspace_name)
+            && only.as_ref().is_none_or(|name| name == &t.workspace_name)
+    });
+    Ok(tickets)
+}
+
+/// Resolve a full managed ticket id and read the ticket.
+pub(crate) async fn managed_board_ticket(raw: &str) -> Result<(String, Option<Ticket>)> {
+    let id = managed_ticket_id(raw).await?;
+    let ticket = store().get_ticket(&id).await?;
+    Ok((id, ticket))
+}
+
+/// Leave a comment on a ticket after validating its content and existence; returns the resolved
+/// ticket id. `author` is the stored role label (`user:<account>` for the CLI/GUI surface,
+/// `assistant` for the agent-facing workspace tool).
+pub(crate) async fn add_ticket_comment(
+    raw_ticket_id: &str,
+    content: &str,
+    author: &str,
+    managed_only: bool,
+) -> Result<String> {
+    anyhow::ensure!(
+        !content.trim().is_empty(),
+        "usage: \"content\" is empty — hint: pass the note's text to leave on the ticket"
+    );
+    let ticket_id = if managed_only {
+        managed_ticket_id(raw_ticket_id).await?
+    } else {
+        raw_ticket_id.trim().to_string()
+    };
+    if store().get_ticket_phase(&ticket_id).await?.is_none() {
+        anyhow::bail!("Ticket {ticket_id} not found — no note was left.");
+    }
+    store()
+        .add_comment(&ticket_id, author, None, content)
+        .await?;
+    Ok(ticket_id)
 }
 
 /// The uncommitted working-tree diff stat for every workspace that holds a WIP ticket, computed at

@@ -1,11 +1,13 @@
 //! Git diff parsing — unified diff output into structured data. The subprocess wrappers live in
 //! [`crate::git::commands`].
 
+use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::util::unquote_c_style;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffFileStatus {
     Modified,
     Added,
@@ -13,13 +15,14 @@ pub enum DiffFileStatus {
     Renamed,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffContent {
     Parseable,
     Binary,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffFile {
     pub path: String,
     pub old_path: Option<String>,
@@ -47,14 +50,14 @@ impl DiffFile {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffHunk {
     /// The hunk header line, e.g. "@@ -10,7 +10,9 @@ fn main() {
     pub header: String,
     pub lines: Vec<DiffLine>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffLine {
     pub kind: DiffLineKind,
     pub old_line_number: Option<usize>,
@@ -63,7 +66,8 @@ pub struct DiffLine {
     pub content: String,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum DiffLineKind {
     Added,
     Removed,

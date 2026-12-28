@@ -421,17 +421,22 @@ pub(crate) async fn perform_deliveries(deliveries: Vec<Delivery>) {
                     continue;
                 };
                 let workspace = crate::users::personal_workspace_name(user);
-                let created_at = crate::agent_messages::get(&crate::session::store().conn, row_id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .map_or_else(crate::db::now, |row| row.created_at);
+                let (created_at, status) =
+                    crate::agent_messages::get(&crate::session::store().conn, row_id)
+                        .await
+                        .ok()
+                        .flatten()
+                        .map_or_else(
+                            || (crate::db::now(), String::new()),
+                            |row| (row.created_at, row.status.as_str().to_string()),
+                        );
                 crate::channels::broadcast_chat_event(
                     row_id,
                     user,
                     &delivery.text,
                     crate::ChatDirection::Agent,
                     &delivery.channel,
+                    &status,
                     delivery.role.clone(),
                     &workspace,
                     None,

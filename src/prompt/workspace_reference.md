@@ -88,8 +88,9 @@ Bracketed fields are the ones the action reads.
   ticket is shortened by default — description cut at 500 characters, the three newest comments in
   full and older ones at 200 — and `full: true` is it whole and unclipped; the heaviest tickets
   carry hundreds of kilobytes of comments. An archived ticket is still readable here by its id.
-- `comment` (`ticket_id`, `content`) — leave a clarification note on a ticket by its full id, as
-  `assistant`: an ordinary comment in that ticket's thread. One left while an agent works on the
+- `comment` (`ticket_id`, `content`) — leave a clarification note on a ticket by its full id: an
+  ordinary comment in that ticket's thread. This tool leaves it as `assistant`; the terminal's
+  `mahbot workspace comment` leaves it as the admin account. One left while an agent works on the
   ticket reaches it at the start of its next round without interrupting it; otherwise it waits in
   the thread until the ticket is next worked on. It never advances, blocks, cancels or unblocks a
   ticket, never changes a phase or a prerequisite, and cannot be edited or removed afterwards — so

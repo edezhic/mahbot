@@ -1,12 +1,19 @@
 //! Home page — native GUI chat with the Assistant in the admin's personal workspace.
+//!
+//! Everything the page reads or changes travels through the typed surface boundary: history and
+//! sends by request, live messages, typing and voice availability by subscription. Only local
+//! state (drafts, the composer, attachment previews) stays in this process.
 
 use crate::ChatDirection;
 use crate::Role;
-use crate::audio::voice::RecordingEvent;
-use crate::chat::ChatMessage;
+use crate::audio::voice::ClientRecorder;
+use crate::surface::{
+    ChatHistoryQuery, ChatMessage, ChatSendOutcome, ChatSendRequest, ChatSnapshot, MediaKind,
+    MediaRef, MediaUpload, MessagePart, SubscriptionTopic, SurfaceEvent, SurfaceOp,
+    SurfaceSnapshot, VoiceAvailability,
+};
 use crate::util::normalize_reply_text;
 use chrono::{DateTime, Utc};
-use futures_util::SinkExt;
 use iced::widget::rule;
 use iced::widget::{
     Column, Id, Space, button, column, container, mouse_area, row, scrollable, text, tooltip,
@@ -18,6 +25,7 @@ use std::sync::Arc;
 
 use super::ToastMessage;
 use super::common::MAX_INPUT_CHARS;
+use super::media_markers::HeadImageKey;
 use super::menus::{ContextMenu, MenuItem};
 use super::theme;
 use super::widgets::{BubbleSide, align_bubble};
@@ -31,6 +39,11 @@ const DRAFT_SETTLE_MS: u64 = 700;
 const FOCUS_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 
 const TYPING_TICK: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// The ordinary send guard: auto-clear `sending` if a text/attachment send stays in flight.
+const SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// The voice-send guard: covers the head's upload and speech transcription bound.
+const VOICE_SEND_TIMEOUT: std::time::Duration = std::time::Duration::from_mins(11);
 
 /// One history page: the default load and each "Load older" request.
 const HISTORY_PAGE: i64 = crate::chat::DEFAULT_LIMIT;
@@ -47,7 +60,7 @@ const CHAT_COMPOSER_ID: Id = Id::new("home_chat_composer");
 struct DisplayPart {
     text: String,
     md_items: Vec<iced::widget::markdown::Item>,
-    attachments: Vec<super::media_markers::MediaAttachment>,
+    attachments: Vec<super::media_markers::SurfaceAttachment>,
 }
 
 #[derive(Debug, Clone)]
@@ -62,17 +75,116 @@ struct DisplayMessage {
     pub timestamp: Option<String>,
     pub reply_to: Option<i64>,
     pub parts: Vec<DisplayPart>,
-    /// An optimistic placeholder the `ChatEvent::Message` handler replaces.
+    /// An optimistic placeholder the matching correlation replaces.
     pub is_optimistic: bool,
     /// Row status on user rows when non-empty (`done`, `queued`, `running`, …).
     pub status: Option<String>,
     /// The normalized snippet shown when this message is replied to.
     pub text_for_quote: String,
+    /// The send's correlation key, on an optimistic placeholder only.
+    pub correlation: Option<String>,
 }
 
-/// Build a [`DisplayMessage`] from raw parts: each burst part is parsed on its own so the service
-/// separator line never reaches the view. Markers resolve against the admin's personal workspace;
-/// a reference target, or a file that has gone, becomes an attachment.
+impl DisplayMessage {
+    /// The typed text of the message, without its media labels: what a pending send reconciles
+    /// against when the stored copy's media name changed during enrichment.
+    fn typed_text(&self) -> String {
+        self.parts
+            .iter()
+            .map(|part| part.text.as_str())
+            .collect::<Vec<_>>()
+            .join(crate::chat::BURST_DIVIDER)
+    }
+
+    /// The media kinds this message carries, in part order.
+    fn media_kinds(&self) -> Vec<MediaKind> {
+        self.media_refs()
+            .into_iter()
+            .map(|media| media.kind)
+            .collect()
+    }
+
+    /// The media references this message carries, in part order.
+    fn media_refs(&self) -> Vec<&MediaRef> {
+        self.parts
+            .iter()
+            .flat_map(|part| part.attachments.iter())
+            .map(|attachment| &attachment.media)
+            .collect()
+    }
+
+    /// Whether a stored user message is the durable copy of a pending send whose correlation was
+    /// lost. Enrichment can prepend annotations to the stored text, rename the media, add extracted
+    /// images or drop a transcribed/failed attachment; the typed text stays its tail and the media
+    /// kinds stay related (equal, or one side's kinds contained in the other's).
+    fn reconciles_with(&self, pending: &DisplayMessage) -> bool {
+        if self.direction != ChatDirection::User {
+            return false;
+        }
+        let mut pending_media = pending.media_kinds();
+        let mut stored_media = self.media_kinds();
+        pending_media.sort_by_key(|kind| kind.as_str());
+        stored_media.sort_by_key(|kind| kind.as_str());
+        let same_media = pending_media == stored_media;
+        let stored_text = self.typed_text();
+        let pending_text = pending.typed_text();
+        if same_media {
+            if stored_text == pending_text {
+                return true;
+            }
+            return if pending_text.is_empty() {
+                !pending_media.is_empty()
+            } else {
+                stored_text.ends_with(&pending_text)
+            };
+        }
+        // Different media kinds reconcile only when enrichment changed the text too, so a
+        // text-only message with the same text never absorbs a pending media send.
+        if stored_text == pending_text {
+            return false;
+        }
+        let added = !pending_media.is_empty() && is_sub_multiset(&pending_media, &stored_media);
+        let dropped = is_sub_multiset(&stored_media, &pending_media);
+        if !added && !dropped {
+            return false;
+        }
+        // A text-only stored message must still explain where the pending media went: audio and
+        // video are annotation-only, while a dropped file or image leaves its name in the note.
+        if stored_media.is_empty() && !dropped_media_explained(&stored_text, pending) {
+            return false;
+        }
+        pending_text.is_empty() || stored_text.ends_with(&pending_text)
+    }
+}
+
+/// Whether every kind in `sub` occurs at least as many times in `sup`.
+fn is_sub_multiset(sub: &[MediaKind], sup: &[MediaKind]) -> bool {
+    let mut remaining = sup.to_vec();
+    sub.iter().all(|kind| {
+        let Some(pos) = remaining.iter().position(|candidate| candidate == kind) else {
+            return false;
+        };
+        remaining.remove(pos);
+        true
+    })
+}
+
+/// Whether a text-only stored message's prefix explains every pending media being gone: audio and
+/// video are annotation-only (their markers are stripped), while a dropped file or image leaves its
+/// name in the enrichment note.
+fn dropped_media_explained(stored_text: &str, pending: &DisplayMessage) -> bool {
+    let pending_text = pending.typed_text();
+    let prefix = stored_text
+        .strip_suffix(pending_text.as_str())
+        .unwrap_or(stored_text);
+    pending.media_refs().into_iter().all(|media| {
+        matches!(media.kind, MediaKind::Audio | MediaKind::Video)
+            || (!media.name.is_empty() && prefix.contains(&media.name))
+    })
+}
+
+/// Build a plain [`DisplayMessage`] from marker-free content, for tests and simple rows.
+#[cfg(test)]
 #[expect(clippy::too_many_arguments)]
 fn display_message(
     id: i64,
@@ -84,53 +196,90 @@ fn display_message(
     status: Option<String>,
     is_optimistic: bool,
 ) -> DisplayMessage {
-    let workspace = HomeState::conversation_workspace_path();
-    let parts = crate::chat::burst_parts(content)
-        .into_iter()
-        .map(|part| {
-            let (md_items, attachments) = super::media_markers::parse_body(part, Some(&workspace));
-            DisplayPart {
-                text: part.to_string(),
-                md_items,
-                attachments,
-            }
-        })
-        .collect();
-    let text_for_quote =
-        normalize_reply_text(&content.replace(crate::channels::GROUP_PART_SEPARATOR, "\n"));
+    let md_items = super::media_markers::parse_markdown(content);
     DisplayMessage {
         id,
-        content: crate::chat::human_text(content),
+        content: content.to_string(),
         direction,
         role,
         timestamp,
         reply_to,
-        parts,
+        parts: vec![DisplayPart {
+            text: content.to_string(),
+            md_items,
+            attachments: Vec::new(),
+        }],
         is_optimistic,
         status,
-        text_for_quote,
+        text_for_quote: normalize_reply_text(content),
+        correlation: None,
+    }
+}
+
+/// Build the optimistic bubble of a send: the typed text and the uploaded media references, one
+/// part, carrying the send's correlation key.
+fn optimistic_message(
+    id: i64,
+    text: &str,
+    media: Vec<MediaRef>,
+    reply_to: Option<i64>,
+    correlation: String,
+) -> DisplayMessage {
+    let part = MessagePart {
+        text: text.to_string(),
+        media,
+    };
+    let plain = part.plain_text();
+    let md_items = super::media_markers::parse_markdown(&part.text);
+    let attachments = super::media_markers::attachments_from_refs(&part.media);
+    DisplayMessage {
+        id,
+        content: plain.clone(),
+        direction: ChatDirection::User,
+        role: None,
+        timestamp: Some(crate::db::now()),
+        reply_to,
+        parts: vec![DisplayPart {
+            text: part.text,
+            md_items,
+            attachments,
+        }],
+        is_optimistic: true,
+        status: None,
+        text_for_quote: normalize_reply_text(&plain),
+        correlation: Some(correlation),
     }
 }
 
 impl From<ChatMessage> for DisplayMessage {
     fn from(message: ChatMessage) -> Self {
-        let direction = if message.direction == crate::chat::DIRECTION_USER {
-            ChatDirection::User
-        } else if message.direction == crate::chat::DIRECTION_SYSTEM {
-            ChatDirection::System
-        } else {
-            ChatDirection::Agent
-        };
-        display_message(
-            message.id,
-            &message.display,
-            direction,
-            message.role,
-            Some(message.created_at),
-            message.reply_to,
-            (!message.status.is_empty()).then_some(message.status),
-            false,
-        )
+        let plain = message.plain_text();
+        let parts = message
+            .parts
+            .into_iter()
+            .map(|part| {
+                let md_items = super::media_markers::parse_markdown(&part.text);
+                let attachments = super::media_markers::attachments_from_refs(&part.media);
+                DisplayPart {
+                    text: part.text,
+                    md_items,
+                    attachments,
+                }
+            })
+            .collect();
+        DisplayMessage {
+            id: message.id,
+            content: plain.clone(),
+            direction: message.direction,
+            role: message.role,
+            timestamp: Some(message.created_at),
+            reply_to: message.reply_to,
+            parts,
+            is_optimistic: false,
+            status: (!message.status.is_empty()).then_some(message.status),
+            text_for_quote: normalize_reply_text(&plain),
+            correlation: None,
+        }
     }
 }
 
@@ -139,13 +288,6 @@ impl From<ChatMessage> for DisplayMessage {
 struct PendingReply {
     id: i64,
     snippet: String,
-}
-
-/// Whether `user_name`'s traffic in `workspace` belongs to the admin's own conversation: the admin,
-/// in their personal workspace — the only one the conversation lives in.
-fn in_admin_conversation(user_name: &str, workspace: &str) -> bool {
-    crate::users::is_admin_name(user_name)
-        && crate::users::personal_user_name(workspace).is_some_and(crate::users::is_admin_name)
 }
 
 fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
@@ -157,23 +299,11 @@ fn refused_toast(refused: &[String]) -> Task<HomeMessage> {
     )))
 }
 
-/// The onboarding's second step, the Assistant's greeting, as a task: fired after each history load
-/// and when the provider picker closes. `kickoff_onboarding` no-ops unless a provider is
-/// configured.
-pub(crate) fn onboarding_kickoff_task() -> Task<HomeMessage> {
-    Task::future(async {
-        crate::onboarding::kickoff_onboarding(crate::users::ADMIN_USER_NAME).await
-    })
-    .discard()
-}
-
-/// Remove a send's staged copy on the runtime: it can land while a large copy runs, so it must not
-/// hold the update thread.
-fn discard_staged(dirs: Vec<String>) {
-    if dirs.is_empty() {
-        return;
-    }
-    tokio::spawn(async move { super::attachment::discard(&dirs).await });
+/// The account's chat history for one query.
+async fn request_history(query: ChatHistoryQuery) -> Result<Vec<ChatMessage>, String> {
+    super::surface_client::request(SurfaceOp::ChatHistory { query })
+        .await?
+        .into_chat_history()
 }
 
 /// Open the platform's file chooser for the attach button: several files, no type filter, a folder
@@ -259,28 +389,26 @@ fn attach_control(disabled: bool) -> Element<'static, HomeMessage> {
 /// The composer action toolbar beyond the send button: voice controls, then attach. `recording` is
 /// the caller's single derivation of "the composer owns a running recording".
 fn composer_controls(
-    voice_status: &crate::audio::voice::VoiceStatus,
+    voice: VoiceAvailability,
     recording: bool,
     draining: bool,
 ) -> Vec<Element<'static, HomeMessage>> {
     let mut controls = if recording {
         vec![recording_dot(), cancel_recording_control()]
     } else {
-        vec![mic_control(voice_status)]
+        vec![mic_control(voice, draining)]
     };
     controls.push(attach_control(draining));
     controls
 }
 
-fn mic_control(voice_status: &crate::audio::voice::VoiceStatus) -> Element<'static, HomeMessage> {
-    // The mic is busy while the pipeline owns it for a recording or transcription: it must not look
-    // active when a new recording would be rejected.
-    let mic_busy = voice_status.mic_busy();
-
+fn mic_control(voice: VoiceAvailability, draining: bool) -> Element<'static, HomeMessage> {
+    // The head is transcribing or the app is draining: a new recording would be rejected or lost.
+    let mic_enabled = !voice.transcribing && !draining;
     composer_icon_button(
         lucide::mic::<iced::Theme, iced::Renderer>(),
         "record voice message",
-        (!mic_busy).then_some(HomeMessage::StartVoiceRecording),
+        mic_enabled.then_some(HomeMessage::StartVoiceRecording),
     )
 }
 
@@ -293,7 +421,7 @@ fn recording_dot() -> Element<'static, HomeMessage> {
     .into()
 }
 
-/// Drops the running recording, whichever way it started; the field keeps its text and attachments.
+/// Drops the running recording; the field keeps its text and attachments.
 fn cancel_recording_control() -> Element<'static, HomeMessage> {
     composer_icon_button(
         lucide::circle_x::<iced::Theme, iced::Renderer>(),
@@ -303,9 +431,16 @@ fn cancel_recording_control() -> Element<'static, HomeMessage> {
 }
 
 #[derive(Debug, Clone)]
-pub enum HomeMessage {
+pub(crate) enum HomeMessage {
     InputChanged(super::editor_widget::EditorAction),
+    /// Pending attachments from a drop or paste: uploaded before they join the composer.
     Attach {
+        attachments: Vec<super::attachment::PendingAttachment>,
+        refused: Vec<String>,
+    },
+    /// The attachments finished uploading (or were refused).
+    AttachmentsUploaded {
+        generation: u64,
         attachments: Vec<super::attachment::Attachment>,
         refused: Vec<String>,
     },
@@ -314,23 +449,26 @@ pub enum HomeMessage {
     RemoveAttachment(usize),
     FocusComposerOnce,
     SendMessage,
-    /// The attachments are staged (or the copy failed) and the send continues here, off the update
-    /// thread. `generation` names the send; `voice` is the dictated part it leads with.
-    Staged {
+    /// A send finished (or failed): `Ok` is the head's typed outcome; an `Err` gives the composer
+    /// its text, files and bubble back.
+    SendFinished {
         generation: u64,
-        voice: Option<String>,
-        text: String,
-        attachments: Vec<super::attachment::Attachment>,
-        result: Result<super::attachment::Staged, String>,
-    },
-    /// The send's durable acceptance finished: `Ok` means the message was recorded and handed to
-    /// the pipeline; an `Err` gives the composer its text, files and bubble back.
-    Delivered {
-        generation: u64,
+        correlation: String,
         text: String,
         attachments: Vec<super::attachment::Attachment>,
         optimistic_id: Option<i64>,
         has_voice: bool,
+        result: Result<ChatSendOutcome, String>,
+    },
+    /// The subscription's initial snapshot: the latest history page, typing and voice availability.
+    ChatSnapshot(ChatSnapshot),
+    /// A live event from the chat subscription.
+    SurfaceEvent(SurfaceEvent),
+    /// The subscription could not be started; shown as the history error banner.
+    SubscriptionError(String),
+    /// One head image finished loading (or failed); clears the in-flight marker and redraws.
+    MediaFetched {
+        key: HeadImageKey,
         result: Result<(), String>,
     },
     /// The conversation loaded in one read. `generation` is the counter the read was issued under:
@@ -353,8 +491,6 @@ pub enum HomeMessage {
         generation: u64,
         error: String,
     },
-    ChatEvent(crate::ChatEvent),
-    StreamLagged,
     ScrollChanged(scrollable::Viewport),
     LinkClicked(String),
     FileRevealed(Result<(), String>),
@@ -379,10 +515,17 @@ pub enum HomeMessage {
     /// cannot disturb a fresh send.
     SendingTimeout(u64),
     StartVoiceRecording,
+    /// The microphone opened (or failed to): the recorder joins the composer or a toast reports why.
+    VoiceRecordingStarted {
+        result: Result<Arc<ClientRecorder>, String>,
+        generation: u64,
+    },
+    /// The recording hit its length cap and stopped capturing; `recorder` names the session.
+    VoiceRecordingCapped {
+        capped: bool,
+        recorder: Arc<ClientRecorder>,
+    },
     StopVoiceRecordingDiscard,
-    /// A voice recording's progress: the field is committed when it stops, the message goes out
-    /// once the transcript joins it.
-    VoiceRecording(RecordingEvent),
     /// The chat's empty background was pressed: drag the window where the title bar is hidden.
     DragWindow,
     /// A message bubble swallowed a press so the drag surface beneath it does not start a drag.
@@ -407,6 +550,11 @@ pub struct HomeState {
     editor_content: super::editor_widget::EditorBuffer,
     /// Files and images for the next send; a draft is text and its reply only, never these.
     attachments: Vec<super::attachment::Attachment>,
+    /// Attachment uploads in flight; a send waits until none is left so no picked file is missed.
+    uploads_in_flight: usize,
+    /// Names the upload batch: bumped by a chat clear so a late upload does not join the fresh
+    /// composer.
+    uploads_gen: u64,
     /// The composer takes the keyboard once the page has been drawn: focus applies to the frame
     /// already on screen, so it is sent one tick later.
     pending_focus: bool,
@@ -425,43 +573,18 @@ pub struct HomeState {
     /// Failure of the last read, rendered in place of the empty-chat hint so it is never mistaken
     /// for an empty history; cleared on the next success.
     history_error: Option<String>,
-    /// The message a recording owns, from its start until the transcript joins it. The dot, the
-    /// cancel control and the send press all read it, so they cannot disagree.
-    voice_message: Option<VoiceMessage>,
-    voice_notice_at: Option<std::time::Instant>,
-    /// When the composer last posted a lost-message notice: a discard must not silence a failure.
-    voice_error_at: Option<std::time::Instant>,
-}
-
-#[derive(Debug)]
-enum VoiceMessage {
-    /// A recording owns the field: a press commits it, the transcript completes the message.
-    Recording,
-    /// The press took the field's content; the message waits for the transcript (see
-    /// [`HomeState::in_flight`]).
-    Committed {
-        text: String,
-        attachments: Vec<super::attachment::Attachment>,
-    },
-}
-
-/// A voice notice the composer posts and the window it counts against — the pipeline's own split
-/// between discards and failures.
-#[derive(Clone, Copy)]
-enum VoiceNotice {
-    Discarded(&'static str),
-    Failed(&'static str),
-}
-
-/// A sent message's content: the dictated part (with the spoken marker), the attachment markers,
-/// then the typed text, blank-line separated.
-fn compose_content(voice: Option<&str>, markers: &str, text: &str) -> String {
-    voice
-        .into_iter()
-        .chain([markers, text])
-        .filter(|block| !block.is_empty())
-        .collect::<Vec<_>>()
-        .join("\n\n")
+    /// The client-side microphone recording, from its start until it is stopped or discarded.
+    recording: Option<Arc<ClientRecorder>>,
+    /// The microphone is being opened off the UI thread; a second press waits for it.
+    recording_starting: bool,
+    /// Names the pending recording start so a clear or discard drops a late recorder.
+    recording_gen: u64,
+    /// A capped recording waits for an in-flight upload to finish before it is sent.
+    capped_send_pending: bool,
+    /// The head's cached voice availability, fed by the snapshot and `VoiceStatus` events.
+    voice: VoiceAvailability,
+    /// Head image keys being fetched now, so one picture is not requested twice.
+    media_in_flight: HashSet<HeadImageKey>,
 }
 
 /// The instant a stored timestamp names, or `None` when absent; compared as instants, not text —
@@ -501,6 +624,8 @@ impl HomeState {
                 Some(super::highlight::HighlightLanguage::Markdown),
             ),
             attachments: Vec::new(),
+            uploads_in_flight: 0,
+            uploads_gen: 0,
             pending_focus: false,
             sending: false,
             typing: false,
@@ -512,27 +637,25 @@ impl HomeState {
             drafts: crate::channels::chat_draft::DraftStore::global().clone(),
             draft_save: super::common::DebounceState::new(),
             history_error: None,
-            voice_message: None,
-            voice_notice_at: None,
-            voice_error_at: None,
+            recording: None,
+            recording_starting: false,
+            recording_gen: 0,
+            capped_send_pending: false,
+            voice: VoiceAvailability {
+                model_present: false,
+                model_loaded: false,
+                transcribing: false,
+            },
+            media_in_flight: HashSet::new(),
         }
     }
 
-    /// The conversation's workspace: the admin's personal space, where the Assistant is pinned.
-    fn conversation_workspace() -> String {
-        crate::users::personal_workspace_name(crate::users::ADMIN_USER_NAME)
-    }
-
-    /// The conversation's root: a relative marker target names a file in the admin's workspace.
-    fn conversation_workspace_path() -> std::path::PathBuf {
-        crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
-    }
-
-    /// Open the app's own conversation: restore the draft and load.
+    /// Open the app's own conversation: restore the draft; the subscription's snapshot loads the
+    /// history.
     pub fn open(&mut self) -> Task<HomeMessage> {
         self.restore_draft();
         self.arm_composer_focus();
-        self.refresh_history()
+        Task::none()
     }
 
     /// Take the keyboard next frame, so a paste lands in the input without a click first.
@@ -549,19 +672,13 @@ impl HomeState {
         self.older_gen = self.older_gen.wrapping_add(1);
         self.older_loading = false;
         let generation = self.history_gen;
-        let user = crate::users::ADMIN_USER_NAME.to_string();
         Task::perform(
-            async move {
-                crate::chat::history(&crate::chat::HistoryQuery {
-                    user,
-                    limit: Some(HISTORY_PAGE),
-                    before: None,
-                    after: None,
-                    thread: None,
-                })
-                .await
-                .map_err(|e| e.to_string())
-            },
+            request_history(ChatHistoryQuery {
+                limit: Some(HISTORY_PAGE),
+                before: None,
+                after: None,
+                thread: None,
+            }),
             move |result| match result {
                 Ok(entries) => HomeMessage::HistoryLoaded {
                     entries,
@@ -597,21 +714,15 @@ impl HomeState {
         self.older_gen = self.older_gen.wrapping_add(1);
         let generation = self.older_gen;
         self.older_loading = true;
-        let user = crate::users::ADMIN_USER_NAME.to_string();
         // Never request past the ceiling: the last page may be shorter than a full page.
         let limit = HISTORY_PAGE.min(HISTORY_CEILING - self.loaded_history_rows);
         Task::perform(
-            async move {
-                crate::chat::history(&crate::chat::HistoryQuery {
-                    user,
-                    limit: Some(limit),
-                    before: Some(oldest),
-                    after: None,
-                    thread: None,
-                })
-                .await
-                .map_err(|e| e.to_string())
-            },
+            request_history(ChatHistoryQuery {
+                limit: Some(limit),
+                before: Some(oldest),
+                after: None,
+                thread: None,
+            }),
             move |result| match result {
                 Ok(entries) => HomeMessage::OlderLoaded {
                     entries,
@@ -719,8 +830,7 @@ impl HomeState {
                 return true;
             };
             !stored.iter().any(|s| {
-                s.direction == ChatDirection::User
-                    && s.content == msg.content
+                s.reconciles_with(msg)
                     && instant(s.timestamp.as_deref()).is_some_and(|at| at >= sent_at)
             })
         });
@@ -781,48 +891,74 @@ impl HomeState {
         }
     }
 
-    /// Replace an optimistic placeholder with the confirmed message: swaps in the real
-    /// [`DisplayMessage`], marks the canonical id as seen, clears `sending`, returns
-    /// `Some(snap_task)`. A stored copy already on screen means the placeholder is removed instead.
-    /// `None` only when no optimistic placeholder matched.
-    #[expect(clippy::too_many_arguments)]
-    fn replace_optimistic(
+    /// Reconcile a durable message with an optimistic placeholder carrying `correlation`: swaps in
+    /// the real [`DisplayMessage`], marks the canonical id as seen and clears `sending`. A stored
+    /// copy already on screen means the placeholder is removed instead. `None` when no placeholder
+    /// matched.
+    fn reconcile_optimistic(
         &mut self,
-        optimistic_id: Option<i64>,
-        message_id: i64,
-        content: &str,
-        direction: ChatDirection,
-        role: Option<&str>,
-        timestamp: Option<&str>,
-        reply_to: Option<i64>,
+        message: &ChatMessage,
+        correlation: Option<&str>,
     ) -> Option<Task<HomeMessage>> {
-        let opt_id = optimistic_id?;
+        let correlation = correlation?;
         let pos = self
             .messages
             .iter()
-            .position(|m| m.is_optimistic && m.id == opt_id)?;
-        // The canonical copy is already shown: the bubble goes.
-        if self.seen_ids.contains(&message_id) {
+            .position(|m| m.is_optimistic && m.correlation.as_deref() == Some(correlation))?;
+        if self.seen_ids.contains(&message.id) {
             self.messages.remove(pos);
             self.sending = false;
             return Some(self.maybe_snap());
         }
-        // Fall back to the bubble's reply target when the confirmed event carries none.
-        let reply_to = reply_to.or(self.messages[pos].reply_to);
-        self.messages[pos] = display_message(
-            message_id,
-            content,
-            direction,
-            role.map(str::to_string),
-            timestamp.map(str::to_string),
-            reply_to,
-            None,
-            false,
-        );
-        self.seen_ids.insert(message_id);
-        // The user's own message confirmed: clear `sending` so the button re-enables.
+        let mut display = DisplayMessage::from(message.clone());
+        // Keep the placeholder's reply target when the durable row carries none.
+        if display.reply_to.is_none() {
+            display.reply_to = self.messages[pos].reply_to;
+        }
+        self.messages[pos] = display;
+        self.seen_ids.insert(message.id);
         self.sending = false;
         Some(self.maybe_snap())
+    }
+
+    /// Append a durable message unless its id was already seen.
+    fn append_durable(&mut self, message: ChatMessage) -> bool {
+        if self.try_dedup(message.id) {
+            return false;
+        }
+        self.messages.push(DisplayMessage::from(message));
+        true
+    }
+
+    /// Fetch every head image on screen that is neither cached nor already in flight, returning the
+    /// tasks that report each result as [`HomeMessage::MediaFetched`].
+    fn fetch_missing_images(&mut self) -> Task<HomeMessage> {
+        let mut tasks = Vec::new();
+        for message in &self.messages {
+            for part in &message.parts {
+                for attachment in &part.attachments {
+                    let Some(super::media_markers::ImageSource::Head(key)) = &attachment.image
+                    else {
+                        continue;
+                    };
+                    if super::media_markers::head_image_cached(key)
+                        || !self.media_in_flight.insert(key.clone())
+                    {
+                        continue;
+                    }
+                    let fetch_key = key.clone();
+                    let msg_key = key.clone();
+                    tasks.push(Task::perform(
+                        async move { super::media_markers::fetch_image(fetch_key).await },
+                        move |result| HomeMessage::MediaFetched {
+                            key: msg_key.clone(),
+                            result,
+                        },
+                    ));
+                }
+            }
+        }
+        Task::batch(tasks)
     }
 
     /// `true` when the id was already seen (the caller bails). A fresh id goes into `seen_ids`,
@@ -844,42 +980,6 @@ impl HomeState {
             self.seen_ids.retain(|id| retain.contains(id));
         }
         false
-    }
-
-    /// A live message clears `sending`; `typing` is driven only by `ChatEvent::Typing`, so a
-    /// mid-turn system notice does not hide the working indicator. Does nothing for a non-admin
-    /// user or outside the conversation's own workspace.
-    fn update_sending_state(&mut self, user_name: &str, workspace: &str) {
-        if !in_admin_conversation(user_name, workspace) {
-            return;
-        }
-
-        self.sending = false;
-    }
-
-    /// Append a message if it belongs to the conversation — the admin's own chat in their personal
-    /// workspace — so what is shown live cannot disagree with a later load. Does nothing when
-    /// `user_name` is not the admin or `workspace` is not the conversation's own; call
-    /// [`maybe_snap()`](Self::maybe_snap) unconditionally after this.
-    #[expect(clippy::too_many_arguments)]
-    fn append_message(
-        &mut self,
-        user_name: &str,
-        workspace: &str,
-        message_id: i64,
-        content: &str,
-        direction: ChatDirection,
-        role: Option<String>,
-        timestamp: Option<String>,
-        reply_to: Option<i64>,
-    ) {
-        if !in_admin_conversation(user_name, workspace) {
-            return;
-        }
-
-        self.messages.push(display_message(
-            message_id, content, direction, role, timestamp, reply_to, None, false,
-        ));
     }
 
     #[expect(clippy::too_many_lines)]
@@ -918,7 +1018,7 @@ impl HomeState {
                     if index > 0 {
                         parts.push(rule::horizontal(1).style(divider_rule).into());
                     }
-                    parts.push(super::media_markers::body(
+                    parts.push(super::media_markers::surface_body(
                         &part.attachments,
                         &part.md_items,
                         theme::markdown_settings(),
@@ -1061,11 +1161,10 @@ impl HomeState {
         };
         let chat_area = drag_surface(chat_area);
 
-        let voice_status = crate::audio::voice::get_status();
-        let recording = matches!(self.voice_message, Some(VoiceMessage::Recording));
+        let recording = self.recording.is_some();
 
         let controls: Vec<Element<'_, HomeMessage>> =
-            composer_controls(&voice_status, recording, draining);
+            composer_controls(self.voice, recording, draining);
 
         // The composer strip matches the BG_BASE chat pane so the space around the rounded bubble
         // blends with the page; the 8px inset matches the chat scrollable wrapper's.
@@ -1130,7 +1229,7 @@ impl HomeState {
     }
 
     pub fn subscription(&self) -> iced::Subscription<HomeMessage> {
-        let mut subs = vec![iced::Subscription::run(chat_stream_producer)];
+        let mut subs = vec![iced::Subscription::run(chat_surface_stream)];
 
         // Subscribe the typing tick only while the user types, to avoid waking the runtime at 2 Hz
         // when idle.
@@ -1142,10 +1241,6 @@ impl HomeState {
         if self.pending_focus {
             subs.push(iced::time::every(FOCUS_TICK).map(|_| HomeMessage::FocusComposerOnce));
         }
-
-        // A running recording's progress — the dot pulses on its own clock, so no tick subscription
-        // is needed.
-        subs.push(iced::Subscription::run(voice_recording_stream));
 
         iced::Subscription::batch(subs)
     }
@@ -1176,6 +1271,27 @@ impl HomeState {
                 attachments,
                 refused,
             } => self.attach(attachments, &refused),
+            HomeMessage::AttachmentsUploaded {
+                generation,
+                attachments,
+                refused,
+            } => {
+                if generation != self.uploads_gen {
+                    let media_ids = attachments
+                        .iter()
+                        .map(|attachment| attachment.media.id.clone())
+                        .collect();
+                    return Task::batch([
+                        Task::perform(super::surface_client::discard_media(media_ids), |()| {
+                            HomeMessage::Noop
+                        }),
+                        refused_toast(&refused),
+                    ]);
+                }
+                self.uploads_in_flight = self.uploads_in_flight.saturating_sub(1);
+                let attached = self.attach_ready(attachments, &refused);
+                Task::batch([attached, self.flush_capped_send()])
+            }
             HomeMessage::PickAttachments => {
                 Task::perform(pick_attachment_files(), HomeMessage::AttachmentsPicked)
             }
@@ -1191,10 +1307,19 @@ impl HomeState {
                 }
             }
             HomeMessage::RemoveAttachment(index) => {
-                if index < self.attachments.len() {
-                    self.attachments.remove(index);
+                if index >= self.attachments.len() {
+                    return Task::none();
                 }
-                Task::none()
+                let removed = self.attachments.remove(index);
+                if self.in_flight() {
+                    // A send in flight may still reference this media id; leave the staged upload
+                    // for the temp sweep instead of discarding it under the send.
+                    return Task::none();
+                }
+                Task::perform(
+                    super::surface_client::discard_media(vec![removed.media.id]),
+                    |()| HomeMessage::Noop,
+                )
             }
             HomeMessage::FocusComposerOnce => {
                 if !self.pending_focus {
@@ -1204,39 +1329,9 @@ impl HomeState {
                 iced::widget::operation::focus(CHAT_COMPOSER_ID)
             }
             HomeMessage::SendMessage => self.send_message(),
-            HomeMessage::Staged {
+            HomeMessage::SendFinished {
                 generation,
-                voice,
-                text,
-                attachments,
-                result,
-            } => {
-                if generation != self.sending_gen {
-                    // A send cleared while its copy ran: nothing will deliver it, so the staged
-                    // copy and its files go back.
-                    if let Ok(staged) = &result {
-                        discard_staged(staged.dirs.clone());
-                    }
-                    self.restore_attachments(attachments);
-                    return Task::none();
-                }
-                match result {
-                    Ok(staged) => self.deliver(voice.as_deref(), &text, staged, attachments),
-                    Err(error) => {
-                        // Nothing of this send reached the transcript, so there is no bubble to
-                        // remove — and a dictated part it carried is gone with it.
-                        self.send_failed(
-                            &text,
-                            attachments,
-                            None,
-                            voice.is_some(),
-                            HomeMessage::Toast(ToastMessage::Warning(error)),
-                        )
-                    }
-                }
-            }
-            HomeMessage::Delivered {
-                generation,
+                correlation,
                 text,
                 attachments,
                 optimistic_id,
@@ -1246,22 +1341,80 @@ impl HomeState {
                 if generation != self.sending_gen {
                     return Task::none();
                 }
-                match result {
-                    Ok(()) => {
+                let task = match result {
+                    Ok(ChatSendOutcome::Accepted {
+                        message,
+                        correlation: returned_correlation,
+                        duplicate: _,
+                        resync,
+                    }) => {
                         self.pending_reply = None;
+                        let key = returned_correlation.as_deref().unwrap_or(&correlation);
+                        let task =
+                            if let Some(task) = self.reconcile_optimistic(&message, Some(key)) {
+                                let fetch = self.fetch_missing_images();
+                                Task::batch([task, fetch])
+                            } else {
+                                self.sending = false;
+                                let appended = self.append_durable(message);
+                                let mut tasks = vec![self.fetch_missing_images()];
+                                if appended {
+                                    tasks.push(self.maybe_snap());
+                                }
+                                Task::batch(tasks)
+                            };
+                        if resync {
+                            Task::batch([task, self.refresh_history()])
+                        } else {
+                            task
+                        }
+                    }
+                    Ok(ChatSendOutcome::NoSpeech) => {
+                        self.sending = false;
                         Task::none()
                     }
+                    Ok(ChatSendOutcome::TranscriptionFailed) => {
+                        // The head posted the notice into chat; give the composer its content back
+                        // so the user can retry.
+                        self.restore_send(&text, attachments, optimistic_id, Some(&correlation))
+                    }
                     Err(error) => {
-                        tracing::error!(%error, "Home: failed to send message");
-                        self.send_failed(
+                        tracing::warn!(%error, "Home: failed to send message");
+                        let restored = self.restore_send(
                             &text,
                             attachments,
                             optimistic_id,
-                            has_voice,
-                            Self::send_refused_toast(),
-                        )
+                            Some(&correlation),
+                        );
+                        Task::batch([restored, Task::done(Self::send_refused_toast(has_voice))])
                     }
+                };
+                Task::batch([task, self.flush_capped_send()])
+            }
+            HomeMessage::ChatSnapshot(snapshot) => {
+                self.history_error = None;
+                self.replace_stored_history(snapshot.messages);
+                self.typing = snapshot.typing;
+                if snapshot.typing {
+                    self.typing_tick_state = 0;
                 }
+                self.voice = snapshot.voice;
+                Task::batch([self.maybe_snap(), self.fetch_missing_images()])
+            }
+            HomeMessage::SurfaceEvent(event) => self.apply_surface_event(event),
+            HomeMessage::SubscriptionError(error) => {
+                tracing::warn!(%error, "Home: chat subscription failed");
+                self.history_error = Some(error);
+                // The stream resubscribes with backoff on its own; load the history independently
+                // so the page is not left empty until the next snapshot.
+                self.refresh_history()
+            }
+            HomeMessage::MediaFetched { key, result } => {
+                self.media_in_flight.remove(&key);
+                if let Err(error) = result {
+                    tracing::debug!(media_id = %key.media_id, %error, "Home: image could not be loaded");
+                }
+                Task::none()
             }
             HomeMessage::HistoryLoaded {
                 entries,
@@ -1273,7 +1426,7 @@ impl HomeState {
                 }
                 self.history_error = None;
                 self.replace_stored_history(entries);
-                Task::batch([self.maybe_snap(), onboarding_kickoff_task()])
+                Task::batch([self.maybe_snap(), self.fetch_missing_images()])
             }
             HomeMessage::HistoryLoadError { generation, error } => {
                 tracing::warn!(error = %error, "Home: failed to load chat history");
@@ -1293,7 +1446,7 @@ impl HomeState {
                     return Task::none();
                 }
                 self.prepend_older(entries);
-                Task::none()
+                self.fetch_missing_images()
             }
             HomeMessage::OlderLoadError { generation, error } => {
                 if generation != self.older_gen {
@@ -1309,15 +1462,20 @@ impl HomeState {
                 self.messages.clear();
                 self.seen_ids.clear();
                 self.sending = false;
-                // A voice message the cleared chat waited for goes with it, as does a capturing
-                // one.
-                if let Some(VoiceMessage::Recording) = std::mem::take(&mut self.voice_message) {
-                    crate::audio::voice::send_command(
-                        crate::audio::voice::VoiceCommand::StopRecordingDiscard,
-                    );
+                // A recording in progress goes with the cleared conversation, including one whose
+                // microphone is still opening.
+                self.recording_gen = self.recording_gen.wrapping_add(1);
+                self.recording_starting = false;
+                if let Some(recorder) = self.recording.take() {
+                    recorder.discard();
                 }
-                // A copy staged for the cleared conversation must not deliver into the fresh one.
+                self.capped_send_pending = false;
+                // A send in flight for the cleared conversation must not deliver into the fresh
+                // one.
                 self.sending_gen = self.sending_gen.wrapping_add(1);
+                // An attachment upload in flight belongs to the cleared conversation too.
+                self.uploads_gen = self.uploads_gen.wrapping_add(1);
+                self.uploads_in_flight = 0;
                 self.typing = false;
                 self.typing_tick_state = 0;
                 self.pending_reply = None;
@@ -1332,19 +1490,12 @@ impl HomeState {
                 // A deliberate clear shows the reset conversation from its bottom.
                 self.auto_scroll_enabled = true;
                 let draft = self.capture_draft();
-                let sender = crate::users::ADMIN_USER_NAME.to_string();
                 let clear_task = Task::perform(
                     async move {
                         // Fail-closed: a failed clear aborts the reload, so the session stays.
-                        if let Err(e) = crate::session::clear_session(&sender).await {
-                            tracing::warn!(
-                                user = %sender,
-                                error = %e,
-                                "Home: clear failed — session kept"
-                            );
-                            return Err(e.to_string());
-                        }
-                        Ok(())
+                        super::surface_client::request(SurfaceOp::ChatClear)
+                            .await
+                            .map(|_| ())
                     },
                     |result| match result {
                         Ok(()) => HomeMessage::ChatCleared,
@@ -1397,75 +1548,6 @@ impl HomeState {
             HomeMessage::ChatClearError(e) => {
                 Task::done(HomeMessage::Toast(ToastMessage::Error(e)))
             }
-            HomeMessage::ChatEvent(event) => match event {
-                crate::ChatEvent::Message {
-                    message_id,
-                    user_name,
-                    content,
-                    direction,
-                    timestamp,
-                    channel: _,
-                    role,
-                    workspace,
-                    optimistic_id,
-                    reply_to,
-                } => {
-                    if let Some(task) = self.replace_optimistic(
-                        optimistic_id,
-                        message_id,
-                        &content,
-                        direction,
-                        role.as_deref(),
-                        Some(timestamp.as_str()),
-                        reply_to,
-                    ) {
-                        return task;
-                    }
-
-                    // Sending is cleared before the dedup: a confirmation a load already brought in
-                    // is dropped below and must still free the composer.
-                    self.update_sending_state(&user_name, &workspace);
-
-                    if self.try_dedup(message_id) {
-                        return Task::none();
-                    }
-
-                    self.append_message(
-                        &user_name,
-                        &workspace,
-                        message_id,
-                        &content,
-                        direction,
-                        role,
-                        Some(timestamp),
-                        reply_to,
-                    );
-
-                    self.maybe_snap()
-                }
-                crate::ChatEvent::Typing {
-                    user_name,
-                    is_typing,
-                    workspace,
-                } => {
-                    // Only the admin, in the conversation's own workspace, shows a typing
-                    // indicator.
-                    if in_admin_conversation(&user_name, &workspace) {
-                        self.typing = is_typing;
-                        if is_typing {
-                            self.typing_tick_state = 0;
-                        }
-                    }
-                    Task::none()
-                }
-            },
-            HomeMessage::StreamLagged => {
-                // Resync through the one load path; clearing `sending` and `typing` is the safety
-                // net for a response or stop-event the lag swallowed.
-                self.sending = false;
-                self.typing = false;
-                self.refresh_history()
-            }
             HomeMessage::ScrollChanged(viewport) => {
                 // The fit check must stay first: `relative_offset` divides by the height
                 // difference, so a fitting transcript reads as not-pinned (exact fit is 0/0).
@@ -1479,13 +1561,10 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::LinkClicked(url) => {
-                if let Some(target) = super::media_markers::file_link_target(&url) {
-                    let target = target.to_string();
-                    let workspace = HomeState::conversation_workspace_path();
+                if let Some(media_id) = super::media_markers::file_link_target(&url) {
+                    let media_id = media_id.to_string();
                     Task::perform(
-                        async move {
-                            super::media_markers::reveal_file_marker(&target, Some(&workspace))
-                        },
+                        async move { crate::surface::link().open_media(media_id).await },
                         HomeMessage::FileRevealed,
                     )
                 } else {
@@ -1507,88 +1586,216 @@ impl HomeState {
                 if generation == self.sending_gen && self.sending {
                     self.sending = false;
                 }
-                Task::none()
+                self.flush_capped_send()
             }
             HomeMessage::StartVoiceRecording => {
-                // A window the composer already owns belongs to a running recording, so this press
-                // adds nothing.
-                if self.voice_message.is_some() {
+                // A recording the composer already owns, or a head transcription, belongs to the
+                // running flow: this press adds nothing.
+                if self.recording.is_some() || self.in_flight() || self.voice.transcribing {
                     return Task::none();
                 }
-                // Best-effort pre-flight check from the pipeline (the single source for the
-                // blocked-state mapping); the pipeline stays the authoritative guard.
-                if let Some(msg) = crate::audio::voice::recording_blocked_reason() {
-                    return Task::done(HomeMessage::Toast(ToastMessage::Warning(msg.to_string())));
-                }
-                // The recording's message owns the field from here: a press commits it, the
-                // pipeline's outcome resolves it.
-                if !crate::audio::voice::send_command(
-                    crate::audio::voice::VoiceCommand::StartRecording,
-                ) {
+                self.recording_gen = self.recording_gen.wrapping_add(1);
+                let generation = self.recording_gen;
+                self.recording_starting = true;
+                Task::perform(
+                    async { ClientRecorder::start().await.map(Arc::new) },
+                    move |result| HomeMessage::VoiceRecordingStarted { result, generation },
+                )
+            }
+            HomeMessage::VoiceRecordingStarted { result, generation } => {
+                if generation != self.recording_gen {
+                    if let Ok(recorder) = result {
+                        recorder.discard();
+                    }
                     return Task::none();
                 }
-                self.voice_message = Some(VoiceMessage::Recording);
-                Task::none()
+                self.recording_starting = false;
+                match result {
+                    Ok(recorder) => {
+                        if self.recording.is_some() {
+                            recorder.discard();
+                            return Task::none();
+                        }
+                        self.recording = Some(Arc::clone(&recorder));
+                        let wait = Arc::clone(&recorder);
+                        Task::perform(async move { wait.capped().await }, move |capped| {
+                            HomeMessage::VoiceRecordingCapped {
+                                capped,
+                                recorder: Arc::clone(&recorder),
+                            }
+                        })
+                    }
+                    Err(error) => Task::done(HomeMessage::Toast(ToastMessage::Error(error))),
+                }
+            }
+            HomeMessage::VoiceRecordingCapped { capped, recorder } => {
+                if !capped
+                    || !self
+                        .recording
+                        .as_ref()
+                        .is_some_and(|current| Arc::ptr_eq(current, &recorder))
+                {
+                    return Task::none();
+                }
+                // An upload still in flight: send once it lands instead of claiming to send now.
+                if self.uploads_in_flight > 0 || self.in_flight() {
+                    self.capped_send_pending = true;
+                    return Task::none();
+                }
+                self.send_capped_recording()
             }
             HomeMessage::StopVoiceRecordingDiscard => {
-                // Only a still-capturing recording can be discarded: dropping audio after the
-                // commit would strand that message.
-                if !matches!(self.voice_message, Some(VoiceMessage::Recording)) {
-                    return Task::none();
+                self.capped_send_pending = false;
+                self.recording_gen = self.recording_gen.wrapping_add(1);
+                self.recording_starting = false;
+                if let Some(recorder) = self.recording.take() {
+                    recorder.discard();
                 }
-                // The composer drops its own message window, so nothing waits for this recording —
-                // and this control goes with the window.
-                self.voice_message = None;
-                crate::audio::voice::send_command(
-                    crate::audio::voice::VoiceCommand::StopRecordingDiscard,
-                );
                 Task::none()
             }
-            HomeMessage::VoiceRecording(event) => self.voice_recording(event),
             HomeMessage::DragWindow | HomeMessage::Noop => Task::none(),
+        }
+    }
+
+    /// Apply one chat subscription event idempotently: reconcile an optimistic send by correlation,
+    /// dedup by id, update typing and voice availability, or resync on a gap.
+    fn apply_surface_event(&mut self, event: SurfaceEvent) -> Task<HomeMessage> {
+        match event {
+            SurfaceEvent::ChatMessage {
+                message,
+                correlation,
+            } => {
+                if let Some(task) = self.reconcile_optimistic(&message, correlation.as_deref()) {
+                    let fetch = self.fetch_missing_images();
+                    return Task::batch([task, fetch]);
+                }
+                let appended = self.append_durable(message);
+                if !appended {
+                    return Task::none();
+                }
+                Task::batch([self.maybe_snap(), self.fetch_missing_images()])
+            }
+            SurfaceEvent::ChatTyping { typing } => {
+                self.typing = typing;
+                if typing {
+                    self.typing_tick_state = 0;
+                }
+                Task::none()
+            }
+            SurfaceEvent::ChatResync => {
+                // Resync through the one load path; clearing `sending` and `typing` is the safety
+                // net for a response the lag swallowed.
+                self.sending = false;
+                self.typing = false;
+                self.refresh_history()
+            }
+            SurfaceEvent::VoiceStatus { availability } => {
+                self.voice = availability;
+                Task::none()
+            }
+            SurfaceEvent::TicketUpserted { .. }
+            | SurfaceEvent::TicketDeleted { .. }
+            | SurfaceEvent::BoardResync => Task::none(),
         }
     }
 
     /// Send button or Enter. While a recording owns the field, the press belongs to its message.
     fn send_message(&mut self) -> Task<HomeMessage> {
-        if self.voice_message.is_some() {
+        if self.recording.is_some() {
             return self.send_voice_message();
         }
         let (text, attachments) = match self.take_composer_content(false) {
             Ok(taken) => taken,
             Err(task) => return task,
         };
-        self.send_taken(None, text, attachments)
+        self.send_taken(text, attachments)
     }
 
-    /// A press while a recording owns the field: commit what it holds and stop the recording, so
-    /// its transcript joins that message. A press after the commit does nothing.
+    /// A press while a recording owns the field: stop the recorder, upload its WAV to the head,
+    /// then send the typed text, the recording and the attachments as one message. No optimistic
+    /// bubble: the head transcribes and posts the durable row.
     fn send_voice_message(&mut self) -> Task<HomeMessage> {
-        if matches!(self.voice_message, Some(VoiceMessage::Committed { .. })) {
+        let Some(recorder) = self.recording.take() else {
             return Task::none();
-        }
-        if let Err(refusal) = self.commit_voice_content() {
-            return refusal;
-        }
-        if crate::audio::voice::send_command(crate::audio::voice::VoiceCommand::StopRecordingSend) {
-            return Task::none();
-        }
-        // Nothing took the stop, so no transcript will join the message: give the field back.
-        if let Some(VoiceMessage::Committed { text, attachments }) = self.voice_message.take() {
-            return self.send_failed(&text, attachments, None, true, Self::send_refused_toast());
+        };
+        let (text, attachments) = match self.take_composer_content(true) {
+            Ok(taken) => taken,
+            Err(task) => {
+                self.recording = Some(recorder);
+                return task;
+            }
+        };
+        self.capped_send_pending = false;
+        let correlation = crate::generate_id();
+        let reply_to = self.pending_reply.as_ref().map(|reply| reply.id);
+        let media_refs: Vec<MediaRef> = attachments.iter().map(|a| a.media.clone()).collect();
+        self.sending = true;
+        let timeout = self.sending_timeout_task(VOICE_SEND_TIMEOUT);
+        let generation = self.sending_gen;
+        let send_correlation = correlation.clone();
+        let msg_correlation = correlation;
+        let send_text = text.clone();
+        let msg_text = text;
+        let msg_attachments = attachments;
+        let send = Task::perform(
+            async move {
+                let wav = recorder.stop().await;
+                let voice_ref =
+                    super::surface_client::request(SurfaceOp::MediaUpload(MediaUpload {
+                        kind: MediaKind::Voice,
+                        name: "voice.wav".to_string(),
+                        mime: None,
+                        bytes: wav,
+                    }))
+                    .await?
+                    .into_media_upload()?;
+                let mut media = vec![voice_ref];
+                media.extend(media_refs);
+                super::surface_client::request(SurfaceOp::ChatSend(ChatSendRequest {
+                    text: send_text,
+                    media,
+                    reply_to,
+                    idempotency_key: Some(send_correlation.clone()),
+                    channel: Some("gui".to_string()),
+                    correlation: Some(send_correlation),
+                }))
+                .await?
+                .into_chat_send()
+            },
+            move |result| HomeMessage::SendFinished {
+                generation,
+                correlation: msg_correlation.clone(),
+                text: msg_text.clone(),
+                attachments: msg_attachments.clone(),
+                optimistic_id: None,
+                has_voice: true,
+                result,
+            },
+        );
+        Task::batch([timeout, send])
+    }
+
+    /// Send a capped recording once the composer has nothing in flight, if one is waiting.
+    fn flush_capped_send(&mut self) -> Task<HomeMessage> {
+        if self.capped_send_pending && self.uploads_in_flight == 0 && !self.in_flight() {
+            return self.send_capped_recording();
         }
         Task::none()
     }
 
-    /// Commit the field to the recording's message: its content leaves the composer and waits for
-    /// the transcript. Idempotent, so the recording's own stop after a press finds it done.
-    fn commit_voice_content(&mut self) -> Result<(), Task<HomeMessage>> {
-        if !matches!(self.voice_message, Some(VoiceMessage::Recording)) {
-            return Ok(());
+    /// Auto-send a recording that reached its length cap, with the one warning toast.
+    fn send_capped_recording(&mut self) -> Task<HomeMessage> {
+        self.capped_send_pending = false;
+        let send = self.send_voice_message();
+        if !self.sending {
+            return send;
         }
-        let (text, attachments) = self.take_composer_content(true)?;
-        self.voice_message = Some(VoiceMessage::Committed { text, attachments });
-        Ok(())
+        Task::batch([
+            send,
+            Task::done(HomeMessage::Toast(ToastMessage::Warning(
+                "Voice recording reached the maximum length — sending it now.".to_string(),
+            ))),
+        ])
     }
 
     /// Take the composer's content for a send: validate it and empty the field. `has_voice` says
@@ -1597,6 +1804,11 @@ impl HomeState {
         &mut self,
         has_voice: bool,
     ) -> Result<(String, Vec<super::attachment::Attachment>), Task<HomeMessage>> {
+        if self.uploads_in_flight > 0 {
+            return Err(Task::done(HomeMessage::Toast(ToastMessage::Warning(
+                "Attachments are still uploading — try again in a moment.".to_string(),
+            ))));
+        }
         let text = self.editor_content.text();
         let trimmed = super::common::send_guard(
             &text,
@@ -1630,51 +1842,62 @@ impl HomeState {
         Ok((trimmed.to_string(), std::mem::take(&mut self.attachments)))
     }
 
-    /// Stage a taken send's attachments and hand the message to the pipeline. Staging copies up to
-    /// the file cap, so it runs as a task and the send continues in [`HomeMessage::Staged`].
+    /// Hand a validated send to the surface: push the optimistic bubble, arm the timeout guard and
+    /// request the send with a fresh correlation/idempotency key.
     fn send_taken(
         &mut self,
-        voice: Option<String>,
         text: String,
         attachments: Vec<super::attachment::Attachment>,
     ) -> Task<HomeMessage> {
-        // The send is in flight: the composer stays locked through the copy until the message is
-        // acknowledged.
+        let correlation = crate::generate_id();
+        let reply_to_row = self.pending_reply.as_ref().map(|reply| reply.id);
+        let media_refs: Vec<MediaRef> = attachments.iter().map(|a| a.media.clone()).collect();
+        let optimistic_id = self.fresh_optimistic_id();
+        self.messages.push(optimistic_message(
+            optimistic_id,
+            &text,
+            media_refs.clone(),
+            reply_to_row,
+            correlation.clone(),
+        ));
         self.sending = true;
-        if attachments.is_empty() {
-            return self.deliver(
-                voice.as_deref(),
-                &text,
-                super::attachment::Staged::default(),
-                attachments,
-            );
-        }
-
-        // Up to the attachment cap is copied here, off the update thread so the window keeps
-        // painting. The timeout guard covers the copy and names this send.
-        let timeout = self.sending_timeout_task();
+        let timeout = self.sending_timeout_task(SEND_TIMEOUT);
         let generation = self.sending_gen;
-        let staging = attachments.clone();
-        Task::batch([
-            timeout,
-            Task::perform(
-                async move { super::attachment::stage(&staging).await },
-                move |result| HomeMessage::Staged {
-                    generation,
-                    voice,
-                    text,
-                    attachments,
-                    result,
-                },
-            ),
-        ])
+        let fetch = self.fetch_missing_images();
+        let send_correlation = correlation.clone();
+        let msg_correlation = correlation;
+        let send_text = text.clone();
+        let msg_text = text;
+        let msg_attachments = attachments;
+        let send = Task::perform(
+            async move {
+                super::surface_client::request(SurfaceOp::ChatSend(ChatSendRequest {
+                    text: send_text,
+                    media: media_refs,
+                    reply_to: reply_to_row,
+                    idempotency_key: Some(send_correlation.clone()),
+                    channel: Some("gui".to_string()),
+                    correlation: Some(send_correlation),
+                }))
+                .await?
+                .into_chat_send()
+            },
+            move |result| HomeMessage::SendFinished {
+                generation,
+                correlation: msg_correlation.clone(),
+                text: msg_text.clone(),
+                attachments: msg_attachments.clone(),
+                optimistic_id: Some(optimistic_id),
+                has_voice: false,
+                result,
+            },
+        );
+        Task::batch([timeout, self.maybe_snap(), fetch, send])
     }
 
-    /// Whether a send is in flight: an ordinary one, or a voice message awaiting its transcript. A
-    /// voice send puts nothing on the wire, so the committed message locks the composer instead,
-    /// with no timeout — transcribing may take as long as the recording did.
+    /// Whether a send is in flight: the composer stays locked until its outcome arrives.
     fn in_flight(&self) -> bool {
-        self.sending || matches!(self.voice_message, Some(VoiceMessage::Committed { .. }))
+        self.sending || self.recording_starting
     }
 
     fn restore_attachments(&mut self, mut attachments: Vec<super::attachment::Attachment>) {
@@ -1682,20 +1905,22 @@ impl HomeState {
         self.attachments = attachments;
     }
 
-    /// Give a send that never reached the pipeline back: the attachments, the typed text when
-    /// nothing was typed since (as a draft too), and no bubble left.
+    /// Give a send that never went out back: the attachments, the typed text when nothing was typed
+    /// since (as a draft too), and no optimistic bubble left.
     fn restore_send(
         &mut self,
         text: &str,
         attachments: Vec<super::attachment::Attachment>,
         optimistic_id: Option<i64>,
+        correlation: Option<&str>,
     ) -> Task<HomeMessage> {
         self.sending = false;
         self.restore_attachments(attachments);
-        if let Some(id) = optimistic_id {
-            self.messages
-                .retain(|message| !(message.is_optimistic && message.id == id));
-        }
+        self.messages.retain(|message| {
+            !(message.is_optimistic
+                && (Some(message.id) == optimistic_id
+                    || correlation.is_some_and(|key| message.correlation.as_deref() == Some(key))))
+        });
         if !self.editor_content.text().is_empty() {
             return Task::none();
         }
@@ -1703,7 +1928,31 @@ impl HomeState {
         self.capture_draft()
     }
 
+    /// Upload the pending attachments off the update thread; [`HomeMessage::AttachmentsUploaded`]
+    /// joins the ready ones to the composer and reports the refused.
     fn attach(
+        &mut self,
+        attachments: Vec<super::attachment::PendingAttachment>,
+        refused: &[String],
+    ) -> Task<HomeMessage> {
+        if attachments.is_empty() {
+            return refused_toast(refused);
+        }
+        self.uploads_in_flight += 1;
+        let generation = self.uploads_gen;
+        let refused = refused.to_vec();
+        Task::perform(
+            super::attachment::upload(attachments),
+            move |(attachments, more_refused)| HomeMessage::AttachmentsUploaded {
+                generation,
+                attachments,
+                refused: [refused.as_slice(), more_refused.as_slice()].concat(),
+            },
+        )
+    }
+
+    /// Join uploaded attachments to the composer and report any refusals.
+    fn attach_ready(
         &mut self,
         attachments: Vec<super::attachment::Attachment>,
         refused: &[String],
@@ -1712,234 +1961,27 @@ impl HomeState {
         refused_toast(refused)
     }
 
-    /// Hand a validated message to the pipeline: its content (see [`compose_content`]), an
-    /// optimistic bubble, and the pending reply cleared once queued. The composer was cleared when
-    /// the send started, so a send that is not queued gives text and files back
-    /// ([`Self::restore_send`]) — the dictated part cannot come back, and its loss is reported.
-    fn deliver(
-        &mut self,
-        voice: Option<&str>,
-        trimmed: &str,
-        staged: super::attachment::Staged,
-        attachments: Vec<super::attachment::Attachment>,
-    ) -> Task<HomeMessage> {
-        let sender = crate::users::ADMIN_USER_NAME.to_string();
-
-        let super::attachment::Staged { dirs, markers } = staged;
-        let content = compose_content(voice, &markers, trimmed);
-
-        // An optimistic ID lets the page show the user's message at once. A command is read only
-        // when it leads the message and is NOT optimistically shown: the control plane answers it
-        // before the GUI broadcast, so the confirmation never arrives.
-        let is_command = voice.is_none() && markers.is_empty() && trimmed.starts_with('/');
-        let optimistic_id = if is_command {
-            None
-        } else {
-            Some(self.fresh_optimistic_id())
-        };
-
-        // Push the optimistic message so the user sees it without the round-trip; the pending reply
-        // attaches to the bubble so the quote header renders live.
-        let reply_to_row = self.pending_reply.as_ref().map(|reply| reply.id);
-        if let Some(opt_id) = optimistic_id {
-            // Carries the instant it was sent, which the load reconciles against the stored copy.
-            self.messages.push(display_message(
-                opt_id,
-                &content,
-                ChatDirection::User,
-                None,
-                Some(crate::db::now()),
-                reply_to_row,
-                None,
-                true,
-            ));
-        }
-
-        let mut msg = crate::channels::ChannelMessage::new(sender.clone(), "gui", content);
-        msg.reply_target = sender;
-        msg.workspace = Self::conversation_workspace();
-        msg.attachment_dirs = dirs;
-        msg.optimistic_id = optimistic_id;
-        msg.reply_to_row = reply_to_row;
-        msg.dictated = voice.is_some();
-
-        let Some(tx) = crate::GUI_MESSAGE_TX.get().cloned() else {
-            tracing::error!("Home: GUI_MESSAGE_TX not initialized");
-            discard_staged(msg.attachment_dirs);
-            return self.send_failed(
-                trimmed,
-                attachments,
-                msg.optimistic_id,
-                voice.is_some(),
-                Self::send_refused_toast(),
-            );
-        };
-        let timeout = self.sending_timeout_task();
-        let generation = self.sending_gen;
-        let send_text = trimmed.to_string();
-        let send_attachments = attachments;
-        let send_optimistic = optimistic_id;
-        let has_voice = voice.is_some();
-        // Durably accept the message before it enters the in-memory pipeline channel: a stop
-        // between the two keeps the row for the next boot's replay. A send that never reaches the
-        // pipeline gives its staged copy back and the composer what it cleared.
-        let accepted = Task::perform(
-            async move {
-                let dirs = msg.attachment_dirs.clone();
-                let mut msg = msg;
-                if let Err(err) = crate::channels::inbound::accept(&mut msg).await {
-                    tracing::warn!(%err, "Home: could not record an accepted message");
-                    discard_staged(dirs);
-                    return Err(format!("could not record the message: {err}"));
-                }
-                let inbound_id = msg.inbound_id.clone();
-                if let Err(error) = tx.send(msg) {
-                    tracing::error!("Home: failed to send message via GUI_MESSAGE_TX: {error}");
-                    if let Some(id) = inbound_id.as_deref()
-                        && let Err(err) = crate::channels::inbound::remove(id).await
-                    {
-                        tracing::warn!(
-                            id,
-                            %err,
-                            "Home: could not drop an unsent message's acceptance record"
-                        );
-                    }
-                    discard_staged(dirs);
-                    return Err(format!("failed to send message: {error}"));
-                }
-                Ok(())
-            },
-            move |result| HomeMessage::Delivered {
-                generation,
-                text: send_text.clone(),
-                attachments: send_attachments.clone(),
-                optimistic_id: send_optimistic,
-                has_voice,
-                result,
-            },
-        );
-        Task::batch([timeout, self.maybe_snap(), accepted])
-    }
-
-    /// Give a send that could not go out back to the composer, report `why`, and the lost dictated
-    /// part.
-    fn send_failed(
-        &mut self,
-        text: &str,
-        attachments: Vec<super::attachment::Attachment>,
-        optimistic_id: Option<i64>,
-        has_voice: bool,
-        why: HomeMessage,
-    ) -> Task<HomeMessage> {
-        let restored = self.restore_send(text, attachments, optimistic_id);
-        let lost = if has_voice {
-            self.voice_notice(VoiceNotice::Failed(
-                crate::audio::voice::VOICE_UNSENT_NOTICE,
+    fn send_refused_toast(has_voice: bool) -> HomeMessage {
+        if has_voice {
+            HomeMessage::Toast(ToastMessage::Warning(
+                "The message could not be sent. The voice part was not sent and cannot be restored."
+                    .to_string(),
             ))
         } else {
-            Task::none()
-        };
-        Task::batch([restored, Task::done(why), lost])
-    }
-
-    fn send_refused_toast() -> HomeMessage {
-        HomeMessage::Toast(ToastMessage::Error(
-            "The message could not be sent. Try again.".to_string(),
-        ))
-    }
-
-    /// Report a recording's outcome, at most one of its class per
-    /// [`crate::audio::voice::NOTICE_INTERVAL`]: a rapid repeat cannot become a stream, and a
-    /// discard cannot silence a failure.
-    fn voice_notice(&mut self, notice: VoiceNotice) -> Task<HomeMessage> {
-        let (at, message) = match notice {
-            VoiceNotice::Discarded(message) => (&mut self.voice_notice_at, message),
-            VoiceNotice::Failed(message) => (&mut self.voice_error_at, message),
-        };
-        if at.is_some_and(|last| last.elapsed() < crate::audio::voice::NOTICE_INTERVAL) {
-            return Task::none();
-        }
-        *at = Some(std::time::Instant::now());
-        Task::future(crate::audio::voice::broadcast_notice(message)).discard()
-    }
-
-    /// Take in a recording's progress. Every outcome resolves the message it owns: the transcript
-    /// completes it, a silent recording leaves the field's content, a lost one gives the field
-    /// back.
-    fn voice_recording(&mut self, event: RecordingEvent) -> Task<HomeMessage> {
-        match event {
-            // A recording began. One message at a time: a window still committed to an earlier
-            // recording cannot take a second transcript, so this one is dropped.
-            RecordingEvent::Started => {
-                if matches!(self.voice_message, Some(VoiceMessage::Committed { .. })) {
-                    crate::audio::voice::send_command(
-                        crate::audio::voice::VoiceCommand::StopRecordingDiscard,
-                    );
-                } else if self.voice_message.is_none() {
-                    self.voice_message = Some(VoiceMessage::Recording);
-                }
-                Task::none()
-            }
-            // A stopped recording: a press may already have committed the field, and the cap and
-            // the wake word's silence stop one no press did. A refused commit keeps the field.
-            RecordingEvent::Stopped => match self.commit_voice_content() {
-                Ok(()) => Task::none(),
-                Err(refusal) => refusal,
-            },
-            RecordingEvent::Transcript(transcript) => match self.voice_message.take() {
-                Some(VoiceMessage::Committed { text, attachments }) => {
-                    self.send_taken(Some(transcript), text, attachments)
-                }
-                Some(VoiceMessage::Recording) => self.voice_notice(VoiceNotice::Failed(
-                    crate::audio::voice::VOICE_UNSENT_NOTICE,
-                )),
-                None => Task::none(),
-            },
-            // The recording caught nothing: the field's content, if any, goes out as an ordinary
-            // message; an empty one is told the recording was discarded.
-            RecordingEvent::NoSpeech => {
-                self.send_without_words(Some(crate::audio::voice::NO_SPEECH_NOTICE))
-            }
-            RecordingEvent::Failed(notice) => match self.voice_message.take() {
-                Some(VoiceMessage::Committed { text, attachments }) => {
-                    let restored = self.restore_send(&text, attachments, None);
-                    Task::batch([restored, self.voice_notice(VoiceNotice::Failed(notice))])
-                }
-                // Never committed: only the recording is lost, and the notice names why.
-                Some(VoiceMessage::Recording) => self.voice_notice(VoiceNotice::Failed(notice)),
-                None => Task::none(),
-            },
-            // A start that did not take: the window closes and a press-committed message can never
-            // get a transcript, so the field's content goes out.
-            RecordingEvent::NotStarted => self.send_without_words(None),
+            HomeMessage::Toast(ToastMessage::Error(
+                "The message could not be sent. Try again.".to_string(),
+            ))
         }
     }
 
-    /// Resolve a recording that brought no words: what the press committed goes out as an ordinary
-    /// message, an empty one reported as discarded when `discard` names the notice.
-    fn send_without_words(&mut self, discard: Option<&'static str>) -> Task<HomeMessage> {
-        match self.voice_message.take() {
-            Some(VoiceMessage::Committed { text, attachments })
-                if !text.is_empty() || !attachments.is_empty() =>
-            {
-                self.send_taken(None, text, attachments)
-            }
-            Some(VoiceMessage::Committed { .. }) => match discard {
-                Some(notice) => self.voice_notice(VoiceNotice::Discarded(notice)),
-                None => Task::none(),
-            },
-            Some(VoiceMessage::Recording) | None => Task::none(),
-        }
-    }
-
-    /// Arm the 30-second `SendingTimeout` guard: auto-clear `sending` if it stays true, the
-    /// generation stopping a stale timeout from clearing a new send.
-    fn sending_timeout_task(&mut self) -> Task<HomeMessage> {
+    /// Arm the `SendingTimeout` guard: auto-clear `sending` if it stays true, the generation
+    /// stopping a stale timeout from clearing a new send.
+    fn sending_timeout_task(&mut self, timeout: std::time::Duration) -> Task<HomeMessage> {
         self.sending_gen = self.sending_gen.wrapping_add(1);
         let generation = self.sending_gen;
         Task::perform(
             async move {
-                tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+                tokio::time::sleep(timeout).await;
                 HomeMessage::SendingTimeout(generation)
             },
             |msg| msg,
@@ -1947,28 +1989,16 @@ impl HomeState {
     }
 }
 
-/// Stream producer for chat events from CHAT_BROADCAST.
-fn chat_stream_producer() -> impl futures_util::Stream<Item = HomeMessage> {
-    super::common::broadcast_stream_producer(16, &crate::CHAT_BROADCAST, |output, item| {
-        let msg = match item {
-            Some(event) => HomeMessage::ChatEvent(event),
-            None => HomeMessage::StreamLagged,
-        };
-        Box::pin(async move {
-            let _ = output.send(msg).await;
-        })
-    })
-}
-
-/// Stream producer for a recording's progress: the composer commits the field as it stops.
-fn voice_recording_stream() -> impl futures_util::Stream<Item = HomeMessage> {
-    super::common::broadcast_stream_producer(16, &crate::audio::voice::RECORDING, |output, item| {
-        Box::pin(async move {
-            if let Some(event) = item {
-                let _ = output.send(HomeMessage::VoiceRecording(event)).await;
-            }
-        })
-    })
+/// Stream producer for the chat subscription: its snapshot first, then every surface event. A
+/// subscribe failure becomes a message that shows the error.
+fn chat_surface_stream() -> impl futures_util::Stream<Item = HomeMessage> + 'static {
+    super::surface_client::subscribe(
+        SubscriptionTopic::Chat,
+        SurfaceSnapshot::into_chat,
+        HomeMessage::ChatSnapshot,
+        HomeMessage::SurfaceEvent,
+        HomeMessage::SubscriptionError,
+    )
 }
 
 #[cfg(test)]
@@ -1976,21 +2006,6 @@ mod tests {
     use super::super::editor_widget::{EditorAction, EditorBuffer};
     use super::super::highlight::HighlightLanguage;
     use super::*;
-
-    #[test]
-    fn a_sent_message_orders_its_dictated_part_first() {
-        let spoken = "🔊✍️ spoken";
-        assert_eq!(compose_content(Some(spoken), "", ""), spoken);
-        let ordered = "🔊✍️ spoken\n\n[IMAGE:/a.png]\n\ntyped";
-        assert_eq!(
-            compose_content(Some(spoken), "[IMAGE:/a.png]", "typed"),
-            ordered
-        );
-        assert_eq!(
-            compose_content(None, "[IMAGE:/a.png]", "typed"),
-            "[IMAGE:/a.png]\n\ntyped"
-        );
-    }
 
     fn make_home_state() -> HomeState {
         let mut state = HomeState::new();
@@ -2000,37 +2015,40 @@ mod tests {
         state
     }
 
-    fn chat_message(
+    fn surface_message(
         id: i64,
         content: &str,
-        direction: &'static str,
+        direction: ChatDirection,
         timestamp: &str,
     ) -> ChatMessage {
         ChatMessage {
             id,
             direction,
-            display: content.to_string(),
+            role: None,
             created_at: timestamp.to_string(),
             finished_at: None,
             channel: "gui".to_string(),
             status: String::new(),
             reply_to: None,
             thread: id,
-            role: None,
+            parts: vec![MessagePart {
+                text: content.to_string(),
+                media: Vec::new(),
+            }],
         }
     }
 
     fn stored_entry(id: i64, content: &str) -> ChatMessage {
-        chat_message(
+        surface_message(
             id,
             content,
-            crate::chat::DIRECTION_USER,
+            ChatDirection::User,
             "2026-01-01T00:00:00+00:00",
         )
     }
 
     fn timestamped_entry(id: i64, content: &str, timestamp: &str) -> ChatMessage {
-        chat_message(id, content, crate::chat::DIRECTION_USER, timestamp)
+        surface_message(id, content, ChatDirection::User, timestamp)
     }
 
     /// A draft store on a unique throwaway file in one shared test temp dir.
@@ -2128,114 +2146,6 @@ mod tests {
 
     fn live(id: i64, content: &str, direction: ChatDirection) -> DisplayMessage {
         make_msg(id, content, direction, None, false)
-    }
-
-    #[test]
-    fn append_message_takes_only_the_conversations_own_messages() {
-        let admin = crate::users::ADMIN_USER_NAME;
-        // (case, (user, workspace or `None` for the conversation's own, direction, agent role),
-        // what the page holds afterwards)
-        let cases = [
-            (
-                "the admin's own message is appended",
-                (admin, None, ChatDirection::User, None),
-                Some((1_i64, "Hello!", None)),
-            ),
-            (
-                "another user's message is filtered out",
-                ("bob", Some("ws1"), ChatDirection::User, None),
-                None,
-            ),
-            (
-                "a managed workspace's message is never the conversation's",
-                (admin, Some("ws2"), ChatDirection::User, None),
-                None,
-            ),
-            (
-                "an agent response carries its role",
-                (admin, None, ChatDirection::Agent, Some("engineer")),
-                Some((2_i64, "Agent answer", Some("engineer"))),
-            ),
-        ];
-        for (name, setup, expected) in cases {
-            let (user, workspace, direction, role) = setup;
-            let mut state = make_home_state();
-            let workspace = workspace.map_or_else(
-                || crate::users::personal_workspace_name(admin),
-                str::to_string,
-            );
-            let (id, content) = expected.map_or((1, "Hello!"), |(id, text, _)| (id, text));
-            state.append_message(
-                user,
-                &workspace,
-                id,
-                content,
-                direction,
-                role.map(str::to_string),
-                None,
-                None,
-            );
-            assert_eq!(
-                state.messages.len(),
-                usize::from(expected.is_some()),
-                "case {name}: appended"
-            );
-            if let (Some(message), Some((id, text, role))) = (state.messages.first(), expected) {
-                assert_eq!(message.id, id, "case {name}: id");
-                assert_eq!(message.content, text, "case {name}: content");
-                assert_eq!(message.direction, direction, "case {name}: direction");
-                assert_eq!(message.role.as_deref(), role, "case {name}: role");
-            }
-        }
-    }
-
-    #[test]
-    fn live_work_follows_the_conversation_workspace() {
-        let personal = HomeState::conversation_workspace();
-        let message = |workspace: &str, id: i64| {
-            HomeMessage::ChatEvent(crate::ChatEvent::Message {
-                message_id: id,
-                user_name: crate::users::ADMIN_USER_NAME.to_string(),
-                content: format!("from {workspace}"),
-                direction: ChatDirection::Agent,
-                timestamp: crate::db::now(),
-                channel: "gui".to_string(),
-                role: Some("assistant".to_string()),
-                workspace: workspace.to_string(),
-                optimistic_id: None,
-                reply_to: None,
-            })
-        };
-        let typing = |workspace: &str| {
-            HomeMessage::ChatEvent(crate::ChatEvent::Typing {
-                user_name: crate::users::ADMIN_USER_NAME.to_string(),
-                is_typing: true,
-                workspace: workspace.to_string(),
-            })
-        };
-
-        // The conversation's live traffic lands only in the admin's personal workspace, never in a
-        // managed project's.
-        let mut state = make_home_state();
-        state.sending = true;
-        let _ = state.update(message("ws1", 1));
-        let _ = state.update(typing("ws1"));
-        assert!(state.messages.is_empty(), "a project's message is filtered");
-        assert!(!state.typing && state.sending, "nor is its typing cue");
-        let _ = state.update(message(&personal, 2));
-        let _ = state.update(typing(&personal));
-        assert_eq!(state.messages[0].id, 2);
-        assert!(state.typing, "the conversation's own typing cue is shown");
-        assert!(!state.sending, "its own live traffic clears the send");
-    }
-
-    #[test]
-    fn stream_lag_clears_typing_and_sending() {
-        let mut state = make_home_state();
-        state.sending = true;
-        state.typing = true;
-        let _ = state.update(HomeMessage::StreamLagged);
-        assert!(!state.typing && !state.sending);
     }
 
     fn stored(id: i64, content: &str) -> DisplayMessage {
@@ -2344,93 +2254,168 @@ mod tests {
     }
 
     #[test]
-    fn burst_parts_render_separately_and_never_show_the_service_separator() {
-        let content = format!(
-            "first{}second{}third",
-            crate::channels::GROUP_PART_SEPARATOR,
-            crate::channels::GROUP_PART_SEPARATOR
-        );
-        let message = display_message(
-            1,
-            &content,
-            ChatDirection::Agent,
-            Some("assistant".to_string()),
-            None,
-            None,
-            None,
-            false,
-        );
+    fn surface_parts_render_separately_and_never_show_the_service_separator() {
+        let message = ChatMessage {
+            id: 1,
+            direction: ChatDirection::Agent,
+            role: Some("assistant".to_string()),
+            created_at: "2026-01-01T00:00:00+00:00".to_string(),
+            finished_at: None,
+            channel: "gui".to_string(),
+            status: String::new(),
+            reply_to: None,
+            thread: 1,
+            parts: vec![
+                MessagePart {
+                    text: "first".to_string(),
+                    media: Vec::new(),
+                },
+                MessagePart {
+                    text: "second".to_string(),
+                    media: Vec::new(),
+                },
+                MessagePart {
+                    text: "third".to_string(),
+                    media: Vec::new(),
+                },
+            ],
+        };
+        let message = DisplayMessage::from(message);
         let texts: Vec<&str> = message
             .parts
             .iter()
             .map(|part| part.text.as_str())
             .collect();
         assert_eq!(texts, ["first", "second", "third"]);
-        assert!(
-            message
-                .parts
-                .iter()
-                .all(|part| !part.text.contains("--- next message ---")),
-            "the service separator line never reaches a part"
-        );
         assert_eq!(message.content, "first\n\n---\n\nsecond\n\n---\n\nthird");
         assert!(
             !message.content.contains("--- next message ---"),
             "copying a message never copies the hidden service separator"
         );
-        assert_eq!(message.text_for_quote, "first second third");
+        assert_eq!(
+            message.text_for_quote,
+            normalize_reply_text(&message.content)
+        );
     }
 
     #[test]
-    fn optimistic_ids_are_negative_and_replaced_by_the_row_id() {
+    fn optimistic_ids_are_negative_and_replaced_by_correlation() {
         let mut state = make_home_state();
         let opt = state.fresh_optimistic_id();
         assert_eq!(opt, -1);
         assert_eq!(state.fresh_optimistic_id(), -2);
-        state.messages.push(display_message(
+        state.messages.push(optimistic_message(
             opt,
             "hello",
-            ChatDirection::User,
+            Vec::new(),
             None,
-            Some("2026-01-01T10:00:00+00:00".to_string()),
-            None,
-            None,
-            true,
+            "corr-1".to_string(),
         ));
-        let task = state.replace_optimistic(
-            Some(opt),
-            42,
-            "hello",
-            ChatDirection::User,
-            None,
-            Some("2026-01-01T10:00:01+00:00"),
-            None,
-        );
-        assert!(task.is_some());
+        state.sending = true;
+        let event = HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessage {
+            message: surface_message(
+                42,
+                "hello",
+                ChatDirection::User,
+                "2026-01-01T10:00:01+00:00",
+            ),
+            correlation: Some("corr-1".to_string()),
+        });
+        let _ = state.update(event);
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].id, 42);
         assert!(!state.messages[0].is_optimistic);
         assert!(state.seen_ids.contains(&42));
+        assert!(!state.sending);
 
         // Already seen: the placeholder goes instead of doubling the row.
         state.sending = true;
-        state.messages.push(display_message(
+        state.messages.push(optimistic_message(
             -2,
             "dup",
-            ChatDirection::User,
+            Vec::new(),
             None,
-            None,
-            None,
-            None,
-            true,
+            "corr-2".to_string(),
         ));
         state.seen_ids.insert(43);
-        let task =
-            state.replace_optimistic(Some(-2), 43, "dup", ChatDirection::User, None, None, None);
-        assert!(task.is_some());
+        let event = HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessage {
+            message: surface_message(43, "dup", ChatDirection::User, "2026-01-01T10:00:02+00:00"),
+            correlation: Some("corr-2".to_string()),
+        });
+        let _ = state.update(event);
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].id, 42);
         assert!(!state.sending);
+    }
+
+    #[test]
+    fn live_messages_dedup_by_id_and_typing_and_voice_follow_events() {
+        let mut state = make_home_state();
+        let message = || {
+            surface_message(
+                5,
+                "answer",
+                ChatDirection::Agent,
+                "2026-01-01T00:00:00+00:00",
+            )
+        };
+        for _ in 0..2 {
+            let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessage {
+                message: message(),
+                correlation: None,
+            }));
+        }
+        assert_eq!(state.messages.len(), 1, "a repeated id is appended once");
+
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatTyping {
+            typing: true,
+        }));
+        assert!(state.typing);
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatTyping {
+            typing: false,
+        }));
+        assert!(!state.typing);
+
+        let availability = VoiceAvailability {
+            model_present: true,
+            model_loaded: true,
+            transcribing: true,
+        };
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::VoiceStatus {
+            availability,
+        }));
+        assert_eq!(state.voice, availability);
+    }
+
+    #[test]
+    fn chat_resync_clears_typing_and_sending() {
+        let mut state = make_home_state();
+        state.sending = true;
+        state.typing = true;
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatResync));
+        assert!(!state.typing && !state.sending);
+    }
+
+    #[test]
+    fn chat_snapshot_replaces_history_and_sets_state() {
+        let mut state = make_home_state();
+        state.history_error = Some("old error".to_string());
+        let availability = VoiceAvailability {
+            model_present: true,
+            model_loaded: false,
+            transcribing: false,
+        };
+        let snapshot = ChatSnapshot {
+            messages: vec![stored_entry(1, "hello")],
+            typing: true,
+            voice: availability,
+        };
+        let _ = state.update(HomeMessage::ChatSnapshot(snapshot));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].content, "hello");
+        assert!(state.history_error.is_none());
+        assert!(state.typing);
+        assert_eq!(state.voice, availability);
     }
 
     #[test]
@@ -2514,11 +2499,11 @@ mod tests {
         assert!(state.older_has_more, "a full page leaves more to load");
         assert!(state.load_older_visible());
 
-        // A stale generation is dropped.
-        let stale = generation.wrapping_sub(1);
+        // A superseded generation is dropped.
+        let superseded = generation.wrapping_sub(1);
         let _ = state.update(HomeMessage::OlderLoaded {
             entries: vec![stored_entry(69, "stale")],
-            generation: stale,
+            generation: superseded,
         });
         assert_eq!(state.messages.len(), 31);
 
@@ -2543,53 +2528,40 @@ mod tests {
     }
 
     #[test]
-    fn system_messages_map_to_the_system_direction_and_clear_sending_not_typing() {
+    fn system_messages_map_to_the_system_direction_and_keep_typing() {
         let mut state = make_home_state();
         state.sending = true;
         state.typing = true;
-        let _ = state.update(HomeMessage::ChatEvent(crate::ChatEvent::Message {
-            message_id: 12,
-            user_name: crate::users::ADMIN_USER_NAME.to_string(),
-            content: "system notice".to_string(),
-            direction: ChatDirection::System,
-            timestamp: crate::db::now(),
-            channel: "gui".to_string(),
-            role: Some("assistant".to_string()),
-            workspace: HomeState::conversation_workspace(),
-            optimistic_id: None,
-            reply_to: None,
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessage {
+            message: ChatMessage {
+                id: 12,
+                direction: ChatDirection::System,
+                role: Some("assistant".to_string()),
+                created_at: crate::db::now(),
+                finished_at: None,
+                channel: "gui".to_string(),
+                status: String::new(),
+                reply_to: None,
+                thread: 12,
+                parts: vec![MessagePart {
+                    text: "system notice".to_string(),
+                    media: Vec::new(),
+                }],
+            },
+            correlation: None,
         }));
         assert_eq!(state.messages.len(), 1);
         assert_eq!(state.messages[0].direction, ChatDirection::System);
         assert_eq!(state.messages[0].role.as_deref(), Some("assistant"));
-        assert!(!state.sending, "a system notice clears the send");
         assert!(
             state.typing,
             "a mid-turn notice leaves the working indicator"
         );
 
-        let _ = state.update(HomeMessage::ChatEvent(crate::ChatEvent::Typing {
-            user_name: crate::users::ADMIN_USER_NAME.to_string(),
-            is_typing: false,
-            workspace: HomeState::conversation_workspace(),
-        }));
-        assert!(!state.typing, "only the turn's own Typing=false ends it");
-
-        let system = chat_message(
-            5,
-            "notice",
-            crate::chat::DIRECTION_SYSTEM,
-            "2026-01-01T00:00:01+00:00",
-        );
-        assert_eq!(
-            DisplayMessage::from(system).direction,
-            ChatDirection::System
-        );
-
-        let mut user = chat_message(
+        let mut user = surface_message(
             6,
             "done text",
-            crate::chat::DIRECTION_USER,
+            ChatDirection::User,
             "2026-01-01T00:00:02+00:00",
         );
         user.status = "done".to_string();
@@ -2622,61 +2594,516 @@ mod tests {
     }
 
     #[test]
-    fn send_message_sends_only_non_blank_text_and_returns_an_untaken_send() {
-        let cases = [
-            ("empty content", ""),
-            ("whitespace-only content", "   "),
-            (
-                "within limit, nothing takes the send, so it comes back",
-                "hello world",
-            ),
-        ];
-        for (name, text) in cases {
+    fn send_message_sends_only_non_blank_text_and_shows_an_optimistic_bubble() {
+        for (name, text) in [("empty content", ""), ("whitespace-only content", "   ")] {
             let mut state = make_home_state();
-            let draft = EditorBuffer::with_text(text, Some(HighlightLanguage::Markdown));
-            state.editor_content = draft;
+            state.editor_content = EditorBuffer::with_text(text, Some(HighlightLanguage::Markdown));
             let _task = state.send_message();
             assert!(!state.sending, "case {name}: not left sending");
-            assert_eq!(state.editor_content.text(), text, "case {name}: returned");
-            let optimistic = state.messages.iter().any(|m| m.is_optimistic);
-            assert!(!optimistic, "case {name}: no optimistic bubble");
+            assert_eq!(state.editor_content.text(), text, "case {name}: unchanged");
+            assert!(
+                !state.messages.iter().any(|m| m.is_optimistic),
+                "case {name}: no optimistic bubble"
+            );
         }
-    }
 
-    /// Put the composer where a mic press leaves it: a recording owns the field holding `text`. The
-    /// returned receiver stands in for the pipeline, so a press's stop is taken.
-    fn a_recording_owns_the_field(
-        state: &mut HomeState,
-        text: &str,
-    ) -> tokio::sync::mpsc::UnboundedReceiver<crate::audio::voice::VoiceCommand> {
-        state.editor_content = EditorBuffer::with_text(text, Some(HighlightLanguage::Markdown));
-        state.voice_message = Some(VoiceMessage::Recording);
-        crate::audio::voice::install_test_command_receiver()
-    }
-
-    /// The page after a press on a recording's field, and the pipeline's end.
-    fn pressed(
-        text: &str,
-    ) -> (
-        HomeState,
-        tokio::sync::mpsc::UnboundedReceiver<crate::audio::voice::VoiceCommand>,
-    ) {
         let mut state = make_home_state();
-        let pipeline = a_recording_owns_the_field(&mut state, text);
-        let _press = state.send_message();
-        (state, pipeline)
+        state.editor_content =
+            EditorBuffer::with_text("hello world", Some(HighlightLanguage::Markdown));
+        let _task = state.send_message();
+        assert!(state.sending);
+        assert_eq!(state.editor_content.text(), "");
+        assert_eq!(state.messages.len(), 1);
+        assert!(state.messages[0].is_optimistic);
+        assert_eq!(state.messages[0].content, "hello world");
+        assert!(state.messages[0].correlation.is_some());
     }
 
     #[test]
-    #[serial_test::serial(voice)]
-    fn a_lost_recording_gives_the_field_back() {
-        let (mut state, _pipeline) = pressed("hello");
-        let _task = state.voice_recording(RecordingEvent::Failed(
-            crate::audio::voice::VOICE_UNSENT_NOTICE,
+    fn optimistic_bubble_carries_media_labels_and_refs() {
+        let mut state = make_home_state();
+        let media = MediaRef {
+            id: "m1".to_string(),
+            kind: MediaKind::Image,
+            name: "photo.png".to_string(),
+            mime: Some("image/png".to_string()),
+            size: 3,
+            modified: 0,
+            source: crate::surface::MediaSource::Head,
+        };
+        state.attachments = vec![super::super::attachment::Attachment {
+            media,
+            preview: super::super::attachment::Preview::None,
+        }];
+        state.editor_content = EditorBuffer::with_text("look", Some(HighlightLanguage::Markdown));
+        let _task = state.send_message();
+        assert_eq!(state.messages.len(), 1);
+        let bubble = &state.messages[0];
+        assert_eq!(bubble.content, "🖼️ photo.png\nlook");
+        assert_eq!(bubble.parts[0].attachments.len(), 1);
+        assert_eq!(bubble.parts[0].attachments[0].media.id, "m1");
+        assert_eq!(
+            bubble.parts[0].attachments[0].image,
+            Some(super::super::media_markers::ImageSource::Head(
+                HeadImageKey {
+                    media_id: "m1".to_string(),
+                    modified: 0,
+                }
+            ))
+        );
+    }
+
+    #[test]
+    fn send_finished_reconciles_or_restores_the_composer() {
+        let mut state = make_home_state();
+        state.sending = true;
+        state.sending_gen = 7;
+        state.messages.push(optimistic_message(
+            -1,
+            "hello",
+            Vec::new(),
+            None,
+            "corr-a".to_string(),
         ));
-        assert!(state.voice_message.is_none());
-        assert_eq!(state.editor_content.text(), "hello", "the field comes back");
+        let accepted = ChatSendOutcome::Accepted {
+            message: surface_message(9, "hello", ChatDirection::User, "2026-01-01T00:00:01+00:00"),
+            correlation: Some("corr-a".to_string()),
+            duplicate: false,
+            resync: false,
+        };
+        let _ = state.update(HomeMessage::SendFinished {
+            generation: 7,
+            correlation: "corr-a".to_string(),
+            text: "hello".to_string(),
+            attachments: Vec::new(),
+            optimistic_id: Some(-1),
+            has_voice: false,
+            result: Ok(accepted),
+        });
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].id, 9);
+        assert!(!state.messages[0].is_optimistic);
         assert!(!state.sending);
-        assert!(state.voice_error_at.is_some(), "the loss is reported");
+        assert!(state.pending_reply.is_none());
+
+        // A failed send gives the composer its text and removes the bubble.
+        state.sending = true;
+        state.sending_gen = 8;
+        state.messages.push(optimistic_message(
+            -2,
+            "retry me",
+            Vec::new(),
+            None,
+            "corr-b".to_string(),
+        ));
+        let _ = state.update(HomeMessage::SendFinished {
+            generation: 8,
+            correlation: "corr-b".to_string(),
+            text: "retry me".to_string(),
+            attachments: Vec::new(),
+            optimistic_id: Some(-2),
+            has_voice: false,
+            result: Err("network down".to_string()),
+        });
+        assert_eq!(state.messages.len(), 1, "the failed bubble goes");
+        assert_eq!(state.editor_content.text(), "retry me");
+        assert!(!state.sending);
+    }
+
+    #[test]
+    fn transcription_failed_restores_the_composer_and_no_speech_keeps_it_clear() {
+        let mut state = make_home_state();
+        state.sending = true;
+        state.sending_gen = 3;
+        let _ = state.update(HomeMessage::SendFinished {
+            generation: 3,
+            correlation: "corr-voice".to_string(),
+            text: "typed".to_string(),
+            attachments: Vec::new(),
+            optimistic_id: None,
+            has_voice: true,
+            result: Ok(ChatSendOutcome::TranscriptionFailed),
+        });
+        assert!(!state.sending);
+        assert_eq!(state.editor_content.text(), "typed");
+
+        state.editor_content = EditorBuffer::with_text("", Some(HighlightLanguage::Markdown));
+        state.sending = true;
+        state.sending_gen = 4;
+        let _ = state.update(HomeMessage::SendFinished {
+            generation: 4,
+            correlation: "corr-voice-2".to_string(),
+            text: String::new(),
+            attachments: Vec::new(),
+            optimistic_id: None,
+            has_voice: true,
+            result: Ok(ChatSendOutcome::NoSpeech),
+        });
+        assert!(!state.sending);
+        assert_eq!(state.editor_content.text(), "");
+    }
+
+    #[test]
+    fn media_fetched_clears_the_in_flight_marker() {
+        let mut state = make_home_state();
+        let key = HeadImageKey {
+            media_id: "m1".to_string(),
+            modified: 0,
+        };
+        state.media_in_flight.insert(key.clone());
+        let _ = state.update(HomeMessage::MediaFetched {
+            key,
+            result: Ok(()),
+        });
+        assert!(state.media_in_flight.is_empty());
+    }
+
+    #[test]
+    fn pending_media_send_reconciles_after_the_stored_copy_renames_the_media() {
+        let mut state = make_home_state();
+        const SENT: &str = "2026-01-01T10:00:00.000000000+00:00";
+        const LATER: &str = "2026-01-01T10:00:05.000000000+00:00";
+        let optimistic_media = MediaRef {
+            id: "m-upload".to_string(),
+            kind: MediaKind::Image,
+            name: "photo.png".to_string(),
+            mime: Some("image/png".to_string()),
+            size: 3,
+            modified: 0,
+            source: crate::surface::MediaSource::Head,
+        };
+        let mut pending = optimistic_message(
+            -1,
+            "look",
+            vec![optimistic_media],
+            None,
+            "corr-media".to_string(),
+        );
+        pending.timestamp = Some(SENT.to_string());
+        state.messages.push(pending);
+        let stored = ChatMessage {
+            id: 9,
+            direction: ChatDirection::User,
+            role: None,
+            created_at: LATER.to_string(),
+            finished_at: None,
+            channel: "gui".to_string(),
+            status: String::new(),
+            reply_to: None,
+            thread: 9,
+            parts: vec![MessagePart {
+                text: "look".to_string(),
+                media: vec![MediaRef {
+                    id: "m-copy".to_string(),
+                    kind: MediaKind::Image,
+                    name: "upload_123.png".to_string(),
+                    mime: Some("image/png".to_string()),
+                    size: 3,
+                    modified: 0,
+                    source: crate::surface::MediaSource::Head,
+                }],
+            }],
+        };
+        let generation = state.history_gen;
+        let _ = state.update(HomeMessage::HistoryLoaded {
+            entries: vec![stored],
+            generation,
+        });
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].id, 9);
+        assert!(!state.messages[0].is_optimistic);
+    }
+
+    #[test]
+    fn pending_media_send_does_not_reconcile_with_a_text_only_message() {
+        let mut state = make_home_state();
+        const SENT: &str = "2026-01-01T10:00:00.000000000+00:00";
+        const LATER: &str = "2026-01-01T10:00:05.000000000+00:00";
+        let optimistic_media = MediaRef {
+            id: "m-upload".to_string(),
+            kind: MediaKind::Image,
+            name: "photo.png".to_string(),
+            mime: Some("image/png".to_string()),
+            size: 3,
+            modified: 0,
+            source: crate::surface::MediaSource::Head,
+        };
+        let mut pending = optimistic_message(
+            -1,
+            "look",
+            vec![optimistic_media],
+            None,
+            "corr-media".to_string(),
+        );
+        pending.timestamp = Some(SENT.to_string());
+        state.messages.push(pending);
+        let stored = ChatMessage {
+            id: 9,
+            direction: ChatDirection::User,
+            role: None,
+            created_at: LATER.to_string(),
+            finished_at: None,
+            channel: "gui".to_string(),
+            status: String::new(),
+            reply_to: None,
+            thread: 9,
+            parts: vec![MessagePart {
+                text: "look".to_string(),
+                media: Vec::new(),
+            }],
+        };
+        let generation = state.history_gen;
+        let _ = state.update(HomeMessage::HistoryLoaded {
+            entries: vec![stored],
+            generation,
+        });
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "the pending media send keeps its bubble"
+        );
+        assert!(state.messages.iter().any(|m| m.is_optimistic));
+    }
+
+    #[test]
+    fn pending_media_send_does_not_reconcile_with_an_annotated_text_only_message() {
+        let mut state = make_home_state();
+        const SENT: &str = "2026-01-01T10:00:00.000000000+00:00";
+        const LATER: &str = "2026-01-01T10:00:05.000000000+00:00";
+        let optimistic_media = MediaRef {
+            id: "m-upload".to_string(),
+            kind: MediaKind::Image,
+            name: "photo.png".to_string(),
+            mime: Some("image/png".to_string()),
+            size: 3,
+            modified: 0,
+            source: crate::surface::MediaSource::Head,
+        };
+        let mut pending = optimistic_message(
+            -1,
+            "look",
+            vec![optimistic_media],
+            None,
+            "corr-media".to_string(),
+        );
+        pending.timestamp = Some(SENT.to_string());
+        state.messages.push(pending);
+        let stored = ChatMessage {
+            id: 10,
+            direction: ChatDirection::User,
+            role: None,
+            created_at: LATER.to_string(),
+            finished_at: None,
+            channel: "gui".to_string(),
+            status: String::new(),
+            reply_to: None,
+            thread: 10,
+            parts: vec![MessagePart {
+                text: "Note: an annotation\n\nlook".to_string(),
+                media: Vec::new(),
+            }],
+        };
+        let generation = state.history_gen;
+        let _ = state.update(HomeMessage::HistoryLoaded {
+            entries: vec![stored],
+            generation,
+        });
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "an annotated text-only message never absorbs a pending media send"
+        );
+        assert!(state.messages.iter().any(|m| m.is_optimistic));
+    }
+
+    #[test]
+    fn clearing_the_chat_discards_a_late_attachment_upload() {
+        let mut state = make_home_state();
+        state.uploads_in_flight = 1;
+        let _ = state.update(HomeMessage::ClearChat);
+        assert_eq!(state.uploads_in_flight, 0);
+        let stale_generation = state.uploads_gen.wrapping_sub(1);
+        let attachment = super::super::attachment::Attachment {
+            media: MediaRef {
+                id: "m-upload".to_string(),
+                kind: MediaKind::File,
+                name: "note.txt".to_string(),
+                mime: None,
+                size: 3,
+                modified: 0,
+                source: crate::surface::MediaSource::Head,
+            },
+            preview: super::super::attachment::Preview::None,
+        };
+        let _ = state.update(HomeMessage::AttachmentsUploaded {
+            generation: stale_generation,
+            attachments: vec![attachment],
+            refused: Vec::new(),
+        });
+        assert!(
+            state.attachments.is_empty(),
+            "a stale upload does not join the fresh composer"
+        );
+    }
+
+    #[test]
+    fn pending_text_only_send_does_not_reconcile_with_a_media_message() {
+        let mut state = make_home_state();
+        const SENT: &str = "2026-01-01T10:00:00.000000000+00:00";
+        const LATER: &str = "2026-01-01T10:00:05.000000000+00:00";
+        let mut pending = optimistic_message(-1, "look", Vec::new(), None, "corr-text".to_string());
+        pending.timestamp = Some(SENT.to_string());
+        state.messages.push(pending);
+        let stored = ChatMessage {
+            id: 12,
+            direction: ChatDirection::User,
+            role: None,
+            created_at: LATER.to_string(),
+            finished_at: None,
+            channel: "gui".to_string(),
+            status: String::new(),
+            reply_to: None,
+            thread: 12,
+            parts: vec![MessagePart {
+                text: "look".to_string(),
+                media: vec![MediaRef {
+                    id: "m-copy".to_string(),
+                    kind: MediaKind::Image,
+                    name: "photo.png".to_string(),
+                    mime: Some("image/png".to_string()),
+                    size: 3,
+                    modified: 0,
+                    source: crate::surface::MediaSource::Head,
+                }],
+            }],
+        };
+        let generation = state.history_gen;
+        let _ = state.update(HomeMessage::HistoryLoaded {
+            entries: vec![stored],
+            generation,
+        });
+        assert_eq!(
+            state.messages.len(),
+            2,
+            "the pending text-only send keeps its bubble"
+        );
+        assert!(state.messages.iter().any(|m| m.is_optimistic));
+    }
+
+    #[test]
+    fn pending_file_send_reconciles_when_enrichment_prepends_an_annotation() {
+        const SENT: &str = "2026-01-01T10:00:00.000000000+00:00";
+        const LATER: &str = "2026-01-01T10:00:05.000000000+00:00";
+        let file = MediaRef {
+            id: "m-upload".to_string(),
+            kind: MediaKind::File,
+            name: "note.txt".to_string(),
+            mime: Some("text/plain".to_string()),
+            size: 3,
+            modified: 0,
+            source: crate::surface::MediaSource::Head,
+        };
+        for (typed, stored_text) in [
+            ("look", "[File note.txt: extracted text follows]\n\nlook"),
+            ("", "[File note.txt: extracted text follows]"),
+        ] {
+            let mut state = make_home_state();
+            let mut pending =
+                optimistic_message(-1, typed, vec![file.clone()], None, "corr-file".to_string());
+            pending.timestamp = Some(SENT.to_string());
+            state.messages.push(pending);
+            let stored = ChatMessage {
+                id: 11,
+                direction: ChatDirection::User,
+                role: None,
+                created_at: LATER.to_string(),
+                finished_at: None,
+                channel: "gui".to_string(),
+                status: String::new(),
+                reply_to: None,
+                thread: 11,
+                parts: vec![MessagePart {
+                    text: stored_text.to_string(),
+                    media: vec![MediaRef {
+                        id: "m-copy".to_string(),
+                        kind: MediaKind::File,
+                        name: "upload_123.txt".to_string(),
+                        mime: Some("text/plain".to_string()),
+                        size: 3,
+                        modified: 0,
+                        source: crate::surface::MediaSource::Head,
+                    }],
+                }],
+            };
+            let generation = state.history_gen;
+            let _ = state.update(HomeMessage::HistoryLoaded {
+                entries: vec![stored],
+                generation,
+            });
+            assert_eq!(state.messages.len(), 1, "typed {typed:?}");
+            assert_eq!(state.messages[0].id, 11);
+            assert!(!state.messages[0].is_optimistic);
+        }
+    }
+
+    #[test]
+    fn pending_media_send_reconciles_when_enrichment_adds_or_drops_media() {
+        const SENT: &str = "2026-01-01T10:00:00.000000000+00:00";
+        const LATER: &str = "2026-01-01T10:00:05.000000000+00:00";
+        let media = |id: &str, kind: MediaKind, name: &str| MediaRef {
+            id: id.to_string(),
+            kind,
+            name: name.to_string(),
+            mime: None,
+            size: 3,
+            modified: 0,
+            source: crate::surface::MediaSource::Head,
+        };
+        let cases = [
+            (
+                "look",
+                media("m-file", MediaKind::File, "note.txt"),
+                "[File note.txt: extracted text follows]\n\nlook",
+                vec![
+                    media("m-copy", MediaKind::File, "upload_1.txt"),
+                    media("m-img", MediaKind::Image, "page.png"),
+                ],
+            ),
+            (
+                "listen",
+                media("m-audio", MediaKind::Audio, "note.mp3"),
+                "transcribed\n\nlisten",
+                Vec::new(),
+            ),
+        ];
+        for (typed, pending_media, stored_text, stored_media) in cases {
+            let mut state = make_home_state();
+            let mut pending =
+                optimistic_message(-1, typed, vec![pending_media], None, "corr".to_string());
+            pending.timestamp = Some(SENT.to_string());
+            state.messages.push(pending);
+            let stored = ChatMessage {
+                id: 21,
+                direction: ChatDirection::User,
+                role: None,
+                created_at: LATER.to_string(),
+                finished_at: None,
+                channel: "gui".to_string(),
+                status: String::new(),
+                reply_to: None,
+                thread: 21,
+                parts: vec![MessagePart {
+                    text: stored_text.to_string(),
+                    media: stored_media,
+                }],
+            };
+            let generation = state.history_gen;
+            let _ = state.update(HomeMessage::HistoryLoaded {
+                entries: vec![stored],
+                generation,
+            });
+            assert_eq!(state.messages.len(), 1, "typed {typed:?}");
+            assert_eq!(state.messages[0].id, 21);
+        }
     }
 }

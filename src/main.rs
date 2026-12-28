@@ -520,12 +520,10 @@ fn init_message_pipeline(
     // All channels push into the same tx; `ChannelMessage.channel` disambiguates origins.
     let (tx, rx) = tokio::sync::mpsc::channel::<ChannelMessage>(100);
 
-    // Global so GuiChannel can forward messages; a local clone registers the listeners below.
+    // Global so channels can forward messages; a local clone registers the listeners below.
     mahbot::MESSAGE_TX
         .set(tx.clone())
         .expect("MESSAGE_TX already set — should be first init");
-
-    let gui_pipeline_tx = tx.clone();
 
     // Create the chat broadcast channel (capacity 256 for burst tolerance).
     let (chat_tx, _chat_rx) = tokio::sync::broadcast::channel::<mahbot::ChatEvent>(256);
@@ -547,21 +545,11 @@ fn init_message_pipeline(
         mahbot::channels::composition::serve(tx.clone()),
     );
 
-    // Always — even in dashboard-only mode it is the bridge between the Iced UI and the pipeline.
+    // Always — the desktop's chat reaches the pipeline through the surface; the channel stays
+    // registered so routing can resolve the `gui` name.
     {
-        use mahbot::channels::GuiChannel;
-        let (gui_channel, gui_tx) = GuiChannel::new();
-        mahbot::GUI_MESSAGE_TX
-            .set(gui_tx)
-            .expect("GUI_MESSAGE_TX already set — should be first init");
-        let gui_channel: Arc<dyn Channel> = Arc::new(gui_channel);
-        mahbot::channels::channel_registry().register(Arc::clone(&gui_channel));
-        spawn_cancellable(tasks, cancel, "gui-listener", {
-            let channel = Arc::clone(&gui_channel);
-            async move {
-                let _ = channel.listen(gui_pipeline_tx).await;
-            }
-        });
+        let gui_channel: Arc<dyn Channel> = Arc::new(mahbot::channels::GuiChannel);
+        mahbot::channels::channel_registry().register(gui_channel);
     }
 
     // Routing resolves the "voice" channel name; the voice pipeline runs its own mic loop.
@@ -994,9 +982,9 @@ fn main() -> Result<()> {
     // on one.
     let desktop = mahbot::gui::screen::Desktop::read();
 
-    // Before the iced application runs (matching LOG_BROADCAST), so the board change subscription
-    // always has a source: otherwise it ends on the first frame and the board freezes at the
-    // initial snapshot (Iced never re-spawns it).
+    // Before the iced application runs (matching LOG_BROADCAST), so every broadcast subscription
+    // has a source from its first poll: an uninitialised `OnceLock` ends a subscription on its
+    // first poll, and Iced never re-spawns it.
     mahbot::gui::init_board_change_tx();
     // Same immediately-ending-stream rationale, for workspaces/users/user_channels.
     mahbot::gui::init_workspace_tx();
@@ -1004,9 +992,6 @@ fn main() -> Result<()> {
     mahbot::gui::init_user_channels_tx();
     // The runtime-change broadcast (agent registry / transcript / voice status), same convention.
     mahbot::gui::init_runtime_event_tx();
-    // The voice-recording broadcast the Home composer subscribes to, so a transcript has somewhere
-    // to land.
-    mahbot::gui::init_recording_tx();
 
     // The icon on the surfaces the window itself does not carry.
     mahbot::app_icon::install_desktop_integration();
@@ -1223,7 +1208,6 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
                 &msg.channel,
                 msg.intake_account.as_deref(),
                 &msg.intake,
-                msg.inbound_id.as_deref(),
             )
             .await;
         } else {
@@ -1232,17 +1216,13 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
     }
 }
 
-/// The inbound identity of an inbound message: the channel's own `inbound_id`, otherwise the
-/// Telegram composite `inbound:<channel>:<account>:<sorted ids joined by _>`.
+/// The inbound identity of an inbound message: the Telegram composite
+/// `inbound:<channel>:<account>:<sorted ids joined by _>`.
 fn inbound_identity(
     channel: &str,
     intake_account: Option<&str>,
     intake_ids: &[i64],
-    inbound_id: Option<&str>,
 ) -> Option<String> {
-    if let Some(id) = inbound_id {
-        return Some(id.to_string());
-    }
     if intake_ids.is_empty() {
         return None;
     }
@@ -1261,20 +1241,16 @@ fn inbound_identity(
 }
 
 /// The raw typed text of each part, so the message row stores what the user wrote, not the enriched
-/// form. A dictated message is named without its content: the transcript is not logged.
+/// form.
 fn log_originals(parts: &[ChannelMessage]) -> Vec<String> {
     let mut originals = Vec::with_capacity(parts.len());
     for part in parts {
-        if part.dictated {
-            tracing::info!("💬 [{}] from {}: (dictated)", part.channel, part.user_name);
-        } else {
-            tracing::info!(
-                "💬 [{}] from {}: {}",
-                part.channel,
-                part.user_name,
-                mahbot::util::truncate(&part.content, 80)
-            );
-        }
+        tracing::info!(
+            "💬 [{}] from {}: {}",
+            part.channel,
+            part.user_name,
+            mahbot::util::truncate(&part.content, 80)
+        );
         originals.push(part.content.clone());
     }
     originals
@@ -1291,7 +1267,6 @@ async fn process_channel_message(msg: ChannelMessage) {
     let reply_target = msg.reply_target.clone();
     let intake = msg.intake.clone();
     let intake_account = msg.intake_account.clone();
-    let inbound_id = msg.inbound_id.clone();
     let mut parts = if msg.parts.is_empty() {
         vec![msg]
     } else {
@@ -1301,12 +1276,7 @@ async fn process_channel_message(msg: ChannelMessage) {
     // workspace — resolved before enrichment, so uploads, broadcast, persist and the row
     // agree.
     let ws = mahbot::users::resolve_workspace_for_user_name(&user_name);
-    let identity = inbound_identity(
-        &channel,
-        intake_account.as_deref(),
-        &intake,
-        inbound_id.as_deref(),
-    );
+    let identity = inbound_identity(&channel, intake_account.as_deref(), &intake);
     // On every part, so downstream broadcasts and row writes carry the effective one.
     for part in &mut parts {
         part.workspace.clone_from(&ws.name);
@@ -1372,13 +1342,7 @@ async fn process_channel_message(msg: ChannelMessage) {
             {
                 tracing::warn!(channel = %channel, error = %e, "Failed to reply to an unknown sender");
             }
-            mahbot::channels::settle_inbound(
-                &channel,
-                intake_account.as_deref(),
-                &intake,
-                inbound_id.as_deref(),
-            )
-            .await;
+            mahbot::channels::settle_inbound(&channel, intake_account.as_deref(), &intake).await;
         }
         Err(e) => {
             tracing::error!(channel = %channel, error = %format!("{e:#}"), "Failed to accept a user message");

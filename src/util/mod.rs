@@ -7,6 +7,7 @@ pub(crate) mod display_server;
 pub(crate) mod error;
 pub(crate) mod excerpt;
 pub(crate) mod folder_name;
+pub(crate) mod highlightable;
 pub mod http;
 pub(crate) mod json;
 pub(crate) mod leftover_channels;
@@ -1141,9 +1142,61 @@ pub(crate) fn mime_for_extension(path: &std::path::Path) -> &'static str {
         Some("webp") => "image/webp",
         Some("heic") => "image/heic",
         Some("heif") => "image/heif",
+        Some("wav") => "audio/wav",
+        Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
+        Some("ogg" | "oga") => "audio/ogg",
+        Some("flac") => "audio/flac",
+        Some("pdf") => "application/pdf",
+        Some("json") => "application/json",
+        Some("txt" | "md" | "rs" | "toml" | "yaml" | "yml") => "text/plain",
+        Some("zip") => "application/zip",
         Some(ext) => video_mime_type(ext).unwrap_or("application/octet-stream"),
         None => "application/octet-stream",
     }
+}
+
+/// Reveal a path in the platform's file manager: Finder, Explorer, or the containing folder on
+/// Linux. The launchers' outcome is never trusted.
+pub(crate) fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        std::process::Command::new("open")
+            .arg("-R")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not open Finder: {e}"))?;
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let mut cmd = std::process::Command::new("explorer");
+        cmd.arg("/select,").arg(path);
+        cmd.stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
+        cmd.spawn()
+            .map_err(|e| format!("Could not open Explorer: {e}"))?;
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let parent = path
+            .parent()
+            .ok_or_else(|| format!("No containing folder: {}", path.display()))?;
+        std::process::Command::new("xdg-open")
+            .arg(parent)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("Could not open the file manager: {e}"))?;
+    }
+
+    Ok(())
 }
 
 #[must_use]

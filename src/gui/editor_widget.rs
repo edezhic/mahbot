@@ -71,7 +71,7 @@ pub enum EditorAction {
     Paste(String),
     /// A paste with attachments enabled; `refused` names what could not attach. Not an edit action.
     PasteAttachments {
-        attachments: Vec<super::attachment::Attachment>,
+        attachments: Vec<super::attachment::PendingAttachment>,
         refused: Vec<String>,
     },
     MoveTo {

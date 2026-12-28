@@ -712,6 +712,7 @@ fn render_temp_cleanup_prompt(roots: &[CleanupRoot]) -> String {
 async fn dispatch_temp_cleanup(roots: &[CleanupRoot]) -> Result<()> {
     let conn = &crate::session::store().conn;
     sweep_orphan_run_folders(conn).await;
+    crate::surface::media::sweep_missing_uploads().await;
 
     let temp_root = roots[0].path.display().to_string();
     let prompt = render_temp_cleanup_prompt(roots);

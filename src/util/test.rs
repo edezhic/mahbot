@@ -749,11 +749,6 @@ impl TicketFixture {
         self
     }
 
-    pub(crate) fn archived(mut self, archived: bool) -> Self {
-        self.0.is_archived = archived;
-        self
-    }
-
     pub(crate) fn bounce_count(mut self, count: i64) -> Self {
         self.0.bounce_count = count;
         self

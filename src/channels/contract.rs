@@ -102,11 +102,6 @@ pub struct ChannelMessage {
     /// The channel this message came from, as the channel names itself.
     pub channel: String,
     pub workspace: String,
-    /// Optimistic message id set by a surface that renders its own bubble first, so the confirmed
-    /// one replaces it; `None` for channels that do not. A negative number in the surface's own
-    /// local range, so it never collides with a stored row id.
-    #[serde(default, deserialize_with = "deserialize_optimistic_id")]
-    pub optimistic_id: Option<i64>,
     pub reply_reference: Option<ReplyReference>,
     /// The staging directories this message may read, copy from and delete — nothing outside them.
     pub attachment_dirs: Vec<String>,
@@ -124,8 +119,6 @@ pub struct ChannelMessage {
     pub forwarded: bool,
     /// `content` is structured rich content, never read as control input.
     pub rich: bool,
-    /// `content` leads with a voice transcript; the dispatch log names it without its content.
-    pub dictated: bool,
     /// The ledger entries this message stands for, settled once the pipeline has durably accepted
     /// it. Transport bookkeeping: never part of the durable acceptance payload.
     #[serde(skip)]
@@ -133,10 +126,6 @@ pub struct ChannelMessage {
     /// The platform account the intake ledger entries belong to.
     #[serde(skip)]
     pub intake_account: Option<String>,
-    /// The durable acceptance record id this message stands for (channels without an intake
-    /// ledger).
-    #[serde(skip)]
-    pub inbound_id: Option<String>,
     /// The platform chat this message came from, when the channel can name it: the key a delivery's
     /// `chat` is matched by when a reply resolves its row. `None` when the channel cannot.
     #[serde(default)]
@@ -149,25 +138,6 @@ pub struct ChannelMessage {
     /// chat CLI): the thread link, without a channel lookup.
     #[serde(default)]
     pub reply_to_row: Option<i64>,
-}
-
-/// Read an optimistic id as a number, or as a legacy string id (a numeric string parses; any
-/// other old surface id becomes `None`) so a message persisted before the numeric ids replays.
-fn deserialize_optimistic_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    #[derive(serde::Deserialize)]
-    #[serde(untagged)]
-    enum Id {
-        Number(i64),
-        Text(String),
-    }
-    Ok(match Option::<Id>::deserialize(deserializer)? {
-        Some(Id::Number(id)) => Some(id),
-        Some(Id::Text(text)) => text.parse().ok(),
-        None => None,
-    })
 }
 
 impl ChannelMessage {
@@ -827,18 +797,5 @@ mod tests {
                     [FILE:/tmp/f.txt] [IMAGE:] [IMAGE:unclosed";
         let paths: Vec<&str> = image_marker_targets(text).collect();
         assert_eq!(paths, [" /tmp/a.png", "/tmp/b.png"]);
-    }
-
-    #[test]
-    fn a_persisted_optimistic_id_replays_from_a_number_or_a_legacy_string() {
-        let parse = |value: &str| -> Option<i64> {
-            serde_json::from_str::<ChannelMessage>(&format!(r#"{{"optimistic_id":{value}}}"#))
-                .expect("a persisted message still parses")
-                .optimistic_id
-        };
-        assert_eq!(parse("-7"), Some(-7));
-        assert_eq!(parse("\"42\""), Some(42));
-        assert_eq!(parse("\"V1StGXR8_Z5jdHi6B-myT\""), None);
-        assert_eq!(parse("null"), None);
     }
 }

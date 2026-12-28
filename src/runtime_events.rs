@@ -6,14 +6,27 @@ use std::sync::OnceLock;
 
 pub(crate) static RUNTIME_EVENTS: OnceLock<tokio::sync::broadcast::Sender<()>> = OnceLock::new();
 
+/// Voice-specific changes: speech model presence/load and whether a transcription is running.
+/// Subscribers recompute voice availability only on these, never on unrelated runtime events.
+pub(crate) static VOICE_EVENTS: OnceLock<tokio::sync::broadcast::Sender<()>> = OnceLock::new();
+
 /// Before iced runs: an uninitialised sender ends the stream on first poll. Idempotent.
 pub(crate) fn init_runtime_event_tx() {
     RUNTIME_EVENTS.get_or_init(|| tokio::sync::broadcast::channel(256).0);
+    VOICE_EVENTS.get_or_init(|| tokio::sync::broadcast::channel(64).0);
 }
 
 /// Best-effort: a no-op before initialisation.
 pub(crate) fn publish() {
     if let Some(tx) = RUNTIME_EVENTS.get() {
+        let _ = tx.send(());
+    }
+}
+
+/// Publish a voice availability change: both the general runtime refresh and the voice stream.
+pub(crate) fn publish_voice() {
+    publish();
+    if let Some(tx) = VOICE_EVENTS.get() {
         let _ = tx.send(());
     }
 }

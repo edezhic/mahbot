@@ -4,11 +4,13 @@
 //! instance instead serves read-only SQL over a local socket (Unix-domain socket, or a named pipe
 //! on Windows).
 //!
-//! Three request shapes share it, all length-prefixed JSON (`[u32 LE payload_len][payload]`): a
+//! Four request shapes share it, all length-prefixed JSON (`[u32 LE payload_len][payload]`): a
 //! diagnostic query (`IpcRequest` with no `call` → `QueryResponse`), a command-line operation (the
-//! frame carries `call` → `CallReply`), and a second launch asking the running copy to raise its
-//! window — or, when the running copy has no window and the launch is itself windowed, to shut
-//! down so the launch can take over as the windowed instance ([`crate::window_requests`]).
+//! frame carries `call` → `CallReply`), a typed surface request (the frame carries `surface` →
+//! [`SurfaceReply`], the same queries and commands the GUI main page uses), and a second launch
+//! asking the running copy to raise its window — or, when the running copy has no window and the
+//! launch is itself windowed, to shut down so the launch can take over as the windowed instance
+//! ([`crate::window_requests`]).
 //!
 //! A frame that carries a `call` is an operation; a diagnostic query names a physical store
 //! (`core` or `logs`; `raise` asks for a window raise and queries nothing), and an unknown store is
@@ -62,8 +64,9 @@ const IPC_RETRY_BACKOFF_MS: [u64; 6] = [50, 100, 200, 400, 800, 1600];
 
 const FRAME_LEN: usize = std::mem::size_of::<u32>();
 
-/// Max frame payload (bytes), enforced on read against a multi-GiB allocation.
-const MAX_FRAME_LEN: usize = 64 * 1024 * 1024;
+/// Max frame payload (bytes), enforced on read against a multi-GiB allocation. Sized for a
+/// base64-encoded upload of the product's largest file (50 MiB → ~67 MiB) with headroom.
+const MAX_FRAME_LEN: usize = 128 * 1024 * 1024;
 
 /// Resolve the endpoint: a socket file under the storage root, or a Windows pipe scoped to that
 /// location. Both sides call this.
@@ -145,11 +148,43 @@ pub(crate) struct IpcRequest {
     /// Operation shape only.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub call: Option<CallRequest>,
+    /// Surface shape only: a typed surface request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub surface: Option<crate::surface::SurfaceRequest>,
     /// Raise shape only: a launch that is itself windowed asks a windowless running copy to shut
     /// down gracefully so this launch can take over as the windowed instance. Absent on a legacy
     /// request, which only ever asks for a raise.
     #[serde(default)]
     pub takeover: bool,
+}
+
+/// The answer to a surface request over the local IPC channel. The response stays raw JSON so a
+/// newer or older peer's answer shape can never make the envelope unreadable.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize, Default)]
+pub(crate) struct SurfaceReply {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// The request was not taken on (starting or shutting down): nothing ran, a retry is safe.
+    #[serde(default)]
+    pub retry: bool,
+    /// The instance can never serve it (unrestricted socket, failed boot): not retried.
+    #[serde(default)]
+    pub unavailable: bool,
+    /// The head answered the request with an error from its dispatcher rather than the request
+    /// being lost, so the request is no longer in flight. This does not promise the operation had
+    /// no partial side effects; for a chat send, an error means the message was not accepted, so
+    /// the uploads it named are unsent and may be discarded.
+    #[serde(default)]
+    pub definite_refusal: bool,
+}
+
+/// One attempt at a surface request over the local IPC channel.
+pub(crate) enum SurfaceAttempt {
+    Answered(SurfaceReply),
+    NotServed(String),
+    Severed(anyhow::Error),
 }
 
 /// A second launch's value: not a store, nothing queried — it asks this copy to raise its window
@@ -319,6 +354,36 @@ fn unrestricted_answer() -> String {
     )
 }
 
+/// Serve one typed surface request: the same startup gate as the operation channel, then the
+/// head dispatcher.
+async fn surface_reply(surface: crate::surface::SurfaceRequest) -> SurfaceReply {
+    if let Some(refusal) = crate::cli::wait_for_service().await.refusal() {
+        return SurfaceReply {
+            error: Some(refusal.message.to_string()),
+            unavailable: refusal.unavailable,
+            retry: refusal.retry,
+            ..SurfaceReply::default()
+        };
+    }
+    match crate::surface::head::handle(surface).await {
+        Ok(response) => match serde_json::to_value(&response) {
+            Ok(response) => SurfaceReply {
+                response: Some(response),
+                ..SurfaceReply::default()
+            },
+            Err(error) => SurfaceReply {
+                error: Some(format!("the answer could not be encoded: {error}")),
+                ..SurfaceReply::default()
+            },
+        },
+        Err(error) => SurfaceReply {
+            error: Some(error),
+            definite_refusal: true,
+            ..SurfaceReply::default()
+        },
+    }
+}
+
 async fn handle_connection(
     mut stream: LocalSocketStream,
     log_store: std::sync::Arc<crate::logs::LogStore>,
@@ -364,6 +429,22 @@ async fn handle_connection(
             }
         };
         write_json_frame(&mut stream, &resp).await?;
+        return Ok(());
+    }
+
+    // Surface shape: a typed request served by the head dispatcher.
+    if let Some(surface) = req.surface {
+        let _flight = serve_calls.then(crate::cli::instance::hold_flight);
+        let reply = if serve_calls {
+            surface_reply(surface).await
+        } else {
+            SurfaceReply {
+                error: Some(unrestricted_answer()),
+                unavailable: true,
+                ..SurfaceReply::default()
+            }
+        };
+        write_json_frame(&mut stream, &reply).await?;
         return Ok(());
     }
 
@@ -861,6 +942,7 @@ fn ask_raise(storage_root: &Path, takeover: bool) -> Result<RaiseOutcome, String
         params: Vec::new(),
         call: None,
         takeover,
+        surface: None,
     };
     let Ok(payload) = exchange_sync(&mut stream, &request) else {
         return Err(raise_line(crate::window_requests::NO_ANSWER));
@@ -934,41 +1016,77 @@ fn call_not_served(socket: &Path, detail: &str) -> String {
     )
 }
 
-/// One attempt: connect, write the frame, then read the answer with NO timeout. The write is the
-/// point of no return — an incomplete frame is never executed — so a connect, serialization or
-/// write failure is `NotServed` and may be retried, while a sent frame never is.
-async fn ipc_call_once(storage_root: &Path, call: &CallRequest) -> CallAttempt {
+/// One attempt's transport result, before a caller interprets its payload.
+enum Exchange {
+    /// A reply frame was read.
+    Reply(Vec<u8>),
+    /// The request was never handed over: nothing ran, safe to retry.
+    NotServed(String),
+    /// The request went out, but no readable answer came back.
+    Severed(anyhow::Error),
+}
+
+/// Connect, write one frame, then read the answer with NO timeout. The write is the point of no
+/// return — an incomplete frame is never executed — so a connect, serialization or write failure is
+/// `NotServed` and may be retried, while a sent frame never is.
+async fn exchange(storage_root: &Path, request: &IpcRequest) -> Exchange {
     let socket = socket_path(storage_root);
     let name = match socket.as_path().to_fs_name::<GenericFilePath>() {
         Ok(name) => name,
-        Err(e) => {
-            return CallAttempt::NotServed(call_not_served(&socket, &e.to_string()));
-        }
+        Err(e) => return Exchange::NotServed(call_not_served(&socket, &e.to_string())),
     };
     let mut stream = match LocalSocketStream::connect(name).await {
         Ok(stream) => stream,
-        Err(e) => return CallAttempt::NotServed(call_not_served(&socket, &e.to_string())),
+        Err(e) => return Exchange::NotServed(call_not_served(&socket, &e.to_string())),
     };
-    let req = IpcRequest {
+    let payload = match serde_json::to_vec(request) {
+        Ok(payload) => payload,
+        Err(e) => return Exchange::NotServed(call_not_served(&socket, &e.to_string())),
+    };
+    if let Err(e) = write_frame(&mut stream, &payload).await {
+        return Exchange::NotServed(call_not_served(&socket, &e.to_string()));
+    }
+    match read_frame(&mut stream).await {
+        Ok(payload) => Exchange::Reply(payload),
+        Err(e) => Exchange::Severed(
+            anyhow::Error::new(e).context("the answer could not be read off the exchange"),
+        ),
+    }
+}
+
+/// Retry `attempt` while `retryable` says nothing ran (or the product said so), over
+/// [`ipc_bound_timeout`]; a settled attempt is returned as it is.
+async fn retry_with_wait<T>(
+    mut attempt: impl AsyncFnMut() -> T,
+    retryable: impl Fn(&T) -> bool,
+) -> T {
+    let deadline = std::time::Instant::now() + ipc_bound_timeout();
+    let mut count = 0usize;
+    loop {
+        let outcome = attempt().await;
+        if !retryable(&outcome) || std::time::Instant::now() >= deadline {
+            return outcome;
+        }
+        tokio::time::sleep(retry_backoff(count)).await;
+        count += 1;
+    }
+}
+
+/// One attempt: connect, write the frame, then read the answer with NO timeout.
+async fn ipc_call_once(storage_root: &Path, call: &CallRequest) -> CallAttempt {
+    let request = IpcRequest {
         store: String::new(),
         // Never reached on the operation shape.
         sql: String::new(),
         params: Vec::new(),
         call: Some(call.clone()),
         takeover: false,
+        surface: None,
     };
-    let payload = match serde_json::to_vec(&req) {
-        Ok(payload) => payload,
-        Err(e) => return CallAttempt::NotServed(call_not_served(&socket, &e.to_string())),
-    };
-    if let Err(e) = write_frame(&mut stream, &payload).await {
-        return CallAttempt::NotServed(call_not_served(&socket, &e.to_string()));
-    }
-    match read_frame(&mut stream).await {
-        Ok(payload) => classify_reply(&payload),
-        Err(e) => CallAttempt::Severed(
-            anyhow::Error::new(e).context("the answer could not be read off the exchange"),
-        ),
+    match exchange(storage_root, &request).await {
+        Exchange::Reply(payload) => classify_reply(&payload),
+        Exchange::NotServed(reason) => CallAttempt::NotServed(reason),
+        Exchange::Severed(error) => CallAttempt::Severed(error),
     }
 }
 
@@ -982,19 +1100,55 @@ async fn ipc_call_once(storage_root: &Path, call: &CallRequest) -> CallAttempt {
 /// Deliberately not via [`ipc_query_with_wait`], whose read budget an operation must not inherit.
 /// [`NotAccepted`]: CallOutcome::NotAccepted
 pub(crate) async fn ipc_call_with_wait(storage_root: &Path, call: &CallRequest) -> CallAttempt {
-    let deadline = std::time::Instant::now() + ipc_bound_timeout();
-    let mut attempt = 0usize;
-    loop {
-        let reason = match ipc_call_once(storage_root, call).await {
-            CallAttempt::NotServed(reason) => reason,
-            other => return other,
-        };
-        if std::time::Instant::now() >= deadline {
-            return CallAttempt::NotServed(reason);
-        }
-        tokio::time::sleep(retry_backoff(attempt)).await;
-        attempt += 1;
+    retry_with_wait(
+        || ipc_call_once(storage_root, call),
+        |attempt| matches!(attempt, CallAttempt::NotServed(_)),
+    )
+    .await
+}
+
+/// One attempt at a surface request: connect, write the frame, read the answer with no timeout.
+async fn ipc_surface_once(
+    storage_root: &Path,
+    request: &crate::surface::SurfaceRequest,
+) -> SurfaceAttempt {
+    let request = IpcRequest {
+        store: String::new(),
+        sql: String::new(),
+        params: Vec::new(),
+        call: None,
+        surface: Some(request.clone()),
+        takeover: false,
+    };
+    match exchange(storage_root, &request).await {
+        Exchange::Reply(payload) => match serde_json::from_slice::<SurfaceReply>(&payload) {
+            Ok(reply) => SurfaceAttempt::Answered(reply),
+            Err(e) => SurfaceAttempt::Severed(
+                anyhow::Error::new(e).context("the surface answer could not be read"),
+            ),
+        },
+        Exchange::NotServed(reason) => SurfaceAttempt::NotServed(reason),
+        Exchange::Severed(error) => SurfaceAttempt::Severed(error),
     }
+}
+
+/// Client: run one surface request against the instance at `storage_root`. Retries only a
+/// never-delivered attempt or a reply that says nothing ran (`retry`), over
+/// [`ipc_bound_timeout()`]; a sent frame is never written again unless the product said it did not
+/// take it on.
+pub(crate) async fn ipc_surface_with_wait(
+    storage_root: &Path,
+    request: &crate::surface::SurfaceRequest,
+) -> SurfaceAttempt {
+    retry_with_wait(
+        || ipc_surface_once(storage_root, request),
+        |attempt| match attempt {
+            SurfaceAttempt::Answered(reply) => reply.retry,
+            SurfaceAttempt::NotServed(_) => true,
+            SurfaceAttempt::Severed(_) => false,
+        },
+    )
+    .await
 }
 
 #[cfg(test)]
@@ -1062,6 +1216,7 @@ mod tests {
             params: Vec::new(),
             call: None,
             takeover: false,
+            surface: None,
         };
         let budget = crate::db::read_limit::Budget::start();
         let read = crate::db::read_limit::Read::over_channel("logs", &budget);
@@ -1080,6 +1235,7 @@ mod tests {
             params: Vec::new(),
             call: None,
             takeover: false,
+            surface: None,
         };
         let write_resp = crate::db::ipc::ipc_query_with_wait(&root, &write_req, read)
             .await
@@ -1097,6 +1253,7 @@ mod tests {
             params: Vec::new(),
             call: None,
             takeover: false,
+            surface: None,
         };
         let checkpoint_resp = crate::db::ipc::ipc_query_with_wait(&root, &checkpoint_req, read)
             .await
@@ -1203,6 +1360,7 @@ mod tests {
             params: Vec::new(),
             call: None,
             takeover: false,
+            surface: None,
         };
         let err = crate::db::ipc::ipc_query_with_wait(dir.path(), &req, read)
             .await
@@ -1243,6 +1401,7 @@ mod tests {
             params: Vec::new(),
             call: None,
             takeover: false,
+            surface: None,
         };
         let err = crate::db::ipc::ipc_query_with_wait(dir.path(), &req, read)
             .await
@@ -1391,6 +1550,7 @@ mod tests {
             params: Vec::new(),
             call: None,
             takeover: true,
+            surface: None,
         };
         let payload = exchange_sync(&mut stream, &request).expect("the listener must answer");
         let response: QueryResponse = serde_json::from_slice(&payload).expect("a query answer");

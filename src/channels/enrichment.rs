@@ -321,7 +321,11 @@ async fn handle_video(
     }
     if !path_obj.is_file() {
         tracing::warn!(%path, "Video file not found for enrichment");
-        return VideoAction::annotation(annotated("[Invalid video reference: ", path, "]"));
+        return VideoAction::annotation(annotated(
+            "[Invalid video reference: ",
+            file_name_or_path(path),
+            "]",
+        ));
     }
     if !crate::staging::is_staged(path_obj, staging_dirs).await {
         tracing::warn!(%path, "Video path outside this message's inbound attachments — annotating without copy");
@@ -515,7 +519,7 @@ async fn handle_file(
             let has_text = !text.trim().is_empty();
             // The reader failed on every page: naming an absence would report a failure.
             if !all_page_text_lost || has_text {
-                batch.annotate(
+                batch.annotations.push(
                     extracted_text_annotation(uploads_dir, name, &text, images_complete).await,
                 );
             }
@@ -622,17 +626,20 @@ async fn extracted_text_annotation(
     name: &str,
     text: &str,
     images_complete: bool,
-) -> ModelText {
+) -> Annotation {
     let text = text.trim();
     if text.is_empty() {
-        return file_note_plain(name, crate::document::no_text_note(images_complete));
+        return Annotation::from_model(file_note_plain(
+            name,
+            crate::document::no_text_note(images_complete),
+        ));
     }
     let char_count = text.chars().count();
     if char_count <= INLINE_TEXT_MAX_CHARS {
         let mut annotation = file_note_plain(name, "extracted text follows");
         annotation.push_trusted("\n\n");
         annotation.push_untrusted(text);
-        return annotation;
+        return Annotation::from_model(annotation);
     }
     let spill_name =
         crate::util::neutralized_name(&format!("{}.extracted.txt", crate::util::name_stem(name)));
@@ -645,16 +652,25 @@ async fn extracted_text_annotation(
                 error = %e,
                 "Failed to save the extracted document text"
             );
-            return file_note_plain(
+            return Annotation::from_model(file_note_plain(
                 name,
                 "the extracted text could not be saved to the workspace",
-            );
+            ));
         }
     };
-    file_note_plain(
+    let model = file_note_plain(
         name,
         &crate::document::spilled_text_note(char_count, &spill),
+    );
+    let display = file_note_plain(
+        name,
+        &crate::document::spilled_text_display_note(char_count, &spill),
     )
+    .plain();
+    Annotation {
+        model,
+        display: Some(display),
+    }
 }
 
 /// A product annotation around a user-controlled payload: trusted prefix + untrusted payload +
@@ -688,6 +704,13 @@ struct Annotation {
 }
 
 impl Annotation {
+    fn from_model(model: ModelText) -> Self {
+        Self {
+            model,
+            display: None,
+        }
+    }
+
     fn trusted(text: impl Into<String>) -> Self {
         Self {
             model: ModelText::trusted(text),
@@ -724,10 +747,7 @@ struct EnrichmentBatch {
 
 impl EnrichmentBatch {
     fn annotate(&mut self, model: ModelText) {
-        self.annotations.push(Annotation {
-            model,
-            display: None,
-        });
+        self.annotations.push(Annotation::from_model(model));
     }
 
     /// Delete the queued artifacts and staging directories, then assemble the content: `body` is
@@ -914,7 +934,8 @@ pub async fn enrich_message(
                         display_body.push_str(whole.as_str());
                     }
                     ImageAction::Invalid { .. } => {
-                        let replacement = annotated("[Invalid image reference: ", path, "]");
+                        let replacement =
+                            annotated("[Invalid image reference: ", file_name_or_path(path), "]");
                         display_body.push_str(&replacement.plain());
                         body.push(replacement);
                     }
@@ -1424,8 +1445,7 @@ mod tests {
         let mut msg = inbound_msg(7007, &format!("Photo: [IMAGE:{path_str}]"));
         enrich_message(&mut msg, None).await;
         assert!(
-            msg.content
-                .contains(&format!("[Invalid image reference: {path_str}]")),
+            msg.content.contains("[Invalid image reference: photo.png]"),
             "Non-raster in-scope file must degrade to an invalid reference, got: {}",
             msg.content
         );
@@ -1450,8 +1470,7 @@ mod tests {
         let mut msg = inbound_msg(7008, &format!("Photo: [IMAGE:{path_str}]"));
         enrich_message(&mut msg, None).await;
         assert!(
-            msg.content
-                .contains(&format!("[Invalid image reference: {path_str}]")),
+            msg.content.contains("[Invalid image reference: photo.png]"),
             "Corrupt-but-magic-valid in-scope file must degrade to an invalid reference, got: {}",
             msg.content
         );
@@ -1858,6 +1877,20 @@ mod tests {
             )),
             "Annotation must be a delimited note naming the sidecar, got: {}",
             msg.content
+        );
+        let display = msg.display_content.as_deref().expect("the bubble's copy");
+        assert!(
+            !display.contains(&spill.to_string_lossy().to_string()),
+            "the bubble names no head path, got: {display}"
+        );
+        assert!(
+            display.contains(&format!(
+                "[File long.txt: the extracted text is too long to inline ({} characters); \
+                 the full text was saved as {} — read that file.]",
+                text.trim().chars().count(),
+                crate::util::file_name_or_path(&spill.to_string_lossy()),
+            )),
+            "the bubble names the sidecar file, got: {display}"
         );
         assert_eq!(
             tokio::fs::read_to_string(&spill).await.unwrap(),

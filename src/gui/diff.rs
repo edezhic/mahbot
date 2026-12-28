@@ -1,17 +1,13 @@
 //! Commit diff page — view a commit's changes with syntax highlighting.
 //!
-//! Both sides are read via git (`run_git_show`), and files are parsed in their entirety for
-//! correct multi-line tree-sitter token coloring.
+//! The head computes the commit's diff, message and old/new file contents in the workspace folder;
+//! the page highlights them locally so multi-line tree-sitter token coloring stays correct.
 //!
 //! An auto-sizing tree on the left filters the scrollable diff panel on the right.
 use super::diff_widget::{self, DiffBufferWidget, DiffFileBuffer};
 use super::highlight::{FileHighlights, HighlightLanguage, parse_highlights};
 
-use crate::git::commands::{
-    git_is_installed, resolve_git_top_level, run_git_commit_message, run_git_show,
-    run_git_show_diff,
-};
-use crate::git::diff_parse::{DiffContent, DiffFileStatus, DiffLineKind, parse_git_diff};
+use crate::git::diff_parse::{DiffContent, DiffFileStatus, DiffLineKind};
 
 use iced::widget::Id;
 use iced::widget::{Space, column, container, row, text};
@@ -19,7 +15,6 @@ use iced::{Alignment, Color, Element, Length, Task, keyboard};
 
 use iced_fonts::lucide;
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
 
 use super::theme;
 use super::widgets::{self, FileTree, TreeNavDirection};
@@ -78,7 +73,7 @@ const RENAME_COLOR: Color = theme::ACCENT_LIGHT;
 
 #[derive(Debug, Clone)]
 pub enum DiffMessage {
-    DiffLoaded(u64, Result<Vec<DiffFile>, String>),
+    DiffLoaded(u64, Result<LoadedDiff, String>),
     ToggleDir(String),
     SelectFile(String),
     TreeFocusToggled,
@@ -88,9 +83,15 @@ pub enum DiffMessage {
     TreeNavLeft,
     TreeNavRight,
     TreeScrolled(f32, f32),
-    CommitInWorkspace { path: String, hash: String },
-    CommitMessageFetched(String, Option<String>),
+    CommitInWorkspace { workspace: String, hash: String },
     ClearCommitState,
+}
+
+/// One loaded commit: its message and the files ready to draw.
+#[derive(Debug, Clone)]
+pub struct LoadedDiff {
+    pub message: Option<String>,
+    pub files: Vec<DiffFile>,
 }
 
 #[derive(Debug, Clone)]
@@ -244,35 +245,22 @@ impl DiffState {
     }
 
     /// Sets `diff_loading` and increments the generation counter, which drops stale results.
-    fn spawn_diff_load(&mut self, path: PathBuf, hash: String) -> Task<DiffMessage> {
+    fn spawn_diff_load(&mut self, workspace: String, hash: String) -> Task<DiffMessage> {
         self.diff_loading = true;
         self.generation = self.generation.wrapping_add(1);
         let generation_num = self.generation;
         Task::perform(
-            async move { load_commit_diff(&path, &hash).await },
+            async move { load_commit_diff(workspace, hash).await },
             move |r| DiffMessage::DiffLoaded(generation_num, r),
         )
     }
 
-    /// Show `hash` of the repository at `path`.
-    fn show_commit(&mut self, path: PathBuf, hash: String) -> Task<DiffMessage> {
+    /// Show `hash` of `workspace`.
+    fn show_commit(&mut self, workspace: String, hash: String) -> Task<DiffMessage> {
         self.clear_diff_state();
         self.current_commit_ref = Some(hash.clone());
         self.diff_has_loaded = false;
-
-        let msg_path = path.clone();
-        let msg_hash = hash.clone();
-        let msg_hash_for_git = hash.clone();
-        let msg_task = Task::perform(
-            async move {
-                run_git_commit_message(&msg_path, &msg_hash_for_git)
-                    .await
-                    .ok()
-            },
-            move |msg| DiffMessage::CommitMessageFetched(msg_hash, msg),
-        );
-
-        Task::batch([self.spawn_diff_load(path, hash), msg_task])
+        self.spawn_diff_load(workspace, hash)
     }
 
     #[expect(clippy::too_many_lines)]
@@ -287,7 +275,9 @@ impl DiffState {
                 self.error = None;
                 self.status_message = None;
                 match result {
-                    Ok(files) => {
+                    Ok(loaded) => {
+                        self.current_commit_message = loaded.message;
+                        let files = loaded.files;
                         if files.is_empty() {
                             self.status_message =
                                 Some("No files changed in this commit.".to_string());
@@ -320,15 +310,7 @@ impl DiffState {
                 }
                 Task::none()
             }
-            DiffMessage::CommitInWorkspace { path, hash } => {
-                self.show_commit(PathBuf::from(path), hash)
-            }
-            DiffMessage::CommitMessageFetched(hash, msg) => {
-                if self.current_commit_ref.as_deref() == Some(&hash) {
-                    self.current_commit_message = msg;
-                }
-                Task::none()
-            }
+            DiffMessage::CommitInWorkspace { workspace, hash } => self.show_commit(workspace, hash),
             DiffMessage::ClearCommitState => {
                 self.current_commit_ref = None;
                 self.current_commit_message = None;
@@ -778,28 +760,37 @@ impl DiffState {
     }
 }
 
-async fn load_commit_diff(root: &Path, hash: &str) -> Result<Vec<DiffFile>, String> {
-    if !git_is_installed().await {
-        return Err("Git is not installed.".to_string());
-    }
-    let Some(root) = resolve_git_top_level(root) else {
-        return Err("This workspace is not a git repository.".to_string());
-    };
+async fn load_commit_diff(workspace: String, hash: String) -> Result<LoadedDiff, String> {
+    let diff = super::surface_client::request(crate::surface::SurfaceOp::CommitDiff {
+        workspace,
+        commit_hash: hash,
+    })
+    .await?
+    .into_commit_diff()?;
+    let files = diff.files.into_iter().map(convert_file).collect();
+    Ok(LoadedDiff {
+        message: diff.message,
+        files,
+    })
+}
 
-    let diff_output = run_git_show_diff(&root, hash)
-        .await
-        .map_err(|e| format!("Failed to run git diff: {e}"))?;
-    let parsed = parse_git_diff(&diff_output);
-    let mut files: Vec<DiffFile> = Vec::with_capacity(parsed.len());
-    for dfile in parsed {
-        let (old_hl, new_hl) = if dfile.has_parseable_content() {
-            compute_highlights(&dfile, &root, hash).await
-        } else {
-            (None, None)
-        };
-        files.push(DiffFile::from_parsed(dfile, old_hl, new_hl));
-    }
-    Ok(files)
+/// Build the local highlighted diff file from one surface file: each side's highlights come from
+/// its own path's language, matching the head's per-side read gate for renames.
+fn convert_file(file: crate::surface::CommitDiffFile) -> DiffFile {
+    let old_path = file.diff.old_path.as_deref().unwrap_or(&file.diff.path);
+    let old_lang = HighlightLanguage::from_path(old_path);
+    let new_lang = HighlightLanguage::from_path(&file.diff.path);
+    let old_hl = old_lang.and_then(|lang| {
+        file.old_content
+            .as_deref()
+            .and_then(|content| parse_highlights(content, lang))
+    });
+    let new_hl = new_lang.and_then(|lang| {
+        file.new_content
+            .as_deref()
+            .and_then(|content| parse_highlights(content, lang))
+    });
+    DiffFile::from_parsed(file.diff, old_hl, new_hl)
 }
 
 fn count_lines(dfile: &crate::git::diff_parse::DiffFile) -> (usize, usize) {
@@ -815,59 +806,6 @@ fn count_lines(dfile: &crate::git::diff_parse::DiffFile) -> (usize, usize) {
         }
     }
     (add, remove)
-}
-
-async fn compute_highlights(
-    dfile: &crate::git::diff_parse::DiffFile,
-    repo_root: &Path,
-    commit_ref: &str,
-) -> (Option<FileHighlights>, Option<FileHighlights>) {
-    let lang = HighlightLanguage::from_path(&dfile.path);
-    let Some(lang) = lang else {
-        return (None, None);
-    };
-
-    // Parsers are built in the async task, off the UI thread; old and new run concurrently to
-    // overlap I/O.
-    let (old_hl, new_hl) = tokio::join!(
-        compute_old_highlights(dfile, repo_root, lang, commit_ref),
-        compute_new_highlights(dfile, repo_root, lang, commit_ref),
-    );
-
-    (old_hl, new_hl)
-}
-
-async fn compute_old_highlights(
-    dfile: &crate::git::diff_parse::DiffFile,
-    repo_root: &Path,
-    lang: HighlightLanguage,
-    commit_ref: &str,
-) -> Option<FileHighlights> {
-    if dfile.status == DiffFileStatus::Added {
-        return None;
-    }
-
-    let old_path = dfile.old_path.as_deref().unwrap_or(&dfile.path);
-    let show_ref = format!("{commit_ref}~1");
-    let content = run_git_show(repo_root, old_path, &show_ref).await?;
-
-    parse_highlights(&content, lang)
-}
-
-async fn compute_new_highlights(
-    dfile: &crate::git::diff_parse::DiffFile,
-    repo_root: &Path,
-    lang: HighlightLanguage,
-    commit_ref: &str,
-) -> Option<FileHighlights> {
-    if dfile.status == DiffFileStatus::Deleted {
-        return None;
-    }
-
-    // Historical commit: read from git, NOT from disk — the working-tree path may not match.
-    let content = run_git_show(repo_root, &dfile.path, commit_ref).await?;
-
-    parse_highlights(&content, lang)
 }
 
 fn build_tree(files: &[DiffFile]) -> Vec<widgets::TreeNode> {
@@ -997,35 +935,59 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn load_commit_diff_loads_changed_file_from_temp_repo() {
-        let (_dir, repo_path) = crate::util::test::init_temp_repo();
-        std::fs::write(repo_path.join("test.txt"), b"line1\nline2 changed\nline3\n").unwrap();
-        std::fs::write(repo_path.join("added.txt"), b"new\n").unwrap();
-        crate::git::commands::run_git_command(&repo_path, &["add", "-A"])
-            .await
-            .unwrap();
-        crate::git::commands::run_git_command(&repo_path, &["commit", "-q", "-m", "Change"])
-            .await
-            .unwrap();
-        let hash = crate::git::commands::run_git_command(&repo_path, &["rev-parse", "HEAD"])
-            .await
-            .unwrap();
-        let hash = hash.trim();
+    #[test]
+    fn surface_commit_files_become_highlighted_diff_files() {
+        let raw = "\
+diff --git a/src/main.rs b/src/main.rs
+index 1111111..2222222 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,3 +1,3 @@
+ fn main() {
+-    old();
++    new();
+ }
+";
+        let parsed = crate::git::diff_parse::parse_git_diff(raw);
+        assert_eq!(parsed.len(), 1);
+        let file = convert_file(crate::surface::CommitDiffFile {
+            diff: parsed.into_iter().next().unwrap(),
+            old_content: Some("fn main() {\n    old();\n}\n".to_string()),
+            new_content: Some("fn main() {\n    new();\n}\n".to_string()),
+        });
+        assert_eq!(file.path, "src/main.rs");
+        assert_eq!(file.status, DiffFileStatus::Modified);
+        assert_eq!((file.add_count, file.remove_count), (1, 1));
+        assert!(file.old_highlights.is_some());
+        assert!(file.new_highlights.is_some());
 
-        let files = load_commit_diff(&repo_path, hash).await.unwrap();
-        let modified = files
-            .iter()
-            .find(|f| f.path == "test.txt")
-            .expect("modified file listed");
-        assert_eq!(modified.status, DiffFileStatus::Modified);
-        assert_eq!((modified.add_count, modified.remove_count), (1, 1));
-        let added = files
-            .iter()
-            .find(|f| f.path == "added.txt")
-            .expect("added file listed");
-        assert_eq!(added.status, DiffFileStatus::Added);
-        assert_eq!((added.add_count, added.remove_count), (1, 0));
-        assert_eq!(files.len(), 2);
+        let plain = convert_file(crate::surface::CommitDiffFile {
+            diff: crate::git::diff_parse::DiffFile::new(
+                "notes.unknown".to_string(),
+                Vec::new(),
+                DiffFileStatus::Modified,
+            ),
+            old_content: Some("a".to_string()),
+            new_content: Some("b".to_string()),
+        });
+        assert!(plain.old_highlights.is_none());
+        assert!(plain.new_highlights.is_none());
+
+        let mut renamed = crate::git::diff_parse::DiffFile::new(
+            "notes.txt".to_string(),
+            Vec::new(),
+            DiffFileStatus::Renamed,
+        );
+        renamed.old_path = Some("src/main.rs".to_string());
+        let renamed = convert_file(crate::surface::CommitDiffFile {
+            diff: renamed,
+            old_content: Some("fn main() {}\n".to_string()),
+            new_content: None,
+        });
+        assert!(
+            renamed.old_highlights.is_some(),
+            "the old side uses its own path's language"
+        );
+        assert!(renamed.new_highlights.is_none());
     }
 }

@@ -470,6 +470,7 @@ async fn ipc_query_readonly(
         params: Vec::new(),
         call: None,
         takeover: false,
+        surface: None,
     };
     let resp = ipc::ipc_query_with_wait(root, &req, read).await?;
     if let Some(err) = &resp.error {

@@ -34,6 +34,7 @@ pub mod screen;
 pub(crate) mod selectable;
 pub(crate) mod session_view;
 pub(crate) mod settings;
+pub(crate) mod surface_client;
 pub(crate) mod text_rendering;
 pub(crate) mod theme;
 pub(crate) mod users;
@@ -65,7 +66,6 @@ pub use theme::JETBRAINS_MONO;
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::path::Path;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -97,8 +97,7 @@ const BOOT_EXIT_WAIT: Duration = Duration::from_secs(15);
 /// Live log streaming sender, set during `startup()`.
 pub static LOG_BROADCAST: OnceLock<broadcast::Sender<String>> = OnceLock::new();
 
-/// Warm the CDC ticket-change broadcast. Every `init_*_tx` must be warmed from `main`: an
-/// uninitialised `OnceLock` ends its subscription, so the board freezes at the initial snapshot.
+/// Warm the CDC ticket-change broadcast the surface board subscription taps; called from `main`.
 pub fn init_board_change_tx() {
     let _ = crate::db::cdc::ticket_sender();
 }
@@ -121,11 +120,6 @@ pub fn init_user_channels_tx() {
 /// Warm the runtime-change broadcast; called from `main`.
 pub fn init_runtime_event_tx() {
     crate::runtime_events::init_runtime_event_tx();
-}
-
-/// Warm the voice-recording broadcast: an uninitialised sender ends its subscription.
-pub fn init_recording_tx() {
-    crate::audio::voice::init_recording_tx();
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -314,14 +308,6 @@ pub enum Message {
     /// Commit-diff modal overlay, not a page.
     DiffModal(diff::DiffMessage),
     Settings(settings::SettingsMessage),
-
-    /// A sidebar ticket's project, looked up in the store; `path` is `None` when it is gone.
-    TicketCommitProjectResolved {
-        workspace: String,
-        commit_hash: String,
-        path: Option<String>,
-        generation: u64,
-    },
     CloseDiffModal,
 }
 
@@ -665,8 +651,6 @@ pub struct Dashboard {
     show_diff_modal: bool,
     /// The workspace whose commit the diff modal shows.
     diff_workspace: String,
-    /// Drops a store lookup for a ticket's project that a newer open or a close superseded.
-    commit_diff_request_gen: u64,
 }
 
 impl Dashboard {
@@ -696,7 +680,6 @@ impl Dashboard {
             settings_state: settings::SettingsState::new(),
             show_diff_modal: false,
             diff_workspace: String::new(),
-            commit_diff_request_gen: 0,
         }
     }
 
@@ -706,7 +689,6 @@ impl Dashboard {
                 self.ready = true;
                 self.boot_error = None;
                 let refresh_logs = self.logs_state.refresh(&log_store);
-                let refresh_board = self.board_state.refresh();
                 self.log_store = Some(log_store);
                 let load_workspaces = self.reload_workspace_map();
 
@@ -718,7 +700,6 @@ impl Dashboard {
                 let provider_gate = self.sync_provider_gate();
                 Task::batch([
                     refresh_logs.map(Message::Logs),
-                    refresh_board.map(Message::Board),
                     load_workspaces,
                     open_chat,
                     provider_gate,
@@ -1237,23 +1218,6 @@ impl Dashboard {
                 .map(Message::Agents),
             Message::DiffModal(msg) => self.diff_state.update(msg).map(Message::DiffModal),
             Message::Settings(msg) => self.process_settings_message(msg),
-            Message::TicketCommitProjectResolved {
-                workspace,
-                commit_hash,
-                path,
-                generation,
-            } => {
-                if generation != self.commit_diff_request_gen {
-                    return Task::none();
-                }
-                match path {
-                    Some(path) => self.show_commit_diff(&workspace, path, commit_hash),
-                    None => self.push_toast(
-                        format!("Project '{workspace}' is unavailable."),
-                        ToastKind::Error,
-                    ),
-                }
-            }
             Message::FocusSearch => match self.page {
                 Page::Logs => self
                     .logs_state
@@ -1354,52 +1318,14 @@ impl Dashboard {
         }
     }
 
-    /// Open a sidebar ticket's commit diff against its own project, resolving the workspace path by
-    /// name at open time (the map first, then the store).
+    /// Open a sidebar ticket's commit diff in its workspace's diff modal, closing any board modal.
     fn open_ticket_commit_diff(&mut self, workspace: &str, commit_hash: String) -> Task<Message> {
-        self.commit_diff_request_gen = self.commit_diff_request_gen.wrapping_add(1);
-        let generation = self.commit_diff_request_gen;
-        let Some(path) = self
-            .workspaces
-            .get(workspace)
-            .map(|ws| ws.path.clone())
-            .filter(|path| !path.is_empty())
-        else {
-            let (workspace, commit_hash) = (workspace.to_string(), commit_hash);
-            let lookup_name = workspace.clone();
-            return Task::perform(
-                async move {
-                    crate::workspace::get_by_name(&lookup_name)
-                        .await
-                        .ok()
-                        .flatten()
-                        .map(|ws| ws.path)
-                        .filter(|path| !path.is_empty())
-                },
-                move |path| Message::TicketCommitProjectResolved {
-                    workspace,
-                    commit_hash,
-                    path,
-                    generation,
-                },
-            );
-        };
-        self.show_commit_diff(workspace, path, commit_hash)
-    }
-
-    /// Show `commit_hash` of `workspace` (at `path`) in the diff modal, closing any board modal.
-    fn show_commit_diff(
-        &mut self,
-        workspace: &str,
-        path: String,
-        commit_hash: String,
-    ) -> Task<Message> {
         self.diff_workspace = workspace.to_string();
         self.show_diff_modal = true;
         let view = self
             .diff_state
             .update(diff::DiffMessage::CommitInWorkspace {
-                path,
+                workspace: workspace.to_string(),
                 hash: commit_hash,
             });
         let close_board = self
@@ -1409,11 +1335,10 @@ impl Dashboard {
         Task::batch([close_board, view.map(Message::DiffModal)])
     }
 
-    /// Close the commit-diff modal and drop any project lookup still in flight for it.
+    /// Close the commit-diff modal.
     fn close_diff_modal(&mut self) {
         self.show_diff_modal = false;
         self.diff_workspace.clear();
-        self.commit_diff_request_gen = self.commit_diff_request_gen.wrapping_add(1);
     }
 
     /// Reload the full workspace map. The read carries its generation because it retries.
@@ -1459,7 +1384,17 @@ impl Dashboard {
         }
         if crate::config::provider_configured() {
             if self.provider_picker.take().is_some() {
-                return home::onboarding_kickoff_task().map(|_| Message::Nop);
+                // The picker just closed: start the onboarding's second step, the Assistant's
+                // greeting. The head's kickoff no-ops unless a provider is configured.
+                return Task::future(async {
+                    if let Err(error) =
+                        self::surface_client::request(crate::surface::SurfaceOp::OnboardingKickoff)
+                            .await
+                    {
+                        tracing::debug!(%error, "onboarding kickoff failed");
+                    }
+                })
+                .discard();
             }
             return Task::none();
         }
@@ -1488,17 +1423,10 @@ impl Dashboard {
             row![container(home_view).width(Length::FillPortion(CHAT_COLUMN_PORTION))];
         if !self.board_state.has_nothing_to_show() {
             let sidebar = ticket_sidebar(&self.board_state);
-            // The board's two bulk actions; pausing needs a queued ticket.
-            let mut menu_items = vec![menus::MenuItem::new(
+            let menu_items = vec![menus::MenuItem::new(
                 "Archive done & cancelled".into(),
                 Message::Board(board::BoardMessage::ArchiveAllCompleted),
             )];
-            if self.board_state.has_queued_tickets() {
-                menu_items.push(menus::MenuItem::new(
-                    "Pause all queued tickets".into(),
-                    Message::Board(board::BoardMessage::PauseAllQueued),
-                ));
-            }
             let sidebar: Element<'_, Message> = ContextMenu::new(sidebar, menu_items).into();
             columns =
                 columns.push(container(sidebar).width(Length::FillPortion(TICKET_COLUMN_PORTION)));
@@ -1863,8 +1791,8 @@ impl Dashboard {
             // The provider gate: the picker opens while nothing is configured, closes once
             // something is.
             provider_gate_tick(),
-            // Board tickets from CDC deltas instead of a 1s full re-poll.
-            iced::Subscription::run(board_change_subscription),
+            // Board tickets from the surface subscription instead of a 1s full re-poll.
+            board::BoardState::subscription().map(Message::Board),
             // Workspaces change-stream: a full map reload whenever a row changes (or the stream
             // lags).
             iced::Subscription::run(workspaces_cdc_subscription),
@@ -1985,27 +1913,6 @@ fn runtime_change_subscription() -> impl futures_util::Stream<Item = Message> {
         &crate::runtime_events::RUNTIME_EVENTS,
         RUNTIME_REFRESH_COALESCE,
         || Message::RuntimeChanged,
-    )
-}
-
-/// Emits [`BoardMessage::TicketChanged`] CDC deltas, or [`BoardMessage::BoardRefreshNeeded`] after
-/// a lag.
-fn board_change_subscription() -> impl futures_util::Stream<Item = Message> {
-    use iced::futures::channel::mpsc;
-    common::broadcast_stream_producer(
-        128,
-        crate::db::cdc::ticket_sender_lock(),
-        |output: &mut mpsc::Sender<Message>, event: Option<crate::db::cdc::ChangeEvent>| {
-            Box::pin(async move {
-                // Awaited send: a full or lagged channel triggers a refresh rather than dropping a
-                // delta.
-                let msg = Message::Board(match event {
-                    Some(ev) => board::BoardMessage::TicketChanged(Box::new(ev)),
-                    None => board::BoardMessage::BoardRefreshNeeded,
-                });
-                let _ = futures_util::SinkExt::send(output, msg).await;
-            })
-        },
     )
 }
 
@@ -2354,7 +2261,7 @@ impl Dashboard {
             VoiceStatus::Listening => "Listening".into(),
             VoiceStatus::LoadingModels => "Loading…".into(),
             VoiceStatus::ModelError => "⚠ Model error".into(),
-            VoiceStatus::RecordingWakeWord | VoiceStatus::RecordingButton => "Recording…".into(),
+            VoiceStatus::RecordingWakeWord => "Recording…".into(),
             VoiceStatus::Transcribing => "Transcribing…".into(),
             VoiceStatus::MicPermissionDenied => "No mic access".into(),
             VoiceStatus::MicDisconnected => "Mic disconnected".into(),
@@ -2591,49 +2498,6 @@ async fn read_workspace_map() -> anyhow::Result<HashMap<String, Workspace>> {
     Ok(list.into_iter().map(|ws| (ws.name.clone(), ws)).collect())
 }
 
-/// Reveal a path in the platform's file manager: Finder, Explorer, or the containing folder on
-/// Linux. The launchers' outcome is never trusted.
-fn reveal_in_file_manager(path: &Path) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        std::process::Command::new("open")
-            .arg("-R")
-            .arg(path)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not open Finder: {e}"))?;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        let mut cmd = std::process::Command::new("explorer");
-        cmd.arg("/select,").arg(path);
-        cmd.stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        cmd.creation_flags(windows_sys::Win32::System::Threading::CREATE_NO_WINDOW);
-        cmd.spawn()
-            .map_err(|e| format!("Could not open Explorer: {e}"))?;
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let parent = path
-            .parent()
-            .ok_or_else(|| format!("No containing folder: {}", path.display()))?;
-        std::process::Command::new("xdg-open")
-            .arg(parent)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Could not open the file manager: {e}"))?;
-    }
-
-    Ok(())
-}
-
 /// Open an address with the platform's own handler. The address is handed over as data, never as a
 /// command line.
 fn open_url(url: &str) {
@@ -2733,22 +2597,6 @@ fn shell_execute_address(address: &[u16]) -> Option<u32> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    fn ws_at(name: &str, path: &str) -> Workspace {
-        Workspace {
-            name: name.to_string(),
-            path: path.to_string(),
-            ..Default::default()
-        }
-    }
-
-    fn ws_map(names: &str) -> HashMap<String, Workspace> {
-        let mut map = HashMap::new();
-        for name in names.split(',').filter(|name| !name.is_empty()) {
-            map.insert(name.to_string(), ws_at(name, &format!("/p/{name}")));
-        }
-        map
-    }
 
     /// A ready dashboard, so the post-ready handlers run instead of the `!ready` guard.
     fn ready_dashboard() -> Dashboard {
@@ -3052,7 +2900,6 @@ mod tests {
     #[test]
     fn ticket_commit_diff_opens_for_the_tickets_workspace() {
         let mut dash = ready_dashboard();
-        dash.workspaces = ws_map("ws1,ws2");
 
         let _ = dash.open_ticket_commit_diff("ws2", "abc1234".to_string());
         assert_eq!(dash.diff_workspace, "ws2");
@@ -3064,28 +2911,14 @@ mod tests {
         );
 
         // Opening another workspace's commit replaces the view in place.
-        let _ = dash.open_ticket_commit_diff("ws1", "abc1234".to_string());
+        let _ = dash.open_ticket_commit_diff("ws1", "def5678".to_string());
         assert_eq!(dash.diff_workspace, "ws1");
         assert!(dash.show_diff_modal);
+        assert_eq!(dash.diff_state.commit_short_hash(), Some("def5678"));
 
-        // A workspace the map does not know is looked up in the store; a miss reports the toast
-        // and leaves the open view untouched.
-        let _ = dash.open_ticket_commit_diff("gone", "abc1234".to_string());
-        assert_eq!(dash.diff_workspace, "ws1");
-        assert!(dash.show_diff_modal);
-        let _ = dash.update(Message::TicketCommitProjectResolved {
-            workspace: "gone".to_string(),
-            commit_hash: "abc1234".to_string(),
-            path: None,
-            generation: dash.commit_diff_request_gen,
-        });
-        assert!(matches!(
-            dash.toasts.as_slice(),
-            [Toast {
-                message,
-                kind: ToastKind::Error,
-                ..
-            }] if message == "Project 'gone' is unavailable."
-        ));
+        let _ = dash.update(Message::CloseDiffModal);
+        assert!(!dash.show_diff_modal);
+        assert!(dash.diff_workspace.is_empty());
+        assert_eq!(dash.diff_state.commit_short_hash(), None);
     }
 }

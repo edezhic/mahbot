@@ -64,7 +64,8 @@
 //!   the legacy job/launch tables; `120` renames `agent_messages` to `messages` (adding `reply_to`
 //!   and `channel_refs`), moves the GUI `chat_history` bubbles into it and drops `chat_history`,
 //!   and renames the old `cli` channel to `agents_api`; `122` adds the structured failure details
-//!   (`failure_class`, `failure_attempts`, `failure_error`) to `messages`. Next id: `123`.
+//!   (`failure_class`, `failure_attempts`, `failure_error`) to `messages`; `123` adds
+//!   `media_objects`, the head's id-addressed media registry. Next id: `124`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -696,6 +697,19 @@ const PAUSE_NOTICES_TABLE: &str = "CREATE TABLE IF NOT EXISTS pause_notices (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_pause_notices_job ON pause_notices(job_id);";
 
+/// Entry `123`: the head's media objects — an id addressing a head file, with its kind, display
+/// name, mime and size. A client uploads and fetches bytes by the id and never sees the path.
+const MEDIA_OBJECTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS media_objects (
+    id         TEXT PRIMARY KEY,
+    path       TEXT NOT NULL,
+    kind       TEXT NOT NULL,
+    name       TEXT NOT NULL,
+    mime       TEXT,
+    size       INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_media_objects_path ON media_objects(path);";
+
 /// The delivery position for the trace file's panic and crash records: its own rows in the logs
 /// store, so clearing the issues view cannot move them. `key` is `position` or `anchor` (the
 /// file's head, so a rewrite is a reset).
@@ -848,6 +862,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 ///   channel to `agents_api`.
 /// - `122` adds the structured failure details a failed message row carries (`failure_class`,
 ///   `failure_attempts`, `failure_error`).
+/// - `123` adds `media_objects`, the head's id-addressed media registry.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1053,6 +1068,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "122",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_message_failure_details),
+    },
+    Migration {
+        id: "123",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(MEDIA_OBJECTS_TABLE),
     },
 ];
 
@@ -6024,6 +6044,10 @@ mod tests {
                 "updated_at",
             ],
         ),
+        (
+            "media_objects",
+            &["id", "path", "kind", "name", "mime", "size", "created_at"],
+        ),
         ("schema_migrations", &["id", "applied_at"]),
         (
             "session_metadata",
@@ -6182,6 +6206,7 @@ mod tests {
         "idx_ticket_chronicle_dedup",
         "idx_automations_due",
         "idx_tickets_workspace_phase",
+        "idx_media_objects_path",
     ];
 
     /// Assert `conn`'s table and column name sets, plus its explicit index names, against the
@@ -6257,8 +6282,8 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "122", "24", "79", "80", "81", "82", "83", "85",
-                "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "117", "118", "119", "120", "121", "122", "123", "24", "79", "80", "81", "82",
+                "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

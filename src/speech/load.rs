@@ -173,6 +173,7 @@ impl<E: Send + 'static> Lazy<E> {
         drop(guard);
         drop(taken);
         info!("{}: released {why}", self.title());
+        crate::runtime_events::publish_voice();
         true
     }
 
@@ -235,6 +236,7 @@ impl<E: Send + 'static> Lazy<E> {
                     self.title()
                 );
                 self.state.store(ModelState::Failed, Ordering::Release);
+                crate::runtime_events::publish_voice();
             }
         });
     }
@@ -338,6 +340,7 @@ impl<E: Send + 'static> Lazy<E> {
             self.title()
         );
         self.state.store(ModelState::Failed, Ordering::Release);
+        crate::runtime_events::publish_voice();
     }
 
     /// Check the set, fetch what is missing, and open over it: the only chain that downloads.
@@ -347,6 +350,8 @@ impl<E: Send + 'static> Lazy<E> {
         let dir = models::root()?;
         let client = models::download_client()?;
         models::ensure_in(&dir, self.purpose, &client, fetch_starting).await?;
+        // The fetch may have made the model set present even if opening it fails afterwards.
+        crate::runtime_events::publish_voice();
         self.open_and_publish().await
     }
 
@@ -360,6 +365,7 @@ impl<E: Send + 'static> Lazy<E> {
         self.touch();
         self.state.store(ModelState::Ready, Ordering::Release);
         info!("{}: the engine is ready", self.title());
+        crate::runtime_events::publish_voice();
         Ok(())
     }
 }

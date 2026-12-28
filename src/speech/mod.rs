@@ -26,10 +26,15 @@ pub(crate) mod synth;
 pub(crate) use engine::{
     INFERENCE_TIMEOUT, Interrupted, Segment, UNTRANSCRIBED, Unreadable, embed_clip, embed_clips,
     embed_pair, is_listening_failed, is_listening_loaded, is_listening_loading, is_silence_label,
-    is_speech_label, is_timeout, is_transcriber_failed, listening_state, retry_listening,
-    retry_transcription, spawn_listening_init, spawn_transcriber_init, transcribe_file_async,
-    transcribe_pieces, transcribe_samples,
+    is_speech_label, is_timeout, is_transcriber_loaded, listening_state, retry_listening,
+    spawn_listening_init, spawn_transcriber_init, transcribe_file_async, transcribe_pieces,
+    transcribe_samples,
 };
+
+/// Whether the recognition model set is present and usable on this machine.
+pub(crate) fn recognition_models_present() -> bool {
+    models::root().is_ok_and(|dir| models::usable(&dir, models::Purpose::Recognition))
+}
 
 pub use models::check_once as verify_models_once;
 
@@ -76,6 +81,8 @@ pub fn pin_environment() {
 pub async fn prefetch_recognition() {
     if let Err(e) = fetch_recognition().await {
         warn!("The speech recognition set was not fetched: {e:#}");
+    } else {
+        crate::runtime_events::publish_voice();
     }
 }
 

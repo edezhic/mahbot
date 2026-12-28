@@ -24,7 +24,11 @@ pub mod trace;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
 
-use crate::db::ipc::{CallAttempt, CallOutcome, CallRequest};
+use crate::db::ipc::{CallAttempt, CallOutcome, CallRequest, SurfaceAttempt};
+use crate::surface::{
+    BoardFilter, ChatHistoryQuery, ChatSendRequest, Identity, SurfaceOp, SurfaceRequest,
+    SurfaceResponse,
+};
 use crate::util::lock::InstanceLockState;
 
 /// The product's `--help`: every public entry point must appear here; a test ties the two.
@@ -134,6 +138,45 @@ pub(crate) enum ServiceGate {
     NotAccepted,
     /// Neither finished nor failed within [`SERVICE_READY_TIMEOUT`] — a wedged boot. Nothing ran.
     StillStarting,
+}
+
+/// How an instance-side endpoint answers a gate that is not ready: the one wording and flag set
+/// both the call and surface channels use.
+pub(crate) struct ServiceRefusal {
+    pub message: &'static str,
+    pub retry: bool,
+    pub unavailable: bool,
+    pub not_accepted: bool,
+}
+
+impl ServiceGate {
+    pub(crate) fn refusal(self) -> Option<ServiceRefusal> {
+        let refusal = match self {
+            Self::Ready => return None,
+            Self::Unavailable => ServiceRefusal {
+                message: "the instance did not finish starting up, so it cannot serve \
+                          command-line operations",
+                retry: false,
+                unavailable: true,
+                not_accepted: false,
+            },
+            Self::StillStarting => ServiceRefusal {
+                message: "the instance has not finished starting up, so it cannot serve \
+                          command-line operations yet — nothing ran; try again once it is up",
+                retry: true,
+                unavailable: false,
+                not_accepted: false,
+            },
+            Self::NotAccepted => ServiceRefusal {
+                message: "the instance is shutting down, so it did not take the operation on — \
+                          nothing ran; try again once it is up",
+                retry: true,
+                unavailable: false,
+                not_accepted: true,
+            },
+        };
+        Some(refusal)
+    }
 }
 
 /// How long an operation waits for the instance to start before it is refused: a wedged boot must
@@ -2517,6 +2560,21 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
         Err(code) => return code,
     };
 
+    // The workspace family's board, ticket and comment operations share the main page's typed
+    // surface instead of the tool channel.
+    if family.word == "workspace" {
+        match workspace_surface_request(&parsed.args) {
+            Ok(Some(request)) => {
+                return run_workspace_surface(family.word, &parsed.args, request, &root).await;
+            }
+            Ok(None) => {}
+            Err(reason) => {
+                crate::util::print_stdout(&reason);
+                return Exit::Failed.code();
+            }
+        }
+    }
+
     let call = CallRequest {
         tool: tool.to_string(),
         args: parsed.args,
@@ -2764,45 +2822,285 @@ fn ask_help() -> String {
 }
 
 enum ChatTail {
-    Help,
+    Surface(SurfaceRequest),
+    /// `send as`: a chat message whose local files upload as media before the send.
+    ChatSend(Box<ChatSendPlan>),
+    /// `send to` stays outside the surface: a system note into a user's chat.
     Call(serde_json::Value),
+}
+
+/// A parsed `chat send as`: the text with local file markers removed, and the files to upload.
+struct ChatSendPlan {
+    identity: Identity,
+    text: String,
+    uploads: Vec<ChatUpload>,
+    reply_to: Option<i64>,
+    idempotency_key: Option<String>,
+    channel: Option<String>,
+    correlation: Option<String>,
+}
+
+/// One local file a `chat send as` marker named, to upload before the send.
+#[derive(Debug)]
+struct ChatUpload {
+    kind: crate::surface::MediaKind,
+    path: std::path::PathBuf,
+    name: String,
 }
 
 /// Run `mahbot chat`, returning the process exit code. It judges its own syntax ([`parse_chat`]).
 pub async fn run_chat(args: &[String]) -> i32 {
     let parsed = match parse_chat(args) {
-        Ok(ChatTail::Help) => {
+        Ok(Some(parsed)) => parsed,
+        Ok(None) => {
             crate::util::print_stdout(&chat_help());
             return Exit::Ok.code();
         }
-        Ok(ChatTail::Call(args)) => args,
         Err(reason) => return misuse("chat", &reason),
     };
     let root = match running_root("chat").await {
         Ok(root) => root,
         Err(code) => return code,
     };
-    let call = CallRequest {
-        tool: "chat".to_string(),
-        args: parsed,
-        output_dir: None,
+    match parsed {
+        ChatTail::Surface(request) => {
+            let is_read = request.op.is_read();
+            let attempt = crate::db::ipc::ipc_surface_with_wait(&root, &request).await;
+            report_verdict(surface_verdict(
+                "chat",
+                attempt,
+                is_read,
+                render_chat_response,
+            ))
+        }
+        ChatTail::ChatSend(plan) => run_chat_send(&root, *plan).await,
+        ChatTail::Call(args) => {
+            let call = CallRequest {
+                tool: "chat".to_string(),
+                args,
+                output_dir: None,
+            };
+            let decision = verdict(
+                "chat",
+                crate::db::ipc::ipc_call_with_wait(&root, &call).await,
+            );
+            report_verdict(decision)
+        }
+    }
+}
+
+/// Upload any local files a `chat send as` named, then send the one chat message.
+async fn run_chat_send(root: &std::path::Path, plan: ChatSendPlan) -> i32 {
+    let mut media = Vec::with_capacity(plan.uploads.len());
+    let mut uploaded_ids = Vec::with_capacity(plan.uploads.len());
+    for upload in plan.uploads {
+        let bytes = match upload_bytes(&upload).await {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                discard_media(root, &plan.identity, &uploaded_ids).await;
+                return misuse("chat", &error);
+            }
+        };
+        let request = SurfaceRequest {
+            identity: plan.identity.clone(),
+            op: SurfaceOp::MediaUpload(crate::surface::MediaUpload {
+                kind: upload.kind,
+                name: upload.name,
+                mime: None,
+                bytes,
+            }),
+        };
+        let response = match call_surface_request("chat", root, &request).await {
+            Ok(response) => response,
+            Err(failure) => {
+                if failure.definite {
+                    discard_media(root, &plan.identity, &uploaded_ids).await;
+                }
+                return report_verdict(failure.verdict);
+            }
+        };
+        let SurfaceResponse::MediaUpload(reference) = response else {
+            discard_media(root, &plan.identity, &uploaded_ids).await;
+            return report_verdict(unexpected_answer_verdict());
+        };
+        uploaded_ids.push(reference.id.clone());
+        media.push(reference);
+    }
+    let request = SurfaceRequest {
+        identity: plan.identity.clone(),
+        op: SurfaceOp::ChatSend(ChatSendRequest {
+            text: plan.text,
+            media,
+            reply_to: plan.reply_to,
+            idempotency_key: plan.idempotency_key,
+            channel: plan.channel,
+            correlation: plan.correlation,
+        }),
     };
-    let decision = verdict(
-        "chat",
-        crate::db::ipc::ipc_call_with_wait(&root, &call).await,
-    );
+    let response = match call_surface_request("chat", root, &request).await {
+        Ok(response) => response,
+        Err(failure) => {
+            if failure.definite {
+                discard_media(root, &plan.identity, &uploaded_ids).await;
+            }
+            return report_verdict(failure.verdict);
+        }
+    };
+    // Acceptance consumes the uploads; any other answer — a voice outcome, or an unexpected
+    // response — leaves them unsent, so discard them here.
+    if !matches!(
+        response,
+        SurfaceResponse::ChatSend(crate::surface::ChatSendOutcome::Accepted { .. })
+    ) {
+        discard_media(root, &plan.identity, &uploaded_ids).await;
+    }
+    let decision = match render_chat_response(response) {
+        Ok(answer) => Verdict {
+            answer: Some(answer),
+            diagnostic: None,
+            code: Exit::Ok,
+        },
+        Err(error) => Verdict {
+            answer: Some(error),
+            diagnostic: None,
+            code: Exit::Failed,
+        },
+    };
     report_verdict(decision)
 }
 
+/// Best-effort discard of uploads that will not be consumed: after a local upload failure, a
+/// definite refusal, or any send outcome other than acceptance; one request for all.
+async fn discard_media(root: &std::path::Path, identity: &Identity, media_ids: &[String]) {
+    if media_ids.is_empty() {
+        return;
+    }
+    let request = SurfaceRequest {
+        identity: identity.clone(),
+        op: SurfaceOp::MediaDiscard {
+            media_ids: media_ids.to_vec(),
+        },
+    };
+    let _ = crate::db::ipc::ipc_surface_with_wait(root, &request).await;
+}
+
+async fn upload_bytes(upload: &ChatUpload) -> Result<Vec<u8>, String> {
+    let metadata = tokio::fs::metadata(&upload.path)
+        .await
+        .map_err(|error| format!("Could not attach {}: {error}", upload.name))?;
+    if metadata.len() > crate::util::FILE_MAX_BYTES {
+        return Err(format!(
+            "{} is too large to attach (maximum {} MB)",
+            upload.name,
+            crate::util::FILE_MAX_BYTES / (1024 * 1024)
+        ));
+    }
+    tokio::fs::read(&upload.path)
+        .await
+        .map_err(|error| format!("Could not attach {}: {error}", upload.name))
+}
+
+fn render_chat_response(response: SurfaceResponse) -> Result<String, String> {
+    match response {
+        SurfaceResponse::ChatHistory { messages } => Ok(render_history(&messages)),
+        SurfaceResponse::ChatState(state) => Ok(render_state(&state)),
+        SurfaceResponse::ChatSend(outcome) => render_chat_send(&outcome),
+        _ => Err(UNEXPECTED_ANSWER.to_string()),
+    }
+}
+
+fn direction_name(direction: crate::ChatDirection) -> &'static str {
+    match direction {
+        crate::ChatDirection::User => crate::chat::DIRECTION_USER,
+        crate::ChatDirection::Agent => crate::chat::DIRECTION_AGENT,
+        crate::ChatDirection::System => crate::chat::DIRECTION_SYSTEM,
+    }
+}
+
+fn render_history(messages: &[crate::surface::ChatMessage]) -> String {
+    if messages.is_empty() {
+        return "No messages.".to_string();
+    }
+    messages
+        .iter()
+        .map(|message| {
+            let direction = direction_name(message.direction);
+            let mut header = format!(
+                "#{} {} {} channel={}",
+                message.id, direction, message.created_at, message.channel
+            );
+            if message.direction == crate::ChatDirection::User {
+                let _ = write!(header, " status={}", message.status);
+            }
+            if let Some(finished) = &message.finished_at {
+                let _ = write!(header, " finished={finished}");
+            }
+            if let Some(reply_to) = message.reply_to {
+                let _ = write!(header, " reply-to={reply_to}");
+            }
+            let _ = write!(header, " thread={}", message.thread);
+            format!("{header}\n{}", message.plain_text())
+        })
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn render_state(state: &crate::surface::ChatState) -> String {
+    let conversation = state.conversation.as_deref().unwrap_or("no chat yet");
+    let turn = if state.turn_running {
+        "running"
+    } else {
+        "idle"
+    };
+    let active_rows = if state.active_rows.is_empty() {
+        "0".to_string()
+    } else {
+        let rows = state
+            .active_rows
+            .iter()
+            .map(|row| format!("#{}:{}", row.id, row.status))
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("{} ({rows})", state.active_rows.len())
+    };
+    let live_agents = if state.live { conversation } else { "none" };
+    let last_activity = state.activity_at.as_deref().unwrap_or("none");
+    format!(
+        "chat: {}\nconversation: {conversation}\nturn: {turn}\nactive rows: {active_rows}\n\
+         live agents: {live_agents}\nlast activity: {last_activity}\nmessages: {}\ntokens: {}\n\
+         context block: {}",
+        state.user, state.message_count, state.token_length, state.context_block_len
+    )
+}
+
+fn render_chat_send(outcome: &crate::surface::ChatSendOutcome) -> Result<String, String> {
+    match outcome {
+        crate::surface::ChatSendOutcome::Accepted {
+            message, duplicate, ..
+        } => Ok(if *duplicate {
+            format!("Already accepted — message id {}.", message.id)
+        } else {
+            format!("Sent — message id {}.", message.id)
+        }),
+        crate::surface::ChatSendOutcome::NoSpeech => {
+            Err("the voice recording caught no speech — nothing was sent".to_string())
+        }
+        crate::surface::ChatSendOutcome::TranscriptionFailed => {
+            Err("the voice recording could not be transcribed — nothing was sent".to_string())
+        }
+    }
+}
+
 /// Parse `mahbot chat`'s own command line: `history`, `state`, and `send as`/`send to`, each with
-/// its own flags and, for sending, the remaining tokens joined as the message text.
-fn parse_chat(tokens: &[String]) -> Result<ChatTail, String> {
+/// its own flags and, for sending, the remaining tokens joined as the message text. `Ok(None)` is a
+/// help request.
+fn parse_chat(tokens: &[String]) -> Result<Option<ChatTail>, String> {
     let mut rest = tokens.iter();
     let Some(operation) = rest.next() else {
         return Err("no operation was given — one of: history, state, send".to_string());
     };
     if grammar::is_help(operation) {
-        return Ok(ChatTail::Help);
+        return Ok(None);
     }
     match operation.as_str() {
         "history" => parse_chat_history(&mut rest),
@@ -2812,7 +3110,7 @@ fn parse_chat(tokens: &[String]) -> Result<ChatTail, String> {
                 return Err("`send` needs a direction — 'as' or 'to'".to_string());
             };
             if grammar::is_help(direction) {
-                return Ok(ChatTail::Help);
+                return Ok(None);
             }
             let action = match direction.as_str() {
                 "as" => "send_as",
@@ -2831,7 +3129,7 @@ fn parse_chat(tokens: &[String]) -> Result<ChatTail, String> {
     }
 }
 
-fn parse_chat_history(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTail, String> {
+fn parse_chat_history(rest: &mut std::slice::Iter<'_, String>) -> Result<Option<ChatTail>, String> {
     let mut user = crate::users::ADMIN_USER_NAME.to_string();
     let mut limit = None;
     let mut before = None;
@@ -2839,7 +3137,7 @@ fn parse_chat_history(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTai
     let mut thread = None;
     while let Some(token) = rest.next() {
         let (name, inline) = match grammar::read_token(token)? {
-            grammar::Token::Help => return Ok(ChatTail::Help),
+            grammar::Token::Help => return Ok(None),
             grammar::Token::Flag { name, inline } => (name, inline),
         };
         let value = grammar::flag_value(name, inline, rest)?;
@@ -2852,27 +3150,24 @@ fn parse_chat_history(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTai
             other => return Err(grammar::unknown_flag(other, "chat history")),
         }
     }
-    let mut args = chat_args("history", &user);
-    if let Some(value) = limit {
-        args.insert("limit".to_string(), serde_json::json!(value));
-    }
-    if let Some(value) = before {
-        args.insert("before".to_string(), serde_json::json!(value));
-    }
-    if let Some(value) = after {
-        args.insert("after".to_string(), serde_json::json!(value));
-    }
-    if let Some(value) = thread {
-        args.insert("thread".to_string(), serde_json::json!(value));
-    }
-    Ok(ChatTail::Call(serde_json::Value::Object(args)))
+    Ok(Some(ChatTail::Surface(SurfaceRequest {
+        identity: Identity::for_account(user),
+        op: SurfaceOp::ChatHistory {
+            query: ChatHistoryQuery {
+                limit,
+                before,
+                after,
+                thread,
+            },
+        },
+    })))
 }
 
-fn parse_chat_state(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTail, String> {
+fn parse_chat_state(rest: &mut std::slice::Iter<'_, String>) -> Result<Option<ChatTail>, String> {
     let mut user = crate::users::ADMIN_USER_NAME.to_string();
     while let Some(token) = rest.next() {
         let (name, inline) = match grammar::read_token(token)? {
-            grammar::Token::Help => return Ok(ChatTail::Help),
+            grammar::Token::Help => return Ok(None),
             grammar::Token::Flag { name, inline } => (name, inline),
         };
         let value = grammar::flag_value(name, inline, rest)?;
@@ -2881,22 +3176,23 @@ fn parse_chat_state(rest: &mut std::slice::Iter<'_, String>) -> Result<ChatTail,
             other => return Err(grammar::unknown_flag(other, "chat state")),
         }
     }
-    Ok(ChatTail::Call(serde_json::Value::Object(chat_args(
-        "state", &user,
-    ))))
+    Ok(Some(ChatTail::Surface(SurfaceRequest {
+        identity: Identity::for_account(user),
+        op: SurfaceOp::ChatState,
+    })))
 }
 
 fn parse_chat_send(
     action: &str,
     rest: &mut std::slice::Iter<'_, String>,
-) -> Result<ChatTail, String> {
+) -> Result<Option<ChatTail>, String> {
     let mut user = crate::users::ADMIN_USER_NAME.to_string();
     let mut reply_to = None;
     let mut idempotency_key = None;
     let mut text: Vec<String> = Vec::new();
     while let Some(token) = rest.next() {
         if grammar::is_help(token) {
-            return Ok(ChatTail::Help);
+            return Ok(None);
         }
         if token == "--" {
             text.extend(rest.cloned());
@@ -2921,18 +3217,64 @@ fn parse_chat_send(
                 .to_string(),
         );
     }
-    let mut args = chat_args(action, &user);
-    args.insert(
-        "text".to_string(),
-        serde_json::json!(resolve_chat_media_paths(&text.join(" "))),
-    );
-    if let Some(value) = reply_to {
-        args.insert("reply_to".to_string(), serde_json::json!(value));
+    let raw_text = text.join(" ");
+    if action == "send_to" {
+        let mut args = chat_args(action, &user);
+        args.insert(
+            "text".to_string(),
+            serde_json::json!(resolve_chat_media_paths(&raw_text)),
+        );
+        if let Some(value) = reply_to {
+            args.insert("reply_to".to_string(), serde_json::json!(value));
+        }
+        if let Some(value) = idempotency_key {
+            args.insert("idempotency_key".to_string(), serde_json::json!(value));
+        }
+        return Ok(Some(ChatTail::Call(serde_json::Value::Object(args))));
     }
-    if let Some(value) = idempotency_key {
-        args.insert("idempotency_key".to_string(), serde_json::json!(value));
+    let (text, uploads) = split_local_uploads(&raw_text)?;
+    Ok(Some(ChatTail::ChatSend(Box::new(ChatSendPlan {
+        identity: Identity::for_account(user),
+        text,
+        uploads,
+        reply_to,
+        idempotency_key,
+        channel: Some(crate::chat::CHANNEL_CHAT_API.to_string()),
+        correlation: None,
+    }))))
+}
+
+/// Split the local-file media markers out of a send's text into uploads; URLs, inline payloads,
+/// prose mentions and code stay in the text for the head to classify.
+fn split_local_uploads(text: &str) -> Result<(String, Vec<ChatUpload>), String> {
+    use crate::channels::marker_scan::{ClassifiedMedia, MarkerEdit, MarkerReplacement, Resolved};
+    let mut uploads = Vec::new();
+    let mut removals: Vec<(std::ops::Range<usize>, Resolved<()>)> = Vec::new();
+    for MarkerEdit { range, replacement } in crate::channels::marker_scan::scan_markers(text, &[]) {
+        let MarkerReplacement::Media(ClassifiedMedia::Local { path, kind, name }) = replacement
+        else {
+            continue;
+        };
+        let resolved = std::path::PathBuf::from(resolve_against_cwd(&path.to_string_lossy()));
+        match std::fs::metadata(&resolved) {
+            Ok(metadata) if metadata.is_file() => {}
+            Ok(_) => return Err(format!("Cannot attach '{}': not a file", path.display())),
+            Err(_) => {
+                return Err(format!(
+                    "Cannot attach '{}': file not found",
+                    path.display()
+                ));
+            }
+        }
+        removals.push((range, Resolved::Text(String::new())));
+        uploads.push(ChatUpload {
+            kind: crate::surface::MediaKind::from_marker(kind),
+            path: resolved,
+            name,
+        });
     }
-    Ok(ChatTail::Call(serde_json::Value::Object(args)))
+    let (out, _) = crate::channels::marker_scan::apply_edits(text, removals);
+    Ok((out.trim().to_string(), uploads))
 }
 
 fn chat_args(action: &str, user: &str) -> serde_json::Map<String, serde_json::Value> {
@@ -3134,6 +3476,230 @@ fn report_verdict(decision: Verdict) -> i32 {
     decision.code.code()
 }
 
+/// The one wording for an answer that does not match the request the CLI sent.
+const UNEXPECTED_ANSWER: &str = "the product returned an unexpected answer";
+
+fn not_served_verdict(word: &str, reason: &str) -> Verdict {
+    Verdict {
+        answer: None,
+        diagnostic: Some(format!("mahbot {word}: {reason}")),
+        code: Exit::Environment,
+    }
+}
+
+fn severed_verdict(word: &str, error: &anyhow::Error) -> Verdict {
+    Verdict {
+        answer: None,
+        diagnostic: Some(format!(
+            "mahbot {word}: the outcome of the operation could not be confirmed, so it may \
+             have been carried out, and it was deliberately NOT sent again ({error:#})"
+        )),
+        code: Exit::Failed,
+    }
+}
+
+fn unexpected_answer_verdict() -> Verdict {
+    Verdict {
+        answer: Some(UNEXPECTED_ANSWER.to_string()),
+        diagnostic: None,
+        code: Exit::Failed,
+    }
+}
+
+/// Decode one answered surface reply, classifying an unreadable answer: a read reports the failure
+/// plainly, a command says its outcome could not be confirmed.
+fn decode_surface_reply(
+    word: &str,
+    reply: crate::db::ipc::SurfaceReply,
+    is_read: bool,
+) -> Result<SurfaceResponse, Verdict> {
+    if let Some(raw) = reply.response {
+        return serde_json::from_value::<SurfaceResponse>(raw).map_err(|error| {
+            if is_read {
+                Verdict {
+                    answer: Some(format!(
+                        "the product returned an answer this command-line version could not \
+                         read: {error}"
+                    )),
+                    diagnostic: None,
+                    code: Exit::Failed,
+                }
+            } else {
+                Verdict {
+                    answer: None,
+                    diagnostic: Some(format!(
+                        "mahbot {word}: the outcome of the operation could not be confirmed, so \
+                         it may have been carried out, and it was deliberately NOT sent again \
+                         (the product's answer could not be read: {error})"
+                    )),
+                    code: Exit::Failed,
+                }
+            }
+        });
+    }
+    let error = reply
+        .error
+        .unwrap_or_else(|| "the product returned no answer".to_string());
+    Err(if reply.unavailable || reply.retry {
+        Verdict {
+            answer: None,
+            diagnostic: Some(format!("mahbot {word}: {error}")),
+            code: Exit::Environment,
+        }
+    } else {
+        Verdict {
+            answer: Some(error),
+            diagnostic: None,
+            code: Exit::Failed,
+        }
+    })
+}
+
+/// Classify one attempt at a typed surface request, rendering the response through `render`.
+fn surface_verdict(
+    word: &str,
+    attempt: SurfaceAttempt,
+    is_read: bool,
+    render: impl FnOnce(SurfaceResponse) -> Result<String, String>,
+) -> Verdict {
+    match attempt {
+        SurfaceAttempt::Answered(reply) => match decode_surface_reply(word, reply, is_read) {
+            Ok(response) => match render(response) {
+                Ok(answer) => Verdict {
+                    answer: Some(answer),
+                    diagnostic: None,
+                    code: Exit::Ok,
+                },
+                Err(error) => Verdict {
+                    answer: Some(error),
+                    diagnostic: None,
+                    code: Exit::Failed,
+                },
+            },
+            Err(verdict) => verdict,
+        },
+        SurfaceAttempt::NotServed(reason) => not_served_verdict(word, &reason),
+        SurfaceAttempt::Severed(error) => severed_verdict(word, &error),
+    }
+}
+
+/// A failed surface call: whether the head answered it with an error (the request is no longer in
+/// flight, though the operation may have had partial side effects) or the outcome is unknown (the
+/// request may still be processed).
+struct SurfaceFailure {
+    verdict: Verdict,
+    definite: bool,
+}
+
+/// Run one surface request and decode its answer, or return the classified failure.
+async fn call_surface_request(
+    word: &str,
+    root: &std::path::Path,
+    request: &SurfaceRequest,
+) -> Result<SurfaceResponse, SurfaceFailure> {
+    let is_read = request.op.is_read();
+    match crate::db::ipc::ipc_surface_with_wait(root, request).await {
+        SurfaceAttempt::Answered(reply) => {
+            let definite = reply.definite_refusal;
+            decode_surface_reply(word, reply, is_read)
+                .map_err(|verdict| SurfaceFailure { verdict, definite })
+        }
+        SurfaceAttempt::NotServed(reason) => Err(SurfaceFailure {
+            verdict: not_served_verdict(word, &reason),
+            definite: false,
+        }),
+        SurfaceAttempt::Severed(error) => Err(SurfaceFailure {
+            verdict: severed_verdict(word, &error),
+            definite: false,
+        }),
+    }
+}
+
+/// Run the workspace family's `board`, `ticket` and `comment` operations over the surface.
+async fn run_workspace_surface(
+    word: &str,
+    args: &serde_json::Value,
+    request: SurfaceRequest,
+    root: &std::path::Path,
+) -> i32 {
+    let ticket_id = args
+        .get("ticket_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let full = args
+        .get("full")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false);
+    let is_read = request.op.is_read();
+    let attempt = crate::db::ipc::ipc_surface_with_wait(root, &request).await;
+    let decision = surface_verdict(word, attempt, is_read, |response| match response {
+        SurfaceResponse::BoardList { tickets } => {
+            Ok(crate::pipeline::board::render_board_listing(&tickets))
+        }
+        SurfaceResponse::BoardGet {
+            ticket: Some(ticket),
+        } => Ok(crate::pipeline::board::render_ticket(&ticket, full)),
+        SurfaceResponse::BoardGet { ticket: None } => Err(format!("Ticket {ticket_id} not found.")),
+        SurfaceResponse::TicketComment { ticket_id } => {
+            Ok(format!("Note added to ticket {ticket_id} as 'admin'."))
+        }
+        _ => Err(UNEXPECTED_ANSWER.to_string()),
+    });
+    report_verdict(decision)
+}
+
+/// Translate a `workspace` operation's parsed args into the surface request, or `None` for an
+/// operation that stays on the tool channel.
+fn workspace_surface_request(args: &serde_json::Value) -> Result<Option<SurfaceRequest>, String> {
+    let Some(action) = args.get("action").and_then(serde_json::Value::as_str) else {
+        return Ok(None);
+    };
+    let identity = Identity::admin();
+    let op = match action {
+        "board" => {
+            let workspace = args
+                .get("workspace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string);
+            let phase = args.get("phase").and_then(serde_json::Value::as_str);
+            let phase =
+                crate::pipeline::board::parse_board_phase(phase).map_err(|e| format!("{e:#}"))?;
+            SurfaceOp::BoardList {
+                filter: BoardFilter {
+                    managed_only: true,
+                    workspace,
+                    phase,
+                },
+            }
+        }
+        "ticket" => SurfaceOp::BoardGet {
+            ticket_id: args
+                .get("ticket_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            managed_only: true,
+        },
+        "comment" => SurfaceOp::TicketComment {
+            ticket_id: args
+                .get("ticket_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            content: args
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_string(),
+            managed_only: true,
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(SurfaceRequest { identity, op }))
+}
+
 /// Classify one attempt at an operation. A pure function of the attempt, so the decision can be
 /// read — and tested — with no socket near it.
 ///
@@ -3180,21 +3746,10 @@ fn verdict(word: &str, attempt: CallAttempt) -> Verdict {
             },
         },
         // Never reached the product: nothing ran, and this command's wording says what to do next.
-        CallAttempt::NotServed(reason) => Verdict {
-            answer: None,
-            diagnostic: Some(format!("mahbot {word}: {reason}")),
-            code: Exit::Environment,
-        },
+        CallAttempt::NotServed(reason) => not_served_verdict(word, &reason),
         // Nothing readable came back after the frame went out: the operation may have been carried
         // out, so this is a failed operation, never the environment's — stated ONCE.
-        CallAttempt::Severed(e) => Verdict {
-            answer: None,
-            diagnostic: Some(format!(
-                "mahbot {word}: the outcome of the operation could not be confirmed, so it may \
-                 have been carried out, and it was deliberately NOT sent again ({e:#})"
-            )),
-            code: Exit::Failed,
-        },
+        CallAttempt::Severed(error) => severed_verdict(word, &error),
     }
 }
 
@@ -4358,37 +4913,56 @@ mod tests {
         tokens.iter().map(ToString::to_string).collect()
     }
 
-    /// The arguments one `chat` command line carries, read back as the instance reads them.
+    /// The surface request one `chat` command line carries.
+    fn chat_surface(tokens: &[&str]) -> SurfaceRequest {
+        match parse_chat(&chat_tokens(tokens)) {
+            Ok(Some(ChatTail::Surface(request))) => request,
+            _ => panic!("{tokens:?} must parse into a surface request"),
+        }
+    }
+
+    /// The send plan one `chat send as` command line carries.
+    fn chat_send_plan(tokens: &[&str]) -> ChatSendPlan {
+        match parse_chat(&chat_tokens(tokens)) {
+            Ok(Some(ChatTail::ChatSend(plan))) => *plan,
+            _ => panic!("{tokens:?} must parse into a send plan"),
+        }
+    }
+    /// The arguments one `chat send to` command line carries, read back as the instance reads them.
     fn chat_call(tokens: &[&str]) -> serde_json::Value {
         match parse_chat(&chat_tokens(tokens)) {
-            Ok(ChatTail::Call(args)) => args,
+            Ok(Some(ChatTail::Call(args))) => args,
             _ => panic!("{tokens:?} must parse into a call"),
         }
     }
 
     #[test]
-    fn chat_parses_history_state_and_send_into_the_instance_arguments() {
-        let history = chat_call(&["history"]);
-        assert_eq!(history["action"], "history");
-        assert_eq!(history["user"], "admin");
-        assert!(history.get("limit").is_none());
+    fn chat_parses_history_state_and_send_into_the_surface_requests() {
+        let history = chat_surface(&["history"]);
+        assert_eq!(history.identity.account, "admin");
+        let SurfaceOp::ChatHistory { query } = history.op else {
+            panic!("history must be a ChatHistory op");
+        };
+        assert!(query.limit.is_none());
 
-        let history = chat_call(&[
+        let history = chat_surface(&[
             "history", "--user", "alice", "--limit", "5", "--before", "10", "--after", "2",
             "--thread", "7",
         ]);
-        assert_eq!(history["action"], "history");
-        assert_eq!(history["user"], "alice");
-        assert_eq!(history["limit"], 5);
-        assert_eq!(history["before"], 10);
-        assert_eq!(history["after"], 2);
-        assert_eq!(history["thread"], 7);
+        assert_eq!(history.identity.account, "alice");
+        let SurfaceOp::ChatHistory { query } = history.op else {
+            panic!("history must be a ChatHistory op");
+        };
+        assert_eq!(query.limit, Some(5));
+        assert_eq!(query.before, Some(10));
+        assert_eq!(query.after, Some(2));
+        assert_eq!(query.thread, Some(7));
 
-        let state = chat_call(&["state", "--user=bob"]);
-        assert_eq!(state["action"], "state");
-        assert_eq!(state["user"], "bob");
+        let state = chat_surface(&["state", "--user=bob"]);
+        assert_eq!(state.identity.account, "bob");
+        assert!(matches!(state.op, SurfaceOp::ChatState));
 
-        let send_as = chat_call(&[
+        let send_as = chat_send_plan(&[
             "send",
             "as",
             "--user",
@@ -4400,11 +4974,15 @@ mod tests {
             "hello",
             "world",
         ]);
-        assert_eq!(send_as["action"], "send_as");
-        assert_eq!(send_as["user"], "alice");
-        assert_eq!(send_as["text"], "hello world");
-        assert_eq!(send_as["reply_to"], 3);
-        assert_eq!(send_as["idempotency_key"], "k1");
+        assert_eq!(send_as.identity.account, "alice");
+        assert_eq!(send_as.text, "hello world");
+        assert!(send_as.uploads.is_empty());
+        assert_eq!(send_as.reply_to, Some(3));
+        assert_eq!(send_as.idempotency_key.as_deref(), Some("k1"));
+        assert_eq!(
+            send_as.channel.as_deref(),
+            Some(crate::chat::CHANNEL_CHAT_API)
+        );
 
         let send_to = chat_call(&["send", "to", "just", "this"]);
         assert_eq!(send_to["action"], "send_to");
@@ -4414,12 +4992,15 @@ mod tests {
         assert!(send_to.get("idempotency_key").is_none());
 
         // The core judges the limit's range: the parser hands the number on.
-        let history = chat_call(&["history", "--limit", "0"]);
-        assert_eq!(history["limit"], 0);
+        let history = chat_surface(&["history", "--limit", "0"]);
+        let SurfaceOp::ChatHistory { query } = history.op else {
+            panic!("history must be a ChatHistory op");
+        };
+        assert_eq!(query.limit, Some(0));
 
         // A leading `--` ends the flags, so a message may start with `--`.
-        let send_as = chat_call(&["send", "as", "--", "--not-a-flag", "hi"]);
-        assert_eq!(send_as["text"], "--not-a-flag hi");
+        let send_as = chat_send_plan(&["send", "as", "--", "--not-a-flag", "hi"]);
+        assert_eq!(send_as.text, "--not-a-flag hi");
     }
 
     #[test]
@@ -4454,33 +5035,121 @@ mod tests {
         ] {
             let owned = chat_tokens(&tokens);
             assert!(
-                matches!(parse_chat(&owned), Ok(ChatTail::Help)),
+                matches!(parse_chat(&owned), Ok(None)),
                 "{tokens:?} must be help"
             );
         }
     }
 
     #[test]
-    fn chat_send_resolves_relative_media_marker_paths_and_leaves_urls_alone() {
-        let absolute = std::env::temp_dir().join("b.txt");
-        let absolute_marker = format!("[FILE:{}]", absolute.display());
-        let args = chat_call(&[
-            "send",
-            "as",
-            "look",
-            "[IMAGE:pics/a.png]",
-            absolute_marker.as_str(),
-            "[VIDEO:https://example.com/c.mp4]",
-        ]);
-        let expected = std::env::current_dir()
-            .expect("a working directory")
-            .join("pics/a.png");
-        let text = args["text"].as_str().expect("text");
+    fn chat_send_uploads_local_marker_files_and_leaves_urls_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        let text = format!(
+            "look [FILE:{}] [VIDEO:https://example.com/c.mp4]",
+            file.display()
+        );
+        let (text, uploads) = split_local_uploads(&text).expect("split");
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].path, file);
+        assert_eq!(uploads[0].name, "a.txt");
+        assert_eq!(uploads[0].kind, crate::surface::MediaKind::File);
         assert!(
-            text.contains(&format!("[IMAGE:{}]", expected.to_string_lossy())),
+            !text.contains(&file.to_string_lossy().to_string()),
             "{text}"
         );
-        assert!(text.contains(&absolute_marker), "{text}");
         assert!(text.contains("[VIDEO:https://example.com/c.mp4]"), "{text}");
+        let missing = split_local_uploads("[IMAGE:pics/none.png]").unwrap_err();
+        assert!(missing.contains("file not found"), "{missing}");
+        let subdir = dir.path().join("subdir");
+        std::fs::create_dir(&subdir).unwrap();
+        let not_file = split_local_uploads(&format!("[FILE:{}]", subdir.display())).unwrap_err();
+        assert!(not_file.contains("not a file"), "{not_file}");
+
+        // An explicit path must name the file it means: a misspelled directory is not repaired.
+        let uploads_dir = dir.path().join("uploads");
+        std::fs::create_dir(&uploads_dir).unwrap();
+        std::fs::write(uploads_dir.join("note.txt"), b"hi").unwrap();
+        let misspelled = dir.path().join("upload").join("note.txt");
+        let misspelled = split_local_uploads(&format!("[FILE:{}]", misspelled.display()))
+            .expect_err("a misspelled path is not repaired");
+        assert!(misspelled.contains("file not found"), "{misspelled}");
+
+        // Prose mentions and code are not uploads.
+        for text in [
+            "[FILE:report]",
+            "```\n[IMAGE:pics/none.png]\n```",
+            "inline `[FILE:pics/none.png]` stays text",
+        ] {
+            let (left, uploads) = split_local_uploads(text).expect("not a file target");
+            assert!(uploads.is_empty(), "{text}");
+            assert_eq!(left, text);
+        }
+    }
+
+    #[test]
+    fn workspace_board_ticket_and_comment_map_onto_the_surface() {
+        let request = workspace_surface_request(&serde_json::json!({
+            "action": "board",
+            "workspace": "ws1",
+            "phase": "queued",
+        }))
+        .expect("board request")
+        .expect("a surface request");
+        let SurfaceOp::BoardList { filter } = request.op else {
+            panic!("board must be a BoardList op");
+        };
+        assert!(filter.managed_only);
+        assert_eq!(filter.workspace.as_deref(), Some("ws1"));
+        assert_eq!(
+            filter.phase,
+            Some(crate::pipeline::board::TicketPhase::Queued)
+        );
+
+        let request = workspace_surface_request(&serde_json::json!({
+            "action": "ticket",
+            "ticket_id": "ws1-7",
+            "full": true,
+        }))
+        .expect("ticket request")
+        .expect("a surface request");
+        assert!(matches!(
+            request.op,
+            SurfaceOp::BoardGet {
+                ticket_id,
+                managed_only: true
+            } if ticket_id == "ws1-7"
+        ));
+
+        let request = workspace_surface_request(&serde_json::json!({
+            "action": "comment",
+            "ticket_id": "ws1-7",
+            "content": "a note",
+        }))
+        .expect("comment request")
+        .expect("a surface request");
+        assert!(matches!(
+            request.op,
+            SurfaceOp::TicketComment {
+                ticket_id,
+                content,
+                managed_only: true
+            } if ticket_id == "ws1-7" && content == "a note"
+        ));
+
+        // Other workspace operations stay on the tool channel.
+        assert!(
+            workspace_surface_request(&serde_json::json!({ "action": "list" }))
+                .expect("list")
+                .is_none()
+        );
+        assert!(
+            workspace_surface_request(
+                &serde_json::json!({ "action": "board", "phase": "archived" })
+            )
+            .is_err(),
+            "an archived board query is refused"
+        );
     }
 }

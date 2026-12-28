@@ -2,10 +2,10 @@
 //!
 //! Wake word: Earshot VAD → the trailing [`WINDOW_SAMPLES`] (0.76 s) of speech → two windows
 //! embedded per encoder pass → the engine's rolling decision → command recording → recognition. A
-//! press starts a recording and the press (or the ten-minute cap) ends it. One scoring step covers
-//! one window per [`SCORE_STRIDE_SAMPLES`] (2560 ≈ 160 ms), so a fire resolves up to one stride
-//! late; it counts only near its segment's start, and the raw ring ([`AUDIO_BUFFER_MAX`], ~2.0 s)
-//! is dropped on a fire. Enrolment embeds ~10 utterances and persists under `wake_word_templates`
+//! detected wake word starts a command recording that ends on silence or the ten-minute cap. One
+//! scoring step covers one window per [`SCORE_STRIDE_SAMPLES`] (2560 ≈ 160 ms), so a fire resolves
+//! up to one stride late; it counts only near its segment's start, and the raw ring
+//! ([`AUDIO_BUFFER_MAX`], ~2.0 s) is dropped on a fire. Enrolment embeds ~10 utterances and persists under `wake_word_templates`
 //! in schema 3.
 
 use crate::audio::cue::{self, Cue};
@@ -22,10 +22,10 @@ use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use mahbot_inference::listen::{SCORE_STRIDE_SAMPLES, WINDOW_SAMPLES};
 use mahbot_inference::wake;
-use std::collections::VecDeque;
-use std::sync::{Arc, OnceLock, RwLock};
+use std::collections::{HashMap, VecDeque};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::mpsc;
 use tracing::{debug, error, info, warn};
 
 /// 16 kHz mono.
@@ -203,11 +203,8 @@ pub enum VoiceStatus {
     LoadingModels,
     ModelError,
     Listening,
-    /// A recording the wake word started: it ends itself on silence, and the composer ends it too.
+    /// A recording the wake word started: it ends itself on silence or the duration cap.
     RecordingWakeWord,
-    /// A recording started from the composer mic button: same mechanism, no silence end, wake-word
-    /// listening paused.
-    RecordingButton,
     Transcribing,
     MicPermissionDenied,
     /// The microphone went away while voice was in use. Voice stops and the ladder re-opens the
@@ -240,18 +237,6 @@ pub enum VoiceStatus {
     /// new enrolment succeeds.
     ReenrollRequired,
     Error(String),
-}
-
-impl VoiceStatus {
-    /// The pipeline owns the microphone, so the composer's mic button cannot offer a start that
-    /// would be refused.
-    #[must_use]
-    pub fn mic_busy(&self) -> bool {
-        matches!(
-            self,
-            Self::RecordingWakeWord | Self::RecordingButton | Self::Transcribing
-        )
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -347,12 +332,6 @@ pub enum VoiceCommand {
     StartEnrollment,
     CancelEnrollment,
     RetryModelLoading,
-    /// Start a recording from the composer mic button, pausing wake-word listening meanwhile.
-    StartRecording,
-    /// Stop the recording — whichever way it started — and transcribe it; the transcript is
-    /// published on [`RECORDING`].
-    StopRecordingSend,
-    StopRecordingDiscard,
 }
 
 fn voice_state() -> &'static RwLock<VoicePipelineState> {
@@ -387,47 +366,18 @@ pub fn get_status() -> VoiceStatus {
     voice_state().read().unwrap_poison().status.clone()
 }
 
-/// How the recording in progress started: one mechanism either way, differing only in how it can
-/// end.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum RecordingOrigin {
-    Button,
-    WakeWord,
+/// Whether the head's own voice pipeline is transcribing right now.
+#[must_use]
+pub fn is_transcribing() -> bool {
+    VOICE_PIPELINE.get().is_some_and(|state| {
+        matches!(
+            state.read().unwrap_poison().status,
+            VoiceStatus::Transcribing
+        )
+    })
 }
 
-/// Progress of a recording, delivered to the composer, which owns the message it becomes.
-#[derive(Debug, Clone)]
-pub enum RecordingEvent {
-    /// A wake-word recording began: the field belongs to the message it will become. A button
-    /// recording needs no event. The composer drops a recording that starts while an earlier
-    /// message is committed.
-    Started,
-    /// Recording stopped, transcription starting: the composer takes the field content now.
-    Stopped,
-    Transcript(String),
-    NoSpeech,
-    /// The recording produced no message; the notice says why and a committed message's field comes
-    /// back.
-    Failed(&'static str),
-    /// Nothing was recorded (no microphone, transcription unavailable): the composer window closes.
-    NotStarted,
-}
-
-/// Broadcast of recording progress, warmed from `main` before the iced app runs: an uninitialized
-/// sender would end the composer subscription on its first poll.
-pub(crate) static RECORDING: OnceLock<broadcast::Sender<RecordingEvent>> = OnceLock::new();
-
-pub(crate) fn init_recording_tx() {
-    RECORDING.get_or_init(|| broadcast::channel(16).0);
-}
-
-fn publish_recording(event: RecordingEvent) {
-    if let Some(tx) = RECORDING.get() {
-        let _ = tx.send(event);
-    }
-}
-
-pub(crate) async fn broadcast_notice(message: &str) {
+async fn broadcast_notice(message: &str) {
     let user_name = crate::users::ADMIN_USER_NAME;
     let ws = crate::users::resolve_workspace_for_user_name(user_name);
     crate::channels::broadcast_and_persist_agent_response(
@@ -436,39 +386,63 @@ pub(crate) async fn broadcast_notice(message: &str) {
     .await;
 }
 
+/// When each voice notice class last reached the chat.
+static VOICE_NOTICE_LAST: LazyLock<Mutex<HashMap<&'static str, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Post a voice notice head-side, at most once per class per [`NOTICE_INTERVAL`].
+pub(crate) async fn voice_notice(notice: &'static str) {
+    if crate::session::SESSIONS.get().is_none() {
+        return;
+    }
+    let allowed = {
+        let mut last = VOICE_NOTICE_LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match last.get(notice) {
+            Some(at) if at.elapsed() < NOTICE_INTERVAL => false,
+            _ => {
+                last.insert(notice, Instant::now());
+                true
+            }
+        }
+    };
+    if allowed {
+        broadcast_notice(notice).await;
+    }
+}
+
+/// Deliver a wake-word dictation as an ordinary message, head-side (no client composer involved).
+async fn send_dictation(marked: String) {
+    if crate::session::SESSIONS.get().is_none() {
+        return;
+    }
+    let result = crate::chat::send_surface(&crate::chat::SurfaceSendArgs {
+        user: crate::users::ADMIN_USER_NAME.to_string(),
+        channel: "voice".to_string(),
+        text: String::new(),
+        reply_to: None,
+        idempotency_key: None,
+        correlation: None,
+        attachments: Vec::new(),
+        voice_transcript: Some(marked),
+    })
+    .await;
+    if let Err(error) = result {
+        tracing::warn!(%error, "could not deliver a wake-word dictation");
+    }
+}
+
 const MIC_PERMISSION_NOTICE: &str = "Microphone permission denied — enable mic access to record";
 
 pub(crate) const NO_SPEECH_NOTICE: &str = "*Voice: no speech detected — recording discarded*";
 
-/// Notice when a transcript cannot be sent because its message never went out: the words exist
-/// only in that message.
-pub(crate) const VOICE_UNSENT_NOTICE: &str =
-    "*Voice: the voice part was not sent and cannot be restored*";
-
 pub(crate) const TRANSCRIPTION_FAILED_NOTICE: &str =
     "*Voice: transcription failed — the voice part was not sent and cannot be restored*";
 
-/// Window in which at most one voice notice of a class reaches the conversation; both sides keep
-/// their own last one and share it, so a rapid repeat cannot become a stream.
-pub(crate) const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
-
-/// Best-effort reason a recording cannot start (None = allowed), mirroring the field guards in
-/// [`PipelineCtx::handle_start_button_recording`]; the pipeline stays authoritative.
-#[must_use]
-pub fn recording_blocked_reason() -> Option<&'static str> {
-    match get_status() {
-        VoiceStatus::Transcribing | VoiceStatus::RecordingWakeWord => {
-            Some("A voice message is already being processed")
-        }
-        VoiceStatus::Enrolling { .. }
-        | VoiceStatus::ListeningDuringEnrollment { .. }
-        | VoiceStatus::WaitingForSilenceDuringEnrollment { .. }
-        | VoiceStatus::EnrollingNegatives { .. } => Some("Voice enrollment is in progress"),
-        VoiceStatus::MicPermissionDenied => Some(MIC_PERMISSION_NOTICE),
-        // MicDisconnected is not blocked: the pipeline re-opens the device by itself.
-        _ => None,
-    }
-}
+/// Window in which at most one voice notice of a class reaches the conversation, so a rapid repeat
+/// cannot become a stream.
+const NOTICE_INTERVAL: Duration = Duration::from_secs(10);
 
 #[must_use]
 pub(crate) fn is_enabled() -> bool {
@@ -502,8 +476,13 @@ fn set_resting_status(when_enabled: VoiceStatus) {
 /// sample.
 fn set_status_and_notify(state: &mut VoicePipelineState, status: VoiceStatus) {
     if state.status != status {
+        let was_transcribing = matches!(state.status, VoiceStatus::Transcribing);
         state.status = status;
-        crate::runtime_events::publish();
+        if was_transcribing == matches!(state.status, VoiceStatus::Transcribing) {
+            crate::runtime_events::publish();
+        } else {
+            crate::runtime_events::publish_voice();
+        }
     }
 }
 
@@ -546,14 +525,6 @@ pub fn send_command(cmd: VoiceCommand) -> bool {
         return false;
     };
     tx.send(cmd).is_ok()
-}
-
-#[cfg(test)]
-pub(crate) fn install_test_command_receiver() -> mpsc::UnboundedReceiver<VoiceCommand> {
-    let _ = init_global();
-    let (tx, rx) = mpsc::unbounded_channel();
-    voice_state().write().unwrap_poison().cmd_tx = Some(tx);
-    rx
 }
 
 /// Inner VAD check on an explicit detector: [`is_speech_with_threshold`] passes the shared one with
@@ -882,6 +853,126 @@ fn start_microphone() -> Result<Microphone, MicOpenError> {
     })
 }
 
+/// A client-side recording session: captures the local microphone (16 kHz mono samples) until
+/// stopped, capped at [`MAX_RECORD_SECS`], independent of the head's wake-word pipeline and its
+/// state. The bytes are uploaded to the head as media of `voice` kind and transcribed there.
+#[derive(Debug)]
+pub struct ClientRecorder {
+    samples: Arc<std::sync::Mutex<Vec<f32>>>,
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
+    capped: tokio::sync::watch::Receiver<bool>,
+}
+
+impl ClientRecorder {
+    /// Open the local microphone off the UI thread and start collecting samples.
+    pub(crate) async fn start() -> Result<Self, String> {
+        let mut mic = tokio::task::spawn_blocking(start_microphone)
+            .await
+            .map_err(|error| format!("the microphone could not be opened: {error}"))?
+            .map_err(|error| {
+                if error.refused() {
+                    MIC_PERMISSION_NOTICE.to_string()
+                } else {
+                    format!("the microphone could not be opened: {error}")
+                }
+            })?;
+        let samples = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let collected = Arc::clone(&samples);
+        let (cap_tx, cap_rx) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(async move {
+            let cap = MAX_RECORD_SECS * SAMPLE_RATE as usize;
+            while let Some(chunk) = mic.next().await {
+                let reached = if let Ok(mut buffer) = collected.lock() {
+                    let room = cap.saturating_sub(buffer.len());
+                    buffer.extend(chunk.into_iter().take(room));
+                    buffer.len() >= cap
+                } else {
+                    false
+                };
+                if reached {
+                    let _ = cap_tx.send(true);
+                    break;
+                }
+            }
+        });
+        Ok(Self {
+            samples,
+            task: std::sync::Mutex::new(Some(task)),
+            capped: cap_rx,
+        })
+    }
+
+    /// Resolves `true` once the recording reached [`MAX_RECORD_SECS`] and stopped capturing, or
+    /// `false` when capture ended another way (stopped, discarded, microphone closed).
+    pub(crate) async fn capped(&self) -> bool {
+        let mut rx = self.capped.clone();
+        loop {
+            if *rx.borrow_and_update() {
+                return true;
+            }
+            if rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+
+    fn take_task(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.task.lock().ok().and_then(|mut task| task.take())
+    }
+
+    /// Stop capturing and return the recording as WAV (PCM16, mono, 16 kHz) bytes.
+    pub(crate) async fn stop(&self) -> Vec<u8> {
+        if let Some(task) = self.take_task() {
+            task.abort();
+            let _ = task.await;
+        }
+        let samples = self
+            .samples
+            .lock()
+            .map(|samples| samples.clone())
+            .unwrap_or_default();
+        wav_bytes(&samples)
+    }
+
+    /// Drop the recording without producing bytes.
+    pub(crate) fn discard(&self) {
+        if let Some(task) = self.take_task() {
+            task.abort();
+        }
+    }
+}
+
+impl Drop for ClientRecorder {
+    fn drop(&mut self) {
+        self.discard();
+    }
+}
+
+/// Encode 16 kHz mono f32 samples as a WAV (PCM16) file.
+#[must_use]
+#[expect(clippy::cast_possible_truncation)]
+pub(crate) fn wav_bytes(samples: &[f32]) -> Vec<u8> {
+    let data_len = u32::try_from(samples.len() * 2).unwrap_or(u32::MAX);
+    let mut out = Vec::with_capacity(44 + data_len as usize);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&(36u32.saturating_add(data_len)).to_le_bytes());
+    out.extend_from_slice(b"WAVEfmt ");
+    out.extend_from_slice(&16u32.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes());
+    out.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+    out.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+    out.extend_from_slice(&2u16.to_le_bytes());
+    out.extend_from_slice(&16u16.to_le_bytes());
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&data_len.to_le_bytes());
+    for &sample in samples {
+        let value = (sample.clamp(-1.0, 1.0) * 32_767.0) as i16;
+        out.extend_from_slice(&value.to_le_bytes());
+    }
+    out
+}
+
 /// One recording into words: the samples the pipeline holds, read by the recogniser as they are —
 /// no temp file, no re-decode. The recogniser's own bound is shared with enrichment.
 async fn transcribe_audio(samples: &[f32]) -> Result<String> {
@@ -1093,14 +1184,6 @@ impl UtteranceTracker {
     }
 }
 
-enum StartAttempt {
-    Started,
-    /// A recording was already running and owns the composer field: its message is not closed by
-    /// this press.
-    AlreadyRecording,
-    Refused(Option<&'static str>),
-}
-
 /// The wake word's own pipeline state: VAD capture, enrollment, Phase 3 collection and the
 /// engine-side detector.
 struct Wake {
@@ -1190,10 +1273,8 @@ struct PipelineCtx {
     mic_ladder: Reopen,
     #[cfg(test)]
     mic_open: Option<MicOpenAnswer>,
-    recording: Option<RecordingOrigin>,
-    /// Whether wake-word listening resumes when the current recording ends, so a recording never
-    /// leaves voice stopped while the switch shows it on.
-    resume_listening_after_recording: bool,
+    /// Whether a wake-word command recording is running.
+    recording: bool,
     command_buffer: Vec<f32>,
     /// Silence by sample count, not wall-clock, so load cannot skew the cutoff.
     silence_sample_count: usize,
@@ -1203,7 +1284,6 @@ struct PipelineCtx {
     last_model_retry: Option<Instant>,
     collecting_negatives: bool,
     refractory_until: Option<Instant>,
-    last_voice_notice_time: Option<Instant>,
     auto_model_retries_left: u32,
 }
 
@@ -1222,8 +1302,7 @@ impl PipelineCtx {
             mic_ladder: Reopen::new(MIC_RETRY_FIRST, MIC_RETRY_INTERVAL),
             #[cfg(test)]
             mic_open: None,
-            recording: None,
-            resume_listening_after_recording: false,
+            recording: false,
             command_buffer: Vec::new(),
             silence_sample_count: 0,
             enrollment_mode: false,
@@ -1231,18 +1310,9 @@ impl PipelineCtx {
             last_model_retry: None,
             collecting_negatives: false,
             refractory_until: None,
-            last_voice_notice_time: None,
             auto_model_retries_left: MAX_AUTO_MODEL_RETRY_CYCLES,
             wake: Wake::new(),
         }
-    }
-
-    /// Full reset preserving [`auto_start_pending`], which the reset clears but a pending
-    /// auto-start must survive.
-    fn full_reset_preserving_auto_start(&mut self) {
-        let auto_start = self.auto_start_pending;
-        self.reset_pipeline_state(ResetLevel::Full);
-        self.auto_start_pending = auto_start;
     }
 
     /// Take what a wake-word recording captured and end it: the audio and whether anything was
@@ -1251,7 +1321,7 @@ impl PipelineCtx {
     fn take_wake_recording(&mut self) -> (Vec<f32>, bool) {
         let had_speech = self.wake.recording_had_speech;
         let cmd_buf = std::mem::take(&mut self.command_buffer);
-        self.recording = None;
+        self.recording = false;
         self.end_wake_state();
         (cmd_buf, had_speech)
     }
@@ -1272,9 +1342,9 @@ impl PipelineCtx {
     /// itself ([`Self::abandon_recording`]). Every level clears the audio buffers, counters,
     /// enrollment state and Phase 3 fields, and drops the enrollment VAD so modes cannot
     /// contaminate each other. Soft keeps the VAD state, `vad_threshold`, the detector's adaptive
-    /// state and cooldown, `auto_start_pending`, the running recording and
-    /// `resume_listening_after_recording`; Full also clears the cooldown and `auto_start_pending`
-    /// and drops the recording; Cancel also clears the global enrollment accumulators.
+    /// state and cooldown, `auto_start_pending` and the running recording; Full also clears the
+    /// cooldown and `auto_start_pending` and drops the recording; Cancel also clears the global
+    /// enrollment accumulators.
     /// `refractory_until`, the notice and retry stamps, `mic`, `is_listening` and `enrollment_mode`
     /// are never touched.
     fn reset_pipeline_state(&mut self, level: ResetLevel) {
@@ -1317,7 +1387,7 @@ impl PipelineCtx {
             ResetLevel::Full => {
                 self.wake.vad_threshold = VAD_THRESHOLD;
                 self.auto_start_pending = false;
-                self.recording = None;
+                self.recording = false;
                 reset_vad();
                 if let Some(detector) = &mut self.wake.detector {
                     detector.reset_stream();
@@ -1342,29 +1412,11 @@ impl PipelineCtx {
             && Instant::now() >= refractory_until
         {
             self.refractory_until = None;
-            if self.is_listening
-                && self.recording.is_none()
-                && matches!(get_status(), VoiceStatus::Error(_))
+            if self.is_listening && !self.recording && matches!(get_status(), VoiceStatus::Error(_))
             {
                 set_status(VoiceStatus::Listening);
             }
         }
-    }
-
-    fn should_send_rate_limited(last: Option<Instant>) -> bool {
-        last.is_none_or(|t| t.elapsed() >= NOTICE_INTERVAL)
-    }
-
-    fn should_send_voice_notice(&self) -> bool {
-        Self::should_send_rate_limited(self.last_voice_notice_time)
-    }
-
-    async fn broadcast_voice_notice(&mut self, msg: &str) {
-        if !self.should_send_voice_notice() {
-            return;
-        }
-        self.last_voice_notice_time = Some(Instant::now());
-        broadcast_notice(msg).await;
     }
 
     /// Demand the listening tier — a start is what loads it — and show the load in the row, unless
@@ -1377,13 +1429,6 @@ impl PipelineCtx {
     }
 
     fn handle_start_listening(&mut self) {
-        // While the composer's own recording runs, defer wake-word listening until it ends; the
-        // resume flag starts it afterwards.
-        if self.recording == Some(RecordingOrigin::Button) {
-            self.resume_listening_after_recording = true;
-            info!("Voice pipeline: start_listening deferred until the recording ends");
-            return;
-        }
         // Defense in depth: voice may have been disabled between sending and processing the
         // command.
         if !is_enabled() {
@@ -1411,9 +1456,7 @@ impl PipelineCtx {
             warn!("Voice models not ready yet");
             return;
         }
-        if !self.is_listening
-            && self.open_listening("*Voice: recording discarded — wake-word listening started*")
-        {
+        if !self.is_listening && self.open_listening() {
             info!("Voice pipeline: started listening");
         }
     }
@@ -1421,8 +1464,8 @@ impl PipelineCtx {
     /// Open the microphone for a session. A recording cannot coexist with one, so it is reported
     /// lost first; then the old stream goes before the new one opens. The caller writes the status;
     /// on failure [`Self::mic_open_failed`] owns the ladder.
-    fn open_session_microphone(&mut self, notice: &'static str) -> Result<(), MicOpenError> {
-        self.abandon_recording(notice);
+    fn open_session_microphone(&mut self) -> Result<(), MicOpenError> {
+        self.abandon_recording();
         self.reset_pipeline_state(ResetLevel::Full);
         self.mic = None;
         let mic = self.open_microphone()?;
@@ -1451,8 +1494,8 @@ impl PipelineCtx {
         self.mic_ladder.clear();
     }
 
-    fn open_listening(&mut self, notice: &'static str) -> bool {
-        match self.open_session_microphone(notice) {
+    fn open_listening(&mut self) -> bool {
+        match self.open_session_microphone() {
             Ok(()) => {
                 // A switch that went off during the blocking open outranks the success.
                 set_resting_status(VoiceStatus::Listening);
@@ -1501,7 +1544,7 @@ impl PipelineCtx {
     fn mic_recovery_ready(&self) -> bool {
         self.mic_ladder.due()
             && !self.is_listening
-            && self.recording.is_none()
+            && !self.recording
             && !self.enrollment_mode
             && !self.collecting_negatives
             && crate::speech::is_listening_loaded()
@@ -1517,23 +1560,21 @@ impl PipelineCtx {
         if !self.mic_recovery_ready() {
             return;
         }
-        if self.open_listening("*Voice: recording discarded — microphone re-opened*") {
+        if self.open_listening() {
             info!("Voice pipeline: microphone recovered — listening");
         }
     }
 
     /// Tear down the open microphone and the per-stream pipeline state. The caller owns the
-    /// resulting status; an in-progress recording is reported lost, with `notice` saying why.
-    fn teardown_microphone(&mut self, notice: &'static str) {
-        // The recording is abandoned here, wake-word one included.
-        self.abandon_recording(notice);
+    /// resulting status; an in-progress recording is abandoned here.
+    fn teardown_microphone(&mut self) {
+        self.abandon_recording();
         // Full reset: the old VAD state no longer represents the next acoustic environment. Global
         // enrollment accumulators are deliberately preserved — toggle-off/on keeps mid-enrollment
         // progress.
         self.reset_pipeline_state(ResetLevel::Full);
         self.is_listening = false;
         self.enrollment_mode = false;
-        self.resume_listening_after_recording = false;
         self.mic = None;
     }
 
@@ -1541,7 +1582,7 @@ impl PipelineCtx {
     fn handle_stop_listening(&mut self) {
         set_enrollment_start_pending(false);
         self.mic_ladder.clear();
-        self.teardown_microphone("*Voice: recording discarded — voice assistant turned off*");
+        self.teardown_microphone();
         set_resting_status(VoiceStatus::Disabled);
         info!("Voice pipeline: stopped listening");
     }
@@ -1555,7 +1596,7 @@ impl PipelineCtx {
         let enrolling = self.enrollment_mode;
         set_enrollment_start_pending(false);
         self.end_enrollment_attempt();
-        self.teardown_microphone("*Voice: recording discarded — microphone disconnected*");
+        self.teardown_microphone();
         if enrolling {
             set_status(VoiceStatus::MicDisconnected);
         } else {
@@ -1586,15 +1627,13 @@ impl PipelineCtx {
         // is abandoned — the router gives enrollment priority, so that buffer would starve and
         // later resume as garbage.
         if !self.is_listening {
-            if let Err(e) =
-                self.open_session_microphone("*Voice: recording discarded — enrollment started*")
-            {
+            if let Err(e) = self.open_session_microphone() {
                 // An enrolment is the owner's own action, so its failure is reported even with the
                 // switch off.
                 set_status(self.mic_open_failed(&e));
                 return;
             }
-        } else if self.abandon_recording("*Voice: recording discarded — enrollment started*") {
+        } else if self.abandon_recording() {
             warn!("Aborting the recording — enrollment started");
         }
 
@@ -1644,7 +1683,7 @@ impl PipelineCtx {
     }
 
     fn stop_microphone(&mut self) {
-        self.teardown_microphone("*Voice: recording discarded — enrollment ended*");
+        self.teardown_microphone();
     }
 
     /// Phase 2 → Phase 3, when `utterances_collected` and not yet `collecting_negatives`: drain
@@ -1677,240 +1716,54 @@ impl PipelineCtx {
     }
 
     fn handle_shutdown(&mut self) {
-        self.abandon_recording("*Voice: recording discarded — voice assistant stopped*");
-        self.resume_listening_after_recording = false;
+        self.abandon_recording();
         set_enrollment_start_pending(false);
         self.mic = None;
     }
 
-    /// Start a recording from the composer mic button. The composer opened its message window on
-    /// the press, so a start that does not take closes it again. Returns the notice when the mic
-    /// could not start.
-    fn handle_start_button_recording(&mut self) -> Option<&'static str> {
-        match self.try_start_button_recording() {
-            StartAttempt::Started | StartAttempt::AlreadyRecording => None,
-            StartAttempt::Refused(notice) => {
-                publish_recording(RecordingEvent::NotStarted);
-                notice
-            }
-        }
-    }
-
-    fn try_start_button_recording(&mut self) -> StartAttempt {
-        if self.recording.is_some() {
-            // A running recording owns the composer field: this press leaves that window alone.
-            warn!("Cannot start a recording — one is already running");
-            return StartAttempt::AlreadyRecording;
-        }
-        if self.enrollment_mode || self.collecting_negatives || enrollment_start_pending() {
-            warn!("Cannot start a voice recording during enrollment");
-            return StartAttempt::Refused(None);
-        }
-        // A recogniser that failed to load is the one case a recording cannot end well: start the
-        // load again and say that. The full engine transcribes the recording, so its state is the
-        // one that matters here.
-        if crate::speech::is_transcriber_failed() {
-            warn!("Cannot start a voice recording — the local speech model failed to load");
-            crate::speech::retry_transcription();
-            return StartAttempt::Refused(Some(
-                "Voice unavailable — the local speech model failed to load; retrying it",
-            ));
-        }
-        // Recording needs no recogniser — transcription loads it on use — so asking for it here
-        // lets the load overlap the recording.
-        demand_transcriber();
-
-        if self.mic.is_none() {
-            // Neither listening nor loading a model: start the mic just for this recording.
-            match self.open_microphone() {
-                Ok(mic) => self.adopt_microphone(mic),
-                Err(e) => {
-                    // Say why the microphone is unavailable; with the mic still gone the attempt
-                    // leaves that state standing.
-                    let notice = if e.refused() {
-                        MIC_PERMISSION_NOTICE
-                    } else {
-                        "Could not start the microphone — check your input device"
-                    };
-                    set_resting_status(self.mic_open_failed(&e));
-                    return StartAttempt::Refused(Some(notice));
-                }
-            }
-        }
-
-        // Resume wake-word listening afterwards whenever the switch is on — not only when the
-        // wake-word mic was already running.
-        self.resume_listening_after_recording = self.is_listening || is_enabled();
-        self.recording = Some(RecordingOrigin::Button);
-        self.command_buffer.clear();
-        self.silence_sample_count = 0;
-        set_status(VoiceStatus::RecordingButton);
-        info!("Voice pipeline: recording started from the mic button");
-        StartAttempt::Started
-    }
-
-    /// Stop the recording in progress and either send what it holds or discard it.
-    async fn handle_stop_recording(&mut self, send: bool) {
-        match self.recording {
-            // Every way a recording ends publishes its outcome.
-            None => debug!("StopRecording with no recording in progress"),
-            Some(RecordingOrigin::Button) => {
-                let cmd_buf = std::mem::take(&mut self.command_buffer);
-                self.silence_sample_count = 0;
-                if send {
-                    self.finish_button_recording(cmd_buf).await;
-                } else {
-                    self.end_button_recording();
-                }
-            }
-            Some(RecordingOrigin::WakeWord) => {
-                let (cmd_buf, had_speech) = self.take_wake_recording();
-                if send {
-                    self.finish_wake_recording(cmd_buf, had_speech).await;
-                } else {
-                    set_status(VoiceStatus::Listening);
-                }
-            }
-        }
-    }
-
-    /// Accumulate audio during a button recording; auto-send at the 10-minute cap.
-    #[expect(clippy::cast_precision_loss)]
-    async fn handle_button_recording_audio(&mut self, samples: &[f32]) {
-        self.command_buffer.extend_from_slice(samples);
-        let duration_secs = self.command_buffer.len() as f64 / f64::from(SAMPLE_RATE);
-        if duration_secs > MAX_RECORD_SECS as f64 {
-            debug!("Button recording stopped: max duration ({duration_secs:.1}s)");
-            let cmd_buf = std::mem::take(&mut self.command_buffer);
-            self.silence_sample_count = 0;
-            self.finish_button_recording(cmd_buf).await;
-        }
-    }
-
-    /// Transcribe a completed button recording, hand its outcome to the composer, then restore
-    /// wake-word listening.
-    async fn finish_button_recording(&mut self, cmd_buf: Vec<f32>) {
-        publish_recording(RecordingEvent::Stopped);
-        set_status(VoiceStatus::Transcribing);
-        if cmd_buf.is_empty() {
-            warn!("Button recording stopped with no audio captured");
-            publish_recording(RecordingEvent::NoSpeech);
-        } else {
-            self.publish_transcript(cmd_buf).await;
-        }
-        self.end_button_recording();
-    }
-
-    /// Transcribe a finished recording and publish its outcome; `false` when transcription failed
-    /// (already published).
-    async fn publish_transcript(&mut self, cmd_buf: Vec<f32>) -> bool {
-        match transcribe_audio(&cmd_buf).await {
-            Ok(transcribed) if !transcribed.trim().is_empty() => {
-                publish_recording(RecordingEvent::Transcript(
-                    crate::channels::marked_transcript(&transcribed),
-                ));
-                true
-            }
-            Ok(_) => {
-                warn!("Empty transcription — dropping ({} samples)", cmd_buf.len());
-                publish_recording(RecordingEvent::NoSpeech);
-                true
-            }
-            Err(e) => {
-                crate::speech::warn_transcription_failure("Voice transcription", &e);
-                publish_recording(RecordingEvent::Failed(TRANSCRIPTION_FAILED_NOTICE));
-                false
-            }
-        }
-    }
-
-    /// Finish a wake-word recording that ended itself or was ended from the composer: its
-    /// transcript joins the field.
+    /// Finish a wake-word recording that ended itself: its transcript is inserted into the session
+    /// head-side, independent of any client's composer.
     async fn finish_wake_recording(&mut self, cmd_buf: Vec<f32>, had_speech: bool) {
-        // Nothing was said, so nothing joins the field: the composer window stays as it was.
         if !had_speech || cmd_buf.is_empty() {
             debug!(
                 "No speech in wake-word recording — dropping {} samples",
                 cmd_buf.len()
             );
-            publish_recording(RecordingEvent::NoSpeech);
+            voice_notice(NO_SPEECH_NOTICE).await;
             set_status(VoiceStatus::Listening);
             return;
         }
-        // The words join the field, which the composer takes over now; the message is in flight.
-        publish_recording(RecordingEvent::Stopped);
         set_status(VoiceStatus::Transcribing);
-        if self.publish_transcript(cmd_buf).await {
-            set_status(VoiceStatus::Listening);
-        } else {
-            set_status(VoiceStatus::Error("Transcription failed".to_string()));
-            // Enforce a 3-second refractory period before returning to Listening — checked by the
-            // main loop, non-blocking.
-            self.refractory_until = Some(Instant::now() + Duration::from_secs(3));
+        match transcribe_audio(&cmd_buf).await {
+            Ok(transcribed) if !transcribed.trim().is_empty() => {
+                send_dictation(crate::channels::marked_transcript(transcribed.trim())).await;
+                set_status(VoiceStatus::Listening);
+            }
+            Ok(_) => {
+                warn!("Empty transcription — dropping ({} samples)", cmd_buf.len());
+                voice_notice(NO_SPEECH_NOTICE).await;
+                set_status(VoiceStatus::Listening);
+            }
+            Err(e) => {
+                crate::speech::warn_transcription_failure("Voice transcription", &e);
+                voice_notice(TRANSCRIPTION_FAILED_NOTICE).await;
+                set_status(VoiceStatus::Error("Transcription failed".to_string()));
+                // Enforce a 3-second refractory period before returning to Listening — checked by
+                // the main loop, non-blocking.
+                self.refractory_until = Some(Instant::now() + Duration::from_secs(3));
+            }
         }
     }
 
     /// End the recording in progress without producing a message — a teardown, an enrollment
-    /// starting, shutdown — and tell the composer, so a committed field comes back. `notice` says
-    /// why, in the words the user sees.
-    fn abandon_recording(&mut self, notice: &'static str) -> bool {
-        let Some(origin) = self.recording.take() else {
+    /// starting, shutdown. Returns whether a recording was running.
+    fn abandon_recording(&mut self) -> bool {
+        if !self.recording {
             return false;
-        };
-        self.resume_listening_after_recording = false;
-        // A wake-word recording ends like any other: buffers go and its end cue plays. A button
-        // recording owes no cue.
-        match origin {
-            RecordingOrigin::WakeWord => self.end_wake_state(),
-            RecordingOrigin::Button => {
-                self.command_buffer.clear();
-                self.silence_sample_count = 0;
-            }
         }
-        publish_recording(RecordingEvent::Failed(notice));
+        self.recording = false;
+        self.end_wake_state();
         true
-    }
-
-    /// Finalize a button recording: resume wake-word listening when
-    /// `resume_listening_after_recording` says so, else tear down the recording-only mic.
-    fn end_button_recording(&mut self) {
-        self.recording = None;
-        // Only the wake word resumes a microphone by itself; with no wake session the request is
-        // consumed.
-        if self.resume_listening_after_recording {
-            self.resume_listening_after_recording = false;
-            {
-                if self.is_listening {
-                    self.reset_pipeline_state(ResetLevel::Soft);
-                    set_status(VoiceStatus::Listening);
-                } else {
-                    // Voice was toggled ON during the recording. If the wake-word mic cannot start
-                    // now, a retry is re-armed; tear the recording-only mic down rather than
-                    // leaving a zombie stream.
-                    self.handle_start_listening();
-                    if !self.is_listening {
-                        self.mic = None;
-                        // Keep a mic-failure status set by handle_start_listening, so the user sees
-                        // why voice did not resume.
-                        if !matches!(
-                            get_status(),
-                            VoiceStatus::MicPermissionDenied | VoiceStatus::MicDisconnected
-                        ) {
-                            set_status(VoiceStatus::Disabled);
-                        }
-                    }
-                }
-                debug!("Voice pipeline: recording ended");
-                return;
-            }
-        }
-        // Recording-only mic: tear it down, preserving auto_start_pending so a loading wake-word
-        // assistant auto-starts afterwards.
-        self.full_reset_preserving_auto_start();
-        self.is_listening = false;
-        self.mic = None;
-        set_resting_status(VoiceStatus::Disabled);
-        debug!("Voice pipeline: recording ended");
     }
 
     /// The periodic model-status check. A load failure surfaces [`VoiceStatus::ModelError`] from
@@ -2201,8 +2054,6 @@ pub async fn run_voice_pipeline() {
             cmd = cmd_rx.recv() => {
                 match cmd {
                     Some(VoiceCommand::StartListening) => ctx.handle_start_listening(),
-                    // The recording a stop or enrollment aborts is reported to the composer, which
-                    // shows the reason.
                     Some(VoiceCommand::StopListening) => ctx.handle_stop_listening(),
                     Some(VoiceCommand::StartEnrollment) => ctx.handle_start_enrollment(),
                     Some(VoiceCommand::CancelEnrollment) => ctx.handle_cancel_enrollment(),
@@ -2210,17 +2061,6 @@ pub async fn run_voice_pipeline() {
                         crate::speech::retry_listening();
                         ctx.last_model_retry = Some(Instant::now());
                         set_status(VoiceStatus::LoadingModels);
-                    }
-                    Some(VoiceCommand::StartRecording) => {
-                        if let Some(msg) = ctx.handle_start_button_recording() {
-                            ctx.broadcast_voice_notice(msg).await;
-                        }
-                    }
-                    Some(VoiceCommand::StopRecordingSend) => {
-                        ctx.handle_stop_recording(true).await;
-                    }
-                    Some(VoiceCommand::StopRecordingDiscard) => {
-                        ctx.handle_stop_recording(false).await;
                     }
                     None => break,
                 }
@@ -2258,13 +2098,11 @@ pub async fn run_voice_pipeline() {
                             (state.enrolled_utterance_count, NUM_ENROLLMENT_SAMPLES)
                         };
                         handle_enrollment_audio(&samples, &mut ctx, sample, total);
-                    } else if ctx.recording == Some(RecordingOrigin::Button) {
-                        ctx.handle_button_recording_audio(&samples).await;
-                    } else if ctx.recording.is_some() {
+                    } else if ctx.recording {
                         handle_recording_audio(samples, &mut ctx).await;
                     } else {
                         handle_wake_word_detection(&samples, &mut ctx);
-                        if ctx.recording.is_some() {
+                        if ctx.recording {
                             cue::play(Cue::Start);
                         }
                     }
@@ -2625,8 +2463,7 @@ fn handle_wake_word_detection(samples: &[f32], ctx: &mut PipelineCtx) {
     }
 
     if detection.fired {
-        ctx.recording = Some(RecordingOrigin::WakeWord);
-        publish_recording(RecordingEvent::Started);
+        ctx.recording = true;
         set_status(VoiceStatus::RecordingWakeWord);
         demand_transcriber();
         // Detection→recording handoff: the ring is dropped wholesale, not seeded into the recording
@@ -2867,34 +2704,6 @@ mod tests {
     use super::*;
     use std::time::{Duration, Instant};
 
-    // The StartRecording/StopRecording interactions that need no real microphone: reject guards,
-    // the resume/teardown transitions, and the outcomes the composer sees.
-
-    #[test]
-    #[serial_test::serial(voice)]
-    fn a_start_press_never_displaces_a_running_recording_or_an_enrollment() {
-        let _ = init_global();
-
-        let mut ctx = PipelineCtx::new();
-        ctx.recording = Some(RecordingOrigin::Button);
-        set_status(VoiceStatus::RecordingButton);
-
-        ctx.handle_start_button_recording();
-
-        assert_eq!(ctx.recording, Some(RecordingOrigin::Button));
-        assert!(!ctx.resume_listening_after_recording);
-        assert!(matches!(get_status(), VoiceStatus::RecordingButton));
-
-        let mut ctx = PipelineCtx::new();
-        ctx.enrollment_mode = true;
-        set_status(VoiceStatus::Listening);
-
-        ctx.handle_start_button_recording();
-
-        assert!(ctx.recording.is_none());
-        assert!(matches!(get_status(), VoiceStatus::Listening));
-    }
-
     /// A loss abandons the attempt completely, arms the re-open ladder while the switch is on, and
     /// leaves the switch alone.
     #[test]
@@ -2943,22 +2752,21 @@ mod tests {
             "the ladder takes over the re-open"
         );
 
-        assert_eq!(recording_blocked_reason(), None);
         assert!(ctx.mic.is_none());
-        assert!(ctx.recording.is_none());
+        assert!(!ctx.recording);
 
         // With voice off there is nothing claiming to listen, so the resting state after a loss is
         // Disabled.
         set_enabled(false);
         let mut ctx = PipelineCtx::new();
         ctx.is_listening = true;
-        ctx.recording = Some(RecordingOrigin::Button);
+        ctx.recording = true;
         ctx.command_buffer = vec![0.5; 100];
-        set_status(VoiceStatus::RecordingButton);
+        set_status(VoiceStatus::RecordingWakeWord);
 
         ctx.handle_microphone_lost();
 
-        assert!(ctx.recording.is_none());
+        assert!(!ctx.recording);
         assert!(ctx.command_buffer.is_empty());
         assert!(matches!(get_status(), VoiceStatus::Disabled));
         assert!(!ctx.mic_recovery_armed(), "an off switch retries nothing");
@@ -3064,9 +2872,9 @@ mod tests {
         let _tier = ListeningTier::set(crate::util::model_state::ModelState::Ready);
         assert!(ctx.mic_recovery_ready());
 
-        ctx.recording = Some(RecordingOrigin::Button);
+        ctx.recording = true;
         assert!(!ctx.mic_recovery_ready(), "a recording owns the mic");
-        ctx.recording = None;
+        ctx.recording = false;
 
         ctx.enrollment_mode = true;
         assert!(!ctx.mic_recovery_ready(), "an enrolment owns it too");
@@ -3116,7 +2924,7 @@ mod tests {
             set_enabled(false);
             Err(MicOpenError::missing(anyhow!("device gone")))
         }));
-        assert!(!ctx.open_listening("*Voice: recording discarded — microphone re-opened*"));
+        assert!(!ctx.open_listening());
         assert!(
             matches!(get_status(), VoiceStatus::Disabled),
             "the switch outranks the failure"
@@ -3131,7 +2939,7 @@ mod tests {
             set_enabled(false);
             Ok(Microphone::fake())
         }));
-        assert!(ctx.open_listening("*Voice: recording discarded — microphone re-opened*"));
+        assert!(ctx.open_listening());
         assert!(
             matches!(get_status(), VoiceStatus::Disabled),
             "and the success"
@@ -3166,15 +2974,13 @@ mod tests {
 
         let mut ctx = PipelineCtx::new();
         ctx.is_listening = true; // wake-word mic running
-        ctx.recording = Some(RecordingOrigin::Button);
+        ctx.recording = true;
         ctx.command_buffer.extend_from_slice(&[0.1, 0.2, 0.3]);
-        ctx.resume_listening_after_recording = true;
-        set_status(VoiceStatus::RecordingButton);
+        set_status(VoiceStatus::RecordingWakeWord);
 
         // Enrollment owns the mic now: the recording is aborted and its buffer discarded.
         ctx.handle_start_enrollment();
-        assert!(ctx.recording.is_none());
-        assert!(!ctx.resume_listening_after_recording);
+        assert!(!ctx.recording);
         assert!(ctx.command_buffer.is_empty());
         assert!(ctx.enrollment_mode);
     }
@@ -3206,58 +3012,40 @@ mod tests {
         set_status_and_notify(&mut state, VoiceStatus::Disabled);
     }
 
-    /// A wake-word recording that caught no speech resolves the composer's window without taking
-    /// the field.
+    /// A wake-word recording that caught no speech returns to listening without producing a
+    /// message.
     #[tokio::test]
     #[serial_test::serial(voice)]
     async fn a_silent_wake_recording_leaves_the_field_alone() {
         let _ = init_global();
-        init_recording_tx();
-        let mut events = RECORDING.get().expect("warmed above").subscribe();
 
         let mut ctx = PipelineCtx::new();
-        ctx.recording = Some(RecordingOrigin::WakeWord);
+        ctx.recording = true;
         set_status(VoiceStatus::RecordingWakeWord);
 
-        ctx.handle_stop_recording(true).await;
+        let (cmd_buf, had_speech) = ctx.take_wake_recording();
+        ctx.finish_wake_recording(cmd_buf, had_speech).await;
 
-        assert!(ctx.recording.is_none());
-        assert!(matches!(events.try_recv(), Ok(RecordingEvent::NoSpeech)));
+        assert!(!ctx.recording);
         assert!(matches!(get_status(), VoiceStatus::Listening));
     }
 
-    /// The composer's cross, at both origins: the recording is dropped and the composer reports
-    /// nothing on its own. A button recording takes the recording-only mic with it.
-    #[tokio::test]
+    /// Abandoning a recording drops its buffer and reports that one was running.
+    #[test]
     #[serial_test::serial(voice)]
-    async fn a_discarded_recording_clears_its_buffer_and_reports_nothing() {
+    fn a_discarded_recording_clears_its_buffer() {
         let _ = init_global();
-        init_recording_tx();
-        let mut events = RECORDING.get().expect("warmed above").subscribe();
 
         let mut ctx = PipelineCtx::new();
-        ctx.recording = Some(RecordingOrigin::WakeWord);
+        ctx.recording = true;
         ctx.command_buffer.extend_from_slice(&[0.1, 0.2, 0.3]);
         set_status(VoiceStatus::RecordingWakeWord);
 
-        ctx.handle_stop_recording(false).await;
+        assert!(ctx.abandon_recording());
 
-        assert!(ctx.recording.is_none());
+        assert!(!ctx.recording);
         assert!(ctx.command_buffer.is_empty());
-        assert!(events.try_recv().is_err());
-        assert!(matches!(get_status(), VoiceStatus::Listening));
-
-        let mut ctx = PipelineCtx::new();
-        ctx.recording = Some(RecordingOrigin::Button);
-        ctx.command_buffer.extend_from_slice(&[0.1, 0.2, 0.3]);
-        set_status(VoiceStatus::RecordingButton);
-
-        ctx.handle_stop_recording(false).await;
-
-        assert!(ctx.recording.is_none());
-        assert!(ctx.command_buffer.is_empty());
-        assert!(events.try_recv().is_err());
-        assert!(matches!(get_status(), VoiceStatus::Disabled));
+        assert!(!ctx.abandon_recording());
     }
 
     // The pure [`resolved_model_status`] helper is the single source of truth for the startup block
@@ -3335,7 +3123,7 @@ mod tests {
             Some(Instant::now().checked_sub(Duration::from_secs(10)).unwrap());
         ctx.wake.vad_threshold = 0.75;
         ctx.auto_start_pending = true;
-        ctx.recording = Some(RecordingOrigin::WakeWord);
+        ctx.recording = true;
         ctx
     }
 

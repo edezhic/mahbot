@@ -18,18 +18,18 @@
 
 use iced::widget::{Column, image, markdown, text};
 use iced::{ContentFit, Element, Length};
-use std::borrow::{Borrow, Cow};
+use std::borrow::Borrow;
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::SystemTime;
 
 use super::{selectable, theme, widgets};
-use crate::channels::contract::media_target::{self, MarkerTarget};
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
+use crate::channels::contract::media_target;
+use crate::channels::marker_scan::{self, ClassifiedMedia, MarkerReplacement, Resolved};
 use crate::gui::markdown_breaks;
+use crate::surface::{MediaKind, MediaRef, MediaSource, SurfaceOp};
 use crate::util::{UnwrapPoison, file_name_or_path};
 
 /// The `image` crate, aliased because `image` here is iced's widget module.
@@ -72,18 +72,21 @@ impl Preprocessed {
 /// Pre-process a content string into the text to parse and the attachments the text no longer
 /// carries, in body order. `workspace` is the root relative marker targets name a file in.
 pub(crate) fn preprocess(content: &str, workspace: Option<&Path>) -> Preprocessed {
-    // Order matters: the transcription annotations contain the words "Audio" and "Video".
-    let s = replace_saved_annotations(&replace_transcription(content));
-    if !MEDIA_MARKER_RE.is_match(&s) && !s.contains("![") {
-        return Preprocessed {
-            text: s,
-            attachments: Vec::new(),
-        };
-    }
-    let (code, mut edits) = scan(&s);
-    edits.extend(marker_edits(&s, workspace, &code));
-    edits.sort_by_key(|edit| edit.range.start);
-    apply_edits(&s, edits)
+    let roots: Vec<PathBuf> = workspace.map(Path::to_path_buf).into_iter().collect();
+    let scanned = marker_scan::scan(content, &roots);
+    let resolved = scanned
+        .edits
+        .into_iter()
+        .map(|edit| {
+            let replacement = match edit.replacement {
+                MarkerReplacement::Text(text) => Resolved::Text(text),
+                MarkerReplacement::Media(media) => Resolved::Media(attachment_from_media(media)),
+            };
+            (edit.range, replacement)
+        })
+        .collect();
+    let (text, attachments) = marker_scan::apply_edits(&scanned.text, resolved);
+    Preprocessed { text, attachments }
 }
 
 /// Parse a chat body for display: extract its markers, escape the HTML-classified regions, turn
@@ -93,110 +96,48 @@ pub(crate) fn parse_body(
     workspace: Option<&Path>,
 ) -> (Vec<markdown::Item>, Vec<MediaAttachment>) {
     let rendered = preprocess(content, workspace);
-    let escaped = markdown_breaks::escape_html_blocks(&rendered.text);
+    (parse_markdown(&rendered.text), rendered.attachments)
+}
+
+/// Parse already marker-free chat markdown for display: escape the HTML-classified regions, turn
+/// soft breaks into hard ones and parse what is left.
+pub(crate) fn parse_markdown(text: &str) -> Vec<markdown::Item> {
+    let escaped = markdown_breaks::escape_html_blocks(text);
     let with_breaks = markdown_breaks::hard_breaks(&escaped);
-    (
-        markdown::parse(&with_breaks).collect(),
-        rendered.attachments,
-    )
+    markdown::parse(&with_breaks).collect()
 }
 
-/// `[Audio transcription of …]` → 🔊, `[Video transcription of …]` → 🎬. Only rows persisted before
-/// media understanding reached the timeline carry them, so they stay rendered rather than raw.
-fn replace_transcription(s: &str) -> String {
-    static RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\[(Audio|Video) transcription of [^\]]+\]:\s*")
-            .expect("transcription regex must compile")
-    });
-    RE.replace_all(s, |caps: &regex::Captures| {
-        match caps.get(1).map(|m| m.as_str()) {
-            Some("Audio") => "🔊 ",
-            _ => "🎬 ",
-        }
-    })
-    .to_string()
-}
-
-/// The display form of one marker under the module's one rule.
-fn render_marker(kind: MediaMarkerKind, target: &str, roots: &[PathBuf]) -> Option<Replacement> {
-    let target = referenced_target(target)?;
-    match media_target::resolve_marker_target(&target, roots) {
-        MarkerTarget::NotAReference => None,
-        MarkerTarget::Inline => Some(match kind {
-            MediaMarkerKind::Image => {
-                Replacement::Attachment(delivered_marker(kind, &target, None))
-            }
-            MediaMarkerKind::Audio | MediaMarkerKind::Video | MediaMarkerKind::File => {
-                Replacement::Text(media_target::inline_marker_refusal(kind))
-            }
-        }),
-        MarkerTarget::Remote => Some(match media_target::remote_marker(kind, &target) {
-            media_target::RemoteMarker::Refused(reason) => {
-                Replacement::Text(media_target::marker_refusal_for(&target, reason))
-            }
-            media_target::RemoteMarker::Deliverable => {
-                Replacement::Attachment(delivered_marker(kind, &target, None))
-            }
-        }),
-        MarkerTarget::Local(path) => {
-            // The one repair delivery applies too, so a repaired marker shows the file it meant.
-            let path = media_target::repaired_local_target(&path).unwrap_or(path);
-            Some(Replacement::Attachment(delivered_marker(
-                kind,
-                &target,
-                Some(&path.to_string_lossy()),
-            )))
-        }
-    }
-}
-
-/// The target as this layer classifies it, or `None` when it names no reference: a scheme-written
-/// target is the address it spells, never a path, and a malformed address names nothing.
-fn referenced_target(target: &str) -> Option<Cow<'_, str>> {
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    let Some(scheme) = scheme_of(target) else {
-        return Some(Cow::Borrowed(target));
-    };
-    let canonical = if scheme.chars().any(|c| c.is_ascii_uppercase()) {
-        let rest = &target[scheme.len() + 3..];
-        Cow::Owned(format!("{}://{rest}", scheme.to_ascii_lowercase()))
-    } else {
-        Cow::Borrowed(target)
-    };
-    media_target::is_valid_remote_url(&canonical).then_some(canonical)
-}
-
-/// The scheme `target` is written with, if it is RFC-valid, so a `data:` payload holding `://` is
-/// not one.
-fn scheme_of(target: &str) -> Option<&str> {
-    let (scheme, _) = target.split_once("://")?;
-    let mut chars = scheme.chars();
-    (chars.next()?.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-    .then_some(scheme)
-}
-
-fn delivered_marker(
-    kind: MediaMarkerKind,
-    target: &str,
-    resolved: Option<&str>,
-) -> MediaAttachment {
-    let resolved = resolved.unwrap_or(target);
-    match kind {
-        MediaMarkerKind::Image => picture_attachment(resolved, Some(target)),
-        MediaMarkerKind::File => MediaAttachment {
-            image: None,
-            label: format!("📄 {}", file_name_or_path(target)),
-            reveal: Some(resolved.to_string()),
+/// One classified marker as the desktop's attachment: a picture, a labelled file, or an audio/video
+/// label. The head registers local files as media objects; this path renders them locally.
+fn attachment_from_media(media: ClassifiedMedia) -> MediaAttachment {
+    let kind = MediaKind::from_marker(media.kind());
+    let name = media.name().to_string();
+    match media {
+        ClassifiedMedia::Inline { data_uri, .. } => picture_attachment(&data_uri, None),
+        ClassifiedMedia::Remote { url, .. } => match kind {
+            MediaKind::Image => picture_attachment(&url, Some(&name)),
+            _ => MediaAttachment {
+                image: None,
+                label: kind.label_for(&name),
+                reveal: None,
+            },
         },
-        MediaMarkerKind::Audio | MediaMarkerKind::Video => MediaAttachment {
-            image: None,
-            label: media_label(kind, target),
-            reveal: None,
-        },
+        ClassifiedMedia::Local { path, .. } => {
+            let path = path.to_string_lossy().to_string();
+            match kind {
+                MediaKind::Image => picture_attachment(&path, Some(&name)),
+                MediaKind::File => MediaAttachment {
+                    image: None,
+                    label: kind.label_for(&name),
+                    reveal: Some(path),
+                },
+                _ => MediaAttachment {
+                    image: None,
+                    label: kind.label_for(&name),
+                    reveal: None,
+                },
+            }
+        }
     }
 }
 
@@ -205,209 +146,12 @@ fn picture_attachment(image: &str, label_target: Option<&str>) -> MediaAttachmen
     MediaAttachment {
         image: (!stripped).then(|| image.to_string()),
         label: if media_target::is_inline_payload(image) {
-            "🖼️ image".to_string()
+            MediaKind::INLINE_IMAGE_LABEL.to_string()
         } else {
-            format!("🖼️ {}", file_name_or_path(label_target.unwrap_or(image)))
+            MediaKind::Image.label_for(file_name_or_path(label_target.unwrap_or(image)))
         },
         reveal: None,
     }
-}
-
-/// The label a delivered `AUDIO`/`VIDEO` marker shows — no inline player, so the file is named.
-fn media_label(kind: MediaMarkerKind, target: &str) -> String {
-    match kind {
-        MediaMarkerKind::Audio => format!("🎵 {}", file_name_or_path(target)),
-        _ => format!("🎬 Video: {}", file_name_or_path(target)),
-    }
-}
-
-/// Handle the `[Saved <kind>: path]` upload annotations from the channel enrichment layer — **not**
-/// `[KIND:path]` markers. `[Saved image: path]` is stripped (the image renders from its
-/// `[IMAGE:data:…]` marker) while the video and audio forms become the labels their own markers
-/// show, since there is no separate renderer for them.
-fn replace_saved_annotations(s: &str) -> String {
-    // `\n*` eats the blank-line separator enrichment inserts before the trailing image annotation.
-    static SAVED_IMAGE_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\n*\[Saved image: [^\]]*\]")
-            .expect("saved image annotation regex must compile")
-    });
-    static SAVED_VIDEO_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\[Saved video: ([^\]]*)\]")
-            .expect("saved video annotation regex must compile")
-    });
-    static SAVED_AUDIO_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
-        regex::Regex::new(r"\[Saved audio: ([^\]]*)\]")
-            .expect("saved audio annotation regex must compile")
-    });
-
-    let s = SAVED_IMAGE_RE.replace_all(s, "").to_string();
-    let s = SAVED_VIDEO_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let path = caps.get(1).map_or("", |m| m.as_str());
-            format!("🎬 Video: {}", file_name_or_path(path))
-        })
-        .to_string();
-    SAVED_AUDIO_RE
-        .replace_all(&s, |caps: &regex::Captures| {
-            let path = caps.get(1).map_or("", |m| m.as_str());
-            format!("🎵 {}", file_name_or_path(path))
-        })
-        .to_string()
-}
-
-struct Edit {
-    range: Range<usize>,
-    replacement: Replacement,
-}
-
-enum Replacement {
-    Text(String),
-    Attachment(MediaAttachment),
-}
-
-/// The desktop's share of the one [`crate::util::markdown::scan`] pass: its code regions, where
-/// marker syntax is source, and the edits its markdown pictures become — an `Image` item would
-/// swallow the text collected before it.
-fn scan(text: &str) -> (Vec<Range<usize>>, Vec<Edit>) {
-    let markdown = crate::util::markdown::scan(text);
-    let pictures = markdown
-        .pictures
-        .into_iter()
-        .map(|(range, dest)| {
-            let dest = dest.trim();
-            // A picture with no destination can never draw, so its source goes without an
-            // attachment.
-            let replacement = if dest.is_empty() {
-                Replacement::Text(String::new())
-            } else {
-                Replacement::Attachment(picture_attachment(dest, None))
-            };
-            Edit { range, replacement }
-        })
-        .collect();
-    (markdown.code, pictures)
-}
-
-/// The edits the body's `[KIND:…]` markers become, in body order; a marker inside code is source.
-fn marker_edits(text: &str, workspace: Option<&Path>, code: &[Range<usize>]) -> Vec<Edit> {
-    let roots: Vec<PathBuf> = workspace.map(Path::to_path_buf).into_iter().collect();
-    let mut edits = Vec::new();
-    for caps in MEDIA_MARKER_RE.captures_iter(text) {
-        let whole = caps.get_match();
-        if code.iter().any(|range| range.contains(&whole.start())) {
-            continue;
-        }
-        let (kind, target) = parse_media_marker(&caps);
-        let Some(replacement) = render_marker(kind, target, &roots) else {
-            continue;
-        };
-        edits.push(Edit {
-            range: whole.range(),
-            replacement,
-        });
-    }
-    edits
-}
-
-/// Apply the edits, sorted by where they begin, and collect the attachments in walk order.
-fn apply_edits(text: &str, edits: Vec<Edit>) -> Preprocessed {
-    let mut out = String::with_capacity(text.len());
-    let mut attachments = Vec::new();
-    let mut cursor = 0usize;
-    let mut edits = edits.into_iter().peekable();
-    while let Some(edit) = edits.next() {
-        if edit.range.start < cursor {
-            continue;
-        }
-        match edit.replacement {
-            Replacement::Text(replacement) => {
-                out.push_str(&text[cursor..edit.range.start]);
-                out.push_str(&replacement);
-                cursor = edit.range.end;
-            }
-            Replacement::Attachment(attachment) => {
-                let next_start = edits.peek().map(|next| next.range.start);
-                let removal = removal_range(text, &edit.range, cursor, next_start);
-                out.push_str(&text[cursor..removal.start]);
-                cursor = join_after_removal(&mut out, text, removal.end);
-                attachments.push(attachment);
-            }
-        }
-    }
-    out.push_str(&text[cursor..]);
-    Preprocessed {
-        text: out,
-        attachments,
-    }
-}
-
-/// The range an attachment's removal takes out: the picture, or — when the picture is all its line
-/// holds, a bullet aside — the whole line including its newline. A line another edit already
-/// rewrote (`cursor`) or is about to (`next_start`) keeps its own text.
-fn removal_range(
-    text: &str,
-    range: &Range<usize>,
-    cursor: usize,
-    next_start: Option<usize>,
-) -> Range<usize> {
-    let line_start = text[..range.start]
-        .rfind('\n')
-        .map_or(0, |newline| newline + 1);
-    let line_end = text[range.end..]
-        .find('\n')
-        .map_or(text.len(), |offset| range.end + offset);
-    let line_shared = line_start < cursor || next_start.is_some_and(|start| start < line_end);
-    let beside = format!(
-        "{}{}",
-        &text[line_start..range.start],
-        &text[range.end..line_end]
-    );
-    let alone = !line_shared && (beside.trim().is_empty() || only_list_marker(&beside));
-    if alone {
-        line_start..(line_end + 1).min(text.len())
-    } else {
-        range.clone()
-    }
-}
-
-/// Join the text around a removal: a blank line for a paragraph gap, one newline for a line break,
-/// a space inside a sentence.
-fn join_after_removal(out: &mut String, text: &str, cursor: usize) -> usize {
-    let mut newlines = 0;
-    let mut opened = false;
-    while let Some(&byte) = out.as_bytes().last() {
-        if !matches!(byte, b' ' | b'\t' | b'\r' | b'\n') {
-            break;
-        }
-        newlines += usize::from(byte == b'\n');
-        opened = true;
-        out.pop();
-    }
-    let after = &text[cursor..];
-    let run = after.len() - after.trim_start_matches([' ', '\t', '\r', '\n']).len();
-    newlines += after[..run].matches('\n').count();
-    let rest = &after[run..];
-    match newlines {
-        0 => {
-            if (opened || run > 0) && !out.is_empty() && !rest.is_empty() {
-                out.push(' ');
-            }
-        }
-        1 => out.push('\n'),
-        _ => out.push_str("\n\n"),
-    }
-    cursor + run
-}
-
-/// Whether a line is only a list marker (`-`, `*`, `+`, `1.`, `1)`) and whitespace.
-fn only_list_marker(line: &str) -> bool {
-    let trimmed = line.trim();
-    if matches!(trimmed, "-" | "*" | "+") {
-        return true;
-    }
-    trimmed.strip_suffix(['.', ')']).is_some_and(|digits| {
-        !digits.is_empty() && digits.bytes().all(|byte| byte.is_ascii_digit())
-    })
 }
 
 /// Maximum longest side (px) of the rendered image the GUI keeps per image — a 16 MiB RGBA tile; a
@@ -616,7 +360,23 @@ pub(crate) fn reveal_file_marker(target: &str, workspace: Option<&Path>) -> Resu
     if !path.is_file() {
         return Err(format!("Not a file: {}", path.display()));
     }
-    super::reveal_in_file_manager(&path)
+    crate::util::reveal_in_file_manager(&path)
+}
+
+/// Where one attachment's picture comes from: an inline payload, a local path, or a head media
+/// object fetched by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum PictureSource {
+    DataUri(String),
+    LocalPath(String),
+    Head(HeadImageKey),
+}
+
+/// One attachment ready to draw, whichever surface produced it.
+struct RenderAttachment {
+    label: String,
+    picture: Option<PictureSource>,
+    reveal: Option<String>,
 }
 
 /// The drawn body of one message: its attachment group above its whole text, never interleaved.
@@ -631,8 +391,36 @@ pub(crate) fn body<'a, Message: 'a>(
     on_link_click: impl Fn(String) -> Message + Clone + 'a,
     fallback: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
+    let rendered: Vec<RenderAttachment> = attachments
+        .iter()
+        .map(|attachment| RenderAttachment {
+            label: attachment.label.clone(),
+            picture: attachment.image.as_deref().map(|url| {
+                if url.starts_with("data:") {
+                    PictureSource::DataUri(url.to_string())
+                } else {
+                    PictureSource::LocalPath(url.to_string())
+                }
+            }),
+            reveal: attachment.reveal.clone(),
+        })
+        .collect();
+    render_body(&rendered, items, settings, on_link_click, fallback)
+}
+
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "mirrors `markdown::view`, which hands the settings over by value"
+)]
+fn render_body<'a, Message: 'a>(
+    attachments: &[RenderAttachment],
+    items: &'a [markdown::Item],
+    settings: markdown::Settings,
+    on_link_click: impl Fn(String) -> Message + Clone + 'a,
+    fallback: impl FnOnce() -> Element<'a, Message>,
+) -> Element<'a, Message> {
     let text_size = f32::from(settings.text_size);
-    let group = attachment_group(attachments, text_size, on_link_click.clone());
+    let group = render_attachment_group(attachments, text_size, on_link_click.clone());
     let text =
         (!items.is_empty()).then(|| selectable::markdown::view(items, settings).map(on_link_click));
     match (group, text) {
@@ -646,8 +434,8 @@ pub(crate) fn body<'a, Message: 'a>(
 }
 
 /// The attachment group of a rendered body, in the order the content carried them.
-fn attachment_group<'a, Message: 'a>(
-    attachments: &'a [MediaAttachment],
+fn render_attachment_group<'a, Message: 'a>(
+    attachments: &[RenderAttachment],
     text_size: f32,
     on_link_click: impl Fn(String) -> Message + Clone + 'a,
 ) -> Option<Element<'a, Message>> {
@@ -656,10 +444,10 @@ fn attachment_group<'a, Message: 'a>(
     }
     let rows: Vec<Element<'a, Message>> = attachments
         .iter()
-        .map(|attachment| match &attachment.image {
+        .map(|attachment| match &attachment.picture {
             // A picture the content names: drawn from the cached bounded decode, or named by its
             // label — never a broken image.
-            Some(url) => picture_row(url, &attachment.label, text_size),
+            Some(source) => picture_row(source, &attachment.label, text_size),
             None => label_row(attachment, text_size, on_link_click.clone()),
         })
         .collect();
@@ -667,14 +455,14 @@ fn attachment_group<'a, Message: 'a>(
 }
 
 fn picture_row<'a, Message: 'a>(
-    url: &'a str,
-    label: &'a str,
+    source: &PictureSource,
+    label: &str,
     text_size: f32,
 ) -> Element<'a, Message> {
-    let handle = if url.starts_with("data:") {
-        data_uri_image_handle(url)
-    } else {
-        local_path_image_handle(url)
+    let handle = match source {
+        PictureSource::DataUri(url) => data_uri_image_handle(url),
+        PictureSource::LocalPath(path) => local_path_image_handle(path),
+        PictureSource::Head(media_id) => head_image_handle(media_id),
     };
     match handle {
         Some(handle) => image::Image::new(handle)
@@ -688,13 +476,13 @@ fn picture_row<'a, Message: 'a>(
 /// A named attachment's row: the same plain label as any other — no colour, no underline, no
 /// chrome.
 fn label_row<'a, Message: 'a>(
-    attachment: &'a MediaAttachment,
+    attachment: &RenderAttachment,
     text_size: f32,
     on_link_click: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
     match &attachment.reveal {
         Some(target) => {
-            let label = text::Span::new(attachment.label.as_str()).link(file_link_uri(target));
+            let label = text::Span::new(attachment.label.clone()).link(file_link_uri(target));
             selectable::rich_text([label])
                 .size(text_size)
                 .on_link_click(on_link_click)
@@ -704,10 +492,144 @@ fn label_row<'a, Message: 'a>(
     }
 }
 
-fn label_text<'a, Message: 'a>(label: &'a str, text_size: f32) -> Element<'a, Message> {
-    widgets::selectable_text(label, theme::TEXT_PRIMARY)
+fn label_text<'a, Message: 'a>(label: &str, text_size: f32) -> Element<'a, Message> {
+    widgets::selectable_text(label.to_string(), theme::TEXT_PRIMARY)
         .size(text_size)
         .into()
+}
+
+/// One head image's cache key: the media id plus the file's modification time, so an image
+/// replaced at the same canonical path is fetched again.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct HeadImageKey {
+    pub media_id: String,
+    pub modified: u64,
+}
+
+/// Where a surface attachment's picture comes from: an inline `data:` URI or a head media object
+/// fetched by id.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ImageSource {
+    Inline(String),
+    Head(HeadImageKey),
+}
+
+/// One media reference of a surface message, ready to draw: its reference, an optional picture
+/// source, and a media id a file row reveals.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SurfaceAttachment {
+    pub media: MediaRef,
+    pub image: Option<ImageSource>,
+    pub reveal: Option<String>,
+}
+
+/// Build the attachments of one message part from the surface's media references.
+pub(crate) fn attachments_from_refs(refs: &[MediaRef]) -> Vec<SurfaceAttachment> {
+    refs.iter().map(surface_attachment).collect()
+}
+
+fn surface_attachment(media: &MediaRef) -> SurfaceAttachment {
+    let (image, reveal) = match (media.kind, &media.source) {
+        (MediaKind::Image, MediaSource::Inline { data_uri }) => {
+            (Some(ImageSource::Inline(data_uri.clone())), None)
+        }
+        (MediaKind::Image, MediaSource::Head) if media.is_head() => (
+            Some(ImageSource::Head(HeadImageKey {
+                media_id: media.id.clone(),
+                modified: media.modified,
+            })),
+            None,
+        ),
+        (MediaKind::File, MediaSource::Head) if media.is_head() => (None, Some(media.id.clone())),
+        _ => (None, None),
+    };
+    SurfaceAttachment {
+        media: media.clone(),
+        image,
+        reveal,
+    }
+}
+
+/// Process-lifetime cache of head media images, keyed by media id and modification time.
+static HEAD_IMAGE_CACHE: LazyLock<Mutex<BoundedLruCache<HeadImageKey, CachedImage>>> =
+    LazyLock::new(|| Mutex::new(BoundedLruCache::with_capacity(MAX_CACHED_IMAGES)));
+
+/// Whether `key`'s image outcome (decoded or failed) is already cached.
+#[must_use]
+pub(crate) fn head_image_cached(key: &HeadImageKey) -> bool {
+    HEAD_IMAGE_CACHE.lock().unwrap_poison().get(key).is_some()
+}
+
+fn head_image_handle(key: &HeadImageKey) -> Option<image::Handle> {
+    HEAD_IMAGE_CACHE
+        .lock()
+        .unwrap_poison()
+        .get(key)
+        .and_then(CachedImage::handle)
+}
+
+/// Insert a fetched image's decode outcome into the head cache.
+pub(crate) fn cache_head_image(key: HeadImageKey, bytes: &[u8]) {
+    let outcome = CachedImage::from_raster(render_raster(bytes));
+    HEAD_IMAGE_CACHE.lock().unwrap_poison().insert(key, outcome);
+}
+
+/// Remember that a head media object is absent, so the placeholder is not re-fetched on every
+/// event.
+pub(crate) fn cache_missing_head_image(key: HeadImageKey) {
+    HEAD_IMAGE_CACHE
+        .lock()
+        .unwrap_poison()
+        .insert(key, CachedImage::Failed);
+}
+
+/// Fetch one head media object's bytes and cache its decoded picture. A missing object is cached
+/// as failed; a transient failure is not, so the picture can load on a later attempt.
+pub(crate) async fn fetch_image(key: HeadImageKey) -> Result<(), String> {
+    let fetched = super::surface_client::request(SurfaceOp::MediaFetch {
+        media_id: key.media_id.clone(),
+    })
+    .await
+    .and_then(crate::surface::SurfaceResponse::into_media_fetch);
+    match fetched {
+        Ok(fetched) => {
+            cache_head_image(key, &fetched.bytes);
+            Ok(())
+        }
+        Err(message) => {
+            if crate::surface::media::is_missing_media_error(&message) {
+                cache_missing_head_image(key);
+            }
+            Err(message)
+        }
+    }
+}
+
+/// The drawn body of one surface message part: its attachment group above its whole text, never
+/// interleaved.
+#[expect(
+    clippy::large_types_passed_by_value,
+    reason = "mirrors `markdown::view`, which hands the settings over by value"
+)]
+pub(crate) fn surface_body<'a, Message: 'a>(
+    attachments: &'a [SurfaceAttachment],
+    items: &'a [markdown::Item],
+    settings: markdown::Settings,
+    on_link_click: impl Fn(String) -> Message + Clone + 'a,
+    fallback: impl FnOnce() -> Element<'a, Message>,
+) -> Element<'a, Message> {
+    let rendered: Vec<RenderAttachment> = attachments
+        .iter()
+        .map(|attachment| RenderAttachment {
+            label: attachment.media.label(),
+            picture: attachment.image.as_ref().map(|source| match source {
+                ImageSource::Inline(data_uri) => PictureSource::DataUri(data_uri.clone()),
+                ImageSource::Head(media_id) => PictureSource::Head(media_id.clone()),
+            }),
+            reveal: attachment.reveal.clone(),
+        })
+        .collect();
+    render_body(&rendered, items, settings, on_link_click, fallback)
 }
 
 #[cfg(test)]
@@ -814,5 +736,106 @@ mod tests {
         assert!(handle.is_some(), "the decoded handle is returned");
         let mut guard = cache.lock().unwrap_poison();
         assert!(matches!(guard.get("raster"), Some(CachedImage::Decoded(_))));
+    }
+
+    #[test]
+    fn surface_refs_become_pictures_or_revealed_files() {
+        let refs = vec![
+            MediaRef {
+                id: "m1".into(),
+                kind: MediaKind::Image,
+                name: "photo.png".into(),
+                mime: Some("image/png".into()),
+                size: 1,
+                modified: 0,
+                source: MediaSource::Head,
+            },
+            MediaRef {
+                id: String::new(),
+                kind: MediaKind::Image,
+                name: "inline".into(),
+                mime: None,
+                size: 0,
+                modified: 0,
+                source: MediaSource::Inline {
+                    data_uri: "data:image/png;base64,AAAA".into(),
+                },
+            },
+            MediaRef {
+                id: String::new(),
+                kind: MediaKind::Image,
+                name: "remote".into(),
+                mime: None,
+                size: 0,
+                modified: 0,
+                source: MediaSource::Remote {
+                    url: "https://example.test/a.png".into(),
+                },
+            },
+            MediaRef {
+                id: "m2".into(),
+                kind: MediaKind::File,
+                name: "report.pdf".into(),
+                mime: Some("application/pdf".into()),
+                size: 2,
+                modified: 0,
+                source: MediaSource::Head,
+            },
+            MediaRef {
+                id: "m3".into(),
+                kind: MediaKind::Audio,
+                name: "song.mp3".into(),
+                mime: None,
+                size: 3,
+                modified: 0,
+                source: MediaSource::Head,
+            },
+        ];
+        let attachments = attachments_from_refs(&refs);
+        assert_eq!(attachments.len(), 5);
+        assert_eq!(
+            attachments[0].image,
+            Some(ImageSource::Head(HeadImageKey {
+                media_id: "m1".into(),
+                modified: 0,
+            }))
+        );
+        assert_eq!(attachments[0].reveal, None);
+        assert_eq!(
+            attachments[1].image,
+            Some(ImageSource::Inline("data:image/png;base64,AAAA".into()))
+        );
+        assert_eq!(attachments[2].image, None, "a remote picture stays a label");
+        assert_eq!(attachments[3].image, None);
+        assert_eq!(attachments[3].reveal.as_deref(), Some("m2"));
+        assert_eq!(attachments[4].image, None);
+        assert_eq!(attachments[4].reveal, None);
+        assert_eq!(attachments[3].media.label(), "📄 report.pdf");
+    }
+
+    #[test]
+    fn head_image_cache_remembers_decoded_and_failed_outcomes() {
+        let key = |id: &str, modified: u64| HeadImageKey {
+            media_id: id.to_string(),
+            modified,
+        };
+        let decoded = key("test-head-decoded", 1);
+        let png = crate::util::test::solid_png(4, 4);
+        cache_head_image(decoded.clone(), &png);
+        assert!(head_image_cached(&decoded));
+        assert!(head_image_handle(&decoded).is_some());
+
+        let failed = key("test-head-failed", 1);
+        cache_head_image(failed.clone(), b"not an image");
+        assert!(head_image_cached(&failed));
+        assert!(head_image_handle(&failed).is_none());
+
+        let missing = key("test-head-missing", 1);
+        cache_missing_head_image(missing.clone());
+        assert!(head_image_cached(&missing));
+        assert!(head_image_handle(&missing).is_none());
+
+        let replaced = key("test-head-decoded", 2);
+        assert!(!head_image_cached(&replaced), "a replaced image refetches");
     }
 }

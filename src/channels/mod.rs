@@ -9,8 +9,8 @@ pub(crate) mod chat_draft;
 pub mod composition;
 pub mod contract;
 mod enrichment;
-pub(crate) mod inbound;
 pub mod lifecycle;
+pub(crate) mod marker_scan;
 pub mod product;
 pub mod registry;
 pub(crate) mod reply;
@@ -106,15 +106,9 @@ pub async fn dispatch_control_input(message: &ChannelMessage) -> bool {
     }
 }
 
-/// Settle the durable acceptance records a message stood for once the pipeline has durably accepted
-/// it: its intake ledger entries and, for a channel without one, its `inbound_messages` row. Empty
-/// inputs are no-ops.
-pub async fn settle_inbound(
-    channel: &str,
-    intake_account: Option<&str>,
-    intake_ids: &[i64],
-    inbound_id: Option<&str>,
-) {
+/// Settle the intake ledger entries a message stood for once the pipeline has durably accepted it.
+/// Empty inputs are no-ops.
+pub async fn settle_inbound(channel: &str, intake_account: Option<&str>, intake_ids: &[i64]) {
     if !intake_ids.is_empty() {
         match intake_account {
             Some(account) => {
@@ -135,16 +129,6 @@ pub async fn settle_inbound(
                 );
             }
         }
-    }
-    if let Some(id) = inbound_id
-        && let Err(err) = inbound::remove(id).await
-    {
-        tracing::warn!(
-            channel,
-            id,
-            %err,
-            "inbound: could not remove an accepted message"
-        );
     }
 }
 
@@ -634,6 +618,7 @@ pub(crate) async fn broadcast_and_persist_agent_response(
         content,
         ChatDirection::System,
         channel,
+        row.status.as_str(),
         None,
         workspace,
         None,
@@ -685,9 +670,10 @@ pub(crate) fn broadcast_chat_event(
     content: &str,
     direction: ChatDirection,
     channel: &str,
+    status: &str,
     role: Option<String>,
     workspace: &str,
-    optimistic_id: Option<i64>,
+    correlation: Option<String>,
     reply_to: Option<i64>,
     timestamp: &str,
 ) {
@@ -704,9 +690,10 @@ pub(crate) fn broadcast_chat_event(
             direction,
             timestamp: timestamp.to_string(),
             channel: channel.to_string(),
+            status: status.to_string(),
             role,
             workspace: workspace.to_string(),
-            optimistic_id,
+            correlation,
             reply_to,
         });
     }
@@ -812,9 +799,9 @@ pub enum AcceptOutcome {
 /// Accept one user message into the Assistant's conversation: the single acceptance point.
 ///
 /// In ONE transaction it inserts the `messages` row (the user's raw text, with `inbound_id` so a
-/// repeat is a silent "already accepted", the enrichment in `work` and the resolved `reply_to`),
-/// settles the intake ledger and removes the `inbound_messages` row. Broadcast and channel mirror
-/// happen after commit, one event per row.
+/// repeat is a silent "already accepted", the enrichment in `work` and the resolved `reply_to`)
+/// and settles the intake ledger. Broadcast and channel mirror happen after commit, one event per
+/// row.
 #[expect(clippy::too_many_lines)]
 pub async fn accept_user_message(
     user_name: &str,
@@ -898,22 +885,10 @@ pub async fn accept_user_message(
             let Some(row_id) = crate::agent_messages::insert_tx(tx, &message).await? else {
                 // Already accepted: settle the ledger in the same transaction without duplicating
                 // anything.
-                settle_ledger_tx(
-                    tx,
-                    intake_account.as_deref(),
-                    &intake,
-                    inbound_id.as_deref(),
-                )
-                .await?;
+                settle_ledger_tx(tx, intake_account.as_deref(), &intake).await?;
                 return Ok(None);
             };
-            settle_ledger_tx(
-                tx,
-                intake_account.as_deref(),
-                &intake,
-                inbound_id.as_deref(),
-            )
-            .await?;
+            settle_ledger_tx(tx, intake_account.as_deref(), &intake).await?;
             Ok::<Option<(String, i64)>, anyhow::Error>(Some((conversation.id, row_id)))
         })
     })
@@ -940,26 +915,22 @@ pub async fn accept_user_message(
         user_name,
         &display,
         &mirror_msg,
-        parts.first().and_then(|part| part.msg.optimistic_id),
+        None,
     )
     .await;
     Ok(AcceptOutcome::Accepted(row_id))
 }
 
-/// Settle the ledger rows and the inbound acceptance row inside the caller's transaction.
+/// Settle the intake ledger rows inside the caller's transaction.
 async fn settle_ledger_tx(
     tx: &crate::db::TxGuard<'_>,
     intake_account: Option<&str>,
     intake: &[i64],
-    inbound_id: Option<&str>,
 ) -> anyhow::Result<()> {
     if let Some(account) = intake_account
         && !intake.is_empty()
     {
         crate::intake_ledger::settle_events_tx(tx, account, intake).await?;
-    }
-    if let Some(id) = inbound_id {
-        crate::channels::inbound::remove_tx(tx, id).await?;
     }
     Ok(())
 }
@@ -1001,6 +972,7 @@ impl Drop for TypingIndicator {
 }
 
 fn broadcast_typing(user: &str, workspace: &str, is_typing: bool) {
+    crate::chat::note_typing(user, is_typing);
     if let Some(tx) = crate::CHAT_BROADCAST.get() {
         let _ = tx.send(crate::ChatEvent::Typing {
             user_name: user.to_string(),
@@ -1064,26 +1036,10 @@ async fn refresh_typing(channel: Arc<dyn Channel>, recipient: String, cancel: Ca
     }
 }
 
-/// The GUI channel — always registered, even dashboard-only. The UI pushes into `GUI_MESSAGE_TX`;
-/// `listen()` records each message as durably accepted before forwarding it (and replays what a
-/// previous stop left accepted); `send()` is a no-op, since responses are broadcast and persisted
-/// centrally by [`broadcast_and_persist_agent_response`].
-pub struct GuiChannel {
-    gui_rx: std::sync::Mutex<Option<mpsc::UnboundedReceiver<ChannelMessage>>>,
-}
-
-impl GuiChannel {
-    /// Returns `(Self, gui_tx)`; the caller stores `gui_tx`, registers this channel and calls
-    /// `listen(tx)`.
-    #[must_use]
-    pub fn new() -> (Self, mpsc::UnboundedSender<ChannelMessage>) {
-        let (gui_tx, gui_rx) = mpsc::unbounded_channel::<ChannelMessage>();
-        let channel = Self {
-            gui_rx: std::sync::Mutex::new(Some(gui_rx)),
-        };
-        (channel, gui_tx)
-    }
-}
+/// The GUI channel — always registered, even dashboard-only. The UI reaches the pipeline through
+/// the surface; `send()` is a no-op, since responses are broadcast and persisted centrally by
+/// [`broadcast_and_persist_agent_response`].
+pub struct GuiChannel;
 
 #[async_trait]
 impl Channel for GuiChannel {
@@ -1092,38 +1048,7 @@ impl Channel for GuiChannel {
         Ok(SendOutcome::default())
     }
 
-    async fn listen(&self, tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
-        // Take the receiver from the internal mutex: after this we own it.
-        let mut gui_rx = self
-            .gui_rx
-            .lock()
-            .unwrap_poison()
-            .take()
-            .expect("GuiChannel::listen() called twice");
-
-        // Deliver what was accepted before a stop first: rows stay until the pipeline durably
-        // accepts them.
-        for (id, mut msg) in inbound::take_all("gui").await {
-            msg.inbound_id = Some(id);
-            if tx.send(msg).await.is_err() {
-                tracing::info!("GuiChannel: pipeline closed — accepted messages stay for replay");
-                return Ok(());
-            }
-        }
-
-        while let Some(mut msg) = gui_rx.recv().await {
-            if msg.inbound_id.is_none()
-                && let Err(err) = inbound::accept(&mut msg).await
-            {
-                tracing::warn!(%err, "GuiChannel: could not record an accepted message; forwarding it anyway");
-            }
-            if tx.send(msg).await.is_err() {
-                tracing::info!("GuiChannel: pipeline closed — shutting down listener");
-                break;
-            }
-        }
-
-        tracing::info!("GuiChannel: listener stopped");
+    async fn listen(&self, _tx: mpsc::Sender<ChannelMessage>) -> anyhow::Result<()> {
         Ok(())
     }
 

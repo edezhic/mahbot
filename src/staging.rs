@@ -58,6 +58,34 @@ pub async fn canonical_root() -> Option<PathBuf> {
     tokio::fs::canonicalize(root()).await.ok()
 }
 
+/// The staging directory `path` sits in, when its parent names one.
+#[must_use]
+pub fn dir_name_of(path: &Path) -> Option<String> {
+    path.parent()
+        .and_then(Path::file_name)
+        .and_then(std::ffi::OsStr::to_str)
+        .filter(|dir| is_dir_name(dir))
+        .map(str::to_string)
+}
+
+/// Delete a staged upload's file and its now-empty staging directory. A path outside the staging
+/// root is left alone; returns whether the staged file is gone.
+pub async fn remove_upload(path: &Path) -> bool {
+    let Some(dir) = dir_name_of(path) else {
+        return false;
+    };
+    if !is_staged(path, std::slice::from_ref(&dir)).await {
+        return false;
+    }
+    match tokio::fs::remove_file(path).await {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return false,
+    }
+    let _ = tokio::fs::remove_dir(root().join(dir)).await;
+    true
+}
+
 /// Whether `path` is a file inside one of `dirs` below the staging root.
 ///
 /// The containment predicate for reading, copying and deleting: it demands the exact owning
@@ -103,5 +131,15 @@ mod tests {
         assert!(!is_dir_name("."));
         assert!(!is_dir_name(".."));
         assert!(!is_dir_name("a/b"));
+    }
+
+    #[tokio::test]
+    async fn remove_upload_leaves_a_workspace_file_alone() {
+        let dir = crate::util::test::test_root().join(format!("ws_{}", crate::generate_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("report.txt");
+        std::fs::write(&file, b"keep").unwrap();
+        assert!(!remove_upload(&file).await);
+        assert!(file.exists());
     }
 }

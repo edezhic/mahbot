@@ -4,7 +4,6 @@
 //! model request, no tool behind it) and `chat` (the user's chat log, state and sending) are served
 //! before the toolset is consulted.
 
-use std::fmt::Write as _;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
 use std::time::Instant;
@@ -21,26 +20,12 @@ use crate::tools::custom::AccountTools;
 /// another user could reach. The endpoint holds the registry guard that keeps a graceful drain from
 /// ending while this is in flight — see [`hold_flight`].
 pub(crate) async fn execute(call: CallRequest) -> CallReply {
-    match crate::cli::wait_for_service().await {
-        crate::cli::ServiceGate::Ready => {}
-        crate::cli::ServiceGate::Unavailable => {
-            return CallReply::unavailable(
-                "the instance did not finish starting up, so it cannot serve command-line \
-                 operations",
-            );
-        }
-        crate::cli::ServiceGate::StillStarting => {
-            return CallReply::unavailable(
-                "the instance has not finished starting up, so it cannot serve command-line \
-                 operations yet — nothing ran; try again once it is up",
-            );
-        }
-        crate::cli::ServiceGate::NotAccepted => {
-            return CallReply::not_accepted(
-                "the instance is shutting down, so it did not take the operation on — nothing \
-                 ran; try again once it is up",
-            );
-        }
+    if let Some(refusal) = crate::cli::wait_for_service().await.refusal() {
+        return if refusal.not_accepted {
+            CallReply::not_accepted(refusal.message)
+        } else {
+            CallReply::unavailable(refusal.message)
+        };
     }
 
     // `ask` is not a tool: the command line is its only way in, so it is served before the toolset.
@@ -149,7 +134,8 @@ async fn execute_ask(call: &CallRequest) -> CallReply {
     }
 }
 
-/// Serve `chat`: the user's visible log, its state, and sending as/to the user.
+/// Serve `chat`: `send to` (a system note into a user's chat) — the one chat operation outside
+/// the typed surface; history, state and `send as` go through the surface.
 async fn execute_chat(call: &CallRequest) -> CallReply {
     match run_chat_call(&call.args).await {
         Ok(answer) => CallReply::done(answer),
@@ -162,14 +148,6 @@ struct ChatCall {
     action: String,
     user: String,
     #[serde(default)]
-    limit: Option<i64>,
-    #[serde(default)]
-    before: Option<i64>,
-    #[serde(default)]
-    after: Option<i64>,
-    #[serde(default)]
-    thread: Option<i64>,
-    #[serde(default)]
     text: Option<String>,
     #[serde(default)]
     reply_to: Option<i64>,
@@ -180,38 +158,18 @@ struct ChatCall {
 async fn run_chat_call(args: &serde_json::Value) -> anyhow::Result<String> {
     let call: ChatCall = serde_json::from_value(args.clone())
         .map_err(|e| anyhow::anyhow!("the chat arguments could not be read: {e}"))?;
-    let action = call.action.as_str();
-    match action {
-        "history" => {
-            let messages = crate::chat::history(&crate::chat::HistoryQuery {
-                user: call.user,
-                limit: call.limit,
-                before: call.before,
-                after: call.after,
-                thread: call.thread,
-            })
-            .await?;
-            Ok(format_history(&messages))
-        }
-        "state" => {
-            let state = crate::chat::state(&call.user).await?;
-            Ok(format_state(&state))
-        }
-        "send_as" | "send_to" => {
+    match call.action.as_str() {
+        "send_to" => {
             let text = call
                 .text
                 .ok_or_else(|| anyhow::anyhow!("the send carries no text"))?;
-            let send = crate::chat::SendArgs {
+            let outcome = crate::chat::send_to(&crate::chat::SendArgs {
                 user: call.user,
                 text,
                 reply_to: call.reply_to,
                 idempotency_key: call.idempotency_key,
-            };
-            let outcome = if action == "send_as" {
-                crate::chat::send_as(&send).await?
-            } else {
-                crate::chat::send_to(&send).await?
-            };
+            })
+            .await?;
             Ok(match outcome {
                 crate::chat::SendOutcome::Accepted { row_id } => {
                     format!("Sent — message id {row_id}.")
@@ -223,61 +181,6 @@ async fn run_chat_call(args: &serde_json::Value) -> anyhow::Result<String> {
         }
         other => anyhow::bail!("unknown chat action '{other}'"),
     }
-}
-
-fn format_history(messages: &[crate::chat::ChatMessage]) -> String {
-    if messages.is_empty() {
-        return "No messages.".to_string();
-    }
-    messages
-        .iter()
-        .map(|message| {
-            let mut header = format!(
-                "#{} {} {} channel={}",
-                message.id, message.direction, message.created_at, message.channel
-            );
-            if message.direction == crate::chat::DIRECTION_USER {
-                let _ = write!(header, " status={}", message.status);
-            }
-            if let Some(finished) = &message.finished_at {
-                let _ = write!(header, " finished={finished}");
-            }
-            if let Some(reply_to) = message.reply_to {
-                let _ = write!(header, " reply-to={reply_to}");
-            }
-            let _ = write!(header, " thread={}", message.thread);
-            format!("{header}\n{}", crate::chat::human_text(&message.display))
-        })
-        .collect::<Vec<_>>()
-        .join("\n\n")
-}
-
-fn format_state(state: &crate::chat::ChatState) -> String {
-    let conversation = state.conversation.as_deref().unwrap_or("no chat yet");
-    let turn = if state.turn_running {
-        "running"
-    } else {
-        "idle"
-    };
-    let active_rows = if state.active_rows.is_empty() {
-        "0".to_string()
-    } else {
-        let rows = state
-            .active_rows
-            .iter()
-            .map(|row| format!("#{}:{}", row.id, row.status.as_str()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        format!("{} ({rows})", state.active_rows.len())
-    };
-    let live_agents = if state.live { conversation } else { "none" };
-    let last_activity = state.activity_at.as_deref().unwrap_or("none");
-    format!(
-        "chat: {}\nconversation: {conversation}\nturn: {turn}\nactive rows: {active_rows}\n\
-         live agents: {live_agents}\nlast activity: {last_activity}\nmessages: {}\ntokens: {}\n\
-         context block: {}",
-        state.user, state.message_count, state.token_length, state.context_block_len
-    )
 }
 
 /// Serve the `read` family: the read tool's reading, with the files it wrote as the answer.

@@ -854,7 +854,7 @@ pub(crate) async fn delivery_file_roots(user: &str, workspaces: &[String]) -> Ve
     roots
 }
 
-fn push_unique_root(roots: &mut Vec<PathBuf>, root: &Path) {
+pub(crate) fn push_unique_root(roots: &mut Vec<PathBuf>, root: &Path) {
     let root = crate::stored_workspace_path(root);
     if !roots.contains(&root) {
         roots.push(root);
