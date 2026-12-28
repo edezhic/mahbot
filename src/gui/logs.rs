@@ -27,7 +27,8 @@ pub enum LogsView {
 }
 
 impl LogsView {
-    /// The scope of this view's clear button, which always empties the whole view.
+    /// The level filter of this view's query and of its clear button, which always empties the
+    /// whole view.
     fn level_filter(self) -> Option<&'static str> {
         match self {
             Self::Issues => Some(crate::logs::ISSUES_LEVEL_FILTER),
@@ -674,7 +675,7 @@ impl LogsState {
                 if key == "message" {
                     continue;
                 }
-                // Long fields render as readable tags instead of overflowing the row.
+                // Long fields are truncated so they don't overflow the row.
                 let val_str = crate::util::truncate(&crate::logs::field_value_str(value), 200);
                 spans.push(Span::new("\n").size(theme::TEXT_10));
                 spans.push(

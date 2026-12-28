@@ -10,7 +10,7 @@ use super::editor_widget::{CursorState, EditorAction, EditorBuffer};
 
 pub(crate) const MAX_INPUT_CHARS: usize = 100_000;
 
-/// Pagination state shared by dashboard pages.
+/// Pagination state for the logs page's paginated views.
 #[derive(Debug, Clone)]
 pub(crate) struct PaginationState {
     pub(crate) page: usize,

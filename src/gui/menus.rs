@@ -1,4 +1,4 @@
-//! Popup menus rendered as overlays: the chat context menu.
+//! Popup menus rendered as overlays, shared across the GUI surfaces.
 //!
 //! Context menus in the normal widget tree get clipped by parent containers, so this one renders
 //! through `Widget::overlay`; right-click opens it at the cursor, an item click fires and
@@ -52,8 +52,7 @@ fn item_index_from_y(rel_y: f32, item_count: usize) -> Option<usize> {
 #[derive(Debug, Clone)]
 pub struct MenuItem<Message> {
     pub label: String,
-    /// `None` for a disabled item, rendered muted.
-    pub action: Option<Message>,
+    pub action: Message,
     /// Lucide glyph codepoint left of the label.
     pub icon: Option<char>,
 }
@@ -63,7 +62,7 @@ impl<Message> MenuItem<Message> {
     pub fn new(label: String, action: Message) -> Self {
         Self {
             label,
-            action: Some(action),
+            action,
             icon: None,
         }
     }
@@ -79,7 +78,7 @@ impl<Message> MenuItem<Message> {
         let glyph = lucide_glyph(icon);
         Self {
             label,
-            action: Some(action),
+            action,
             icon: Some(glyph),
         }
     }
@@ -92,7 +91,6 @@ where
 {
     underlay: Element<'a, Message, Theme, Renderer>,
     menu_items: Vec<MenuItem<Message>>,
-    key: Option<&'a str>,
 }
 
 impl<'a, Message, Theme, Renderer> ContextMenu<'a, Message, Theme, Renderer>
@@ -107,18 +105,7 @@ where
         Self {
             underlay: underlay.into(),
             menu_items,
-            key: None,
         }
-    }
-
-    /// Binds the menu to the entry it wraps, by a stable id.
-    ///
-    /// The open state lives in the widget tree slot the menu was rendered at: a different entry
-    /// there on a later frame dismisses it rather than firing against the new occupant.
-    #[must_use]
-    pub fn key(mut self, key: &'a str) -> Self {
-        self.key = Some(key);
-        self
     }
 }
 
@@ -129,7 +116,6 @@ struct ContextMenuState {
     position: Point,
     /// Hovered item index, kept across frames so the highlight stays.
     hovered: Option<usize>,
-    key: Option<String>,
 }
 
 impl ContextMenuState {
@@ -138,7 +124,6 @@ impl ContextMenuState {
             show: false,
             position: Point::ORIGIN,
             hovered: None,
-            key: None,
         }
     }
 }
@@ -170,13 +155,6 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
-        let state = tree.state.downcast_mut::<ContextMenuState>();
-
-        if state.show && state.key.as_deref() != self.key {
-            state.show = false;
-            state.hovered = None;
-        }
-
         tree.diff_children(&[&self.underlay]);
     }
 
@@ -259,7 +237,6 @@ where
                 state.show = true;
                 state.position = pos;
                 state.hovered = None;
-                state.key = self.key.map(str::to_owned);
                 shell.request_redraw();
                 shell.capture_event();
             }
@@ -437,9 +414,7 @@ where
                 height: MENU_ITEM_HEIGHT,
             };
 
-            let is_disabled = item.action.is_none();
-
-            if !is_disabled && *self.hovered == Some(i) {
+            if *self.hovered == Some(i) {
                 renderer.fill_quad(
                     renderer::Quad {
                         bounds: item_bounds,
@@ -454,9 +429,7 @@ where
                 );
             }
 
-            let text_color = if is_disabled {
-                theme::TEXT_FAINT
-            } else if *self.hovered == Some(i) {
+            let text_color = if *self.hovered == Some(i) {
                 theme::TEXT_PRIMARY
             } else {
                 theme::TEXT_SECONDARY
@@ -539,12 +512,9 @@ where
                             cursor_pos.y - bounds.y - CONTEXT_MENU_PADDING,
                             self.menu_items.len(),
                         ) {
-                            if let Some(action) = self.menu_items[idx].action.clone() {
-                                *self.show = false;
-                                shell.publish(action);
-                                shell.capture_event();
-                                return;
-                            }
+                            let action = self.menu_items[idx].action.clone();
+                            *self.show = false;
+                            shell.publish(action);
                             shell.capture_event();
                             return;
                         }
