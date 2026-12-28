@@ -3165,7 +3165,8 @@ const fn check_outside_quotes(c: char, in_single: &mut bool, in_double: &mut boo
 /// buffer.
 ///
 /// Known limitation: a real shell lets `\` escape only `\`, `$`, backtick and newline inside double
-/// quotes; treating any backslash there as an escape is harmless for redirect detection.
+/// quotes; treating any backslash there as an escape is harmless for redirect and expansion
+/// detection.
 const fn track_char_context(
     c: char,
     in_single: &mut bool,

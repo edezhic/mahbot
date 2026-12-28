@@ -46,7 +46,7 @@ const ENGINE_VERB: &str = "__grep-engine";
 /// NUL-detection window for binary files (FreeBSD grep reads 32 KiB).
 const BINARY_WINDOW: usize = 32 * 1024;
 /// Engine self-cap on written output for a captured member, matching the shell pipe reader
-/// ([`StdoutDest`]).
+/// ([`SHELL_PIPE_READ_CAP`]).
 const OUTPUT_CAP: usize = SHELL_PIPE_READ_CAP;
 /// Sentinel exit code: the engine could not serve and could not exec grep; Unix re-runs the
 /// command, Windows refuses.
@@ -63,7 +63,7 @@ pub(super) const STALE_BINARY_LOCK_MSG: &str = crate::self_update::INSTANCE_REFU
 /// substring, so a matched line echoing the token is no refusal.
 pub(super) const ENGINE_REFUSAL_MARKER: &str = "__mahbot_grep_engine_unserved__";
 /// Engine stderr marker carrying the byte count consumed from a stdin-fed stream; the shell tool
-/// strips the line and logs it.
+/// strips the line.
 const STREAM_SIZE_MARKER: &str = "__mahbot_stream_bytes__";
 /// Specs larger than this are not served on unix: the payload rides a single argv entry there.
 const MAX_SPEC_JSON: usize = 64 * 1024;
@@ -105,8 +105,8 @@ enum StdoutDest {
 }
 
 impl StdoutDest {
-    /// This member's destination: fd 1 separates a pipe from a real sink ([`stdout_is_pipe`]);
-    /// `piped` says which.
+    /// This member's destination: [`stdout_is_pipe`] separates [`File`] from a pipe, and `piped`
+    /// selects [`Tail`] over [`Capture`].
     fn of(spec: &EngineSpec, fd1_is_pipe: bool) -> Self {
         if !fd1_is_pipe {
             StdoutDest::File
@@ -471,18 +471,16 @@ fn spec_uses_parallel_walk(spec: &EngineSpec) -> bool {
             .any(|op| std::fs::metadata(&op.resolved).is_ok_and(|m| m.is_dir()))
 }
 
-/// The shell tool's pinned `$HOME` — the child shell's synthetic baseline, never the ambient daemon
-/// env.
+/// The shell tool's pinned `$HOME` — the same baseline value the child shell's environment carries.
 fn pinned_home() -> Option<PathBuf> {
-    directories::UserDirs::new().map(|d| d.home_dir().to_path_buf())
+    super::baseline_env_value("HOME").map(PathBuf::from)
 }
 
 fn spec_json(spec: &EngineSpec) -> String {
     serde_json::to_string(spec).expect("spec serializes")
 }
 
-/// Remove engine stream-size marker lines from stderr, returning the last byte count; only the last
-/// is logged.
+/// Remove engine stream-size marker lines from stderr, returning the last byte count.
 pub(super) fn strip_stream_size_marker(stderr: &mut Vec<u8>) -> Option<u64> {
     if !stderr
         .windows(STREAM_SIZE_MARKER.len())
@@ -1427,21 +1425,12 @@ pub(super) fn canonical_or_lexical(p: &Path, platform: ShellPlatform) -> PathBuf
 /// statically.
 fn has_expansion(word: &str) -> bool {
     let mut in_single = false;
+    let mut in_double = false;
     let mut escaped = false;
     for c in word.chars() {
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == '\\' {
-            escaped = true;
-            continue;
-        }
-        if c == '\'' {
-            in_single = !in_single;
-            continue;
-        }
-        if !in_single && (c == '$' || c == '`') {
+        let was_escaped = escaped;
+        super::track_char_context(c, &mut in_single, &mut in_double, &mut escaped);
+        if !in_single && !was_escaped && (c == '$' || c == '`') {
             return true;
         }
     }
@@ -1689,14 +1678,21 @@ fn unquote_word(raw: &str, platform: ShellPlatform) -> Result<String, Fallback> 
                     out.push(c2);
                 }
             }
-            '"' => {
-                for c2 in chars.by_ref() {
-                    if c2 == '"' {
-                        break;
-                    }
-                    out.push(c2);
+            '"' => loop {
+                match chars.next() {
+                    None | Some('"') => break,
+                    Some('\\') => match chars.peek().copied() {
+                        Some('"' | '\\' | '$' | '`') => {
+                            out.push(chars.next().expect("peeked"));
+                        }
+                        Some('\n') => {
+                            chars.next();
+                        }
+                        _ => out.push('\\'),
+                    },
+                    Some(other) => out.push(other),
                 }
-            }
+            },
             '\\' => {
                 if let Some(next) = chars.next() {
                     out.push(next);
@@ -2652,8 +2648,8 @@ fn engine_failed(detail: Option<&str>) -> i32 {
     ENGINE_FAILED_EXIT
 }
 
-/// Read the spec JSON: a bare argument on unix, the scratch file named by
-/// [`windows::SPEC_FILE_FLAG`] on Windows.
+/// Read the spec JSON: the scratch file named by [`windows::SPEC_FILE_FLAG`] or a bare argument;
+/// both shapes are accepted on either platform, the flag arm matched first.
 fn read_spec(args: &[String]) -> Result<String, String> {
     match args {
         [flag, path, ..] if flag == windows::SPEC_FILE_FLAG => {
@@ -4669,6 +4665,55 @@ mod segmenter_pins {
             split_segments("echo a ;; echo b", ShellPlatform::Unix).is_err(),
             "grep: ;; outside case"
         );
+    }
+}
+
+#[cfg(test)]
+mod quote_pins {
+    use super::*;
+
+    #[test]
+    fn has_expansion_tracks_the_shell_quote_state() {
+        let rows: &[(&str, bool)] = &[
+            (r"'a\'$x", true),
+            (r#""it's $x""#, true),
+            (r#""$x""#, true),
+            (r#""`cmd`""#, true),
+            (r#""a\\$x""#, true),
+            (r"$'a b'", true),
+            (r"'$x'", false),
+            (r"'\$x'", false),
+            (r"\$x", false),
+            (r#""a\$x""#, false),
+        ];
+        for (word, expected) in rows {
+            assert_eq!(has_expansion(word), *expected, "{word:?}");
+        }
+    }
+
+    #[test]
+    fn unquote_word_unescapes_double_quotes_per_posix() {
+        let rows: &[(&str, &str)] = &[
+            (r#""a\"b""#, r#"a"b"#),
+            (r#""a\\b""#, r"a\b"),
+            (r#""a\$b""#, r"a$b"),
+            (r#""a\`b""#, r"a`b"),
+            (r#""a\.b""#, r"a\.b"),
+            ("\"a\\\nb\"", "ab"),
+            (r"'a\b'", r"a\b"),
+            (r"a\ b", "a b"),
+        ];
+        for (raw, expected) in rows {
+            assert_eq!(
+                unquote_word(raw, ShellPlatform::Unix).expect("literal"),
+                *expected,
+                "{raw:?}"
+            );
+        }
+        assert!(matches!(
+            unquote_word(r"'a\'$x", ShellPlatform::Unix),
+            Err(Fallback::UnresolvableOperand(_))
+        ));
     }
 }
 
