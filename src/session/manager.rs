@@ -87,6 +87,11 @@ pub(crate) struct PendingToolFrame {
     pub call_count: usize,
 }
 
+/// Load a prompt asset and fill its single placeholder with `value`.
+fn filled_prompt(asset: &str, key: &str, value: &str) -> String {
+    substitute(&load_prompt(asset), &[(key, value)])
+}
+
 /// Render the fixed system block a custom role's session opens with, right after the shared
 /// identity sentence: this folder and system, plus the media-delivery rule — a custom role may be
 /// granted the media tools and learns nothing from the built-in prompts. The role's own authorial
@@ -445,9 +450,10 @@ impl Session {
         if let Some(path) = &dump_path {
             summary.push_str("\n\n");
             let rendered_path = path.display().to_string();
-            summary.push_str(&substitute(
-                &load_prompt("context/summary_spill.md"),
-                &[("{{path}}", rendered_path.as_str())],
+            summary.push_str(&filled_prompt(
+                "context/summary_spill.md",
+                "{{path}}",
+                &rendered_path,
             ));
         }
         compacted.push(ChatMessage::system(summary));
@@ -655,9 +661,10 @@ impl Session {
         if matches!(role, Role::Manager)
             && let Some(plans) = fetch_plans_listing(ws).await
         {
-            msgs.push(ChatMessage::system(substitute(
-                &load_prompt("context/workspace_plans.md"),
-                &[("{{plans}}", &plans)],
+            msgs.push(ChatMessage::system(filled_prompt(
+                "context/workspace_plans.md",
+                "{{plans}}",
+                &plans,
             )));
         }
         // Assistant sessions carry the automation snapshot, the personal folder's shape, the
@@ -978,36 +985,41 @@ fn assistant_context_blocks(
 ) -> Vec<String> {
     let mut blocks = Vec::new();
     if let Some(lines) = render_automation_lines(automations) {
-        blocks.push(substitute(
-            &load_prompt("context/automations.md"),
-            &[("{{automations}}", &lines)],
+        blocks.push(filled_prompt(
+            "context/automations.md",
+            "{{automations}}",
+            &lines,
         ));
     }
     if let Some(lines) = personal_files {
-        blocks.push(substitute(
-            &load_prompt("context/personal_files.md"),
-            &[("{{folders}}", lines)],
+        blocks.push(filled_prompt(
+            "context/personal_files.md",
+            "{{folders}}",
+            lines,
         ));
     }
     if let Some(lines) = personal_notes {
-        blocks.push(substitute(
-            &load_prompt("context/personal_notes.md"),
-            &[("{{notes}}", lines)],
+        blocks.push(filled_prompt(
+            "context/personal_notes.md",
+            "{{notes}}",
+            lines,
         ));
     }
     if is_admin && let Some(lines) = render_workspace_lines(workspaces) {
-        blocks.push(substitute(
-            &load_prompt("context/workspaces.md"),
-            &[("{{workspaces}}", &lines)],
+        blocks.push(filled_prompt(
+            "context/workspaces.md",
+            "{{workspaces}}",
+            &lines,
         ));
     }
     if !custom_tools.is_empty() {
         blocks.push(custom_tools.to_string());
     }
     if is_admin && let Some(lines) = render_custom_role_lines(custom_roles) {
-        blocks.push(substitute(
-            &load_prompt("context/custom_roles.md"),
-            &[("{{roles}}", &lines)],
+        blocks.push(filled_prompt(
+            "context/custom_roles.md",
+            "{{roles}}",
+            &lines,
         ));
     }
     blocks
