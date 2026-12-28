@@ -26,15 +26,16 @@ Usage:
   mahbot trace --offset <bytes> [--length <bytes>]
 
 Flags:
-  --tail <lines>     The last <lines> lines of the record (default 100)
+  --tail <lines>     The last <lines> lines of the record (default {DEFAULT_TAIL_LINES})
   --offset <bytes>   A byte range starting at <bytes>
-  --length <bytes>   How many bytes from the offset (default 65536)
+  --length <bytes>   How many bytes from the offset (default {DEFAULT_LENGTH_BYTES})
   -h, --help         Print this help and exit
 
 The record is <storage root>/trace.log: how the service started, what panicked, what faulted and
 what it wrote to its own standard output and error. It is append-only and never rotated, so a read
 names the part it wants rather than taking the file whole: a tail is the last {mib} MiB of it, and a
-byte range is at most {mib} MiB. A flag's value is the token right after it, taken verbatim."
+byte range is at most {mib} MiB. A flag's value is the token right after it or, inline, after
+`--flag=`, taken verbatim."
     )
 }
 
@@ -93,8 +94,8 @@ pub fn run(args: &[String]) -> i32 {
 }
 
 /// Read this command's flag tail — the tokens after `trace` — with the grammar
-/// [`crate::cli::grammar`] owns: a value is VERBATIM, the very next token, and a refusal names the
-/// flag, never the value.
+/// [`crate::cli::grammar`] owns: a value is VERBATIM, the next token or inline after `--flag=`, and a
+/// refusal names the flag, never the value.
 fn parse(args: &[String]) -> Result<Asked, String> {
     let mut tail: Option<usize> = None;
     let mut offset: Option<u64> = None;

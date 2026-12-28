@@ -15,7 +15,7 @@
 //!
 //! A family also takes the CALLER's paths: relative to this command's directory, `~` against home,
 //! and a reference file that is missing or unreadable refused as misuse before anything is sent
-//! ([`caller_path`], [`resolve_embedded_paths`]).
+//! ([`caller_path`], [`resolve_embedded_paths`]) — an empty or http(s) value travels as written.
 
 pub(crate) mod grammar;
 pub(crate) mod instance;
@@ -261,8 +261,8 @@ fn family_syntax(family: &Family) -> String {
 
 #[derive(Clone, Copy)]
 pub(crate) struct Flag {
-    /// The tool's own argument name; the command-line spelling is derived from it (`ticket_id` →
-    /// `--ticket-id`), so a flag can never be spelled a way the tool does not read.
+    /// The tool's own argument name, except [`FlagKind::Destination`]'s `output_dir` — this command
+    /// line's own operand; the derived spelling (`ticket_id` → `--ticket-id`) always matches that name.
     pub(crate) arg: &'static str,
     pub(crate) kind: FlagKind,
     pub(crate) purpose: &'static str,
@@ -278,7 +278,7 @@ const fn flag(arg: &'static str, kind: FlagKind, purpose: &'static str) -> Flag 
 /// IS what that file holds. A kind whose value names a path also RESOLVES it (see [`caller_path`]):
 /// a `Path` its one value, a `PathList` every entry, a `Structured` every string its fields name, a
 /// `Directory` its folder — and an `UncheckedPath` and an `AddressOrPath` too, minus the proof it
-/// is there.
+/// is there; an empty or http(s) value travels as written.
 #[derive(Clone, Copy)]
 pub(crate) enum FlagKind {
     Value,
@@ -286,8 +286,8 @@ pub(crate) enum FlagKind {
     /// `@`, like an npm package name (`--target @scope/server`).
     Text,
     /// One value per occurrence that NAMES A FILE here (`--path report.pdf`), resolved before it is
-    /// sent: a relative one in the directory this command was run in, `~` against home. It must
-    /// also be readable, which is the caller's misuse.
+    /// sent — a relative one against this command's directory, `~` against home — and readable,
+    /// which is the caller's misuse; empty or http(s) values travel as written.
     Path,
     /// One path per occurrence that NEED NOT BE THERE YET — a destination the operation creates, or
     /// a folder whose contents are its input. No `@<file>` form.
@@ -297,7 +297,7 @@ pub(crate) enum FlagKind {
     /// [`UncheckedPath`](Self::UncheckedPath) does.
     AddressOrPath,
     /// One DIRECTORY per occurrence (`--path ./proj`): resolved as [`Path`](Self::Path) is, and it
-    /// must be there — a typo is misuse here. No `@<file>` form.
+    /// must be there — a typo is misuse here, empty or http(s) excepted. No `@<file>` form.
     Directory,
     /// One NUMBER per occurrence (`--limit 5`). A value that is no JSON number travels as text,
     /// so the tool's own refusal is what the caller gets.
@@ -2000,7 +2000,7 @@ fn caller_address_or_path(value: &str) -> String {
 /// A REFERENCE path a flag names, as the caller meant it and checked: resolved like every path
 /// ([`resolve_against_cwd`]), and the material must be THERE, readable and a REGULAR file. The
 /// product reads it with no timeout, so a pipe would hold the daemon forever. Missing or unreadable
-/// is misuse.
+/// is misuse; an empty or http(s) value travels as written ([`names_no_path`]).
 fn caller_path(flag: &Flag, value: &str) -> Result<String, String> {
     if names_no_path(value) {
         return Ok(value.to_string());
@@ -2026,7 +2026,7 @@ fn caller_path(flag: &Flag, value: &str) -> Result<String, String> {
 }
 
 /// A DIRECTORY a flag names: resolved like every path ([`resolve_against_cwd`]), and it must be
-/// there and be a directory — a typo is misuse.
+/// there and be a directory — a typo is misuse; an empty or http(s) value travels as written.
 fn caller_directory(flag: &Flag, value: &str) -> Result<String, String> {
     if names_no_path(value) {
         return Ok(value.to_string());
@@ -2194,12 +2194,11 @@ const OUTPUT_HELP: &str = "\nOutput:\n  stdout  the product's answer, word for w
 
 /// How a value may be given from a file — shared by the family and operation helps, because the
 /// form belongs to this command line rather than to any family's flags.
-const VALUE_FILE_HELP: &str = "\nValues:\n  A text value, a list or a structure may also be given \
-     from a FILE by writing `@<file>`: a text value is the file's whole text (without one trailing \
-     line break), while a list and a structure must hold JSON there. Write `./@…` for a value that \
-     itself begins with `@` — the `./` is dropped and no file is read. A flag whose value names a \
-     file or a directory itself — any path flag, `--path` and `--output-dir` among them — takes no \
-     file form.\n";
+const VALUE_FILE_HELP: &str = "\nValues:\n  A plain value, a list, a path list or a structure may \
+     also be given from a FILE by writing `@<file>`: a plain value is the file's whole text (without \
+     one trailing line break), while a list, a path list and a structure must hold JSON there. \
+     Write `./@…` for a value that itself begins with `@` — the `./` is dropped and no file is read. \
+     Every other kind takes no file form: a single path and the destination among them.\n";
 
 fn producing_help() -> String {
     let mut out = String::from("\nWhere produced files go:\n");
@@ -2212,7 +2211,7 @@ fn producing_help() -> String {
          path this command takes as a flag — the destination, a reference file, and every path a \
          value carries, a structured value's own included — is resolved where this command runs: a \
          relative one in the directory it was run in, and `~` against your home directory. A path \
-         that names a reference file must be there and readable.\n",
+         that names a reference file must be there and readable unless empty or an http(s) address.\n",
     );
     out
 }
@@ -2258,9 +2257,9 @@ fn family_help(family: &Family) -> String {
                 out.push_str(&producing_help());
             }
             out.push_str(if produces_files(family) {
-                "\nFlags:\n  The destination above applies to every operation; every other flag \
-                 belongs to the operation whose argument it names.\n\n  -h, --help  Print this \
-                 help and exit\n"
+                "\nFlags:\n  The destination above applies to every operation that carries the \
+                 destination flag; every other flag belongs to the operation whose argument it \
+                 names.\n\n  -h, --help  Print this help and exit\n"
             } else {
                 "\nFlags:\n  None are common to every operation: a flag belongs to the operation \
                  whose argument it names.\n\n  -h, --help  Print this help and exit\n"
@@ -2972,7 +2971,10 @@ fn chat_help() -> String {
     let mut out =
         String::from("mahbot chat — read and send the user's chat in the RUNNING product\n");
     out.push_str(&running_contract_help(""));
-    out.push_str(
+    let admin = crate::users::ADMIN_USER_NAME;
+    let (default_limit, max_limit) = (crate::chat::DEFAULT_LIMIT, crate::chat::MAX_LIMIT);
+    let _ = write!(
+        out,
         "\nUsage: mahbot chat history [--user <name>] [--limit N] [--before <id>] \
          [--after <id>] [--thread <id>]\n       \
          mahbot chat state [--user <name>]\n       \
@@ -2982,19 +2984,16 @@ fn chat_help() -> String {
          [--idempotency-key <key>] <text...>\n\n\
          `history` reads the user's visible log, `state` reports whether a turn is running and \
          what is active, and `send as` delivers a message from the user to their assistant while \
-         `send to` delivers one to the user from the system. `--user` defaults to `admin`.\n",
-    );
-    out.push_str(
-        "\nOperations:\n  \
-         history                  The user's visible log, oldest first; default the last 30\n  \
+         `send to` delivers one to the user from the system. `--user` defaults to `{admin}`.\n\n\
+         Operations:\n  \
+         history                  The user's visible log, oldest first; default the last {default_limit}\n  \
          state                    The chat state: turn, active rows, live agents and counters\n  \
          send as                  Send a message as the user to their assistant\n  \
-         send to                  Send a message to the user from the system\n",
-    );
-    out.push_str(
-        "\nFlags:\n  \
-         --user <name>            The account whose chat is read or sent to; default `admin`\n  \
-         --limit N                history: at most N rows, 1 to 1000; default 30\n  \
+         send to                  Send a message to the user from the system\n\n\
+         Flags:\n  \
+         --user <name>            The account whose chat is read or sent to; default `{admin}`\n  \
+         --limit N                history: at most N rows, 1 to {max_limit}; default \
+         {default_limit}\n  \
          --before <id>            history: rows before the message with this id\n  \
          --after <id>             history: rows after the message with this id\n  \
          --thread <id>            history: one thread, any row of it\n  \
@@ -3003,7 +3002,7 @@ fn chat_help() -> String {
          <text...>                send: the message text — the remaining tokens joined by a \
          space; a leading `--` ends the flags; a relative path inside a media marker resolves \
          where this command runs\n  \
-         -h, --help               Print this help and exit\n",
+         -h, --help               Print this help and exit\n"
     );
     out.push_str(exit_class_help());
     out.push_str(OUTPUT_HELP);

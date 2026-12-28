@@ -83,10 +83,10 @@ pub(crate) async fn execute(call: CallRequest) -> CallReply {
     let user_name = crate::users::ADMIN_USER_NAME.to_string();
     let channel = crate::cli::channel_for_tool(&call.tool).to_string();
     let tracking = Some(crate::agent::registry::AgentTracking {
-        role: "cli".to_string(),
+        role: super::ROLE.to_string(),
         ticket: String::new(),
     });
-    let agent_id = Some("cli".to_string());
+    let agent_id = Some(super::ROLE.to_string());
 
     let args = call.args.clone();
     let started = Instant::now();
@@ -321,8 +321,8 @@ async fn carry_out<T>(
 ) -> Result<T, String> {
     let span = tracing::info_span!(
         "agent",
-        agent_id = %"cli",
-        role = %"cli",
+        agent_id = %super::ROLE,
+        role = %super::ROLE,
         workspace = %ws.name
     );
     match AssertUnwindSafe(operation)
@@ -371,8 +371,8 @@ fn record_operation(
     crate::telemetry::enqueue(crate::telemetry::TelemetryRecord::ToolCalls(
         crate::telemetry::ToolCallBatch {
             source: crate::stats::CallSource::CommandLine,
-            agent_id: "cli".to_string(),
-            role: "cli".to_string(),
+            agent_id: super::ROLE.to_string(),
+            role: super::ROLE.to_string(),
             workspace: workspace_path.to_string(),
             recorded_at: crate::db::now(),
             records: vec![record],
