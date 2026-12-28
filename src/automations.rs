@@ -1,7 +1,9 @@
-//! Automation persistence and fire routing for the Assistant session: the `automations` tool's
-//! three actions and the periodic sweep that routes due automations back into the Assistant's own
-//! session as user-role messages. An automation optionally carries a [`StoredTrigger`] — one tool
-//! plus its arguments, run at fire time as the owner in the owner's personal workspace.
+//! Automation persistence and fire routing: the `automations` tool's three actions and the periodic
+//! sweep that fires due automations. A plain automation routes into the owner's Assistant session
+//! as a user-role message; a role-addressed one goes through [`fire_custom_role_automation`] into
+//! the custom role's conversation or a fresh role-run. An automation optionally carries a
+//! [`StoredTrigger`] — one tool plus its arguments, run at fire time as the owner in the owner's
+//! personal workspace.
 
 use std::collections::HashSet;
 use std::fmt::Write as _;
@@ -85,7 +87,7 @@ impl Automation {
 
     /// The schedule as the listing surfaces show it: the kind, plus the daily local time or periodic
     /// interval when recorded.
-    pub(crate) fn schedule_label(&self) -> String {
+    fn schedule_label(&self) -> String {
         if let Some(time) = &self.daily_time {
             return format!("{} at {time} local", self.kind);
         }
@@ -127,7 +129,7 @@ pub(crate) enum Schedule {
     Daily(String),
 }
 
-/// The custom role an automation is addressed to (none wakes the Assistant, as before).
+/// The custom role an automation is addressed to (none wakes the Assistant).
 pub(crate) struct AutomationTarget {
     pub role: String,
     pub identifier: Option<String>,
@@ -663,24 +665,17 @@ fn owner_workspace(automation: &Automation) -> String {
         .unwrap_or_else(|| crate::users::personal_workspace_name(&automation.user_name))
 }
 
-/// The owner conversation a notification row is addressed to, inside `tx`: every role-addressed
-/// automation routes through [`fire_custom_role_automation`] instead.
-async fn notification_target_tx(
-    tx: &crate::db::TxGuard<'_>,
-    automation: &Automation,
-) -> Result<crate::conversations::Conversation> {
-    crate::agent_messages::assistant_conversation_tx(tx, &automation.user_name).await
-}
-
-/// Insert an automation notice into its owner's conversation inside `tx`; returns the conversation
-/// id to wake after commit.
+/// Insert an automation notice into its owner's Assistant conversation inside `tx`; returns the
+/// conversation id to wake after commit. Every role-addressed automation routes through
+/// [`fire_custom_role_automation`] instead.
 async fn insert_notification_tx(
     tx: &crate::db::TxGuard<'_>,
     automation: &Automation,
     content: String,
 ) -> Result<String> {
     let workspace = owner_workspace(automation);
-    let target = notification_target_tx(tx, automation).await?;
+    let target =
+        crate::agent_messages::assistant_conversation_tx(tx, &automation.user_name).await?;
     let message = crate::agent_messages::NewMessage::new(
         target.id.clone(),
         crate::agent_messages::user_sender(&automation.user_name),
@@ -969,6 +964,7 @@ fn fire_trigger_automation(automation: &Automation, trigger: &StoredTrigger, mis
 /// What one trigger evaluation produced. **A failed [`Self::Ran`] check and a [`Self::Broken`] check
 /// each take an automation with them, and only a fact about the check itself may produce either** —
 /// its name, its entitlement, its arguments, or its own exit status.
+#[derive(Clone)]
 enum TriggerOutcome {
     /// The check ran and reported nothing at all — the automation stays armed, nothing is
     /// delivered.
@@ -1250,35 +1246,15 @@ async fn settle_trigger_attempt(
     }
     let remove = matches!(&outcome, TriggerOutcome::Ran(run) if !run.success)
         || matches!(&outcome, TriggerOutcome::Broken(_));
-    let content_none = if remove {
-        None
-    } else {
-        trigger_notification(automation, trigger, &outcome, None, missed)
-    };
-    let content_removed = if remove {
-        trigger_notification(automation, trigger, &outcome, Some(&Ok(())), missed)
-    } else {
-        None
-    };
-    let content_failed = if remove {
-        trigger_notification(
-            automation,
-            trigger,
-            &outcome,
-            Some(&Err(anyhow::anyhow!("the automation removal failed"))),
-            missed,
-        )
-    } else {
-        None
-    };
     let now = db::now();
     let conn = &crate::session::store().conn;
     let automation = automation.clone();
+    let trigger = trigger.clone();
+    let outcome = outcome.clone();
     let wake_target = crate::db::write_tx(conn, move |tx| {
         let automation = automation.clone();
-        let content_none = content_none.clone();
-        let content_removed = content_removed.clone();
-        let content_failed = content_failed.clone();
+        let trigger = trigger.clone();
+        let outcome = outcome.clone();
         let now = now.clone();
         Box::pin(async move {
             let deletion = if remove {
@@ -1289,13 +1265,10 @@ async fn settle_trigger_attempt(
             // The notification and the state advance commit together: a crash can neither replay
             // the report nor lose it. The advance runs even when removal failed, so a failed or
             // broken check moves on rather than re-notifying every sweep.
-            let content = match &deletion {
-                Some(Ok(())) => content_removed,
-                Some(Err(_)) => content_failed,
-                None => content_none,
-            };
             let mut wake_target = None;
-            if let Some(content) = content {
+            if let Some(content) =
+                trigger_notification(&automation, &trigger, &outcome, deletion.as_ref(), missed)
+            {
                 wake_target = Some(insert_notification_tx(tx, &automation, content).await?);
             }
             if !matches!(deletion, Some(Ok(()))) {
@@ -1696,12 +1669,7 @@ mod tests {
     #[test]
     fn automation_list_line_includes_schedule_trigger_and_role_target() {
         let mut automation = sample_automation();
-        automation.trigger = Some(StoredTrigger::Tool(Trigger {
-            tool: "read".to_string(),
-            args: serde_json::Map::new(),
-            builtin: true,
-            entitled_by_role: None,
-        }));
+        automation.trigger = Some(StoredTrigger::Tool(read_trigger()));
         automation.role = Some("qa".to_string());
         automation.identifier = Some("branch".to_string());
         automation.workspace = Some("personal:admin".to_string());
@@ -1780,14 +1748,7 @@ mod tests {
             .await
             .unwrap();
         assert!(!listed.iter().any(|a| a.id == automation.id));
-        store()
-            .conn
-            .execute(
-                "DELETE FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .unwrap();
+        delete_automation(&automation.id).await;
     }
 
     #[tokio::test]
@@ -1834,45 +1795,27 @@ mod tests {
             .await
             .unwrap();
         assert!(!listed.iter().any(|a| a.id == automation.id));
-        store()
-            .conn
-            .execute(
-                "DELETE FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::custom_role::store()
-            .conn
-            .execute(
-                "DELETE FROM custom_roles WHERE name = ?1",
-                db::params![role_name.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                db::params![automation.session_id.as_str()],
-            )
-            .await
-            .unwrap();
+        delete_automation(&automation.id).await;
+        delete_custom_role(&role_name).await;
+        delete_conversation(&automation.session_id).await;
     }
 
-    /// An armed trigger automation owned by the admin Assistant.
-    async fn trigger_automation(text: &str) -> (Automation, StoredTrigger) {
-        let trigger = Trigger {
+    fn read_trigger() -> Trigger {
+        Trigger {
             tool: "read".to_string(),
             args: serde_json::Map::new(),
             builtin: true,
             entitled_by_role: None,
-        };
+        }
+    }
+
+    /// An armed trigger automation owned by the admin Assistant.
+    async fn trigger_automation(text: &str) -> (Automation, StoredTrigger) {
         let automation = add_automation(
             crate::users::ADMIN_USER_NAME,
             text,
             Schedule::Periodic(60),
-            Some(trigger),
+            Some(read_trigger()),
             None,
         )
         .await
@@ -1909,32 +1852,93 @@ mod tests {
             .expect("read the owner's rows")
     }
 
-    async fn cleanup_automation(automation: &Automation) {
-        let conn = &crate::session::store().conn;
-        conn.execute(
-            "DELETE FROM messages WHERE addressee = ?1",
-            db::params![automation.session_id.as_str()],
-        )
-        .await
-        .expect("delete owner rows");
-        conn.execute(
-            "DELETE FROM automations WHERE id = ?1",
-            db::params![automation.id.as_str()],
-        )
-        .await
-        .expect("delete automation");
-        conn.execute(
-            "DELETE FROM conversations WHERE id = ?1",
-            db::params![automation.session_id.as_str()],
-        )
-        .await
-        .expect("delete owner conversation");
+    async fn delete_automation(id: &str) {
+        store()
+            .conn
+            .execute("DELETE FROM automations WHERE id = ?1", db::params![id])
+            .await
+            .expect("delete automation");
+    }
+
+    async fn delete_message(id: i64) {
+        crate::session::store()
+            .conn
+            .execute("DELETE FROM messages WHERE id = ?1", db::params![id])
+            .await
+            .expect("delete message");
+    }
+
+    async fn message_ids(conversation_id: &str) -> HashSet<i64> {
+        crate::session::store()
+            .conn
+            .query(
+                "SELECT id FROM messages WHERE addressee = ?1",
+                db::params![conversation_id],
+            )
+            .await
+            .expect("read message ids")
+            .iter()
+            .filter_map(|row| row.get::<i64>(0).ok())
+            .collect()
+    }
+
+    /// Delete the messages a test added to a conversation, leaving any pre-existing rows alone.
+    async fn delete_messages_since(conversation_id: &str, before: &HashSet<i64>) {
+        for id in message_ids(conversation_id).await {
+            if !before.contains(&id) {
+                delete_message(id).await;
+            }
+        }
+    }
+
+    async fn delete_conversation(id: &str) {
+        crate::session::store()
+            .conn
+            .execute("DELETE FROM conversations WHERE id = ?1", db::params![id])
+            .await
+            .expect("delete conversation");
+    }
+
+    async fn delete_conversation_named(name: &str) {
+        crate::session::store()
+            .conn
+            .execute(
+                "DELETE FROM conversations WHERE name = ?1",
+                db::params![name],
+            )
+            .await
+            .expect("delete named conversation");
+    }
+
+    async fn delete_custom_role(name: &str) {
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "DELETE FROM custom_roles WHERE name = ?1",
+                db::params![name],
+            )
+            .await
+            .expect("delete custom role");
+    }
+
+    async fn delete_workspace(name: &str) {
+        crate::workspace::store()
+            .conn
+            .execute("DELETE FROM workspaces WHERE name = ?1", db::params![name])
+            .await
+            .expect("delete workspace");
+    }
+
+    async fn cleanup_automation(automation: &Automation, before: &HashSet<i64>) {
+        delete_messages_since(&automation.session_id, before).await;
+        delete_automation(&automation.id).await;
     }
 
     #[tokio::test]
     async fn a_failed_check_notifies_and_soft_deletes_the_automation() {
         let _lock = crate::util::test::lock_and_init_test_stores().await;
         let (automation, trigger) = trigger_automation("watch the build").await;
+        let before = message_ids(&automation.session_id).await;
         let outcome = TriggerOutcome::Ran(ProgramOutcome {
             success: false,
             detail: "exit status 2".to_string(),
@@ -1963,13 +1967,14 @@ mod tests {
             status, "removed",
             "a failed check soft-deletes the automation"
         );
-        cleanup_automation(&automation).await;
+        cleanup_automation(&automation, &before).await;
     }
 
     #[tokio::test]
     async fn a_broken_check_notifies_and_soft_deletes_the_automation() {
         let _lock = crate::util::test::lock_and_init_test_stores().await;
         let (automation, trigger) = trigger_automation("watch the build").await;
+        let before = message_ids(&automation.session_id).await;
         let outcome =
             TriggerOutcome::Broken("the tool \"gone\" is no longer available".to_string());
         settle_trigger_attempt(&automation, &trigger, outcome, false)
@@ -1992,13 +1997,14 @@ mod tests {
             status, "removed",
             "a broken check soft-deletes the automation"
         );
-        cleanup_automation(&automation).await;
+        cleanup_automation(&automation, &before).await;
     }
 
     #[tokio::test]
     async fn an_unfinished_check_retries_and_warns_once_after_three_attempts() {
         let _lock = crate::util::test::lock_and_init_test_stores().await;
         let (automation, trigger) = trigger_automation("watch the build").await;
+        let before = message_ids(&automation.session_id).await;
         let mut current = automation.clone();
         for attempt in 1..=UNFINISHED_NOTICE_ATTEMPTS {
             settle_trigger_attempt(&current, &trigger, TriggerOutcome::Unfinished, false)
@@ -2020,13 +2026,14 @@ mod tests {
         }
         let status = automation_status(&automation.id).await;
         assert_eq!(status, "active", "an unfinished check stays armed");
-        cleanup_automation(&automation).await;
+        cleanup_automation(&automation, &before).await;
     }
 
     #[tokio::test]
     async fn a_late_report_says_the_firing_was_missed() {
         let _lock = crate::util::test::lock_and_init_test_stores().await;
         let (automation, trigger) = trigger_automation("watch the build").await;
+        let before = message_ids(&automation.session_id).await;
         settle_trigger_attempt(&automation, &trigger, TriggerOutcome::Unfinished, false)
             .await
             .expect("defer once");
@@ -2048,20 +2055,12 @@ mod tests {
             after.unfinished_attempts, 0,
             "the report clears the retries"
         );
-        cleanup_automation(&automation).await;
+        cleanup_automation(&automation, &before).await;
     }
 
     #[test]
     fn an_answered_check_notice_has_one_blank_line_before_the_answer() {
-        let (automation, trigger) = (
-            sample_automation(),
-            StoredTrigger::Tool(Trigger {
-                tool: "read".to_string(),
-                args: serde_json::Map::new(),
-                builtin: true,
-                entitled_by_role: None,
-            }),
-        );
+        let (automation, trigger) = (sample_automation(), StoredTrigger::Tool(read_trigger()));
         let notice = trigger_notification(
             &automation,
             &trigger,
@@ -2078,16 +2077,26 @@ mod tests {
     }
 
     #[test]
-    fn a_silent_check_and_a_stopped_run_deliver_nothing() {
-        let (automation, trigger) = (
-            sample_automation(),
-            StoredTrigger::Tool(Trigger {
-                tool: "read".to_string(),
-                args: serde_json::Map::new(),
-                builtin: true,
-                entitled_by_role: None,
-            }),
+    fn a_failed_removal_is_reported_in_the_notice() {
+        let automation = sample_automation();
+        let trigger = StoredTrigger::Tool(read_trigger());
+        let notice = trigger_notification(
+            &automation,
+            &trigger,
+            &TriggerOutcome::Broken("gone".to_string()),
+            Some(&Err(anyhow::anyhow!("the automation removal failed"))),
+            false,
+        )
+        .expect("a notice");
+        assert!(
+            notice.contains("attempt to delete this automation FAILED"),
+            "{notice}"
         );
+    }
+
+    #[test]
+    fn a_silent_check_and_a_stopped_run_deliver_nothing() {
+        let (automation, trigger) = (sample_automation(), StoredTrigger::Tool(read_trigger()));
         assert!(
             trigger_notification(&automation, &trigger, &TriggerOutcome::Silent, None, false)
                 .is_none()
@@ -2142,15 +2151,14 @@ mod tests {
             .clone()
             .expect("the resolved folder name");
         crate::util::test::create_test_workspace(&ws_name, &ws_name).await;
-        fire_custom_role_automation(&automation).await.unwrap();
-        let admin = crate::conversations::find_named(
-            &crate::session::store().conn,
+        let admin = crate::conversations::ensure_named(
             &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
                 .account(crate::users::ADMIN_USER_NAME),
         )
         .await
-        .unwrap()
-        .expect("the admin assistant conversation");
+        .unwrap();
+        let before = message_ids(&admin.id).await;
+        fire_custom_role_automation(&automation).await.unwrap();
         let notices = crate::agent_messages::rows_for(&crate::session::store().conn, &admin.id)
             .await
             .unwrap();
@@ -2162,46 +2170,11 @@ mod tests {
         );
         let status = automation_status(&automation.id).await;
         assert_eq!(status, "active", "a periodic automation stays armed");
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM messages WHERE addressee = ?1",
-                db::params![admin.id.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM workspaces WHERE name = ?1",
-                db::params![ws_name.as_str()],
-            )
-            .await
-            .unwrap();
-        store()
-            .conn
-            .execute(
-                "DELETE FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::custom_role::store()
-            .conn
-            .execute(
-                "DELETE FROM custom_roles WHERE name = ?1",
-                db::params![role_name.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                db::params![automation.session_id.as_str()],
-            )
-            .await
-            .unwrap();
+        delete_messages_since(&admin.id, &before).await;
+        delete_workspace(&ws_name).await;
+        delete_automation(&automation.id).await;
+        delete_custom_role(&role_name).await;
+        delete_conversation(&automation.session_id).await;
     }
 
     #[tokio::test]
@@ -2252,52 +2225,17 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(rows.len(), 1, "the firing started one role run");
+        let message_id: i64 = rows[0].get(0).unwrap();
         let run_id: String = rows[0].get(1).unwrap();
         let run_rows = crate::agent_messages::rows_for(&crate::session::store().conn, &run_id)
             .await
             .unwrap();
         assert_eq!(run_rows.len(), 1);
         assert_eq!(run_rows[0].text, "go");
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM messages WHERE addressee = ?1",
-                db::params![run_id.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                db::params![run_id.as_str()],
-            )
-            .await
-            .unwrap();
-        store()
-            .conn
-            .execute(
-                "DELETE FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::custom_role::store()
-            .conn
-            .execute(
-                "DELETE FROM custom_roles WHERE name = ?1",
-                db::params![role_name.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                db::params![automation.session_id.as_str()],
-            )
-            .await
-            .unwrap();
+        delete_message(message_id).await;
+        delete_conversation(&run_id).await;
+        delete_automation(&automation.id).await;
+        delete_custom_role(&role_name).await;
     }
 
     #[tokio::test]
@@ -2314,6 +2252,7 @@ mod tests {
         .await
         .unwrap();
         let taken = format!("taken_{suffix}");
+        let later = format!("later_{suffix}");
         crate::conversations::create(
             &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
                 .name(&taken)
@@ -2348,7 +2287,7 @@ mod tests {
             None,
             Some(AutomationTarget {
                 role: role_name.clone(),
-                identifier: Some(format!("later_{suffix}")),
+                identifier: Some(later.clone()),
                 workspace: None,
             }),
         )
@@ -2356,23 +2295,22 @@ mod tests {
         .unwrap();
         crate::conversations::create(
             &crate::conversations::NewConversation::new(crate::conversations::Kind::Branch)
-                .name(&format!("later_{suffix}"))
+                .name(&later)
                 .account(crate::users::ADMIN_USER_NAME)
                 .workspace("ws"),
         )
         .await
         .unwrap();
-        fire_custom_role_automation(&automation).await.unwrap();
-        let status = automation_status(&automation.id).await;
-        assert_eq!(status, "removed", "the collided automation is removed");
-        let assistant = crate::conversations::find_named(
-            &crate::session::store().conn,
+        let assistant = crate::conversations::ensure_named(
             &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
                 .account(crate::users::ADMIN_USER_NAME),
         )
         .await
-        .unwrap()
-        .expect("the admin assistant conversation");
+        .unwrap();
+        let before = message_ids(&assistant.id).await;
+        fire_custom_role_automation(&automation).await.unwrap();
+        let status = automation_status(&automation.id).await;
+        assert_eq!(status, "removed", "the collided automation is removed");
         let notices = crate::agent_messages::rows_for(&crate::session::store().conn, &assistant.id)
             .await
             .unwrap();
@@ -2380,38 +2318,11 @@ mod tests {
             notices.iter().any(|row| row.text.contains("already taken")),
             "the owner is told about the refusal"
         );
-        // The admin assistant conversation is shared with other tests: remove the notice rows this
-        // test placed in it.
-        for row in &notices {
-            crate::session::store()
-                .conn
-                .execute("DELETE FROM messages WHERE id = ?1", db::params![row.id])
-                .await
-                .unwrap();
-        }
-        store()
-            .conn
-            .execute(
-                "DELETE FROM automations WHERE id = ?1",
-                db::params![automation.id.as_str()],
-            )
-            .await
-            .unwrap();
-        crate::session::store()
-            .conn
-            .execute(
-                "DELETE FROM conversations WHERE name IN (?1, ?2)",
-                db::params![taken.as_str(), format!("later_{suffix}").as_str()],
-            )
-            .await
-            .unwrap();
-        crate::custom_role::store()
-            .conn
-            .execute(
-                "DELETE FROM custom_roles WHERE name = ?1",
-                db::params![role_name.as_str()],
-            )
-            .await
-            .unwrap();
+        delete_messages_since(&assistant.id, &before).await;
+        delete_automation(&automation.id).await;
+        delete_conversation(&automation.session_id).await;
+        delete_conversation_named(&taken).await;
+        delete_conversation_named(&later).await;
+        delete_custom_role(&role_name).await;
     }
 }

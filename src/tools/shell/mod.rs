@@ -1535,6 +1535,7 @@ async fn leftover_result(
 /// Outcome of a direct program run, used by trigger-armed automations to decide whether a check
 /// reported anything. `output` is stdout+stderr after ANSI stripping, without the pipeline's
 /// annotations. `has_output` reads the streams themselves: whitespace alone is still output.
+#[derive(Clone)]
 pub(crate) struct ProgramOutcome {
     pub success: bool,
     /// How the run ended, e.g. `exit status 2` or `timed out after 600s`.
