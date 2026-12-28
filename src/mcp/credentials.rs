@@ -236,16 +236,22 @@ pub(crate) async fn write_tokens(
     Ok(true)
 }
 
-/// Delete one field, if `owner` still holds the connection: a sign-in clears the static token it
-/// replaced.
-pub(crate) async fn clear_field(owner: &super::store::WriteClaim, field: &str) -> Result<bool> {
+/// Delete `fields`, if `owner` still holds the connection.
+async fn clear_keys(owner: &super::store::WriteClaim, fields: &[&str]) -> Result<bool> {
     if !super::store::claim_holds(owner).await {
         return Ok(false);
     }
-    config_db::store()
-        .delete_kv(&key(owner.name(), field))
-        .await?;
+    let store = config_db::store();
+    for field in fields {
+        store.delete_kv(&key(owner.name(), field)).await?;
+    }
     Ok(true)
+}
+
+/// Delete one field, if `owner` still holds the connection: a sign-in clears the static token it
+/// replaced.
+pub(crate) async fn clear_field(owner: &super::store::WriteClaim, field: &str) -> Result<bool> {
+    clear_keys(owner, &[field]).await
 }
 
 /// The OAuth fields a sign-out drops, in the order [`clear_all`] deletes them.
@@ -261,17 +267,13 @@ pub(crate) async fn clear_all(
     owner: &super::store::WriteClaim,
     env_keys: &[String],
 ) -> Result<bool> {
-    if !super::store::claim_holds(owner).await {
+    let mut fields = vec!["token", "client_id", "client_secret"];
+    fields.extend(OAUTH_FIELDS);
+    if !clear_keys(owner, &fields).await? {
         return Ok(false);
     }
     let server = owner.name();
     let store = config_db::store();
-    for field in ["token", "client_id", "client_secret"]
-        .into_iter()
-        .chain(OAUTH_FIELDS)
-    {
-        store.delete_kv(&key(server, field)).await?;
-    }
     for variable in env_keys {
         store.delete_kv(&env_key(server, variable)).await?;
     }
@@ -281,14 +283,7 @@ pub(crate) async fn clear_all(
 /// Drop the OAuth tokens and their metadata, leaving a static token and the client registration
 /// alone. A background caller passes its claim, so a sign-out that landed meanwhile stands.
 pub(crate) async fn clear_tokens(owner: &super::store::WriteClaim) -> Result<bool> {
-    if !super::store::claim_holds(owner).await {
-        return Ok(false);
-    }
-    let store = config_db::store();
-    for field in OAUTH_FIELDS {
-        store.delete_kv(&key(owner.name(), field)).await?;
-    }
-    Ok(true)
+    clear_keys(owner, &OAUTH_FIELDS).await
 }
 
 #[cfg(test)]

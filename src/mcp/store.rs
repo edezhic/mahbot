@@ -203,7 +203,10 @@ impl ServerRow {
 
     #[must_use]
     pub(crate) fn enabled_tool_count(&self) -> usize {
-        self.enabled_tools().len()
+        self.tools
+            .iter()
+            .filter(|tool| !self.disabled_tools.contains(&tool.name))
+            .count()
     }
 }
 
@@ -339,10 +342,6 @@ impl McpServerStore {
         self.get(name)
             .await?
             .ok_or_else(|| anyhow::anyhow!("no MCP server named '{name}'"))
-    }
-
-    pub(crate) async fn exists(&self, name: &str) -> Result<bool> {
-        Ok(self.get(name).await?.is_some())
     }
 
     /// Insert a new connection, or replace the target, arguments and environment of an existing one
@@ -527,18 +526,11 @@ impl McpServerStore {
     pub(crate) async fn reset_after_restart(&self) -> Result<()> {
         self.conn
             .execute(
-                "UPDATE mcp_servers SET state = ?1, last_error = NULL WHERE state = ?2",
+                "UPDATE mcp_servers SET state = ?1, last_error = NULL \
+                 WHERE state = ?2 OR (state = ?3 AND kind = ?4)",
                 db::params![
                     ServerState::NotStarted.as_str(),
-                    ServerState::Connected.as_str()
-                ],
-            )
-            .await?;
-        self.conn
-            .execute(
-                "UPDATE mcp_servers SET state = ?1, last_error = NULL WHERE state = ?2 AND kind = ?3",
-                db::params![
-                    ServerState::NotStarted.as_str(),
+                    ServerState::Connected.as_str(),
                     ServerState::AwaitingSignIn.as_str(),
                     ServerKind::Local.as_str(),
                 ],
@@ -710,6 +702,15 @@ mod tests {
         let row = store().get(name).await.expect("read").expect("present");
         assert_eq!(row.state, ServerState::NotStarted);
         assert!(row.disabled_tools.contains(&"t".to_string()));
+
+        store()
+            .set_state(&owner(name), ServerState::Connected, Some("gone"))
+            .await
+            .expect("connected");
+        store().reset_after_restart().await.expect("reset");
+        let row = store().get(name).await.expect("read").expect("present");
+        assert_eq!(row.state, ServerState::NotStarted);
+        assert!(row.last_error.is_none());
 
         store()
             .set_state(&owner(name), ServerState::AwaitingSignIn, None)

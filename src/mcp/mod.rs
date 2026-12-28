@@ -65,8 +65,8 @@ pub(crate) fn sign_in_command(server: &str) -> String {
     format!("`mahbot mcp login --server {server}`")
 }
 
-/// The sentence every surface opens with while a connection awaits sign-in; a scheduled check reads
-/// it, so the wording is fixed.
+/// The sentence every surface opens with while a connection awaits sign-in; scripts match on it, so
+/// the wording is fixed.
 #[must_use]
 pub(crate) fn sign_in_required(server: &str) -> String {
     format!(

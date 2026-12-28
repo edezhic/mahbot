@@ -248,7 +248,7 @@ impl McpTool {
         let name = required(args, "server")?;
         validate_name(name)?;
         anyhow::ensure!(
-            !store::store().exists(name).await?,
+            store::store().get(name).await?.is_none(),
             "an MCP server named '{name}' already exists — use `update` to change it"
         );
         let target = required(args, "target")?;

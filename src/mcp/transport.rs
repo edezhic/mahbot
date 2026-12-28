@@ -140,7 +140,7 @@ pub(crate) fn local_invocation(target: &str, args: &[String]) -> Result<LocalInv
             args: args.to_vec(),
         });
     }
-    // A target naming `bun` uses the product's managed runtime.
+    // A target naming `bun` not found on PATH uses the product's managed runtime.
     if first == "bun"
         && let Some(bun) = crate::tools::bun::bun_binary_path()
     {
