@@ -214,7 +214,7 @@ type CompletePendingToolCallsFuture<'a> =
 /// trigger. The `data:image/` pre-gate keeps the scan cheap and is a deliberate superset.
 fn session_image_marker_count(history: &[ChatMessage]) -> usize {
     crate::session::image_cap::user_image_values(history)
-        .filter(|value| value.starts_with("data:image/"))
+        .filter(|value| crate::util::is_data_image_uri(value))
         .collect::<std::collections::HashSet<_>>()
         .len()
 }
@@ -2374,6 +2374,16 @@ mod tests {
         assert_eq!(current_agent_id(), None);
         assert!(tool_agent_id().is_err());
         assert!(tool_identity().is_err());
+    }
+
+    #[test]
+    fn session_image_marker_count_treats_padded_and_unpadded_forms_as_one() {
+        let history = vec![
+            ChatMessage::user("[IMAGE:data:image/png;base64,AAAA]"),
+            ChatMessage::user("[IMAGE: data:image/png;base64,AAAA]"),
+            ChatMessage::user("[IMAGE:/tmp/shot.png]"),
+        ];
+        assert_eq!(session_image_marker_count(&history), 1);
     }
 
     async fn slot_agent(

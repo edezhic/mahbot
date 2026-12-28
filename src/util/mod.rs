@@ -63,6 +63,15 @@ pub(crate) fn data_uri_omitted_note(marker: &str) -> String {
     )
 }
 
+/// Whether a marker path is an inline `data:image/…` payload, ignoring surrounding whitespace.
+///
+/// A cheap prefix gate, not a payload check — the provider's decode-validated gate is
+/// [`is_native_data_uri`](crate::channels::contract::media_target::is_native_data_uri).
+#[must_use]
+pub(crate) fn is_data_image_uri(path: &str) -> bool {
+    path.trim().starts_with("data:image/")
+}
+
 /// Strip unbounded data-URI payloads from `[IMAGE:...]` media markers, replacing them with a
 /// byte-count placeholder.
 ///
@@ -74,7 +83,7 @@ pub(crate) fn strip_data_uris(text: &str) -> String {
     MEDIA_MARKER_RE
         .replace_all(text, |caps: &regex::Captures| {
             let (kind, path) = parse_media_marker(caps);
-            if kind == MediaMarkerKind::Image && path.starts_with("data:image/") {
+            if kind == MediaMarkerKind::Image && is_data_image_uri(path) {
                 data_uri_omitted_note(caps.get_match().as_str())
             } else {
                 caps.get_match().as_str().to_string()
@@ -161,6 +170,10 @@ mod data_uri_strip_tests {
     fn strips_only_image_data_uris() {
         assert_eq!(
             strip_data_uris("[IMAGE:data:image/jpeg;base64,AAAA]"),
+            format!("[IMAGE:{DATA_URI_OMITTED_PREFIX} (35 bytes)>]")
+        );
+        assert_eq!(
+            strip_data_uris("[IMAGE: data:image/png;base64,AAAA]"),
             format!("[IMAGE:{DATA_URI_OMITTED_PREFIX} (35 bytes)>]")
         );
         assert_eq!(strip_data_uris("[IMAGE:/tmp/x.png]"), "[IMAGE:/tmp/x.png]");

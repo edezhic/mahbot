@@ -24,7 +24,8 @@ pub(crate) const RETIRE_BATCH: usize = super::SUMMARIZATION_IMAGE_COUNT / 2;
 
 /// Values of the `[IMAGE:…]` markers in User-role messages — the only role whose markers become
 /// provider vision parts, so the only place a picture can be. Paths and links are included; see
-/// [`is_picture`].
+/// [`is_data_image_uri`](crate::util::is_data_image_uri). Values are trimmed, so a padded marker
+/// and its unpadded form are one picture.
 pub(crate) fn user_image_values(messages: &[ChatMessage]) -> impl Iterator<Item = &str> {
     messages
         .iter()
@@ -32,19 +33,20 @@ pub(crate) fn user_image_values(messages: &[ChatMessage]) -> impl Iterator<Item 
             msg.role == ChatRole::User && has_media_marker(&msg.content, MediaMarkerKind::Image)
         })
         .flat_map(|msg| image_marker_targets(&msg.content))
+        .map(str::trim)
 }
 
 #[must_use]
 pub(crate) fn count(messages: &[ChatMessage]) -> usize {
     user_image_values(messages)
-        .filter(|value| is_picture(value))
+        .filter(|value| crate::util::is_data_image_uri(value))
         .count()
 }
 
 /// The pictures a request built from these messages would still send, after [`apply`]'s retirement.
 pub(crate) fn sent_picture_values(messages: &[ChatMessage]) -> HashSet<String> {
     let pictures: Vec<&str> = user_image_values(messages)
-        .filter(|value| is_picture(value))
+        .filter(|value| crate::util::is_data_image_uri(value))
         .collect();
     let retire = if pictures.len() > super::SUMMARIZATION_IMAGE_COUNT {
         retire_count(pictures.len())
@@ -97,7 +99,8 @@ fn retire_oldest(content: &str, limit: usize) -> (String, usize) {
     let mut retired = 0;
     let rewritten = MEDIA_MARKER_RE.replace_all(content, |caps: &regex::Captures| {
         let (kind, path) = parse_media_marker(caps);
-        if retired < limit && kind == MediaMarkerKind::Image && is_picture(path) {
+        if retired < limit && kind == MediaMarkerKind::Image && crate::util::is_data_image_uri(path)
+        {
             retired += 1;
             crate::util::data_uri_omitted_note(caps.get_match().as_str())
         } else {
@@ -107,13 +110,9 @@ fn retire_oldest(content: &str, limit: usize) -> (String, usize) {
     (rewritten.into_owned(), retired)
 }
 
-fn is_picture(value: &str) -> bool {
-    value.trim().starts_with("data:image/")
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{RETIRE_BATCH, apply, count};
+    use super::{RETIRE_BATCH, apply, count, user_image_values};
     use crate::session::SUMMARIZATION_IMAGE_COUNT;
     use crate::{ChatMessage, ChatRole};
 
@@ -160,6 +159,29 @@ mod tests {
         let last = messages[messages.len() - 2].content.clone();
         assert_eq!(last, "[IMAGE:/tmp/shot.png] [IMAGE:https://x/y.png]");
         assert_eq!(messages[messages.len() - 1].content, picture(0));
+    }
+
+    #[test]
+    fn padded_data_uri_markers_are_pictures() {
+        let messages = vec![
+            ChatMessage::user("[IMAGE: data:image/png;base64,AAAA]"),
+            ChatMessage::user("[IMAGE: /tmp/shot.png]"),
+        ];
+        assert_eq!(count(&messages), 1);
+        assert_eq!(
+            user_image_values(&messages).collect::<Vec<_>>(),
+            ["data:image/png;base64,AAAA", "/tmp/shot.png"]
+        );
+    }
+
+    #[test]
+    fn padded_markers_retire_like_unpadded_ones() {
+        let total = SUMMARIZATION_IMAGE_COUNT + 1;
+        let mut messages = spread(total);
+        messages[0].content = "[IMAGE: data:image/png;base64,00000000]".to_string();
+        apply(&mut messages);
+        assert_eq!(count(&messages), total - RETIRE_BATCH);
+        assert!(messages[0].content.contains("data-uri omitted"));
     }
 
     /// The retirement point is a batch, not a sliding window, which keeps the provider's cached
