@@ -50,7 +50,11 @@ pub(crate) async fn cancel_research_run(id: &str) -> Result<CancelOutcome> {
 async fn stop_and_signal(row_id: i64, conversation: &str, status: Status) -> Result<CancelOutcome> {
     let conn = &crate::session::store().conn;
     let stopped = crate::db::write_tx(conn, move |tx| {
-        Box::pin(async move { agent_messages::stop_row_tx(tx, row_id, Some("cancelled")).await })
+        Box::pin(async move {
+            agent_messages::stop_row_tx(tx, row_id, Some("cancelled"))
+                .await
+                .map(Option::unwrap_or_default)
+        })
     })
     .await?;
     agent_messages::settle_cleanups().await;

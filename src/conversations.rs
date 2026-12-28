@@ -86,6 +86,15 @@ impl Kind {
         !self.is_code()
     }
 
+    /// A model-loop conversation spawned solely for its parent code conversation's work: a stage
+    /// slot or a run's sub-agent. It belongs to that code row's work tree; every other model-loop
+    /// conversation (Manager, Assistant, role, branch, cleanup, maintainer, discovery, and the
+    /// leaf role run created per send) only receives notes or work steps.
+    #[must_use]
+    pub(crate) const fn is_owned_work(self) -> bool {
+        matches!(self, Self::StageSlot | Self::RunAgent)
+    }
+
     /// The conversation's inactivity window in hours, or `None` for a durable conversation.
     #[must_use]
     pub(crate) const fn ttl_hours(self) -> Option<i64> {
@@ -519,8 +528,8 @@ pub(crate) async fn touch_tx(tx: &TxGuard<'_>, id: &str) -> Result<()> {
 
 /// Delete a conversation together with its session metadata, sessions and personal changes,
 /// stopping its unfinished rows inside the same transaction first. Returns the conversations whose
-/// rows were stopped (the caller signals their live turns after commit, then runs
-/// [`after_delete`]).
+/// live turns to signal after commit (the conversation and its work tree; recipients of a stopped
+/// note or step are deliberately excluded); the caller signals them, then runs [`after_delete`].
 pub(crate) async fn delete_tx(tx: &TxGuard<'_>, id: &str) -> Result<Vec<String>> {
     let mut stopped =
         crate::agent_messages::stop_for_addressee_tx(tx, id, Some("the conversation was deleted"))
@@ -563,7 +572,7 @@ const GUARD_ALIVE_SQL: &str = "SELECT c.id FROM conversations c WHERE \
              WHERE (m.addressee = c.id OR m.sender = c.id) \
                AND m.status IN ('queued', 'running')) \
      OR EXISTS (SELECT 1 FROM messages m \
-                WHERE m.addressee = c.id AND m.parent IN ( \
+                WHERE m.addressee = c.id AND m.is_request = 1 AND m.parent IN ( \
                   SELECT p.id FROM messages p \
                   JOIN conversations pc ON pc.id = p.addressee \
                   WHERE pc.kind IN ('stage', 'run', 'chain') \
@@ -1013,6 +1022,399 @@ mod tests {
         }
     }
 
+    async fn insert_note_row(
+        conn: &Connection,
+        addressee: &str,
+        sender: &str,
+        parent: Option<i64>,
+        status: &str,
+    ) -> i64 {
+        insert_row_with(conn, addressee, sender, parent, status, 0).await
+    }
+
+    async fn create_in(account: &str, spec: NewConversation) -> Conversation {
+        create(&spec.account(account).workspace("ws"))
+            .await
+            .expect("conversation created")
+    }
+
+    async fn age_conversation(conn: &Connection, id: &str) {
+        let old = (chrono::Utc::now() - chrono::Duration::hours(3)).to_rfc3339();
+        conn.execute(
+            "UPDATE conversations SET activity_at = ?1 WHERE id = ?2",
+            params![old, id],
+        )
+        .await
+        .expect("age conversation");
+    }
+
+    async fn remove_test_rows(conn: &Connection, ids: &[String]) {
+        for id in ids {
+            conn.execute(
+                "DELETE FROM messages WHERE addressee = ?1 OR sender = ?1",
+                params![id.as_str()],
+            )
+            .await
+            .expect("delete message rows");
+        }
+        for id in ids {
+            let tx = conn.begin_tx().await.expect("begin cleanup tx");
+            delete_tx(&tx, id).await.expect("delete conversation");
+            tx.commit().await.expect("commit cleanup");
+        }
+    }
+
+    #[tokio::test]
+    async fn cleanup_expired_stops_only_the_expired_runs_tree() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let account = format!("ttl_run_{}", crate::generate_id());
+        let manager = create_in(&account, NewConversation::new(Kind::Manager)).await;
+        let expired_run = create_in(&account, NewConversation::new(Kind::Run)).await;
+        let active_run = create_in(&account, NewConversation::new(Kind::Run)).await;
+        let active_agent = create_in(&account, NewConversation::new(Kind::RunAgent)).await;
+        let expired_agent = create_in(&account, NewConversation::new(Kind::RunAgent)).await;
+
+        let run_row = insert_row(conn, &expired_run.id, &manager.id, None, "done").await;
+        let run_note =
+            insert_note_row(conn, &manager.id, &expired_run.id, Some(run_row), "done").await;
+        let agent_row = insert_row(
+            conn,
+            &expired_agent.id,
+            &expired_run.id,
+            Some(run_row),
+            "done",
+        )
+        .await;
+        let agent_note =
+            insert_note_row(conn, &expired_agent.id, &manager.id, None, "queued").await;
+        let active_row = insert_row(conn, &active_run.id, &manager.id, None, "queued").await;
+        let active_agent_row = insert_row(
+            conn,
+            &active_agent.id,
+            &active_run.id,
+            Some(active_row),
+            "queued",
+        )
+        .await;
+        let manager_row = insert_row(
+            conn,
+            &manager.id,
+            &format!("user:{account}"),
+            None,
+            "queued",
+        )
+        .await;
+
+        age_conversation(conn, &expired_run.id).await;
+        let removed = cleanup_expired().await.expect("ttl sweep");
+        assert!(removed >= 1, "the expired run is removed");
+        assert!(
+            get(conn, &expired_run.id).await.expect("read").is_none(),
+            "the expired run conversation is deleted"
+        );
+
+        let row = crate::agent_messages::get(conn, agent_note)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            row.status,
+            crate::agent_messages::Status::Stopped,
+            "the delivery note addressed to the run's owned run-agent is stopped"
+        );
+        assert_eq!(row.reason.as_deref(), Some("the conversation was deleted"));
+
+        for (row_id, label) in [
+            (active_row, "fresh run"),
+            (active_agent_row, "fresh run agent"),
+            (manager_row, "manager work"),
+        ] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Queued,
+                "{label} keeps running"
+            );
+            assert_eq!(row.reason, None, "{label} is not marked as deleted");
+        }
+        for row_id in [run_row, run_note, agent_row] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Done,
+                "finished rows are untouched"
+            );
+        }
+        assert!(get(conn, &active_run.id).await.expect("read").is_some());
+        assert!(get(conn, &manager.id).await.expect("read").is_some());
+
+        remove_test_rows(
+            conn,
+            &[
+                manager.id,
+                expired_run.id,
+                active_run.id,
+                active_agent.id,
+                expired_agent.id,
+            ],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn cleanup_expired_stops_only_the_expired_chains_tree() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let account = format!("ttl_chain_{}", crate::generate_id());
+        let manager = create_in(&account, NewConversation::new(Kind::Manager)).await;
+        let branch = create_in(
+            &account,
+            NewConversation::new(Kind::Branch).name(format!("ttl_branch_{account}")),
+        )
+        .await;
+        let expired_chain = create_in(&account, NewConversation::new(Kind::Chain)).await;
+        let active_run = create_in(&account, NewConversation::new(Kind::Run)).await;
+
+        let chain_row = insert_row(conn, &expired_chain.id, &manager.id, None, "done").await;
+        let step_row =
+            insert_row(conn, &branch.id, &expired_chain.id, Some(chain_row), "done").await;
+        let chain_note = insert_note_row(
+            conn,
+            &manager.id,
+            &expired_chain.id,
+            Some(chain_row),
+            "done",
+        )
+        .await;
+        let branch_row = insert_row(conn, &branch.id, &manager.id, None, "queued").await;
+        let active_row = insert_row(conn, &active_run.id, &manager.id, None, "queued").await;
+
+        age_conversation(conn, &expired_chain.id).await;
+        let removed = cleanup_expired().await.expect("ttl sweep");
+        assert!(removed >= 1, "the expired chain is removed");
+        assert!(
+            get(conn, &expired_chain.id).await.expect("read").is_none(),
+            "the expired chain conversation is deleted"
+        );
+
+        for (row_id, label) in [
+            (branch_row, "branch work"),
+            (active_row, "manager's active run"),
+        ] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Queued,
+                "{label} keeps running"
+            );
+            assert_eq!(row.reason, None, "{label} is not marked as deleted");
+        }
+        for row_id in [chain_row, step_row, chain_note] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Done,
+                "finished rows are untouched"
+            );
+        }
+        assert!(get(conn, &branch.id).await.expect("read").is_some());
+        assert!(get(conn, &manager.id).await.expect("read").is_some());
+
+        remove_test_rows(
+            conn,
+            &[manager.id, branch.id, expired_chain.id, active_run.id],
+        )
+        .await;
+    }
+
+    #[tokio::test]
+    async fn delete_tx_stops_a_runs_owned_children_and_its_own_note_only() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let account = format!("del_run_{}", crate::generate_id());
+        let manager = create_in(&account, NewConversation::new(Kind::Manager)).await;
+        let run = create_in(&account, NewConversation::new(Kind::Run)).await;
+        let agent = create_in(&account, NewConversation::new(Kind::RunAgent)).await;
+
+        let run_row = insert_row(conn, &run.id, &manager.id, None, "queued").await;
+        let agent_row = insert_row(conn, &agent.id, &run.id, Some(run_row), "queued").await;
+        let note = insert_note_row(conn, &manager.id, &run.id, Some(run_row), "queued").await;
+        let manager_row = insert_row(
+            conn,
+            &manager.id,
+            &format!("user:{account}"),
+            None,
+            "queued",
+        )
+        .await;
+
+        let tx = conn.begin_tx().await.expect("begin delete tx");
+        let stopped = delete_tx(&tx, &run.id).await.expect("delete run");
+        tx.commit().await.expect("commit delete");
+
+        assert!(stopped.contains(&run.id), "the deleted run is signalled");
+        assert!(
+            stopped.contains(&agent.id),
+            "its owned run-agent is signalled"
+        );
+        assert!(
+            !stopped.contains(&manager.id),
+            "the note's recipient is not signalled"
+        );
+        for (row_id, label) in [
+            (run_row, "run row"),
+            (agent_row, "run-agent row"),
+            (note, "own delivery note"),
+        ] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Stopped,
+                "{label} is stopped"
+            );
+            assert_eq!(row.reason.as_deref(), Some("the conversation was deleted"));
+        }
+        let row = crate::agent_messages::get(conn, manager_row)
+            .await
+            .expect("read")
+            .expect("row");
+        assert_eq!(
+            row.status,
+            crate::agent_messages::Status::Queued,
+            "the recipient's work keeps running"
+        );
+        assert_eq!(row.reason, None);
+
+        remove_test_rows(conn, &[manager.id, run.id, agent.id]).await;
+    }
+
+    #[tokio::test]
+    async fn delete_tx_stops_a_chains_step_rows_without_stopping_the_recipient() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let account = format!("del_chain_{}", crate::generate_id());
+        let manager = create_in(&account, NewConversation::new(Kind::Manager)).await;
+        let branch = create_in(
+            &account,
+            NewConversation::new(Kind::Branch).name(format!("del_branch_{account}")),
+        )
+        .await;
+        let chain = create_in(&account, NewConversation::new(Kind::Chain)).await;
+
+        let chain_row = insert_row(conn, &chain.id, &manager.id, None, "queued").await;
+        let step_row = insert_row(conn, &branch.id, &chain.id, Some(chain_row), "queued").await;
+        let branch_row = insert_row(conn, &branch.id, &manager.id, None, "queued").await;
+        let manager_row = insert_row(
+            conn,
+            &manager.id,
+            &format!("user:{account}"),
+            None,
+            "queued",
+        )
+        .await;
+
+        let tx = conn.begin_tx().await.expect("begin delete tx");
+        let stopped = delete_tx(&tx, &chain.id).await.expect("delete chain");
+        tx.commit().await.expect("commit delete");
+
+        assert!(
+            stopped.contains(&chain.id),
+            "the deleted chain is signalled"
+        );
+        assert!(
+            !stopped.contains(&branch.id),
+            "the step's recipient is not signalled"
+        );
+        assert!(!stopped.contains(&manager.id));
+        for (row_id, label) in [(chain_row, "chain row"), (step_row, "step row")] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Stopped,
+                "{label} is stopped"
+            );
+            assert_eq!(row.reason.as_deref(), Some("the conversation was deleted"));
+        }
+        for (row_id, label) in [(branch_row, "branch work"), (manager_row, "manager work")] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(
+                row.status,
+                crate::agent_messages::Status::Queued,
+                "{label} keeps running"
+            );
+            assert_eq!(row.reason, None, "{label} is not marked as deleted");
+        }
+        assert!(get(conn, &branch.id).await.expect("read").is_some());
+
+        remove_test_rows(conn, &[manager.id, branch.id, chain.id]).await;
+    }
+
+    #[tokio::test]
+    async fn delete_tx_signals_an_owned_grandchild_ordered_by_a_slot() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let account = format!("del_nested_{}", crate::generate_id());
+        let stage = create_in(
+            &account,
+            NewConversation::new(Kind::Stage).ticket(format!("ticket_{account}")),
+        )
+        .await;
+        let slot = create_in(&account, NewConversation::new(Kind::StageSlot)).await;
+        let nested_run = create_in(&account, NewConversation::new(Kind::Run)).await;
+        let nested_agent = create_in(&account, NewConversation::new(Kind::RunAgent)).await;
+
+        let stage_row = insert_row(conn, &stage.id, "system", None, "queued").await;
+        let slot_row = insert_row(conn, &slot.id, &stage.id, Some(stage_row), "queued").await;
+        let run_row = insert_row(conn, &nested_run.id, &slot.id, None, "queued").await;
+        let agent_row = insert_row(
+            conn,
+            &nested_agent.id,
+            &nested_run.id,
+            Some(run_row),
+            "queued",
+        )
+        .await;
+
+        let tx = conn.begin_tx().await.expect("begin delete tx");
+        let stopped = delete_tx(&tx, &stage.id).await.expect("delete stage");
+        tx.commit().await.expect("commit delete");
+
+        for id in [&stage.id, &slot.id, &nested_run.id, &nested_agent.id] {
+            assert!(stopped.contains(id), "{id} is signalled");
+        }
+        for row_id in [stage_row, slot_row, run_row, agent_row] {
+            let row = crate::agent_messages::get(conn, row_id)
+                .await
+                .expect("read")
+                .expect("row");
+            assert_eq!(row.status, crate::agent_messages::Status::Stopped);
+            assert_eq!(row.reason.as_deref(), Some("the conversation was deleted"));
+        }
+        remove_test_rows(conn, &[stage.id, slot.id, nested_run.id, nested_agent.id]).await;
+    }
+
     async fn insert_row(
         conn: &Connection,
         addressee: &str,
@@ -1020,20 +1422,31 @@ mod tests {
         parent: Option<i64>,
         status: &str,
     ) -> i64 {
+        insert_row_with(conn, addressee, sender, parent, status, 1).await
+    }
+
+    async fn insert_row_with(
+        conn: &Connection,
+        addressee: &str,
+        sender: &str,
+        parent: Option<i64>,
+        status: &str,
+        is_request: i64,
+    ) -> i64 {
         let now = db::now();
         conn.execute(
             "INSERT INTO messages \
-         (parent, addressee, sender, text, status, created_at, updated_at) \
-         VALUES (?1, ?2, ?3, 'probe', ?4, ?5, ?5)",
-            params![parent, addressee, sender, status, now],
+         (parent, addressee, sender, text, is_request, status, created_at, updated_at) \
+         VALUES (?1, ?2, ?3, 'probe', ?4, ?5, ?6, ?6)",
+            params![parent, addressee, sender, is_request, status, now],
         )
         .await
         .expect("insert message row");
         let rows = conn
             .query(
-                "SELECT id FROM messages WHERE addressee = ?1 AND parent IS ?2 \
+                "SELECT id FROM messages WHERE addressee = ?1 AND parent IS ?2 AND is_request = ?3 \
              ORDER BY id DESC LIMIT 1",
-                params![addressee, parent],
+                params![addressee, parent, is_request],
             )
             .await
             .expect("read inserted row id");
@@ -1071,12 +1484,18 @@ mod tests {
             create(&NewConversation::new(Kind::Assistant).account(format!("alive_child_{suffix}")))
                 .await
                 .expect("child conversation");
+        let note_target =
+            create(&NewConversation::new(Kind::Assistant).account(format!("alive_note_{suffix}")))
+                .await
+                .expect("note target conversation");
 
         let addressee_row = insert_row(conn, &unfinished.id, "user:alice", None, "queued").await;
         let sender_row = insert_row(conn, "someone_else", &sender.id, None, "running").await;
         let finished_row = insert_row(conn, &finished.id, "user:alice", None, "done").await;
         let parent_row = insert_row(conn, &parent.id, "system", None, "running").await;
         let child_row = insert_row(conn, &child.id, "system", Some(parent_row), "done").await;
+        let note_row =
+            insert_note_row(conn, &note_target.id, "system", Some(parent_row), "done").await;
 
         assert!(
             is_alive(conn, &unfinished).await.expect("guard"),
@@ -1093,6 +1512,10 @@ mod tests {
         assert!(
             is_alive(conn, &child).await.expect("guard"),
             "a child of an active code top-level row is alive"
+        );
+        assert!(
+            !is_alive(conn, &note_target).await.expect("guard"),
+            "a delivery note is not a work child of the code row"
         );
 
         let alive = alive_ids(conn).await.expect("alive ids");
@@ -1116,13 +1539,14 @@ mod tests {
         );
 
         conn.execute(
-            "DELETE FROM messages WHERE id IN (?1, ?2, ?3, ?4, ?5)",
+            "DELETE FROM messages WHERE id IN (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
                 addressee_row,
                 sender_row,
                 finished_row,
                 parent_row,
-                child_row
+                child_row,
+                note_row
             ],
         )
         .await
@@ -1133,6 +1557,7 @@ mod tests {
             &finished.id,
             &parent.id,
             &child.id,
+            &note_target.id,
         ] {
             let tx = conn.begin_tx().await.expect("begin cleanup tx");
             delete_tx(&tx, id).await.expect("delete conversation");

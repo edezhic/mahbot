@@ -758,10 +758,11 @@ async fn stop_row(viewer: &Conversation, raw_id: &str) -> Result<String> {
                     row.status.as_str()
                 );
             }
-            let stopped = agent_messages::stop_row_tx(tx, id, Some("stopped by a caller")).await?;
-            if stopped.is_empty() {
+            let Some(stopped) =
+                agent_messages::stop_row_tx(tx, id, Some("stopped by a caller")).await?
+            else {
                 return Ok(RowStop::Finished);
-            }
+            };
             Ok(RowStop::Stopped {
                 addressee: row.addressee,
                 stopped,
@@ -884,9 +885,9 @@ async fn stop_named(viewer: &Conversation, name: &str) -> Result<String> {
             let mut count = 0u64;
             let mut stopped = Vec::new();
             for row_id in stoppable {
-                let convs =
-                    agent_messages::stop_row_tx(tx, row_id, Some("stopped by a caller")).await?;
-                if !convs.is_empty() {
+                if let Some(convs) =
+                    agent_messages::stop_row_tx(tx, row_id, Some("stopped by a caller")).await?
+                {
                     count += 1;
                     agent_messages::extend_distinct(&mut stopped, convs);
                 }

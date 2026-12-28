@@ -766,10 +766,14 @@ pub(crate) async fn slot_rows(
     .await
 }
 
-/// Every child row of `parent`, oldest first.
-pub(crate) async fn children(conn: &Connection, parent: i64) -> Result<Vec<AgentMessage>> {
+/// Every work child row of `parent` (a row it spawned — a slot, a step, a sub-agent; a delivery
+/// note is anchored on its source row too but is not a child), oldest first.
+pub(crate) async fn work_children(conn: &Connection, parent: i64) -> Result<Vec<AgentMessage>> {
     conn.query_map_strict(
-        &format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE parent = ?1 ORDER BY id"),
+        &format!(
+            "SELECT {MESSAGE_COLUMNS} FROM messages \
+             WHERE parent = ?1 AND is_request = 1 ORDER BY id"
+        ),
         params![parent],
         from_row,
     )
@@ -991,46 +995,47 @@ pub(crate) fn extend_distinct(list: &mut Vec<String>, ids: impl IntoIterator<Ite
 }
 
 /// Mark one row `stopped` if it is still unfinished (CAS). A finished row is untouched. A stopped
-/// top-level code row stops its whole work tree; a stopped run row with a run folder (`exec_dir`)
-/// places its research cleanup row in the same transaction; a stopped slot row ends its stage pass
-/// too. Returns the conversations whose rows were stopped (the caller signals them after commit);
-/// empty when the row was already finished.
+/// child row (a slot, a step, a run-agent, a sub-agent) whose parent is a top-level code row stops
+/// that parent row and its whole work subtree too; a stopped top-level code row stops its own work
+/// subtree; a stopped run row with a run folder (`exec_dir`) places its research cleanup row in
+/// the same transaction. A stopped delivery note (a non-request row anchored on a source row) is
+/// not a work-tree edge: only the note itself is stopped and no conversation is signalled. Returns
+/// the conversations whose live turns to signal after commit, or `None` when the row was already
+/// finished.
 pub(crate) async fn stop_row_tx(
     tx: &TxGuard<'_>,
     id: i64,
     reason: Option<&str>,
-) -> Result<Vec<String>> {
+) -> Result<Option<Vec<String>>> {
     let now = db::now();
-    let changed = tx
-        .execute(
-            "UPDATE messages \
-             SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
-             WHERE id = ?3 AND status IN ('queued', 'running')",
-            params![reason, now.as_str(), id],
-        )
-        .await
-        .context("stop an agent message")?;
-    if changed == 0 {
-        return Ok(Vec::new());
+    if !stop_row_cas_tx(tx, id, reason, &now).await? {
+        return Ok(None);
     }
     let rows = tx
         .query(
-            "SELECT addressee, parent, workspace, account, work FROM messages WHERE id = ?1",
+            "SELECT addressee, parent, workspace, account, work, is_request FROM messages WHERE id = ?1",
             params![id],
         )
         .await?;
     let Some(row) = rows.first() else {
-        return Ok(Vec::new());
+        return Ok(Some(Vec::new()));
     };
     let addressee: String = row.get(0)?;
     conversations::touch_tx(tx, &addressee).await?;
     let parent: Option<i64> = row.get(1).ok().flatten();
+    let is_request: i64 = row.get(5)?;
+    if is_request == 0 && parent.is_some() {
+        // A delivery note is anchored on its source row too, but is not a work-tree edge: stopping
+        // it neither cascades to the source nor signals the recipient's live turn.
+        return Ok(Some(Vec::new()));
+    }
     let mut stopped = vec![addressee.clone()];
     let Some(conv) = conversations::get_tx(tx, &addressee).await? else {
-        return Ok(stopped);
+        return Ok(Some(stopped));
     };
     if let Some(parent_id) = parent {
-        // Stopping a slot row ends the pass: stop the stage row and everything under it too.
+        // Stopping a slot or step row ends the pass or chain: stop its top-level code row and the
+        // whole work tree under it too.
         let parents = tx
             .query(
                 "SELECT p.id, p.addressee, p.parent FROM messages p WHERE p.id = ?1",
@@ -1044,16 +1049,7 @@ pub(crate) async fn stop_row_tx(
                 && let Some(parent_conv) = conversations::get_tx(tx, &parent_conv_id).await?
                 && parent_conv.kind.is_code()
             {
-                let changed = tx
-                    .execute(
-                        "UPDATE messages \
-                         SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, \
-                             finished_at = ?2 \
-                         WHERE id = ?3 AND status IN ('queued', 'running')",
-                        params![reason, now.as_str(), parent_id],
-                    )
-                    .await?;
-                if changed > 0 {
+                if stop_row_cas_tx(tx, parent_id, reason, &now).await? {
                     push_distinct(&mut stopped, parent_conv_id.clone());
                 }
                 extend_distinct(
@@ -1062,7 +1058,7 @@ pub(crate) async fn stop_row_tx(
                 );
             }
         }
-        return Ok(stopped);
+        return Ok(Some(stopped));
     }
     if conv.kind == Kind::Run {
         let workspace: String = row.get(2).unwrap_or_default();
@@ -1082,13 +1078,34 @@ pub(crate) async fn stop_row_tx(
             stop_code_tree_tx(tx, id, &addressee, reason, &now).await?,
         );
     }
-    Ok(stopped)
+    Ok(Some(stopped))
 }
 
-/// Stop a code row's whole work tree inside the caller's transaction: its child rows (slots, steps,
-/// sub-agents), rows addressed to or ordered by the code conversation and by each child
-/// conversation, and any code row those ordered (a branch, a run, a chain), recursively. Returns
-/// the conversations whose rows were stopped.
+/// Stop one unfinished row by id (CAS); `true` when it changed.
+async fn stop_row_cas_tx(
+    tx: &TxGuard<'_>,
+    id: i64,
+    reason: Option<&str>,
+    now: &str,
+) -> Result<bool> {
+    let changed = tx
+        .execute(
+            "UPDATE messages \
+             SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
+             WHERE id = ?3 AND status IN ('queued', 'running')",
+            params![reason, now, id],
+        )
+        .await
+        .context("stop an agent message")?;
+    Ok(changed > 0)
+}
+
+/// Stop a code row's whole work tree inside the caller's transaction: the work rows it spawned
+/// (its child rows — slots, steps, sub-agents) and the work conversations those children own (a
+/// stage slot, a run-agent), recursively, plus the rows a tree conversation sent or received. A
+/// delivery note is not a work-tree edge: the conversation it was addressed to (Manager,
+/// Assistant, a role or branch) is not part of the tree and none of its work is stopped. Returns
+/// the tree conversations whose live turns to signal after commit.
 pub(crate) async fn stop_code_tree_tx(
     tx: &TxGuard<'_>,
     root_id: i64,
@@ -1096,62 +1113,76 @@ pub(crate) async fn stop_code_tree_tx(
     reason: Option<&str>,
     now: &str,
 ) -> Result<Vec<String>> {
-    let mut queue: Vec<(i64, String)> = vec![(root_id, root_conv.to_string())];
-    let mut seen: std::collections::HashSet<i64> = std::collections::HashSet::new();
+    let mut rows: std::collections::VecDeque<(i64, String)> =
+        std::collections::VecDeque::from([(root_id, root_conv.to_string())]);
+    let mut convs: Vec<String> = vec![root_conv.to_string()];
+    let mut seen_rows: std::collections::HashSet<i64> = std::collections::HashSet::new();
     let mut stopped: Vec<String> = Vec::new();
-    while let Some((row_id, conv)) = queue.pop() {
-        if !seen.insert(row_id) {
-            continue;
-        }
-        place_run_cleanup_for_tree_stop_tx(tx, row_id, &conv).await?;
-        extend_distinct(
-            &mut stopped,
-            stop_children_tx(tx, row_id, reason, now).await?,
-        );
-        let mut convs = vec![conv];
-        let children = tx
-            .query(
-                "SELECT id, addressee FROM messages WHERE parent = ?1",
-                params![row_id],
-            )
-            .await?;
-        for row in &children {
-            let addressee: String = row.get(1)?;
-            convs.push(addressee.clone());
-            queue.push((row.get(0)?, addressee));
-        }
-        for conv in &convs {
-            let nested = tx
+    loop {
+        if let Some((row_id, conv)) = rows.pop_front() {
+            if !seen_rows.insert(row_id) {
+                continue;
+            }
+            place_run_cleanup_for_tree_stop_tx(tx, row_id, &conv).await?;
+            let children = tx
                 .query(
-                    "SELECT m.id, m.addressee FROM messages m \
-                     JOIN conversations k ON k.id = m.addressee \
-                     WHERE (m.addressee = ?1 OR m.sender = ?1) AND m.parent IS NULL \
-                       AND m.status IN ('queued', 'running') \
-                       AND k.kind IN ('stage', 'run', 'chain')",
-                    params![conv.as_str()],
+                    "SELECT id, addressee FROM messages WHERE parent = ?1 AND is_request = 1",
+                    params![row_id],
                 )
                 .await?;
-            for row in &nested {
-                let id: i64 = row.get(0)?;
-                let addressee: String = row.get(1)?;
-                // The bulk stop below is about to cut this row: place its cleanup first.
-                place_run_cleanup_for_tree_stop_tx(tx, id, &addressee).await?;
-                queue.push((id, addressee));
+            for child in &children {
+                let child_id: i64 = child.get(0)?;
+                let child_conv: String = child.get(1)?;
+                let owned = conversations::get_tx(tx, &child_conv)
+                    .await?
+                    .is_some_and(|conv| conv.kind.is_owned_work());
+                let stopped_now = stop_row_cas_tx(tx, child_id, reason, now).await?;
+                if owned {
+                    push_distinct(&mut convs, child_conv.clone());
+                    if stopped_now {
+                        push_distinct(&mut stopped, child_conv.clone());
+                    }
+                }
+                rows.push_back((child_id, child_conv));
             }
-            let rows = tx
-                .query(
-                    "UPDATE messages \
-                     SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
-                     WHERE (addressee = ?3 OR sender = ?3) AND status IN ('queued', 'running') \
-                     RETURNING addressee",
-                    params![reason, now, conv.as_str()],
-                )
-                .await
-                .context("stop a code conversation's work tree")?;
-            for row in &rows {
-                push_distinct(&mut stopped, row.get::<String>(0)?);
-            }
-            conversations::touch_tx(tx, conv).await?;
+            continue;
+        }
+        if convs.is_empty() {
+            break;
+        }
+        let conv = convs.remove(0);
+        let nested = tx
+            .query(
+                "SELECT m.id, m.addressee FROM messages m \
+                 JOIN conversations k ON k.id = m.addressee \
+                 WHERE (m.addressee = ?1 OR m.sender = ?1) AND m.parent IS NULL \
+                   AND m.status IN ('queued', 'running') \
+                   AND k.kind IN ('stage', 'run', 'chain')",
+                params![conv.as_str()],
+            )
+            .await?;
+        for row in &nested {
+            let id: i64 = row.get(0)?;
+            let addressee: String = row.get(1)?;
+            // The bulk stop below is about to cut this row: place its cleanup first and signal the
+            // nested conversation too, since its own pass will find no unfinished rows left.
+            place_run_cleanup_for_tree_stop_tx(tx, id, &addressee).await?;
+            push_distinct(&mut convs, addressee.clone());
+            push_distinct(&mut stopped, addressee.clone());
+            rows.push_back((id, addressee));
+        }
+        let changed = tx
+            .execute(
+                "UPDATE messages \
+                 SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
+                 WHERE (addressee = ?3 OR sender = ?3) AND status IN ('queued', 'running')",
+                params![reason, now, conv.as_str()],
+            )
+            .await
+            .context("stop a code conversation's work tree")?;
+        conversations::touch_tx(tx, &conv).await?;
+        if changed > 0 {
+            push_distinct(&mut stopped, conv);
         }
     }
     Ok(stopped)
@@ -1196,7 +1227,7 @@ async fn place_run_cleanup_for_tree_stop_tx(
 
 /// Stop every unfinished row addressed to `addressee` inside the caller's transaction; when it is
 /// a code conversation, its top-level row stops its whole work tree too. Returns the conversations
-/// whose rows were stopped.
+/// whose live turns to signal (the addressee and its work tree).
 pub(crate) async fn stop_for_addressee_tx(
     tx: &TxGuard<'_>,
     addressee: &str,
@@ -1248,7 +1279,8 @@ pub(crate) async fn stop_for_addressee_tx(
 
 /// Stop every unfinished row whose sender is `sender` inside the caller's transaction; a code row
 /// it ordered stops its whole tree, and every addressee of a stopped row gets its activity clock
-/// bumped. Returns the conversations whose rows were stopped.
+/// bumped. Returns the tree conversations whose live turns to signal after commit — a recipient
+/// of a stopped note or step is not signalled.
 pub(crate) async fn stop_by_sender_tx(
     tx: &TxGuard<'_>,
     sender: &str,
@@ -1288,7 +1320,6 @@ pub(crate) async fn stop_by_sender_tx(
     for row in &addressees {
         let addressee: String = row.get(0)?;
         conversations::touch_tx(tx, &addressee).await?;
-        push_distinct(&mut stopped, addressee);
     }
     Ok(stopped)
 }
@@ -1342,7 +1373,9 @@ async fn stop_rows_where_tx(
     let mut stopped = Vec::new();
     for row in &rows {
         let id: i64 = row.get(0)?;
-        extend_distinct(&mut stopped, stop_row_tx(tx, id, reason).await?);
+        if let Some(convs) = stop_row_tx(tx, id, reason).await? {
+            extend_distinct(&mut stopped, convs);
+        }
     }
     Ok(stopped)
 }
@@ -2178,7 +2211,7 @@ pub(crate) async fn code_handover(conv_id: &str, row_id: i64, pause: bool) {
         && std::time::Instant::now() < deadline
     {
         let conn = &crate::session::store().conn;
-        let Ok(rows) = children(conn, row_id).await else {
+        let Ok(rows) = work_children(conn, row_id).await else {
             break;
         };
         let mut busy = false;
@@ -2978,28 +3011,6 @@ pub(crate) async fn settle_code_row_tx(
 pub(crate) async fn deliver_code_deliveries(deliveries: Vec<Delivery>) {
     crate::agent::conversation_loop::perform_deliveries(deliveries).await;
     settle_cleanups().await;
-}
-
-/// Stop the unfinished children of `parent` inside the caller's transaction.
-async fn stop_children_tx(
-    tx: &TxGuard<'_>,
-    parent: i64,
-    reason: Option<&str>,
-    now: &str,
-) -> Result<Vec<String>> {
-    let rows = tx
-        .query(
-            "UPDATE messages \
-             SET status = 'stopped', reason = COALESCE(?1, reason), updated_at = ?2, finished_at = ?2 \
-             WHERE parent = ?3 AND status IN ('queued', 'running') RETURNING addressee",
-            params![reason, now, parent],
-        )
-        .await?;
-    let mut addressees = Vec::new();
-    for row in &rows {
-        addressees.push(row.get::<String>(0)?);
-    }
-    Ok(addressees)
 }
 
 /// Deliver a code kind's answer (or failure reason) to its sender by the common rule: a note row
@@ -3911,6 +3922,46 @@ mod tests {
         assert_eq!(deliveries[0].text, "the note answer");
         assert_eq!(deliveries[0].parent, Some(note_row));
         remove_conversation(&assistant.id).await;
+    }
+
+    #[tokio::test]
+    async fn stopping_a_delivery_note_neither_cascades_to_its_source_nor_signals_the_recipient() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let account = format!("note_stop_{}", crate::generate_id());
+        let manager = create_conversation(Kind::Manager, &account, "").await;
+        let run = create_conversation(Kind::Run, &account, "").await;
+        let run_row = insert_message(
+            NewMessage::new(run.id.clone(), manager.id.clone(), "research")
+                .request(true)
+                .workspace("ws")
+                .account(&account),
+        )
+        .await;
+        let note = insert_message(
+            NewMessage::new(manager.id.clone(), run.id.clone(), "the answer")
+                .parent(Some(run_row))
+                .request(false)
+                .workspace("ws")
+                .account(&account),
+        )
+        .await;
+        let stopped = crate::db::write_tx(conn, move |tx| {
+            Box::pin(async move { stop_row_tx(tx, note, Some("stopped")).await })
+        })
+        .await
+        .expect("stop the note")
+        .expect("the note was unfinished");
+        assert!(
+            stopped.is_empty(),
+            "stopping a note signals no conversation"
+        );
+        let row = get(conn, run_row).await.expect("read").expect("row");
+        assert_eq!(row.status, Status::Queued, "the source row is untouched");
+        let row = get(conn, note).await.expect("read").expect("row");
+        assert_eq!(row.status, Status::Stopped);
+        remove_conversation(&manager.id).await;
+        remove_conversation(&run.id).await;
     }
 
     #[tokio::test]

@@ -389,7 +389,9 @@ async fn stop_chain_row(row_id: i64) {
     let conn = &crate::session::store().conn;
     let stopped = match crate::db::write_tx(conn, move |tx| {
         Box::pin(async move {
-            agent_messages::stop_row_tx(tx, row_id, Some("a chain step was stopped")).await
+            agent_messages::stop_row_tx(tx, row_id, Some("a chain step was stopped"))
+                .await
+                .map(Option::unwrap_or_default)
         })
     })
     .await
