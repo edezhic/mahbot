@@ -348,7 +348,6 @@ fn process_round(input: GroupingDelta, state: &mut RepairState<'_>) -> RoundOutc
             } else if state.placed.contains(&member.id) {
                 reasons.push("member already placed in a frozen group".to_string());
             }
-            cause.get_or_insert(FailureClass::Membership);
             for &cid in &member.collapsed_ids {
                 if cid == member.id {
                     reasons.push("collapsed id equals its own member id".to_string());
@@ -364,7 +363,6 @@ fn process_round(input: GroupingDelta, state: &mut RepairState<'_>) -> RoundOutc
                 } else if state.placed.contains(&cid) {
                     reasons.push("collapsed id already placed in a frozen group".to_string());
                 }
-                cause.get_or_insert(FailureClass::Membership);
             }
         }
         if reasons.is_empty() {
@@ -376,9 +374,7 @@ fn process_round(input: GroupingDelta, state: &mut RepairState<'_>) -> RoundOutc
         } else {
             reject(
                 &mut outcome,
-                // Never None: the pre-member guards set a cause directly, and every member
-                // rejection follows with a Membership insert.
-                cause.unwrap(),
+                cause.unwrap_or(FailureClass::Membership),
                 format!("group {i}: {}", reasons.join("; ")),
             );
         }
@@ -864,6 +860,63 @@ mod tests {
         assert!(outcome.rejections.is_empty());
         assert_eq!(outcome.froze, 1);
         assert!(state2.remainder().is_empty());
+    }
+
+    /// A rejected group's telemetry cause is first-wins over the guard order, defaulting to
+    /// `Membership` for member/collapsed-id rejections.
+    #[test]
+    fn group_rejection_cause_is_first_wins() {
+        let items = vec![vec!["a".to_string()]];
+        let member = |id| GroupingMember {
+            id,
+            collapsed_ids: Vec::new(),
+        };
+        let group =
+            |heading: &str, contradiction: bool, members: Vec<GroupingMember>| GroupingGroup {
+                heading: heading.to_string(),
+                contradiction,
+                members,
+            };
+        let cases = [
+            // Empty group: the membership guard wins over the empty heading.
+            (
+                group("", false, Vec::new()),
+                vec![member(0)],
+                FailureClass::Membership,
+            ),
+            // Empty heading is checked before the contradiction guard.
+            (
+                group(" ", true, vec![member(0)]),
+                Vec::new(),
+                FailureClass::ValidationOther,
+            ),
+            (
+                group("G", true, vec![member(0)]),
+                Vec::new(),
+                FailureClass::ContradictionAgents,
+            ),
+            // Member-only rejection has no guard cause, so it defaults to Membership.
+            (
+                group("G", false, vec![member(0), member(0)]),
+                Vec::new(),
+                FailureClass::Membership,
+            ),
+        ];
+        for (group, ungrouped, expected) in cases {
+            let mut state = RepairState::new(&items);
+            let outcome = process_round(
+                GroupingDelta {
+                    summary: Some("s".to_string()),
+                    groups: vec![group],
+                    ungrouped,
+                    references: Vec::new(),
+                },
+                &mut state,
+            );
+            assert!(outcome.round_rejection.is_none());
+            assert_eq!(outcome.rejections.len(), 1);
+            assert_eq!(outcome.rejections[0].0, expected);
+        }
     }
 
     /// The marker set pairwise-distinguishes the five framings, so no reorder or swap can change

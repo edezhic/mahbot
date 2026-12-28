@@ -73,9 +73,8 @@ pub(crate) fn verdict_passes(verdict: &Verdict) -> bool {
 
 pub(crate) struct JointRound {
     pub stage: &'static str,
-    /// How many participants produced a verdict (failed participants are not counted).
-    pub verdict_count: usize,
-    /// Per-agent issue texts, indexed by dispatch index — the text-only input to the grouping core.
+    /// Per-agent issue texts, one entry per participant (empty when that participant had no
+    /// issues), indexed by dispatch index — the text-only input to the grouping core.
     pub issues: Vec<Vec<String>>,
     /// Per-agent per-issue grades (analysis only; verification leaves every grade `None`).
     pub grades: Vec<Vec<Option<crate::IssueGrade>>>,
@@ -133,42 +132,29 @@ async fn run_synthesis(
 pub(crate) fn render_joint_comment(
     round: &JointRound,
     outcome: &crate::consensus::RepairOutcome,
-    table: &crate::consensus::ItemTable<'_>,
 ) -> String {
+    let table = crate::consensus::ItemTable::new(&round.issues);
     let mut out = String::new();
+    let has_issues = !round.has_no_issues();
 
-    let has_issues = table.len() > 0;
-    if has_issues {
-        match outcome {
-            crate::consensus::RepairOutcome::Repaired { output, references } => {
+    match outcome {
+        crate::consensus::RepairOutcome::Repaired { output, references } => {
+            if has_issues {
                 for group in &output.groups {
                     let _ = write!(out, "\n\n**{}**", group.heading);
                     if group.contradiction {
                         out.push_str(" — DISPUTED");
                     }
                     for member in &group.members {
-                        let _ = write!(out, "\n- {}", member_bullet(round, table, member));
+                        let _ = write!(out, "\n- {}", member_bullet(round, &table, member));
                     }
                 }
                 out.push_str(&crate::consensus::render_ungrouped_section(
                     output,
                     references,
-                    |member, disputed| member_bullet(round, table, member) + disputed,
+                    |member, disputed| member_bullet(round, &table, member) + disputed,
                 ));
             }
-            crate::consensus::RepairOutcome::Fallback => {
-                out.push_str("\n\n**Issues**");
-                for id in 0..table.len() {
-                    if let Some((_, text)) = table.resolve(id) {
-                        let _ = write!(out, "\n- {}", graded_text(round, table, id, text));
-                    }
-                }
-            }
-        }
-    }
-
-    match outcome {
-        crate::consensus::RepairOutcome::Repaired { output, .. } => {
             let summary = output.summary.trim();
             if !summary.is_empty() {
                 out.push_str("\n\n### Summary");
@@ -176,10 +162,19 @@ pub(crate) fn render_joint_comment(
             }
         }
         crate::consensus::RepairOutcome::Fallback => {
-            // Without issues nothing was merged: the synthesis pass was deliberately skipped, so
-            // the summary must not imply it failed.
-            if !has_issues {
-                let summary = if round.verdict_count == 0 {
+            if has_issues {
+                out.push_str("\n\n**Issues**");
+                for id in 0..table.len() {
+                    let member = crate::consensus::GroupingMember {
+                        id,
+                        collapsed_ids: Vec::new(),
+                    };
+                    let _ = write!(out, "\n- {}", member_bullet(round, &table, &member));
+                }
+            } else {
+                // Without issues nothing was merged: the synthesis pass was deliberately skipped,
+                // so the summary must not imply it failed.
+                let summary = if round.issues.is_empty() {
                     "\n\n### Summary\nNo issues to merge — no agent produced a verdict."
                 } else {
                     "\n\n### Summary\nNo issues found."
@@ -249,18 +244,6 @@ fn member_grade(
         .max()
 }
 
-fn graded_text(
-    round: &JointRound,
-    table: &crate::consensus::ItemTable<'_>,
-    id: usize,
-    text: &str,
-) -> String {
-    match issue_grade(round, table, id) {
-        Some(grade) => format!("[{}] {text}", grade.as_str()),
-        None => text.to_string(),
-    }
-}
-
 fn member_bullet(
     round: &JointRound,
     table: &crate::consensus::ItemTable<'_>,
@@ -319,7 +302,6 @@ pub(crate) fn build_joint_round(stage: &'static str, results: &[Verdict]) -> Joi
         .collect();
     JointRound {
         stage,
-        verdict_count: results.len(),
         issues,
         grades,
         failures: Vec::new(),
@@ -356,7 +338,6 @@ pub(crate) fn build_analysis_round(
         .collect();
     JointRound {
         stage,
-        verdict_count: results.len(),
         issues,
         grades,
         failures,
@@ -454,6 +435,23 @@ mod tests {
     }
 
     #[test]
+    fn fallback_comment_distinguishes_no_participants_from_no_issues() {
+        let empty = build_joint_round(crate::pipeline::verification::STAGE, &[]);
+        let comment = render_joint_comment(&empty, &crate::consensus::RepairOutcome::Fallback);
+        assert!(comment.contains("no agent produced a verdict"), "{comment}");
+
+        let clean = build_joint_round(
+            crate::pipeline::verification::STAGE,
+            &[Verdict {
+                score: 9,
+                issues_detected: Vec::new(),
+            }],
+        );
+        let comment = render_joint_comment(&clean, &crate::consensus::RepairOutcome::Fallback);
+        assert!(comment.contains("No issues found."), "{comment}");
+    }
+
+    #[test]
     fn joint_comment_appends_failed_participants_plain_responses() {
         let mut round = build_joint_round(
             crate::pipeline::verification::STAGE,
@@ -464,10 +462,8 @@ mod tests {
         );
         round.failures =
             vec!["Raw agent response (last attempt):\n```\nnot a verdict\n```".to_string()];
-        let table = crate::consensus::ItemTable::new(&round.issues);
 
-        let comment =
-            render_joint_comment(&round, &crate::consensus::RepairOutcome::Fallback, &table);
+        let comment = render_joint_comment(&round, &crate::consensus::RepairOutcome::Fallback);
 
         assert!(comment.contains("No issues found."), "{comment}");
         assert!(

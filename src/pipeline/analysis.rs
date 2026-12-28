@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::pipeline::board::Ticket;
 use crate::prompt::{deal_sections, load_prompt, load_prompt_sections, substitute};
-use crate::{AnalysisVerdict, IssueGrade, Role};
+use crate::{IssueGrade, Role};
 
 use super::SlotSpec;
 
@@ -40,13 +40,8 @@ pub(crate) fn slots(ticket: &Ticket) -> Vec<SlotSpec> {
         .collect()
 }
 
-/// Parse one analyst's graded verdict from its answer.
-pub(crate) fn parse_verdict(answer: &str) -> Result<AnalysisVerdict, String> {
-    super::verdict::parse_json(answer)
-}
-
 /// The `extract` schema an analyst slot row carries: the answer is transformed into an
-/// [`AnalysisVerdict`] before the row settles.
+/// [`crate::AnalysisVerdict`] before the row settles.
 #[must_use]
 pub(crate) fn schema() -> serde_json::Value {
     serde_json::json!({
@@ -390,7 +385,6 @@ mod tests {
             verdict(&[("same fact restated", IssueGrade::Minor)]),
         ];
         let round = super::super::verdict::build_analysis_round(STAGE, &verdicts, Vec::new());
-        let table = crate::consensus::ItemTable::new(&round.issues);
         let outcome = RepairOutcome::Repaired {
             output: GroupingOutput {
                 summary: "One blocker found.".to_string(),
@@ -407,7 +401,7 @@ mod tests {
             references: Vec::new(),
         };
 
-        let comment = super::super::verdict::render_joint_comment(&round, &outcome, &table);
+        let comment = super::super::verdict::render_joint_comment(&round, &outcome);
 
         assert!(
             comment.contains("### Summary\nOne blocker found."),
@@ -425,10 +419,8 @@ mod tests {
             ("minor concern", IssueGrade::Minor),
         ])];
         let round = super::super::verdict::build_analysis_round(STAGE, &verdicts, Vec::new());
-        let table = crate::consensus::ItemTable::new(&round.issues);
 
-        let comment =
-            super::super::verdict::render_joint_comment(&round, &RepairOutcome::Fallback, &table);
+        let comment = super::super::verdict::render_joint_comment(&round, &RepairOutcome::Fallback);
 
         assert!(comment.contains("**Issues**"), "{comment}");
         assert!(comment.contains("- [major] major concern"), "{comment}");
@@ -454,12 +446,11 @@ mod tests {
             verdict(&[("same blocker restated", IssueGrade::Minor)]),
         ];
         let round = super::super::verdict::build_analysis_round(STAGE, &verdicts, Vec::new());
-        let table = crate::consensus::ItemTable::new(&round.issues);
 
         let outcome =
             super::super::verdict::group_round(&round, crate::Role::Analyst, None, &ws).await;
 
-        let comment = super::super::verdict::render_joint_comment(&round, &outcome, &table);
+        let comment = super::super::verdict::render_joint_comment(&round, &outcome);
         assert!(
             comment.contains("### Summary\nOne blocker and one minor concern."),
             "{comment}"

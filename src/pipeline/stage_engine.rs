@@ -789,7 +789,7 @@ fn parse_outcome(
             .map(ParsedOutcome::BlockerVerification);
     }
     match phase {
-        TicketPhase::Analysis => analysis::parse_verdict(answer).map(ParsedOutcome::Analysis),
+        TicketPhase::Analysis => verdict::parse_json(answer).map(ParsedOutcome::Analysis),
         TicketPhase::InDevelopment => {
             Ok(ParsedOutcome::Engineer(development::comment_text(answer)))
         }
@@ -1419,11 +1419,10 @@ async fn compute_analysis_escalation(
         Some(ws) => verdict::group_round(&round, crate::Role::Analyst, None, ws).await,
         None => crate::consensus::RepairOutcome::Fallback,
     };
-    let table = crate::consensus::ItemTable::new(&round.issues);
     let base_comment = if round.has_no_issues() && round.failures.is_empty() {
         String::new()
     } else {
-        verdict::render_joint_comment(&round, &outcome, &table)
+        verdict::render_joint_comment(&round, &outcome)
     };
     let entries = analysis::escalation_groups(&round, &outcome);
     let escalate = !entries.is_empty();
@@ -1652,11 +1651,7 @@ async fn consolidate_and_advance(
                 .iter()
                 .filter_map(|(_, failure)| failure.plain_response())
                 .collect();
-            let mut verdict_comment = verdict::render_joint_comment(
-                &round,
-                &outcome,
-                &crate::consensus::ItemTable::new(&round.issues),
-            );
+            let mut verdict_comment = verdict::render_joint_comment(&round, &outcome);
             if plan.review_skipped {
                 verdict_comment.insert_str(0, verification::SKIPPED_REVIEW_NOTE);
             }
