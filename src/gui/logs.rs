@@ -6,7 +6,7 @@
 use crate::logs::{LogEntry, LogQuery, LogStore};
 
 use iced::advanced::text::Span;
-use iced::widget::{Space, button, column, container, row, stack, text};
+use iced::widget::{Id, Space, button, column, container, row, stack, text};
 use iced::{Alignment, Element, Length, Subscription, Task, window};
 use iced_anim::Animated;
 use iced_anim::transition::Easing;
@@ -20,6 +20,7 @@ use super::menus::{ContextMenu, MenuItem};
 use super::theme;
 use super::widgets;
 
+const LOGS_SEARCH_ID: Id = Id::new("logs_search");
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LogsView {
     AllLogs,
@@ -355,7 +356,7 @@ impl LogsState {
             }
             LogMessage::FocusSearch => {
                 self.focus_search = true;
-                Task::none()
+                iced::widget::operation::focus::<LogMessage>(LOGS_SEARCH_ID)
             }
             LogMessage::CopyEntry(entry) => {
                 // Silent, matching the app's clipboard convention for context-menu actions.
@@ -543,7 +544,7 @@ impl LogsState {
             "search",
             false,
             Length::Fill,
-            iced::widget::Id::new("logs_search"),
+            LOGS_SEARCH_ID,
             LogMessage::SearchInput,
         );
         let search_input: Element<'_, LogMessage> = if self.focus_search {

@@ -280,7 +280,7 @@ pub enum Message {
     /// A way into the window from outside it ([`crate::window_requests`]).
     WindowRequested(crate::window_requests::WindowRequest),
     Raised(Result<(), String>),
-    /// Cmd+F — focus the primary search input on the current page.
+    /// Cmd+F — focus the logs search input.
     FocusSearch,
     /// Cmd+L — open the Logs page.
     OpenLogs,
