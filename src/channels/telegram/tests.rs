@@ -1,10 +1,9 @@
 //! Telegram transport tests: update and callback decoding, attachment markers, listener framing,
 //! intake claims and Bot API HTML rendering.
 //!
-//! A check of the transport's own decision runs against a test double of the interface
-//! ([`crate::channels::contract`]); two groups still run the product's own services
-//! ([`crate::channels::product`]) — the wiring checks, and the marker-log checks whose row the
-//! Issues view writes.
+//! Checks use the product's own services ([`crate::channels::product`]) where they need
+//! product-owned rows or messages — marker parsing and logging, sends, and the listener; the
+//! `Recording*` doubles are composed over them.
 
 use super::*;
 use crate::channels::LocalRelay;
@@ -147,6 +146,22 @@ fn write_test_png(path: &std::path::Path) {
     std::fs::write(path, buf).unwrap();
 }
 
+/// Parse markers with the fixed staging double and cloud transfer limits every marker check below
+/// shares; only the operations, message and roots vary.
+fn parse_cloud_markers(
+    operations: &dyn crate::channels::Operations,
+    message: &str,
+    roots: &[PathBuf],
+) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
+    parse_attachment_markers(
+        operations,
+        test_staging(),
+        message,
+        roots,
+        TransferLimits::CLOUD,
+    )
+}
+
 #[test]
 fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     let dir = tempfile::tempdir().unwrap();
@@ -158,27 +173,23 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     std::fs::write(&vid, b"fake-mp4").unwrap();
     let roots = vec![dir.path().to_path_buf()];
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         "use `[IMAGE:path]` or `[VIDEO:...]`",
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "use `[IMAGE:path]` or `[VIDEO:...]`");
     assert!(att.is_empty());
     assert!(refusals.is_empty());
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!(
             "Here are files [IMAGE:{}] and [AUDIO:{}]",
             png.display(),
             ogg.display()
         ),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "Here are files  and");
     assert!(refusals.is_empty());
@@ -188,12 +199,10 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert_eq!(att[1].kind, TelegramAttachmentKind::Audio);
     assert_eq!(att[1].target, ogg.to_string_lossy());
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         "See [VIDEO:https://example.com/vid.mp4] and [IMAGE:https://example.com/a.png]",
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "See  and");
     assert!(refusals.is_empty());
@@ -203,12 +212,10 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert_eq!(att[1].kind, TelegramAttachmentKind::Image);
     assert_eq!(att[1].target, "https://example.com/a.png");
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         "[IMAGE:https://example.com:bad/x.png]",
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
@@ -217,23 +224,16 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
         vec!["[IMAGE:https://example.com:bad/x.png]: it is not a valid address."]
     );
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
-        test_operations(),
-        test_staging(),
-        "Report [UNKNOWN:/tmp/a.bin]",
-        &roots,
-        TransferLimits::CLOUD,
-    );
+    let (cleaned, att, refusals) =
+        parse_cloud_markers(test_operations(), "Report [UNKNOWN:/tmp/a.bin]", &roots);
     assert_eq!(cleaned, "Report [UNKNOWN:/tmp/a.bin]");
     assert!(att.is_empty());
     assert!(refusals.is_empty());
 
-    let (cleaned, att, _) = parse_attachment_markers(
+    let (cleaned, att, _) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!("[image:{}]", png.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "");
     assert_eq!(att.len(), 1);
@@ -244,12 +244,10 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     // as marker text.
     let nonimg = dir.path().join("note.txt");
     std::fs::write(&nonimg, b"not an image").unwrap();
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!("[image:{}]", nonimg.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "");
     assert!(att.is_empty(), "a non-raster image marker must not attach");
@@ -285,9 +283,8 @@ async fn a_delivered_file_leaves_one_repair_record() {
         .join("generated")
         .join("shot.png");
 
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         crate::channels::product::operations(),
-        test_staging(),
         &format!(
             "[IMAGE:{}] [FILE:{}] [IMAGE:{}]",
             typo.display(),
@@ -295,7 +292,6 @@ async fn a_delivered_file_leaves_one_repair_record() {
             other_typo.display()
         ),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1, "one file, one attachment");
@@ -308,12 +304,10 @@ async fn a_delivered_file_leaves_one_repair_record() {
         "the row belongs to the workspace holding the file"
     );
 
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         crate::channels::product::operations(),
-        test_staging(),
         &format!("[IMAGE:{}] [IMAGE:{}]", png.display(), other_typo.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1);
@@ -331,12 +325,10 @@ async fn a_delivered_file_leaves_one_repair_record() {
         .join("lyuba")
         .join("generated")
         .join("clip.mp4");
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         crate::channels::product::operations(),
-        test_staging(),
         &format!("[IMAGE:{}]", clip_typo.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(att.is_empty());
     assert_eq!(refusals.len(), 1);
@@ -361,12 +353,10 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
     let roots = vec![workspace.path().to_path_buf()];
 
     let missing = outside.path().join("gone.png");
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         crate::channels::product::operations(),
-        test_staging(),
         &format!("[IMAGE:{}]", missing.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(att.is_empty());
     assert_eq!(refusals.len(), 1);
@@ -375,12 +365,10 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
     std::fs::create_dir(&pictures).unwrap();
     write_test_png(&pictures.join("shot.png"));
     let typo = outside.path().join("picturrs").join("shot.png");
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         crate::channels::product::operations(),
-        test_staging(),
         &format!("[IMAGE:{}]", typo.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1);
@@ -402,12 +390,10 @@ async fn a_marker_record_outside_every_workspace_carries_no_workspace() {
         .join("..")
         .join(outside.path().file_name().unwrap())
         .join("gone.png");
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         crate::channels::product::operations(),
-        test_staging(),
         &format!("[IMAGE:{}]", escaped.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(att.is_empty());
     assert_eq!(refusals.len(), 1);
@@ -446,7 +432,6 @@ async fn marker_row_workspaces(
 
 /// `[FILE:...]` is local-only: it resolves against the authorizing workspace roots, carries the
 /// CANONICAL path, and reports every refusal with the marker as written.
-#[expect(clippy::too_many_lines)] // one cohesive table of what a marker resolves to or is refused for
 #[test]
 fn parse_file_markers_resolve_within_workspace_roots() {
     let dir = tempfile::tempdir().unwrap();
@@ -458,12 +443,10 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let pdf = dir.path().join("specs.pdf");
     std::fs::write(&pdf, b"fake-pdf").unwrap();
     let canonical = canonical_without_verbatim_prefix(&pdf);
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!("Here: [FILE:{}]", pdf.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "Here:");
     assert!(refusals.is_empty());
@@ -471,13 +454,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     assert_eq!(att[0].kind, TelegramAttachmentKind::Document);
     assert_eq!(att[0].target, canonical.to_string_lossy());
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
-        test_operations(),
-        test_staging(),
-        "[FILE:specs.pdf]",
-        &roots,
-        TransferLimits::CLOUD,
-    );
+    let (cleaned, att, refusals) =
+        parse_cloud_markers(test_operations(), "[FILE:specs.pdf]", &roots);
     assert_eq!(cleaned, "");
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1);
@@ -488,12 +466,10 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let other = tempfile::tempdir().unwrap();
     let relayed = other.path().join("relayed.pdf");
     std::fs::write(&relayed, b"fake-pdf").unwrap();
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         "[FILE:relayed.pdf]",
         &[dir.path().to_path_buf(), other.path().to_path_buf()],
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "");
     assert!(refusals.is_empty());
@@ -503,25 +479,18 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         canonical_without_verbatim_prefix(&relayed).to_string_lossy()
     );
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!("[FILE:{}]", escape.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     let outside_marker = format!("[FILE:{}]: it is outside your workspace.", escape.display());
     assert_eq!(refusal_lines(&refusals), vec![outside_marker]);
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
-        test_operations(),
-        test_staging(),
-        "[FILE:missing.pdf]",
-        &roots,
-        TransferLimits::CLOUD,
-    );
+    let (cleaned, att, refusals) =
+        parse_cloud_markers(test_operations(), "[FILE:missing.pdf]", &roots);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -531,12 +500,10 @@ fn parse_file_markers_resolve_within_workspace_roots() {
 
     let sub = dir.path().join("reports");
     std::fs::create_dir(&sub).unwrap();
-    let (_, att, refusals) = parse_attachment_markers(
+    let (_, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!("[FILE:{}]", sub.display()),
         &roots,
-        TransferLimits::CLOUD,
     );
     assert!(att.is_empty());
     assert_eq!(
@@ -544,13 +511,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         vec![format!("[FILE:{}]: it is a directory.", sub.display())]
     );
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
-        test_operations(),
-        test_staging(),
-        "[FILE:http://x/y.pdf]",
-        &roots,
-        TransferLimits::CLOUD,
-    );
+    let (cleaned, att, refusals) =
+        parse_cloud_markers(test_operations(), "[FILE:http://x/y.pdf]", &roots);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -558,13 +520,8 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         vec!["[FILE:http://x/y.pdf]: an address is not a local file."]
     );
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
-        test_operations(),
-        test_staging(),
-        &format!("[FILE:{}]", pdf.display()),
-        &[],
-        TransferLimits::CLOUD,
-    );
+    let (cleaned, att, refusals) =
+        parse_cloud_markers(test_operations(), &format!("[FILE:{}]", pdf.display()), &[]);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     let unknown = format!(
@@ -574,13 +531,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     assert_eq!(refusal_lines(&refusals), vec![unknown]);
 
     let blob = format!("[FILE:data:application/pdf;base64,{}]", "A".repeat(500));
-    let (cleaned, att, refusals) = parse_attachment_markers(
-        test_operations(),
-        test_staging(),
-        &blob,
-        &roots,
-        TransferLimits::CLOUD,
-    );
+    let (cleaned, att, refusals) = parse_cloud_markers(test_operations(), &blob, &roots);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -604,12 +555,10 @@ fn relative_image_and_file_markers_resolve_within_the_workspace_root() {
     std::fs::write(&patch, b"diff").unwrap();
     let roots = vec![dir.path().to_path_buf()];
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         "Here [IMAGE:work/provence-kalka/menu.jpg] and [FILE:patches/fix.patch]",
         &roots,
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "Here  and");
     assert!(refusals.is_empty());
@@ -635,12 +584,10 @@ fn parse_file_markers_refuse_symlink_out_of_workspace() {
     let link = dir.path().join("link.txt");
     std::os::unix::fs::symlink(&escape, &link).unwrap();
 
-    let (cleaned, att, refusals) = parse_attachment_markers(
+    let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
-        test_staging(),
         &format!("[FILE:{}]", link.display()),
         &[dir.path().to_path_buf()],
-        TransferLimits::CLOUD,
     );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
@@ -1631,17 +1578,17 @@ async fn a_refused_forwarded_attachment_keeps_its_attribution() {
     .await;
 }
 
-// `mirror_to_user_channels` returns early for each guard condition, and otherwise sends a
-// blockquote-format message to the user's bindings; serialized on MIRROR_TEST_LOCK because the
-// channel registry and store singletons are global.
+// `mirror_to_user_channels` sends a blockquote-format message to the user's bindings; serialized
+// on MIRROR_TEST_LOCK because the channel registry and store singletons are global.
 
 use crate::util::UnwrapPoison;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::OnceLock;
 
-/// Serialization lock for all mirror tests: they share the global [`CHANNEL_REGISTRY`] and store
-/// singletons.
+/// Serialization lock for the mirror check and the dispatch check: both use the process-global
+/// [`CHANNEL_REGISTRY`] (the dispatch check replaces the `"telegram"` spy the mirror check sends
+/// through) and the mirror check also shares store singletons.
 static MIRROR_TEST_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 
 async fn acquire_mirror_lock() -> tokio::sync::MutexGuard<'static, ()> {
@@ -3928,32 +3875,22 @@ async fn control_commands_hand_every_decision_to_the_product() {
     assert!(outbound.literal_replies().is_empty());
 }
 
-/// `/errors` is typed-only: parsed when typed, trailing arguments ignored, and never listed in
-/// the menu or `/start`.
+/// Typed commands ignore trailing arguments. `/errors` is typed-only and never listed in the menu
+/// or `/start`; `/agents` is advertised there.
 #[test]
-fn errors_is_a_typed_command_and_ignores_trailing_arguments() {
+fn typed_commands_ignore_trailing_arguments() {
     use crate::channels::telegram::commands::{BotCommand, parse_bot_command};
 
-    for content in ["/errors", "/errors 10", "/ERRORS foo"] {
-        assert_eq!(
-            parse_bot_command(content),
-            Some(BotCommand::Errors),
-            "{content}"
-        );
-    }
-}
-
-/// `/agents` ignores trailing arguments.
-#[test]
-fn agents_is_a_typed_command_and_ignores_trailing_arguments() {
-    use crate::channels::telegram::commands::{BotCommand, parse_bot_command};
-
-    for content in ["/agents", "/agents list", "/AGENTS foo"] {
-        assert_eq!(
-            parse_bot_command(content),
-            Some(BotCommand::Agents),
-            "{content}"
-        );
+    for (expected, spellings) in [
+        (BotCommand::Errors, ["/errors", "/errors 10", "/ERRORS foo"]),
+        (
+            BotCommand::Agents,
+            ["/agents", "/agents list", "/AGENTS foo"],
+        ),
+    ] {
+        for content in spellings {
+            assert_eq!(parse_bot_command(content), Some(expected), "{content}");
+        }
     }
 }
 
@@ -4378,8 +4315,8 @@ async fn start_welcome_lists_the_menu_commands_without_clear() {
 #[tokio::test]
 #[serial_test::serial(channel_registry)]
 async fn the_dispatch_hands_a_command_to_the_registered_transport() {
-    // The mirror checks keep a spy under this name for the process's life and serialize on their
-    // own lock, so hold it: neither check may see the other's channel.
+    // The mirror check keeps a spy under this name for the process's life, so hold its lock:
+    // neither check may see the other's channel.
     let _mirror = acquire_mirror_lock().await;
     let registry =
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
@@ -4407,7 +4344,7 @@ async fn the_dispatch_hands_a_command_to_the_registered_transport() {
         "another channel's content is never read as this transport's command"
     );
 
-    // Put back what was there: the mirror checks keep using it.
+    // Put back what was there: the mirror check keeps using it.
     match previous {
         Some(previous) => {
             registry.replace(previous);
