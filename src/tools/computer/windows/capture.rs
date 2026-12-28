@@ -359,28 +359,14 @@ impl Gpu {
         ];
         let mut device = None;
         let mut context = None;
+        let mut created = Ok(());
         // Hardware first; WARP keeps capture working where the driver refuses a device.
-        // SAFETY: no adapter object; `levels` is a three-entry array, out-slots read on success.
-        let mut created = unsafe {
-            D3D11CreateDevice(
-                None::<&IDXGIAdapter>,
-                D3D_DRIVER_TYPE_HARDWARE,
-                HMODULE::default(),
-                D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                Some(&levels),
-                D3D11_SDK_VERSION,
-                Some(&raw mut device),
-                None,
-                Some(&raw mut context),
-            )
-        };
-        if created.is_err() {
-            // SAFETY: as above — the same level array and out-slots, left nothing of use by the
-            // first try.
+        for driver in [D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP] {
+            // SAFETY: no adapter object; `levels` is a three-entry array, out-slots read on success.
             created = unsafe {
                 D3D11CreateDevice(
                     None::<&IDXGIAdapter>,
-                    D3D_DRIVER_TYPE_WARP,
+                    driver,
                     HMODULE::default(),
                     D3D11_CREATE_DEVICE_BGRA_SUPPORT,
                     Some(&levels),
@@ -390,6 +376,9 @@ impl Gpu {
                     Some(&raw mut context),
                 )
             };
+            if created.is_ok() {
+                break;
+            }
         }
         created?;
         let device = device.ok_or_else(|| anyhow!("no D3D11 device was returned"))?;
@@ -630,9 +619,8 @@ fn blit_rect(
     Ok(capture)
 }
 
-/// A capture item may report the visible DWM frame or the window rect with its invisible resize
-/// border; both offsets are known, so a larger frame is cropped rather than rejected. Any other
-/// extent means the window changed size during the grab.
+/// An opaque black canvas for the screen composite, over which display frames are blitted: the
+/// buffer is zeroed and every alpha byte is forced to 255.
 fn opaque_canvas(width: u32, height: u32, budget: &CaptureBudget) -> anyhow::Result<Capture> {
     let mut canvas = Capture::alloc(budget, "the screen composite", width, height)?;
     for pixel in canvas.rgba.as_chunks_mut::<4>().0 {
@@ -657,9 +645,10 @@ fn bgra_to_rgba(out: &mut [u8], src: &[u8]) {
 /// known exactly, so a larger frame is cropped instead of rejected, and any other extent means the
 /// window changed size during the grab.
 ///
+/// A frame matching the surface extent is returned unchanged. Only the outer-rect case crops, and
 /// [`core::crop_rgba`] clamps to the frame it is given, so a frame within [`EXTENT_TOLERANCE`] of
-/// the surface comes back a pixel or two narrower — the coordinates still name the surface. The
-/// crop is charged to the call like every other buffer this capture holds.
+/// the outer rect can come back a pixel or two narrower — the coordinates still name the surface.
+/// The crop is charged to the call like every other buffer this capture holds.
 fn align_to_surface(
     frame: Capture,
     hwnd: HWND,

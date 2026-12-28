@@ -26,7 +26,9 @@ use windows::core::Interface as _;
 /// Client-side bound on one provider call; 3 s leaves room for a cold provider over the 2 s
 /// default.
 const CONNECTION_TIMEOUT_MS: u32 = 3_000;
-const TRANSACTION_TIMEOUT_MS: u32 = 10_000;
+/// Requested bound on one provider transaction; UIA applies it best-effort. The tree walk's
+/// [`uia::WALK_DEADLINE`] is derived from it.
+pub(super) const TRANSACTION_TIMEOUT_MS: u32 = 10_000;
 
 /// One unit of work for the apartment thread: plain data.
 pub(super) enum Call {
@@ -462,7 +464,8 @@ fn framework_failed(what: &str, code: u32) -> anyhow::Error {
 struct Ctx {
     uia: IUIAutomation,
     capture: CaptureContext,
-    /// The shell object answering which virtual desktop a window is on, retried after a failure.
+    /// The shell object answering which virtual desktop a window is on; created lazily and retried
+    /// after a failed creation.
     desktop: Option<IVirtualDesktopManager>,
 }
 
@@ -503,7 +506,8 @@ impl Ctx {
         })
     }
 
-    /// The shell object answering the virtual-desktop question, created once here.
+    /// The shell object answering the virtual-desktop question; created lazily and retried after a
+    /// failed creation.
     fn desktop(&mut self) -> Option<&IVirtualDesktopManager> {
         if self.desktop.is_none() {
             // SAFETY: the apartment was initialized on this thread by `open`, and the interface

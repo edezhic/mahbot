@@ -1,8 +1,13 @@
 //! Plain Win32 window facts for the Windows backend: which top-level windows an application owns,
-//! every target's frame in physical pixels, the virtual-desktop rect, process names, and the two
-//! refusals actuation owes the caller (an elevated window, the secure desktop).
+//! every target's frame in physical pixels, the virtual-desktop rect, process names, the refusals
+//! actuation owes the caller ([`ensure_actuation_allowed`] for an elevated window or the secure
+//! desktop, [`ensure_not_own_window`]), and whether a window sits on a desktop the person is not
+//! looking at ([`off_active_desktop`]).
 //!
-//! Runs on the apartment thread: a target is resolved to an `HWND` here, used, and dropped.
+//! The Win32 calls here need no COM, so they run directly on runtime, blocking and apartment
+//! threads alike; the only state kept across calls is the DPI-awareness one-shot and the
+//! process-elevation probe. Only [`off_active_desktop`] takes the shell's
+//! `IVirtualDesktopManager`, created and used on the apartment thread.
 //!
 //! A window's identity is its own OS handle plus the pid that owned it when enumerated
 //! ([`window_key`]): a `TargetSpec::Window` lands on that very window or fails with

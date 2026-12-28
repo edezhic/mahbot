@@ -48,9 +48,11 @@ use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor};
 use windows::core::BSTR;
 
 /// How long one walk may spend before it gives up — inside [`super::OBSERVE_TIMEOUT`], so a stuck
-/// provider still ends as a clean timeout, and equal to the apartment thread's transaction timeout,
-/// so one stalled read spends the whole walk; the check before the next read stops it there.
-pub(super) const WALK_DEADLINE: Duration = Duration::from_secs(10);
+/// provider still ends as a clean timeout, and derived from the apartment thread's requested
+/// transaction timeout, so one stalled read spends the whole walk; the check before the next read
+/// stops it there.
+pub(super) const WALK_DEADLINE: Duration =
+    Duration::from_millis(super::thread::TRANSACTION_TIMEOUT_MS as u64);
 
 /// Below the 4000-node ceiling the other platforms use, since UIA pays one cross-process read per
 /// property; reaching it stops the walk and is recorded as its ceiling.
