@@ -197,7 +197,7 @@ fn compute_sleep_ms(schedule_ms: u64, retry_after_ms: Option<u64>) -> u64 {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureClass {
-    /// Network/transport error (connection reset, timeouts, 5xx, 429) — overload included;
+    /// Network/transport error (connection reset, timeouts, 5xx, 429, 499) — overload included;
     /// retryable.
     Transport,
     /// The provider side could not serve the call: no provider can serve this model, or the named

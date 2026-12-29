@@ -6,7 +6,7 @@ use crate::util::error::HttpError;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ErrorClass {
-    /// A transient error that may resolve with retries (timeouts, 5xx, 429, …).
+    /// A transient error that may resolve with retries (timeouts, 5xx, 429, 499, …).
     Retryable,
     /// The provider side could not serve the call: the router has nowhere to send this model
     /// (`No endpoints found for <model>`), or the error names the upstream provider that failed.
@@ -159,8 +159,9 @@ pub(crate) fn implied_status(body: &str) -> u16 {
 /// provider-side, retryable; (3) a status reporting the provider's own state whose body attributes
 /// the failure to the upstream provider ([`provider_side_failure`]) — the provider failed to serve
 /// the call, so it retries and its outage clock runs; (4) any other non-transient 4xx — client
-/// errors that never self-heal; (5) a 429 by body text: [`RETRYABLE_OVERRIDES`] first, then
-/// [`NON_RETRYABLE_HINTS`]; (6) otherwise retryable, 408 and every 5xx included.
+/// errors that never self-heal, except 499 (Client Closed Request) which retries like a transport
+/// error; (5) a 429 by body text: [`RETRYABLE_OVERRIDES`] first, then
+/// [`NON_RETRYABLE_HINTS`]; (6) otherwise retryable, 408, 429, 499 and every 5xx included.
 pub(crate) fn classify_err(err: &anyhow::Error) -> ErrorClass {
     let Some(http_err) = err.downcast_ref::<HttpError>() else {
         return ErrorClass::Retryable;
@@ -192,8 +193,11 @@ pub(crate) fn classify_err(err: &anyhow::Error) -> ErrorClass {
         return ErrorClass::Unavailable;
     }
 
-    // Step 4: any other non-transient 4xx is a client error that never self-heals.
-    if (400..500).contains(&http_err.status) && !transient {
+    // Step 4: any other non-transient 4xx is a client error that never self-heals. A 499 is a
+    // reverse proxy closing the call before the provider answered (OpenRouter via Cloudflare on a
+    // long-running response), so it retries like a transport error; the body rules above still
+    // decide for it first.
+    if (400..500).contains(&http_err.status) && !transient && http_err.status != 499 {
         return ErrorClass::InvalidRequest;
     }
 
@@ -208,7 +212,7 @@ pub(crate) fn classify_err(err: &anyhow::Error) -> ErrorClass {
         }
     }
 
-    // Step 6: otherwise retryable, 408 and every 5xx included.
+    // Step 6: otherwise retryable, 408, 429, 499 and every 5xx included.
     ErrorClass::Retryable
 }
 
@@ -472,6 +476,19 @@ mod tests {
             ErrorClass::Retryable
         );
 
+        // 499 Client Closed Request: a gateway dropping a long-running call, not a bad request.
+        assert_eq!(
+            classify_err(&test_err(499, "Client Closed Request")),
+            ErrorClass::Retryable
+        );
+        assert_eq!(
+            classify_err(&test_err(
+                499,
+                r#"{"error":{"message":"Provider returned error","code":6001}}"#
+            )),
+            ErrorClass::Retryable
+        );
+
         assert_eq!(
             classify_err(&test_err(
                 502,
@@ -483,6 +500,23 @@ mod tests {
         assert_eq!(
             classify_err(&test_err(502, "upstream model not found")),
             ErrorClass::Retryable
+        );
+    }
+
+    /// A 499 stays subject to the body rules: a refusal in its body still ends the call, and a
+    /// no-endpoint hint still reports the router.
+    #[test]
+    fn a_499_keeps_the_body_rules_ahead_of_the_retryable_default() {
+        assert_eq!(
+            classify_err(&test_err(
+                499,
+                r#"{"error":{"message":"content_policy_violation"}}"#
+            )),
+            ErrorClass::ContentRejection
+        );
+        assert_eq!(
+            classify_err(&test_err(499, "No endpoints found for some/model")),
+            ErrorClass::Unavailable
         );
     }
 

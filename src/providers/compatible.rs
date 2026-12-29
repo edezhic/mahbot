@@ -1539,6 +1539,17 @@ mod tests {
         .expect("an in-body error is a call failure");
         assert_eq!(guardrail.class, FailureClass::Guardrail);
 
+        // An in-body 499 is a gateway cutting a long-running call short: retryable like a transport
+        // error, whichever form the code takes (a real status or OpenRouter's out-of-range 6001).
+        for body in [
+            r#"{"error":{"code":499,"message":"Client Closed Request"}}"#,
+            r#"{"error":{"code":6001,"message":"Provider returned error"}}"#,
+        ] {
+            let closed = provider_error_call(&provider, body, None)
+                .expect("an in-body error is a call failure");
+            assert_eq!(closed.class, FailureClass::Transport);
+        }
+
         let provider_side = provider_error_call(
             &provider,
             r#"{"error":{"code":403,"message":"Provider returned error","metadata":{"provider_name":"Fireworks","raw":"403 Forbidden"}}}"#,
