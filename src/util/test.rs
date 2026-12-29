@@ -520,6 +520,64 @@ pub async fn with_config_rows<T>(keys: &[&'static str], body: impl Future<Output
     }
 }
 
+/// Clear every `config_model_routing` field for `model` (deleting an all-null row).
+async fn clear_model_routing(model: &str) {
+    let store = crate::config_db::store();
+    store.save_media_routing(model, None).await.unwrap();
+    store
+        .save_slot_routing(crate::config::ModelSlot::Manager, model, None)
+        .await
+        .unwrap();
+    store
+        .save_slot_routing(crate::config::ModelSlot::Worker, model, None)
+        .await
+        .unwrap();
+}
+
+/// Run `body` with the `config_model_routing` rows for `models` restored afterwards, on panic too,
+/// so a failed assertion cannot leak a routing row into the store every test shares.
+pub async fn with_model_routing_rows<T>(models: &[&str], body: impl Future<Output = T>) -> T {
+    let store = crate::config_db::store();
+    let saved: Vec<_> = store
+        .get_all_model_routings()
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|row| models.contains(&row.model.as_str()))
+        .collect();
+    for model in models {
+        clear_model_routing(model).await;
+    }
+    let outcome = futures_util::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(body)).await;
+    for model in models {
+        clear_model_routing(model).await;
+    }
+    for row in saved {
+        if let Some(order) = row.provider_order {
+            store
+                .save_media_routing(&row.model, Some(&order))
+                .await
+                .unwrap();
+        }
+        if let Some(order) = row.manager_provider_order {
+            store
+                .save_slot_routing(crate::config::ModelSlot::Manager, &row.model, Some(&order))
+                .await
+                .unwrap();
+        }
+        if let Some(order) = row.worker_provider_order {
+            store
+                .save_slot_routing(crate::config::ModelSlot::Worker, &row.model, Some(&order))
+                .await
+                .unwrap();
+        }
+    }
+    match outcome {
+        Ok(value) => value,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
 /// Make a file executable (0o755). Unix only: the `sh` stubs the tests drive need the mode.
 #[cfg(unix)]
 pub fn make_executable(path: &Path) {

@@ -326,6 +326,13 @@ pub mod image {
         use std::collections::VecDeque;
         use std::sync::Mutex;
         use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        fn stale_snapshot() -> Instant {
+            Instant::now()
+                .checked_sub(Duration::from_mins(2))
+                .expect("clock is past the backoff window")
+        }
 
         static SCRIPT: Mutex<VecDeque<anyhow::Result<serde_json::Value>>> =
             Mutex::new(VecDeque::new());
@@ -410,11 +417,12 @@ pub mod image {
             let endpoint = crate::config::DEFAULT_PROVIDER_ENDPOINT;
             let base = crate::providers::ensure_base_url(endpoint);
             let catalog = resolver_catalog();
-            catalog.seed(
+            catalog.seed_at(
                 &base,
                 Some(Arc::new(
                     parse_catalog(&catalog_with_model("other/model")).expect("seed"),
                 )),
+                stale_snapshot(),
             );
             reset_script(vec![Ok(catalog_with_model("brand/new-model"))]);
 
@@ -437,11 +445,12 @@ pub mod image {
             let endpoint = crate::config::DEFAULT_PROVIDER_ENDPOINT;
             let base = crate::providers::ensure_base_url(endpoint);
             let catalog = resolver_catalog();
-            catalog.seed(
+            catalog.seed_at(
                 &base,
                 Some(Arc::new(
                     parse_catalog(&catalog_with_model("other/model")).expect("seed"),
                 )),
+                stale_snapshot(),
             );
             reset_script(vec![Err(anyhow::anyhow!("upstream down"))]);
 

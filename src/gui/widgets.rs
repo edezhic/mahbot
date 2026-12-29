@@ -123,6 +123,28 @@ pub fn single_line_editor<'a, M: 'a>(
     id: iced::widget::Id,
     on_action: impl Fn(super::editor_widget::EditorAction) -> M + 'a,
 ) -> Element<'a, M> {
+    single_line_editor_bordered(
+        buffer,
+        placeholder,
+        submit_on_enter,
+        width,
+        id,
+        theme::BORDER_STRONG,
+        on_action,
+    )
+}
+
+/// Render a single-line shared editor field with an explicit border colour (for inline errors).
+#[must_use]
+pub fn single_line_editor_bordered<'a, M: 'a>(
+    buffer: &'a super::editor_widget::EditorBuffer,
+    placeholder: impl Into<std::borrow::Cow<'a, str>>,
+    submit_on_enter: bool,
+    width: Length,
+    id: iced::widget::Id,
+    border_color: Color,
+    on_action: impl Fn(super::editor_widget::EditorAction) -> M + 'a,
+) -> Element<'a, M> {
     let enter = if submit_on_enter {
         super::editor_widget::EnterBehavior::Submit
     } else {
@@ -133,7 +155,7 @@ pub fn single_line_editor<'a, M: 'a>(
         placeholder,
         enter,
         false,
-        theme::BORDER_STRONG,
+        border_color,
         width,
         id,
         on_action,

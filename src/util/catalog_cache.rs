@@ -1,9 +1,10 @@
-//! Single-flight, endpoint-keyed, TTL-cached fetch for the OpenRouter model catalogs, shared by the
-//! image and video clients so their cache/backoff behavior cannot drift.
+//! Single-flight, keyed, TTL-cached fetch for the OpenRouter model catalogs and per-model endpoint
+//! lists, so their cache/backoff behavior cannot drift.
 //!
 //! A failed fetch — timeout included — is a negative cache for [`CATALOG_RETRY_BACKOFF`] and
 //! degrades to fail-open: [`Catalog::get`] returns `None`. Only a membership miss forces a refresh
-//! ([`Catalog::refresh_for_miss`], cooldown-bounded).
+//! ([`Catalog::refresh_for_miss`]), bounded by the same backoff since the entry's last fetch so a
+//! just-fetched snapshot stands.
 
 use crate::util::UnwrapPoison;
 use serde_json::Value;
@@ -15,21 +16,35 @@ use std::time::{Duration, Instant};
 /// How long a fetched catalog is considered fresh.
 const CATALOG_TTL: Duration = Duration::from_hours(24);
 
-/// Backoff before retrying a failed fetch (negative cache).
+/// Backoff before retrying a failed fetch (negative cache) and the miss-refresh cooldown.
 const CATALOG_RETRY_BACKOFF: Duration = Duration::from_mins(1);
 
 /// Bounds a single fetch so a hung provider never stalls a caller; a timeout counts as a failure,
 /// so the backoff applies. It is also a fail-open cutoff for slow-but-working providers.
 const CATALOG_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Small bound on cached keys per catalog; the model set is tiny, so oldest-entry eviction is
+/// enough.
+const MAX_CACHED_ENTRIES: usize = 64;
+
 /// A single fetch: URL → response body; a fn pointer keeps `Catalog` const-constructible.
 pub(crate) type FetchFuture = Pin<Box<dyn Future<Output = anyhow::Result<Value>> + Send>>;
 pub(crate) type FetchFn = fn(url: &str, label: &str) -> FetchFuture;
+
+/// Builds the fetch URL from a cache key (an endpoint base or a model id).
+pub(crate) type ResolveUrlFn = fn(key: &str) -> anyhow::Result<String>;
 
 fn fetch_from_provider(url: &str, label: &str) -> FetchFuture {
     let url = url.to_string();
     let label = label.to_string();
     Box::pin(async move { crate::util::http::get_json_from_provider(&url, &label).await })
+}
+
+/// Public catalogues (per-model endpoints) need no provider key.
+fn fetch_from_public(url: &str, label: &str) -> FetchFuture {
+    let url = url.to_string();
+    let label = label.to_string();
+    Box::pin(async move { crate::util::http::get_json_public(&url, &label).await })
 }
 
 /// Parse a `{ "data": [...] }` envelope into a model map; `label` must match the client's
@@ -59,8 +74,15 @@ pub(crate) fn parse_envelope<T>(
     Ok(models)
 }
 
+enum UrlBuilder {
+    /// Append a static path to the normalized endpoint key.
+    Path(&'static str),
+    /// Build the URL from the key itself.
+    Custom(ResolveUrlFn),
+}
+
 struct CacheEntry<T> {
-    endpoint: String,
+    key: String,
     fetched_at: Instant,
     catalog: Option<Arc<T>>,
 }
@@ -71,16 +93,15 @@ enum Lookup<T> {
     Miss,
 }
 
-/// An endpoint-keyed catalog with a single-flight fetch and negative backoff.
+/// A keyed catalogue with a single-flight fetch and negative backoff.
 pub(crate) struct Catalog<T> {
-    path: &'static str,
+    url: UrlBuilder,
     label: &'static str,
     parse: fn(&Value) -> anyhow::Result<T>,
     fetch: FetchFn,
-    cache: RwLock<Option<CacheEntry<T>>>,
+    cache: RwLock<Vec<CacheEntry<T>>>,
     /// Serializes fetches — one network call however many callers arrive at once.
     fetch_lock: tokio::sync::Mutex<()>,
-    last_miss_refresh: RwLock<Option<(String, Instant)>>,
 }
 
 impl<T> Catalog<T> {
@@ -90,13 +111,28 @@ impl<T> Catalog<T> {
         parse: fn(&Value) -> anyhow::Result<T>,
     ) -> Self {
         Self {
-            path,
+            url: UrlBuilder::Path(path),
             label,
             parse,
             fetch: fetch_from_provider,
-            cache: RwLock::new(None),
+            cache: RwLock::new(Vec::new()),
             fetch_lock: tokio::sync::Mutex::const_new(()),
-            last_miss_refresh: RwLock::new(None),
+        }
+    }
+
+    /// A public catalogue keyed by an arbitrary id, fetched without a provider key.
+    pub(crate) const fn new_public(
+        label: &'static str,
+        parse: fn(&Value) -> anyhow::Result<T>,
+        resolve_url: ResolveUrlFn,
+    ) -> Self {
+        Self {
+            url: UrlBuilder::Custom(resolve_url),
+            label,
+            parse,
+            fetch: fetch_from_public,
+            cache: RwLock::new(Vec::new()),
+            fetch_lock: tokio::sync::Mutex::const_new(()),
         }
     }
 
@@ -107,27 +143,64 @@ impl<T> Catalog<T> {
         self
     }
 
-    /// The cached catalog if fresh, else fetch it (single-flight); `None` (fail-open) when
-    /// unavailable.
-    pub(crate) async fn get(&self, endpoint: &str) -> Option<Arc<T>> {
-        let base = crate::providers::ensure_base_url(endpoint);
-        match self.lookup(&base) {
+    /// The cached catalog for `key` if fresh, else fetch it (single-flight); `None` (fail-open)
+    /// when unavailable.
+    pub(crate) async fn get(&self, key: &str) -> Option<Arc<T>> {
+        let url = self.resolve(key)?;
+        match self.lookup(&url) {
             Lookup::Fresh(catalog) => return Some(catalog),
             Lookup::Backoff => return None,
             Lookup::Miss => {}
         }
         let _guard = self.fetch_lock.lock().await;
-        match self.lookup(&base) {
+        match self.lookup(&url) {
             Lookup::Fresh(catalog) => return Some(catalog),
             Lookup::Backoff => return None,
             Lookup::Miss => {}
         }
-        self.fetch_and_store(base).await
+        self.fetch_and_store(url).await
     }
 
-    /// Fetch `base` (bypassing the cache check) and store the outcome: catalog or negative cache.
-    async fn fetch_and_store(&self, base: String) -> Option<Arc<T>> {
-        let url = format!("{base}{}", self.path);
+    /// Forced refresh for a membership miss: the snapshot may predate the resource's current
+    /// listing. Bypasses the TTL but is bounded by [`CATALOG_RETRY_BACKOFF`] since the entry's last
+    /// fetch — a just-fetched snapshot stands, so a cold-cache miss never fetches twice. Inside the
+    /// window the last snapshot stands; `None` when unavailable — never reject on stale.
+    pub(crate) async fn refresh_for_miss(&self, key: &str) -> Option<Arc<T>> {
+        let url = self.resolve(key)?;
+        let _guard = self.fetch_lock.lock().await;
+        if self.refresh_in_cooldown(&url) {
+            return match self.lookup(&url) {
+                Lookup::Fresh(catalog) => Some(catalog),
+                _ => None,
+            };
+        }
+        self.fetch_and_store(url).await
+    }
+
+    fn resolve(&self, key: &str) -> Option<String> {
+        match &self.url {
+            UrlBuilder::Path(path) => Some(format!(
+                "{}{}",
+                crate::providers::ensure_base_url(key),
+                path
+            )),
+            UrlBuilder::Custom(build) => match build(key) {
+                Ok(url) => Some(url),
+                Err(e) => {
+                    tracing::warn!(
+                        catalog = self.label,
+                        key,
+                        error = %e,
+                        "Invalid catalogue key"
+                    );
+                    None
+                }
+            },
+        }
+    }
+
+    /// Fetch `url` (bypassing the cache check) and store the outcome: catalog or negative cache.
+    async fn fetch_and_store(&self, url: String) -> Option<Arc<T>> {
         let fetched =
             tokio::time::timeout(CATALOG_FETCH_TIMEOUT, (self.fetch)(&url, self.label)).await;
         match fetched {
@@ -140,11 +213,7 @@ impl<T> Catalog<T> {
             Ok(Ok(body)) => match (self.parse)(&body) {
                 Ok(catalog) => {
                     let catalog = Arc::new(catalog);
-                    *self.cache.write().unwrap_poison() = Some(CacheEntry {
-                        endpoint: base,
-                        fetched_at: Instant::now(),
-                        catalog: Some(catalog.clone()),
-                    });
+                    self.store(url, Some(catalog.clone()), Instant::now());
                     return Some(catalog);
                 }
                 Err(e) => {
@@ -155,77 +224,71 @@ impl<T> Catalog<T> {
                 tracing::warn!(catalog = self.label, error = %e, "Failed to fetch catalog — proceeding without capability data");
             }
         }
-        self.store_failure(base);
+        self.store(url, None, Instant::now());
         None
     }
 
-    /// Forced refresh for a membership miss: the snapshot may predate the model's listing. Bypasses
-    /// the TTL, bounded by a per-endpoint cooldown ([`CATALOG_RETRY_BACKOFF`]): inside the window
-    /// the last snapshot stands. `None` when the fetch failed — never reject on stale.
-    pub(crate) async fn refresh_for_miss(&self, endpoint: &str) -> Option<Arc<T>> {
-        let base = crate::providers::ensure_base_url(endpoint);
-        let _guard = self.fetch_lock.lock().await;
-        if self.miss_refresh_in_cooldown(&base) {
-            // Cooldown: re-check against the last snapshot.
-            return match self.lookup(&base) {
-                Lookup::Fresh(catalog) => Some(catalog),
-                _ => None,
-            };
-        }
-        self.record_miss_refresh(&base);
-        self.fetch_and_store(base).await
-    }
-
-    fn miss_refresh_in_cooldown(&self, endpoint: &str) -> bool {
-        self.last_miss_refresh
+    fn refresh_in_cooldown(&self, url: &str) -> bool {
+        self.cache
             .read()
             .unwrap_poison()
-            .as_ref()
-            .is_some_and(|(ep, at)| ep == endpoint && at.elapsed() < CATALOG_RETRY_BACKOFF)
+            .iter()
+            .find(|entry| entry.key == url)
+            .is_some_and(|entry| entry.fetched_at.elapsed() < CATALOG_RETRY_BACKOFF)
     }
 
-    fn record_miss_refresh(&self, endpoint: &str) {
-        *self.last_miss_refresh.write().unwrap_poison() =
-            Some((endpoint.to_string(), Instant::now()));
-    }
-
-    fn lookup(&self, endpoint: &str) -> Lookup<T> {
+    fn lookup(&self, url: &str) -> Lookup<T> {
         let guard = self.cache.read().unwrap_poison();
-        let Some(cache) = guard.as_ref() else {
+        let Some(entry) = guard.iter().find(|entry| entry.key == url) else {
             return Lookup::Miss;
         };
-        if cache.endpoint != endpoint {
-            return Lookup::Miss;
-        }
-        match &cache.catalog {
-            Some(catalog) if cache.fetched_at.elapsed() < CATALOG_TTL => {
+        match &entry.catalog {
+            Some(catalog) if entry.fetched_at.elapsed() < CATALOG_TTL => {
                 Lookup::Fresh(catalog.clone())
             }
-            None if cache.fetched_at.elapsed() < CATALOG_RETRY_BACKOFF => Lookup::Backoff,
+            None if entry.fetched_at.elapsed() < CATALOG_RETRY_BACKOFF => Lookup::Backoff,
             _ => Lookup::Miss,
         }
     }
 
-    fn store_failure(&self, endpoint: String) {
-        *self.cache.write().unwrap_poison() = Some(CacheEntry {
-            endpoint,
-            fetched_at: Instant::now(),
-            catalog: None,
-        });
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed(&self, endpoint: &str, catalog: Option<Arc<T>>) {
-        self.seed_at(endpoint, catalog, Instant::now());
-    }
-
-    #[cfg(test)]
-    pub(crate) fn seed_at(&self, endpoint: &str, catalog: Option<Arc<T>>, fetched_at: Instant) {
-        *self.cache.write().unwrap_poison() = Some(CacheEntry {
-            endpoint: endpoint.to_string(),
+    fn store(&self, url: String, catalog: Option<Arc<T>>, fetched_at: Instant) {
+        let mut guard = self.cache.write().unwrap_poison();
+        if let Some(entry) = guard.iter_mut().find(|entry| entry.key == url) {
+            entry.fetched_at = fetched_at;
+            entry.catalog = catalog;
+            return;
+        }
+        if guard.len() >= MAX_CACHED_ENTRIES
+            && let Some(oldest) = guard
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, entry)| entry.fetched_at)
+                .map(|(index, _)| index)
+        {
+            guard.remove(oldest);
+        }
+        guard.push(CacheEntry {
+            key: url,
             fetched_at,
             catalog,
         });
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed(&self, key: &str, catalog: Option<Arc<T>>) {
+        self.seed_at(key, catalog, Instant::now());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_at(&self, key: &str, catalog: Option<Arc<T>>, fetched_at: Instant) {
+        if let Some(url) = self.resolve(key) {
+            self.store(url, catalog, fetched_at);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn cached_len(&self) -> usize {
+        self.cache.read().unwrap_poison().len()
     }
 }
 
@@ -245,17 +308,19 @@ mod tests {
     }
 
     #[test]
-    fn lookup_is_endpoint_keyed_with_negative_backoff() {
+    fn lookup_is_keyed_with_negative_backoff() {
         let catalog = Catalog::new("/fake/models", "Fake catalog", parse_fake);
         let endpoint = "https://openrouter.ai/api/v1";
         let other = "https://other.example/api/v1";
+        let url = catalog.resolve(endpoint).expect("url");
+        let other_url = catalog.resolve(other).expect("url");
 
         catalog.seed(endpoint, Some(Arc::new(FakeCatalog)));
-        assert!(matches!(catalog.lookup(endpoint), Lookup::Fresh(_)));
-        assert!(matches!(catalog.lookup(other), Lookup::Miss));
+        assert!(matches!(catalog.lookup(&url), Lookup::Fresh(_)));
+        assert!(matches!(catalog.lookup(&other_url), Lookup::Miss));
 
         catalog.seed(endpoint, None);
-        assert!(matches!(catalog.lookup(endpoint), Lookup::Backoff));
+        assert!(matches!(catalog.lookup(&url), Lookup::Backoff));
         catalog.seed_at(
             endpoint,
             None,
@@ -263,7 +328,22 @@ mod tests {
                 .checked_sub(CATALOG_RETRY_BACKOFF + Duration::from_secs(1))
                 .expect("clock is past the backoff window"),
         );
-        assert!(matches!(catalog.lookup(endpoint), Lookup::Miss));
+        assert!(matches!(catalog.lookup(&url), Lookup::Miss));
+    }
+
+    #[test]
+    fn cache_evicts_beyond_the_entry_cap() {
+        let catalog = Catalog::new("/fake/models", "Fake catalog", parse_fake);
+        for index in 0..=MAX_CACHED_ENTRIES {
+            catalog.seed(
+                &format!("https://example.test/{index}"),
+                Some(Arc::new(FakeCatalog)),
+            );
+        }
+        assert_eq!(catalog.cached_len(), MAX_CACHED_ENTRIES);
+        let newest = format!("https://example.test/{MAX_CACHED_ENTRIES}");
+        let url = catalog.resolve(&newest).expect("url");
+        assert!(matches!(catalog.lookup(&url), Lookup::Fresh(_)));
     }
 
     #[test]

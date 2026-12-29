@@ -139,6 +139,36 @@ pub async fn get_json_from_provider(
     provider_json(response, error_context).await
 }
 
+/// Build the public OpenRouter endpoints URL for `model_id` under `base`, percent-encoding its path
+/// segments; an id without a slash routes with an empty slug, which OpenRouter 404s.
+pub(crate) fn openrouter_endpoints_url(base: &str, model_id: &str) -> anyhow::Result<String> {
+    let (author, slug) = model_id.split_once('/').unwrap_or((model_id, ""));
+    let mut url = reqwest::Url::parse(&format!("{base}/models"))
+        .map_err(|e| anyhow::anyhow!("invalid OpenRouter base URL '{base}': {e}"))?;
+    url.path_segments_mut()
+        .map_err(|()| anyhow::anyhow!("cannot URL-encode model id '{model_id}'"))?
+        .push(author)
+        .push(slug)
+        .push("endpoints");
+    Ok(url.to_string())
+}
+
+/// GET JSON from a public (no-auth) endpoint through the shared media client. Never attaches the
+/// provider key — use for public OpenRouter catalogues only.
+pub(crate) async fn get_json_public(
+    url: &str,
+    error_context: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let client = media_http_client();
+    let response = client
+        .get(url)
+        .send()
+        .await
+        .map_err(|e| anyhow::anyhow!("{error_context} request failed: {e}"))?;
+    let response = check_response(response, error_context).await?;
+    provider_json(response, error_context).await
+}
+
 /// GET raw bytes; `request_timeout` overrides the client's 2-minute cap per request.
 pub async fn get_bytes_from_provider(
     url: &str,

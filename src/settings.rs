@@ -330,7 +330,7 @@ fn media_order_answer(model: &str, value: &str) -> String {
 }
 
 fn with_routing_inert(config: &ConfigData, order: String) -> String {
-    if crate::config::is_custom_endpoint(&crate::config::effective_chat_endpoint(config)) {
+    if crate::config::chat_routing_inert(config) {
         format!("{order}{ROUTING_INERT}")
     } else {
         order
@@ -370,12 +370,21 @@ const SUMMARY_LINE_CHARS: usize = 200;
 /// The most a single read-back may run, in characters: the tool-output budget [`get`]'s promise must fit.
 pub(crate) const MAX_READ_BACK_CHARS: usize = crate::util::TOOL_OUTPUT_BUDGET_CHARS;
 
+/// Append a report to an answer, cut to the room the answer leaves so the whole output stays
+/// within [`MAX_READ_BACK_CHARS`].
+fn append_report(mut answer: String, report: &str) -> String {
+    let room = MAX_READ_BACK_CHARS.saturating_sub(answer.chars().count() + 1);
+    if room > 0 {
+        answer.push('\n');
+        answer.push_str(&crate::util::cut_chars(report, room));
+    }
+    answer
+}
+
 /// The value line followed by the setup report, cut to the room the line leaves so the whole
 /// answer stays within [`MAX_READ_BACK_CHARS`].
 pub(crate) fn answer_with_report(name: &str, shown: &str, report: &str) -> String {
-    let line = read_back_line(name, shown);
-    let room = MAX_READ_BACK_CHARS.saturating_sub(line.chars().count() + 1);
-    format!("{line}\n{}", crate::util::cut_chars(report, room))
+    append_report(read_back_line(name, shown), report)
 }
 
 /// Refuse an answer longer than [`MAX_READ_BACK_CHARS`], past which the framework cuts.
@@ -621,6 +630,7 @@ fn resolved(stored: Option<&str>, fallback: &str) -> String {
 /// not fit one whole answer is refused before anything is written.
 pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
     let name = name.trim();
+    let raw_value = value;
     let value = value.trim();
     let answer = if let Some((target, model)) = order_setting(name) {
         let model = model.trim();
@@ -659,13 +669,18 @@ pub(crate) async fn set(name: &str, value: &str) -> anyhow::Result<String> {
                 };
                 let planned = routing_answer(name, clearing, &planned_order);
                 ensure_answer_fits(name, planned.chars().count())?;
-                let stored =
-                    crate::config::persist_settled_slot_routing_order(slot, model, value).await?;
-                routing_answer(
+                let outcome =
+                    crate::config::persist_settled_slot_routing_order(slot, model, raw_value)
+                        .await?;
+                let answer = routing_answer(
                     name,
-                    stored.is_empty(),
+                    outcome.value.is_empty(),
                     &slot_order_answer(&CONFIG.snapshot(), slot, model),
-                )
+                );
+                match outcome.warning {
+                    Some(warning) => append_report(answer, &warning),
+                    None => answer,
+                }
             }
         }
     } else {
@@ -1126,102 +1141,120 @@ mod tests {
     async fn slot_provider_priority_is_read_set_and_cleared_per_slot() {
         crate::util::test::init_test_stores().await;
         let _config = crate::util::test::ConfigFixture::snapshot();
-        let model = "settings/slot-model";
-        let manager = format!("manager_provider_order:{model}");
-        let worker = format!("worker_provider_order:{model}");
+        crate::util::test::with_model_routing_rows(
+            &[
+                "settings/slot-model",
+                crate::config::DEFAULT_IMAGE_GEN_MODEL,
+            ],
+            async {
+                let model = "settings/slot-model";
+                crate::providers::routing::seed_cache_for_test(model, None);
+                let manager = format!("manager_provider_order:{model}");
+                let worker = format!("worker_provider_order:{model}");
 
-        let answer = get(&manager).await.expect("read manager slot");
-        assert!(answer.contains("no override"), "{answer}");
-        assert!(
-            answer.contains("OpenRouter's default routing"),
-            "names the unpinned fallback: {answer}"
-        );
+                let answer = get(&manager).await.expect("read manager slot");
+                assert!(answer.contains("no override"), "{answer}");
+                assert!(
+                    answer.contains("OpenRouter's default routing"),
+                    "names the unpinned fallback: {answer}"
+                );
 
-        set(&manager, "manager-a, manager-b")
-            .await
-            .expect("set manager slot");
-        assert_eq!(
-            get(&manager).await.expect("read back"),
-            format!("{manager} = manager-a, manager-b")
-        );
-        assert!(
-            get(&worker)
-                .await
-                .expect("read worker slot")
-                .contains("no override"),
-            "the other slot keeps its own state"
-        );
+                let answer = set(&manager, "manager-a, manager-b")
+                    .await
+                    .expect("set manager slot");
+                assert!(
+                    answer.contains(&format!("{manager} = manager-a, manager-b")),
+                    "the write answers with the stored order: {answer}"
+                );
+                assert!(
+                    answer.contains("Saved, but") && answer.contains("unavailable"),
+                    "the config `set` answer surfaces the fail-open warning: {answer}"
+                );
+                assert_eq!(
+                    get(&manager).await.expect("read back"),
+                    format!("{manager} = manager-a, manager-b")
+                );
+                assert!(
+                    get(&worker)
+                        .await
+                        .expect("read worker slot")
+                        .contains("no override"),
+                    "the other slot keeps its own state"
+                );
 
-        // `provider_order` is media-only: a chat model is refused as not a setting.
-        let shared = format!("provider_order:{model}");
-        let refused = get(&shared).await.unwrap_err().to_string();
-        assert!(refused.contains("unknown setting"), "{refused}");
-        let refused = set(&shared, "x").await.unwrap_err().to_string();
-        assert!(refused.contains("unknown setting"), "{refused}");
+                // `provider_order` is media-only: a chat model is refused as not a setting.
+                let shared = format!("provider_order:{model}");
+                let refused = get(&shared).await.unwrap_err().to_string();
+                assert!(refused.contains("unknown setting"), "{refused}");
+                let refused = set(&shared, "x").await.unwrap_err().to_string();
+                assert!(refused.contains("unknown setting"), "{refused}");
 
-        // A media model keeps its stored override and built-in pin.
-        let media = crate::config::DEFAULT_IMAGE_GEN_MODEL;
-        let media_key = format!("provider_order:{media}");
-        assert_eq!(
-            get(&media_key).await.expect("media read"),
-            format!("{media_key} = google-vertex/global (the product's own order)")
-        );
-        set(&media_key, "custom/host").await.expect("set media");
-        assert_eq!(
-            get(&media_key).await.expect("read media"),
-            format!("{media_key} = custom/host")
-        );
-        set(&media_key, "").await.expect("clear media");
-        assert_eq!(
-            get(&media_key).await.expect("read cleared media"),
-            format!("{media_key} = google-vertex/global (the product's own order)")
-        );
+                // A media model keeps its stored override and built-in pin.
+                let media = crate::config::DEFAULT_IMAGE_GEN_MODEL;
+                let media_key = format!("provider_order:{media}");
+                assert_eq!(
+                    get(&media_key).await.expect("media read"),
+                    format!("{media_key} = google-vertex/global (the product's own order)")
+                );
+                set(&media_key, "custom/host").await.expect("set media");
+                assert_eq!(
+                    get(&media_key).await.expect("read media"),
+                    format!("{media_key} = custom/host")
+                );
+                set(&media_key, "").await.expect("clear media");
+                assert_eq!(
+                    get(&media_key).await.expect("read cleared media"),
+                    format!("{media_key} = google-vertex/global (the product's own order)")
+                );
 
-        // A catalogue media model is recognized without any warm catalogue cache.
-        let catalogue_key = "provider_order:qwen/qwen-image-3-pro";
-        assert!(
-            get(catalogue_key)
-                .await
-                .expect("catalogue media read")
-                .contains("OpenRouter's default routing"),
-            "a catalogue media model is a valid media target"
-        );
+                // A catalogue media model is recognized without any warm catalogue cache.
+                let catalogue_key = "provider_order:qwen/qwen-image-3-pro";
+                assert!(
+                    get(catalogue_key)
+                        .await
+                        .expect("catalogue media read")
+                        .contains("OpenRouter's default routing"),
+                    "a catalogue media model is a valid media target"
+                );
 
-        let cleared = set(&manager, "").await.expect("clear manager slot");
-        assert!(
-            cleared.contains("cleared") && cleared.contains("OpenRouter's default routing"),
-            "{cleared}"
-        );
+                let cleared = set(&manager, "").await.expect("clear manager slot");
+                assert!(
+                    cleared.contains("cleared") && cleared.contains("OpenRouter's default routing"),
+                    "{cleared}"
+                );
 
-        set(&worker, " , ").await.expect("zero slugs clears");
-        assert!(
-            get(&worker)
-                .await
-                .expect("read worker")
-                .contains("no override")
-        );
+                set(&worker, " , ").await.expect("zero slugs clears");
+                assert!(
+                    get(&worker)
+                        .await
+                        .expect("read worker")
+                        .contains("no override")
+                );
 
-        let refused = set("manager_provider_order", "x")
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("needs a model"), "{refused}");
+                let refused = set("manager_provider_order", "x")
+                    .await
+                    .unwrap_err()
+                    .to_string();
+                assert!(refused.contains("needs a model"), "{refused}");
 
-        let (_, parsed_model) = order_setting("manager_provider_order:vendor/model:x")
-            .expect("a model id with a colon parses");
-        assert_eq!(parsed_model, "vendor/model:x");
+                let (_, parsed_model) = order_setting("manager_provider_order:vendor/model:x")
+                    .expect("a model id with a colon parses");
+                assert_eq!(parsed_model, "vendor/model:x");
 
-        let listing = list().await;
-        let manager_model = CONFIG.manager_model();
-        let worker_model = CONFIG.worker_model();
-        assert!(listing.contains(&format!("manager_provider_order:{manager_model} = ")));
-        assert!(listing.contains(&format!("worker_provider_order:{worker_model} = ")));
-        assert!(
-            !listing
-                .lines()
-                .any(|line| line.starts_with("provider_order:")),
-            "the shared chat list is gone from the summary: {listing}"
-        );
+                let listing = list().await;
+                let manager_model = CONFIG.manager_model();
+                let worker_model = CONFIG.worker_model();
+                assert!(listing.contains(&format!("manager_provider_order:{manager_model} = ")));
+                assert!(listing.contains(&format!("worker_provider_order:{worker_model} = ")));
+                assert!(
+                    !listing
+                        .lines()
+                        .any(|line| line.starts_with("provider_order:")),
+                    "the shared chat list is gone from the summary: {listing}"
+                );
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1230,32 +1263,53 @@ mod tests {
         crate::util::test::init_test_stores().await;
         let _config = crate::util::test::ConfigFixture::snapshot();
         assert!(CONFIG.set_string_field("provider_endpoint", "http://127.0.0.1:9/v1"));
+        crate::util::test::with_model_routing_rows(
+            &[
+                "settings/inert-routing",
+                crate::config::DEFAULT_IMAGE_GEN_MODEL,
+            ],
+            async {
+                let model = "settings/inert-model";
+                let slot = format!("manager_provider_order:{model}");
+                assert!(
+                    get(&slot)
+                        .await
+                        .expect("read slot")
+                        .ends_with(super::ROUTING_INERT),
+                    "a chat slot order notes the inert suffix under a custom endpoint"
+                );
 
-        let model = "settings/inert-model";
-        let slot = format!("manager_provider_order:{model}");
-        assert!(
-            get(&slot)
+                let inert_model = "settings/inert-routing";
+                crate::providers::routing::seed_cache_for_test(
+                    inert_model,
+                    Some(vec!["cloudflare/fp8".into()]),
+                );
+                let answer = set(
+                    &format!("manager_provider_order:{inert_model}"),
+                    "cloudflar",
+                )
                 .await
-                .expect("read slot")
-                .ends_with(super::ROUTING_INERT),
-            "a chat slot order notes the inert suffix under a custom endpoint"
-        );
+                .expect("routing validation is inert under a custom chat endpoint");
+                assert!(answer.contains("inert"), "{answer}");
 
-        let media = crate::config::DEFAULT_IMAGE_GEN_MODEL;
-        let media_key = format!("provider_order:{media}");
-        let answer = get(&media_key).await.expect("read media");
-        assert!(
-            !answer.contains("inert"),
-            "media always sends its provider pin, so no inert suffix: {answer}"
-        );
-        assert!(
-            !set(&media_key, "custom/host")
-                .await
-                .expect("set media")
-                .contains("inert"),
-            "the write read-back carries no inert suffix either"
-        );
-        set(&media_key, "").await.expect("clear media");
+                let media = crate::config::DEFAULT_IMAGE_GEN_MODEL;
+                let media_key = format!("provider_order:{media}");
+                let answer = get(&media_key).await.expect("read media");
+                assert!(
+                    !answer.contains("inert"),
+                    "media always sends its provider pin, so no inert suffix: {answer}"
+                );
+                assert!(
+                    !set(&media_key, "custom/host")
+                        .await
+                        .expect("set media")
+                        .contains("inert"),
+                    "the write read-back carries no inert suffix either"
+                );
+                set(&media_key, "").await.expect("clear media");
+            },
+        )
+        .await;
     }
 
     #[tokio::test]
@@ -1263,22 +1317,26 @@ mod tests {
     async fn slot_order_length_check_measures_the_value_being_written() {
         crate::util::test::init_test_stores().await;
         let _config = crate::util::test::ConfigFixture::snapshot();
-        let model = "settings/length-model";
-        let name = format!("manager_provider_order:{model}");
+        crate::util::test::with_model_routing_rows(&["settings/length-model"], async {
+            let model = "settings/length-model";
+            crate::providers::routing::seed_cache_for_test(model, None);
+            let name = format!("manager_provider_order:{model}");
 
-        let refused = set(&name, &"p".repeat(MAX_READ_BACK_CHARS))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(refused.contains("cannot be stored"), "{refused}");
-        assert!(
-            get(&name).await.expect("read").contains("no override"),
-            "the refused list never lands"
-        );
+            let refused = set(&name, &"p".repeat(MAX_READ_BACK_CHARS))
+                .await
+                .unwrap_err()
+                .to_string();
+            assert!(refused.contains("cannot be stored"), "{refused}");
+            assert!(
+                get(&name).await.expect("read").contains("no override"),
+                "the refused list never lands"
+            );
 
-        let near = "p".repeat(MAX_READ_BACK_CHARS - name.chars().count() - " = ".len());
-        set(&name, &near).await.expect("a near-limit list fits");
-        set(&name, "").await.expect("clearing it fits");
-        assert!(get(&name).await.expect("read").contains("no override"));
+            let near = "p".repeat(MAX_READ_BACK_CHARS - name.chars().count() - " = ".len());
+            set(&name, &near).await.expect("a near-limit list fits");
+            set(&name, "").await.expect("clearing it fits");
+            assert!(get(&name).await.expect("read").contains("no override"));
+        })
+        .await;
     }
 }

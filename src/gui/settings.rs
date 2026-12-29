@@ -302,6 +302,8 @@ pub struct SettingsState {
     pending_persists: HashMap<String, (String, u64)>,
     /// Per-field inline errors from rejected settles (invalid values are never persisted).
     field_errors: HashMap<String, String>,
+    /// Per-field non-blocking warnings from persisted settles (e.g. routing validated fail-open).
+    field_warnings: HashMap<String, String>,
     /// Inline warning from the last custom-endpoint save (non-fatal: an unreachable endpoint saved
     /// anyway).
     endpoint_warning: Option<String>,
@@ -386,6 +388,7 @@ impl SettingsState {
             in_flight_persists: HashSet::new(),
             pending_persists: HashMap::new(),
             field_errors: HashMap::new(),
+            field_warnings: HashMap::new(),
             field_editors: HashMap::new(),
             empty_field_editor: SingleLineEditorState::new(""),
             endpoint_warning: None,
@@ -428,6 +431,7 @@ impl SettingsState {
         self.config = CONFIG.snapshot();
         self.error = None;
         self.field_errors.clear();
+        self.field_warnings.clear();
         self.endpoint_warning = None;
         self.resync_field_editors();
         // A copy built from sources never registers, so there is nothing to read or pay for.
@@ -475,8 +479,12 @@ impl SettingsState {
     /// Re-sync the routing-order editors for the two model slots that [`Self::routing_group`]
     /// renders: create a missing one and refresh an existing one to the saved slot order.
     /// [`Self::routing_group`] displays `slot_effective_order` (the saved order with the built-in
-    /// default fallback), while the editor is seeded from the saved `slot_order`.
+    /// default fallback), while the editor is seeded from the saved `slot_order`. A model change
+    /// reverts every stale routing field's staged snapshot to CONFIG, bumps its generation and drops
+    /// its queued persist, so a pending settle or late result for the old model can neither persist
+    /// nor show a stale error or warning after switching away and back.
     fn resync_routing_editors(&mut self) {
+        let mut active = HashSet::new();
         for slot in ModelSlot::ALL {
             let model = self.config.slot_model(slot);
             let field = routing_field(slot, &model);
@@ -485,7 +493,29 @@ impl SettingsState {
                 .slot_order(slot, &model)
                 .unwrap_or_default()
                 .to_string();
-            self.upsert_field_editor(field, &value);
+            self.upsert_field_editor(field.clone(), &value);
+            active.insert(field);
+        }
+        let stale = |field: &str| parse_routing_field(field).is_some() && !active.contains(field);
+        let stale_fields: HashSet<String> = self
+            .field_gen
+            .keys()
+            .chain(self.field_editors.keys())
+            .chain(self.field_errors.keys())
+            .chain(self.field_warnings.keys())
+            .chain(self.in_flight_persists.iter())
+            .chain(self.pending_persists.keys())
+            .filter(|field| stale(field.as_str()))
+            .cloned()
+            .collect();
+        for field in stale_fields {
+            // Revert a staged snapshot value (e.g. an invalid edit still being validated) to the
+            // stored CONFIG, so switching back cannot reseed the editor from it.
+            self.sync_field(&field, None);
+            self.bump_gen(&field);
+            self.pending_persists.remove(&field);
+            self.field_errors.remove(&field);
+            self.field_warnings.remove(&field);
         }
     }
 
@@ -524,6 +554,7 @@ impl SettingsState {
         }
         let field = format!("config:{key}");
         self.field_errors.remove(&field);
+        self.field_warnings.remove(&field);
         let submit = matches!(action, EditorAction::Submit);
         let (value, changed) = self.apply_field_action(&field, action);
         if submit {
@@ -549,7 +580,7 @@ impl SettingsState {
 
     /// Whether a genuinely non-default custom endpoint is staged or persisted.
     fn custom_endpoint_active_ui(&self) -> bool {
-        crate::config::is_custom_endpoint(&crate::config::effective_chat_endpoint(&self.config))
+        crate::config::chat_routing_inert(&self.config)
     }
 
     fn close_add_workspace_modal(&mut self) {
@@ -630,6 +661,16 @@ impl SettingsState {
         let g = self.field_gen.entry(field.to_string()).or_insert(0);
         *g = g.wrapping_add(1);
         *g
+    }
+
+    /// The text a field submits on Enter: the editor's live buffer when one exists, because a
+    /// rejected routing save rolls the snapshot back while the typed text stays for correction.
+    fn submit_value(&self, field: &str) -> String {
+        self.field_editors
+            .get(field)
+            .map(SingleLineEditorState::text)
+            .or_else(|| self.staged_value(field))
+            .unwrap_or_default()
     }
 
     fn staged_value(&self, field: &str) -> Option<String> {
@@ -756,6 +797,7 @@ impl SettingsState {
                 self.apply_config_field(key, &value);
                 let field = format!("config:{key}");
                 self.field_errors.remove(&field);
+                self.field_warnings.remove(&field);
                 if TEXT_INPUT_KEYS.contains(&key) {
                     self.schedule_settle(&field, value, SETTLE_MS)
                 } else if IMMEDIATE_KEYS.contains(&key) {
@@ -771,7 +813,7 @@ impl SettingsState {
                 }
             }
             SettingsMessage::ConfigFieldSettleNow { field } => {
-                let value = self.staged_value(&field).unwrap_or_default();
+                let value = self.submit_value(&field);
                 self.settle_now(&field, value)
             }
             SettingsMessage::ConfigFieldSettled {
@@ -826,6 +868,14 @@ impl SettingsState {
                         {
                             crate::self_update::nudge_update_tick();
                         }
+                        // Routing validation's fail-open warning has its own per-field slot.
+                        if parse_routing_field(&field).is_some() {
+                            if let Some(warning) = outcome.warning.clone() {
+                                self.field_warnings.insert(field.clone(), warning);
+                            } else {
+                                self.field_warnings.remove(&field);
+                            }
+                        }
                         // The endpoint arm's warning has its own slot; a post-write failure that
                         // leaves the save standing is logged by the persist layer.
                         if field == CONFIG_FIELD_PROVIDER_ENDPOINT {
@@ -835,6 +885,12 @@ impl SettingsState {
                     }
                     Err(e) => {
                         self.field_errors.insert(field.clone(), e.clone());
+                        self.field_warnings.remove(&field);
+                        if parse_routing_field(&field).is_some() {
+                            // Restore the snapshot to the stored CONFIG; the editor buffer keeps
+                            // the typed text for correction.
+                            self.sync_field(&field, None);
+                        }
                         if field == CONFIG_FIELD_PROVIDER_ENDPOINT {
                             self.endpoint_warning = None;
                         }
@@ -892,11 +948,12 @@ impl SettingsState {
                     return task;
                 }
                 let field = routing_field(slot, &model);
-                self.field_errors.remove(&field);
                 let (order, changed) = self.apply_field_action(&field, action);
                 if !changed {
                     return Task::none();
                 }
+                self.field_errors.remove(&field);
+                self.field_warnings.remove(&field);
                 // Stage in the snapshot so the row renders the typed order before the persist.
                 let order_opt = Some(order.clone())
                     .filter(|s| !crate::config::parse_provider_order(s).is_empty());
@@ -3462,25 +3519,33 @@ impl SettingsState {
                     field: field.clone(),
                 };
                 let order_error = self.field_errors.get(&field).map(String::as_str);
+                let order_warning = self.field_warnings.get(&field).map(String::as_str);
                 let effective = slot_effective_order(&self.config, slot, &model);
-                let order_input: Element<'_, SettingsMessage> = widgets::single_line_editor(
-                    &self.field_editor(&field).buffer,
-                    effective.clone(),
-                    true,
-                    Length::Fill,
-                    Id::from(field.clone()),
-                    move |action| {
-                        if matches!(action, EditorAction::Submit) {
-                            order_submit.clone()
-                        } else {
-                            SettingsMessage::ModelRoutingOrder {
-                                slot,
-                                model: order_model.clone(),
-                                action,
+                let border_color = if order_error.is_some() {
+                    theme::STATUS_ERROR
+                } else {
+                    theme::BORDER_STRONG
+                };
+                let order_input: Element<'_, SettingsMessage> =
+                    widgets::single_line_editor_bordered(
+                        &self.field_editor(&field).buffer,
+                        effective.clone(),
+                        true,
+                        Length::Fill,
+                        Id::from(field.clone()),
+                        border_color,
+                        move |action| {
+                            if matches!(action, EditorAction::Submit) {
+                                order_submit.clone()
+                            } else {
+                                SettingsMessage::ModelRoutingOrder {
+                                    slot,
+                                    model: order_model.clone(),
+                                    action,
+                                }
                             }
-                        }
-                    },
-                );
+                        },
+                    );
 
                 let row = column![
                     text(format!("{} · {model}", slot_label(slot)))
@@ -3493,6 +3558,10 @@ impl SettingsState {
 
                 if let Some(err) = order_error {
                     column![row, inline_error(err, 0.0)]
+                        .spacing(theme::SPACE_2)
+                        .into()
+                } else if let Some(warning) = order_warning {
+                    column![row, inline_warning(warning, 0.0)]
                         .spacing(theme::SPACE_2)
                         .into()
                 } else {
@@ -3806,11 +3875,7 @@ async fn persist_settled_field(
         return crate::config::persist_settled_string_field(key, value).await;
     }
     if let Some((slot, model)) = parse_routing_field(field) {
-        let value = crate::config::persist_settled_slot_routing_order(slot, model, value).await?;
-        return Ok(crate::config::PersistOutcome {
-            value,
-            warning: None,
-        });
+        return crate::config::persist_settled_slot_routing_order(slot, model, value).await;
     }
     anyhow::bail!("unknown settings field: {field}");
 }
@@ -4234,6 +4299,261 @@ mod tests {
             )
             .expect("built-in default"),
             "no slot list falls to the built-in default"
+        );
+    }
+
+    /// A routing save's fail-open warning is stored per field, cleared by a warning-less save,
+    /// a new edit and an error.
+    #[test]
+    fn routing_warning_is_stored_per_field_and_cleared_on_error() {
+        let mut state = SettingsState::new();
+        let model = "vendor/warning-model";
+        state.config.manager_model = Some(model.into());
+        state.config.worker_model = Some(model.into());
+        let field = routing_field(ModelSlot::Manager, model);
+        let other = routing_field(ModelSlot::Worker, model);
+
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: field.clone(),
+            generation: 0,
+            result: Ok(crate::config::PersistOutcome {
+                value: "cloudflare".into(),
+                warning: Some("endpoint list unavailable".into()),
+            }),
+        });
+        assert_eq!(
+            state.field_warnings.get(&field).map(String::as_str),
+            Some("endpoint list unavailable")
+        );
+        assert!(state.field_warnings.get(&other).is_none(), "kept per field");
+
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: field.clone(),
+            generation: 0,
+            result: Ok(crate::config::PersistOutcome {
+                value: "cloudflare".into(),
+                warning: None,
+            }),
+        });
+        assert!(state.field_warnings.get(&field).is_none());
+
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: field.clone(),
+            generation: 0,
+            result: Ok(crate::config::PersistOutcome {
+                value: "cloudflare".into(),
+                warning: Some("still unavailable".into()),
+            }),
+        });
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: field.clone(),
+            generation: 0,
+            result: Err("rejected".into()),
+        });
+        assert!(
+            state.field_warnings.get(&field).is_none(),
+            "an error clears the warning"
+        );
+        assert_eq!(
+            state.field_errors.get(&field).map(String::as_str),
+            Some("rejected")
+        );
+
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: field.clone(),
+            generation: 0,
+            result: Ok(crate::config::PersistOutcome {
+                value: "cloudflare".into(),
+                warning: Some("still unavailable".into()),
+            }),
+        });
+        let _ = state.update(SettingsMessage::ModelRoutingOrder {
+            slot: ModelSlot::Manager,
+            model: model.into(),
+            action: EditorAction::Paste("x".into()),
+        });
+        assert!(
+            state.field_warnings.get(&field).is_none(),
+            "a new edit of the field clears its warning"
+        );
+    }
+
+    /// A rejected routing save keeps the typed text in the editor for correction and restores the
+    /// local snapshot to the stored CONFIG.
+    #[test]
+    fn routing_error_keeps_typed_text_and_restores_the_snapshot() {
+        let mut state = SettingsState::new();
+        let model = "vendor/gui-routing-error";
+        state.config.manager_model = Some(model.into());
+        let field = routing_field(ModelSlot::Manager, model);
+        state.upsert_field_editor(field.clone(), "cloudflar");
+        ModelRouting::upsert(&mut state.config.model_routings, model, |mr| {
+            *mr.slot_order_mut(ModelSlot::Manager) = Some("cloudflar".into());
+        });
+
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: field.clone(),
+            generation: 0,
+            result: Err("provider `cloudflar` is unknown".into()),
+        });
+
+        assert_eq!(
+            state.field_editor(&field).text(),
+            "cloudflar",
+            "typed text stays in the editor for correction"
+        );
+        assert_eq!(
+            state.field_errors.get(&field).map(String::as_str),
+            Some("provider `cloudflar` is unknown")
+        );
+        assert_eq!(
+            state.staged_value(&field),
+            None,
+            "the local snapshot is restored to the stored CONFIG"
+        );
+        assert_eq!(
+            state.submit_value(&field),
+            "cloudflar",
+            "Enter re-validates the text in the editor, not the restored snapshot"
+        );
+        let _ = state.update(SettingsMessage::ConfigFieldSettleNow {
+            field: field.clone(),
+        });
+        assert_eq!(
+            state.field_errors.get(&field).map(String::as_str),
+            Some("provider `cloudflar` is unknown"),
+            "a re-submit keeps the error until the new validation result"
+        );
+    }
+
+    /// Non-edit routing actions keep the validation error/warning; an actual edit clears them.
+    #[test]
+    fn routing_non_edit_actions_keep_validation_state_and_edits_clear_it() {
+        let mut state = SettingsState::new();
+        let model = "vendor/routing-actions";
+        let field = routing_field(ModelSlot::Manager, model);
+        state.upsert_field_editor(field.clone(), "cloudflar");
+        state
+            .field_errors
+            .insert(field.clone(), "invalid provider".into());
+        state
+            .field_warnings
+            .insert(field.clone(), "catalogue unavailable".into());
+
+        for action in [
+            EditorAction::FocusNext,
+            EditorAction::MoveTo { line: 0, col: 0 },
+        ] {
+            let _ = state.update(SettingsMessage::ModelRoutingOrder {
+                slot: ModelSlot::Manager,
+                model: model.into(),
+                action,
+            });
+            assert_eq!(
+                state.field_errors.get(&field).map(String::as_str),
+                Some("invalid provider"),
+                "a non-edit action must not clear the error while the invalid text stays"
+            );
+            assert_eq!(
+                state.field_warnings.get(&field).map(String::as_str),
+                Some("catalogue unavailable")
+            );
+        }
+
+        let _ = state.update(SettingsMessage::ModelRoutingOrder {
+            slot: ModelSlot::Manager,
+            model: model.into(),
+            action: EditorAction::Insert('x'),
+        });
+        assert!(
+            state.field_errors.get(&field).is_none(),
+            "an edit clears the old error for revalidation"
+        );
+        assert!(
+            state.field_warnings.get(&field).is_none(),
+            "an edit clears the old warning for revalidation"
+        );
+    }
+
+    /// Switching the slot model prunes validation state, reverts a staged snapshot to the stored
+    /// CONFIG and invalidates the old field's pending settle and late results, even after switching
+    /// back to the model.
+    #[test]
+    fn resync_routing_editors_prunes_old_model_validation_state() {
+        let old_model = "vendor/routing-old";
+        let new_model = "vendor/routing-new";
+        let _stored =
+            crate::config::test_slot_routing_order(ModelSlot::Manager, old_model, "cloudflare");
+        let mut state = SettingsState::new();
+        state.config.manager_model = Some(old_model.into());
+        state.resync_routing_editors();
+        let old_field = routing_field(ModelSlot::Manager, old_model);
+        state.upsert_field_editor(old_field.clone(), "cloudflar");
+        ModelRouting::upsert(&mut state.config.model_routings, old_model, |mr| {
+            *mr.slot_order_mut(ModelSlot::Manager) = Some("cloudflar".into());
+        });
+        let _ = state.schedule_settle(&old_field, "cloudflar".into(), 60_000);
+        let stale_generation = state.field_gen.get(&old_field).copied().unwrap_or(0);
+        state
+            .pending_persists
+            .insert(old_field.clone(), ("cloudflar".into(), stale_generation));
+        state
+            .field_errors
+            .insert(old_field.clone(), "stale error".into());
+        state
+            .field_warnings
+            .insert(old_field.clone(), "stale warning".into());
+
+        state.config.manager_model = Some(new_model.into());
+        state.resync_routing_editors();
+        assert_eq!(
+            state.staged_value(&old_field).as_deref(),
+            Some("cloudflare"),
+            "a staged invalid order is reverted to the stored CONFIG"
+        );
+        assert_ne!(
+            state.field_gen.get(&old_field).copied(),
+            Some(stale_generation),
+            "the stale field's generation is bumped"
+        );
+        assert!(
+            !state.pending_persists.contains_key(&old_field),
+            "a queued persist for the old model is dropped"
+        );
+        assert!(!state.field_errors.contains_key(&old_field));
+        assert!(!state.field_warnings.contains_key(&old_field));
+        assert!(
+            state
+                .field_editors
+                .contains_key(&routing_field(ModelSlot::Manager, new_model))
+        );
+
+        let _ = state.update(SettingsMessage::ConfigFieldSettled {
+            field: old_field.clone(),
+            value: "cloudflar".into(),
+            generation: stale_generation,
+        });
+        assert!(
+            !state.in_flight_persists.contains(&old_field),
+            "a pending settle scheduled before the model switch does not persist"
+        );
+
+        state.config.manager_model = Some(old_model.into());
+        state.resync_routing_editors();
+        assert_eq!(state.field_editor(&old_field).text(), "cloudflare");
+        let _ = state.update(SettingsMessage::ConfigFieldSaveResult {
+            field: old_field.clone(),
+            generation: stale_generation,
+            result: Err("late rejection for the old model".into()),
+        });
+        assert!(
+            !state.field_errors.contains_key(&old_field),
+            "a late result never attaches to a field whose generation moved on"
+        );
+        assert_eq!(
+            state.staged_value(&old_field).as_deref(),
+            Some("cloudflare"),
+            "a stale rejection cannot resurrect the rejected staged order"
         );
     }
 }

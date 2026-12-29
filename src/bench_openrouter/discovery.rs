@@ -10,7 +10,7 @@ use anyhow::{Context, anyhow, bail};
 use serde::Deserialize;
 use std::time::Duration;
 
-use crate::util::http::install_crypto_provider;
+use crate::util::http::{install_crypto_provider, openrouter_endpoints_url};
 use crate::util::truncate;
 
 pub(crate) struct DiscoveryClient {
@@ -35,20 +35,6 @@ impl DiscoveryClient {
             key,
             base: "https://openrouter.ai/api/v1".to_string(),
         }
-    }
-
-    /// The endpoints path for a model id, percent-encoded; an id without a slash routes with an
-    /// empty slug, which OpenRouter 404s.
-    fn endpoints_path(&self, model_id: &str) -> anyhow::Result<String> {
-        let (author, slug) = model_id.split_once('/').unwrap_or((model_id, ""));
-        let mut url = reqwest::Url::parse(&format!("{}/models", self.base))
-            .with_context(|| format!("invalid OpenRouter base URL '{}'", self.base))?;
-        url.path_segments_mut()
-            .map_err(|()| anyhow!("cannot URL-encode model id '{model_id}'"))?
-            .push(author)
-            .push(slug)
-            .push("endpoints");
-        Ok(url.to_string())
     }
 
     /// GET `path`, resolved against the API base unless already absolute (prepending it would
@@ -252,7 +238,10 @@ pub(crate) async fn discover(
     let catalog = parse_models(&raw_models_json)?;
 
     let exact_match = catalog.iter().any(|e| e.id == model);
-    let raw_endpoints_json = match client.fetch_json(&client.endpoints_path(model)?).await {
+    let raw_endpoints_json = match client
+        .fetch_json(&openrouter_endpoints_url(&client.base, model)?)
+        .await
+    {
         Ok(v) => v,
         Err(e) if !exact_match => {
             return Err(anyhow!(

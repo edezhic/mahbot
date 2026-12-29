@@ -59,7 +59,14 @@ Bracketed fields are the ones the action reads.
   endpoint too.
 - `manager_provider_order:<model>`, `worker_provider_order:<model>` — a model slot's own provider
   priority for that model, comma-separated; empty (or a value with no provider slugs) clears the
-  override. The manager-side roles (Manager, Assistant, Discovery, Engineer, Maintainer) use the
+  override. Each entry is `provider[/variant][/region][/tier]` — 1 to 4 `/`-separated segments of
+  ASCII letters, digits, `.`, `_` and `-` (no colons, spaces or non-ASCII characters; empty comma
+  segments are ignored). Syntax and non-ASCII rules always refuse the save. An entry must be a
+  provider slug or endpoint tag OpenRouter lists for that model, or a whole-segment prefix of one
+  (provider case-insensitive, e.g. `cloudflare` matches `cloudflare/fp8`), so a bare quantization,
+  region or variant token is refused when the catalogue is reachable. When the model's endpoint
+  list cannot be fetched (offline, unknown model id) the value saves with a warning instead
+  (fail-open). The manager-side roles (Manager, Assistant, Discovery, Engineer, Maintainer) use the
   manager list and the worker-side roles (Analyst, Worker, QA, Reviewer, Sanitation, custom roles)
   use the worker list, so the two slots can use different providers even on the same model. A
   non-empty slot list replaces the built-in default, never merges with it. Resolution for a request
@@ -68,9 +75,9 @@ Bracketed fields are the ones the action reads.
   list; other DeepSeek-family models fall back to `deepseek`. A slot list applies only to the model
   it was set for: changing the slot's model keeps the old entry and resolves the new model through
   the built-in routing until a list is set for that slot and model. Under a custom chat endpoint
-  `get` notes the list is inert for chat. `get` returns the stored
-  slot-specific value (empty means no override); provider availability stays keyed by model, so
-  with slots sharing a model an outage seen by one slot affects the other.
+  `get` notes the list is inert for chat and `set` stores it without validation. `get` returns the
+  stored slot-specific value (empty means no override); provider availability stays keyed by
+  model, so with slots sharing a model an outage seen by one slot affects the other.
 - `web_search_provider` — `deepseek`, `exa`, `auto` (or `automatic`), or empty for automatic. `get`
   names the backends text and picture search really use, and says when there is no search tool.
 - `deepseek_key`, `exa_key` — the search backends' keys. Secrets.

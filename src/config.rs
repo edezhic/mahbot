@@ -508,6 +508,12 @@ pub(crate) fn effective_chat_endpoint(config: &ConfigData) -> String {
     resolve_or(config.provider_endpoint.clone(), DEFAULT_PROVIDER_ENDPOINT)
 }
 
+/// Whether chat provider routing is inert because a custom chat endpoint is active.
+#[must_use]
+pub(crate) fn chat_routing_inert(config: &ConfigData) -> bool {
+    is_custom_endpoint(&effective_chat_endpoint(config))
+}
+
 /// Chat credential: the custom endpoint's own key when one is active (`None` = keyless), else the
 /// OpenRouter key.
 #[must_use]
@@ -1093,12 +1099,19 @@ async fn save_routing_row(model: &str, order: Option<String>) -> Result<String> 
 }
 
 /// Persist a slot's provider priority list (`""` or a zero-slug value clears it), returning the
-/// canonical value.
+/// canonical value and any non-fatal validation warning. Validation runs before the persist lock,
+/// so a slow catalogue fetch cannot hold other settings saves up; with a custom chat endpoint
+/// routing is inert, so the order is stored unvalidated.
 pub async fn persist_settled_slot_routing_order(
     slot: ModelSlot,
     model: &str,
     order: &str,
-) -> Result<String> {
+) -> Result<PersistOutcome> {
+    let warning = if chat_routing_inert(&CONFIG.snapshot()) {
+        None
+    } else {
+        crate::providers::routing::validate_slot_order(model, order).await?
+    };
     let _guard = CONFIG_PERSIST_LOCK.lock().await;
     let order = settled_order(order);
     let store = crate::config_db::store();
@@ -1106,7 +1119,10 @@ pub async fn persist_settled_slot_routing_order(
         .save_slot_routing(slot, model, order.as_deref())
         .await?;
     CONFIG.set_slot_routing_row(slot, model, order.clone());
-    Ok(order.unwrap_or_default())
+    Ok(PersistOutcome {
+        value: order.unwrap_or_default(),
+        warning,
+    })
 }
 
 /// A test's slot-specific provider priority list installed in the global CONFIG, cleared when the
@@ -1561,5 +1577,191 @@ mod tests {
 
         let _ = store.delete_kv("mail:api_key").await;
         let _ = store.delete_kv("video_transcription_model").await;
+    }
+
+    /// Chat-slot routing validation: the shipped defaults and a real endpoint prefix pass, while
+    /// an unknown provider or a non-ASCII value is refused without touching the stored row.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn slot_routing_order_validates_catalogue_entries_before_writing() {
+        crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        crate::util::test::with_model_routing_rows(
+            &[
+                "vendor/routing-defaults",
+                "vendor/routing-prefix",
+                "vendor/routing-typo",
+            ],
+            async {
+                let defaults_model = "vendor/routing-defaults";
+                crate::providers::routing::seed_cache_for_test(
+                    defaults_model,
+                    Some(vec![
+                        "cloudflare/fp8".into(),
+                        "pareto-inference/fp8".into(),
+                        "deepinfra/fp8".into(),
+                    ]),
+                );
+                let outcome = persist_settled_slot_routing_order(
+                    ModelSlot::Manager,
+                    defaults_model,
+                    "cloudflare,pareto-inference/fp8,deepinfra/fp8",
+                )
+                .await
+                .expect("the shipped defaults are served by the fixture");
+                assert_eq!(
+                    outcome.value,
+                    "cloudflare,pareto-inference/fp8,deepinfra/fp8"
+                );
+                assert_eq!(outcome.warning, None);
+
+                let prefix_model = "vendor/routing-prefix";
+                crate::providers::routing::seed_cache_for_test(
+                    prefix_model,
+                    Some(vec!["baseten/fp4/us".into()]),
+                );
+                let outcome = persist_settled_slot_routing_order(
+                    ModelSlot::Worker,
+                    prefix_model,
+                    "baseten/fp4",
+                )
+                .await
+                .expect("a whole-segment prefix of a real tag is accepted");
+                assert_eq!(outcome.value, "baseten/fp4");
+                assert_eq!(outcome.warning, None);
+
+                let typo_model = "vendor/routing-typo";
+                crate::providers::routing::seed_cache_for_test(
+                    typo_model,
+                    Some(vec!["cloudflare/fp8".into()]),
+                );
+                persist_settled_slot_routing_order(ModelSlot::Manager, typo_model, "cloudflare")
+                    .await
+                    .expect("seed a stored order");
+                let err =
+                    persist_settled_slot_routing_order(ModelSlot::Manager, typo_model, "cloudflar")
+                        .await
+                        .unwrap_err()
+                        .to_string();
+                assert!(err.contains("cloudflar"), "{err}");
+                assert_eq!(
+                    CONFIG.slot_order(ModelSlot::Manager, typo_model).as_deref(),
+                    Some("cloudflare"),
+                    "a rejected typo leaves the stored CONFIG row unchanged"
+                );
+
+                let err = persist_settled_slot_routing_order(
+                    ModelSlot::Manager,
+                    typo_model,
+                    "cloudfl\u{0430}re",
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(err.contains("ASCII"), "{err}");
+                assert_eq!(
+                    CONFIG.slot_order(ModelSlot::Manager, typo_model).as_deref(),
+                    Some("cloudflare"),
+                    "a rejected non-ASCII value leaves the stored CONFIG row unchanged"
+                );
+
+                let stored_row = crate::config_db::store()
+                    .get_all_model_routings()
+                    .await
+                    .unwrap()
+                    .into_iter()
+                    .find(|row| row.model == typo_model)
+                    .expect("the accepted row exists");
+                assert_eq!(
+                    stored_row.manager_provider_order.as_deref(),
+                    Some("cloudflare"),
+                    "rejected saves never reach the DB either"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// Clearing a slot order skips validation; an offline catalogue saves fail-open with a
+    /// warning.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn slot_routing_order_clears_and_fails_open_offline() {
+        crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        crate::util::test::with_model_routing_rows(
+            &["vendor/routing-clear", "vendor/routing-offline"],
+            async {
+                let model = "vendor/routing-clear";
+                crate::providers::routing::seed_cache_for_test(
+                    model,
+                    Some(vec!["cloudflare/fp8".into()]),
+                );
+                persist_settled_slot_routing_order(ModelSlot::Worker, model, "cloudflare")
+                    .await
+                    .expect("store a list");
+                let outcome = persist_settled_slot_routing_order(ModelSlot::Worker, model, "")
+                    .await
+                    .expect("empty clears");
+                assert_eq!(outcome.value, "");
+                assert_eq!(outcome.warning, None);
+                assert_eq!(CONFIG.slot_order(ModelSlot::Worker, model), None);
+
+                let offline_model = "vendor/routing-offline";
+                crate::providers::routing::seed_cache_for_test(offline_model, None);
+                let outcome = persist_settled_slot_routing_order(
+                    ModelSlot::Manager,
+                    offline_model,
+                    "cloudflare",
+                )
+                .await
+                .expect("an unreachable catalogue is fail-open");
+                assert_eq!(outcome.value, "cloudflare");
+                assert!(
+                    outcome
+                        .warning
+                        .as_deref()
+                        .is_some_and(|w| w.contains("Saved")),
+                    "a visible warning accompanies the fail-open save: {:?}",
+                    outcome.warning
+                );
+                assert_eq!(
+                    CONFIG
+                        .slot_order(ModelSlot::Manager, offline_model)
+                        .as_deref(),
+                    Some("cloudflare"),
+                    "the fail-open value is still written"
+                );
+            },
+        )
+        .await;
+    }
+
+    /// Under a custom chat endpoint provider routing is inert, so the slot save skips catalogue
+    /// validation entirely.
+    #[tokio::test]
+    #[serial_test::serial(config_persist)]
+    async fn slot_routing_order_skips_validation_under_custom_chat_endpoint() {
+        crate::util::test::init_test_stores().await;
+        let _config = crate::util::test::ConfigFixture::snapshot();
+        assert!(CONFIG.set_string_field("provider_endpoint", "http://127.0.0.1:9/v1"));
+        crate::util::test::with_model_routing_rows(&["vendor/routing-inert"], async {
+            let model = "vendor/routing-inert";
+            crate::providers::routing::seed_cache_for_test(
+                model,
+                Some(vec!["cloudflare/fp8".into()]),
+            );
+            let outcome =
+                persist_settled_slot_routing_order(ModelSlot::Manager, model, "cloudflar")
+                    .await
+                    .expect("inert chat routing is stored without validation");
+            assert_eq!(outcome.value, "cloudflar");
+            assert_eq!(outcome.warning, None);
+            assert_eq!(
+                CONFIG.slot_order(ModelSlot::Manager, model).as_deref(),
+                Some("cloudflar")
+            );
+        })
+        .await;
     }
 }

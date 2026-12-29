@@ -10,6 +10,7 @@
 pub(crate) mod compatible;
 pub(crate) mod error_class;
 pub(crate) mod reasoning;
+pub(crate) mod routing;
 pub(crate) mod selection;
 
 pub(crate) use reasoning::plaintext_for_display;
