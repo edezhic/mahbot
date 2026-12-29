@@ -326,7 +326,9 @@ pub(crate) struct ProjectCommands {
 
 /// Run the workspace's project commands in order, stopping at the first failure. The judgement is
 /// the exit status alone (`Some(0)` passes); output is kept for the comment but never read to
-/// decide. `Ok(None)` means the workspace paused before a command started — the round waits.
+/// decide. Runs concurrently with the verification slots; the pass owns the future, so dropping
+/// the pass cancels the run. `Ok(None)` means the workspace paused before the next command
+/// started: the pass hands over and re-runs the commands on resume.
 pub(crate) async fn run_project_commands(
     commands: Option<&DiagnosticsCommands>,
     ws: &crate::Workspace,

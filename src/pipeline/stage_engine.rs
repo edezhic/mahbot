@@ -33,9 +33,14 @@ struct StagePlan {
     pass: i64,
     staffing: serde_json::Value,
     slots: Vec<SlotPlan>,
-    /// The verification pass's project-commands result, run once when the plan is built.
+    /// The verification pass's project-commands result, recorded when the concurrent run
+    /// finishes; `None` while it is pending or when the workspace configures no commands.
     #[serde(default)]
     commands: Option<PlanCommands>,
+    /// Whether the verification pass's project commands have not finished yet: the run is in
+    /// flight, or the pass was interrupted before recording it and must run it again on resume.
+    #[serde(default)]
+    commands_pending: bool,
     /// Whether the code reviewers were dispatched this round.
     #[serde(default)]
     review_ran: bool,
@@ -68,6 +73,25 @@ struct PlanEscalation {
 struct PlanCommands {
     section: String,
     passed: bool,
+}
+
+/// The verification pass's in-flight project-commands run: a future owned by the pass, so dropping
+/// it (a pause, stop, drain or error) cancels the commands with the pass.
+type ProjectCommandsRun = std::pin::Pin<
+    Box<
+        dyn std::future::Future<Output = anyhow::Result<Option<verification::ProjectCommands>>>
+            + Send,
+    >,
+>;
+
+/// What starting a pass's pending project-commands run hands back.
+enum ProjectCommandsStart {
+    /// No run is owed (or the workspace configures no commands any more).
+    Idle,
+    /// The run is in flight; the future is owned by the pass.
+    Run(ProjectCommandsRun),
+    /// The workspace is gone; the pass was stopped and must return.
+    Stopped,
 }
 
 /// One slot of a pass: its index, the role the slot conversation runs as, the full task prompt and
@@ -275,20 +299,10 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
             None
         };
         let mut plan = build_plan(&ticket, &ws, phase, pass, commands.as_ref()).await;
-        if phase == TicketPhase::Verification {
-            // The workspace's project commands are the verification round's own work, run once
-            // when the pass begins; a failed command bounces the ticket.
-            if let Some(result) = verification::run_project_commands(commands.as_ref(), &ws).await?
-            {
-                plan.commands = Some(PlanCommands {
-                    section: result.section,
-                    passed: result.passed,
-                });
-            } else {
-                agent_messages::requeue_running(&conv.id).await?;
-                return Ok(());
-            }
-        }
+        // The project commands run concurrently with the verification slots; the plan is
+        // persisted first and the run starts right after, so a resumed pass knows the run is
+        // still owed.
+        plan.commands_pending = phase == TicketPhase::Verification;
         save_plan(row_id, &plan).await?;
         plan
     };
@@ -297,6 +311,11 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
         .phase
         .parse()
         .map_err(|e| anyhow::anyhow!("stage plan has an unknown phase '{}': {e}", plan.phase))?;
+    let mut commands_run = match start_project_commands(row_id, &ws_name, &mut plan).await? {
+        ProjectCommandsStart::Run(run) => Some(run),
+        ProjectCommandsStart::Idle => None,
+        ProjectCommandsStart::Stopped => return Ok(()),
+    };
     if plan_phase == TicketPhase::InSanitation && plan.slots.is_empty() {
         if workspace_paused(&ws_name).await {
             agent_messages::code_handover(&conv.id, row_id, true).await;
@@ -375,12 +394,43 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
             stop_pass(row_id, "a slot was stopped").await?;
             return Ok(());
         }
-        if any_pending {
-            if !crate::shutdown::sleep_or_shutdown_or_drain(Duration::from_millis(500)).await {
-                // A forced cut leaves the row `running` so the sweep counts a death; a graceful
-                // drain returns it to `queued` without spending an attempt.
-                agent_messages::code_handover(&conv.id, row_id, false).await;
-                return Ok(());
+        if any_pending || plan.commands_pending {
+            // One 500 ms tick while the round still waits on slots or on its project commands; the
+            // tick keeps pause, stop and drain responsive during a long command run.
+            let tick = if let Some(fut) = commands_run.as_mut() {
+                let sleep = crate::shutdown::sleep_or_shutdown_or_drain(Duration::from_millis(500));
+                tokio::pin!(sleep);
+                tokio::select! {
+                    result = fut.as_mut() => Ok(result),
+                    alive = &mut sleep => Err(alive),
+                }
+            } else {
+                Err(crate::shutdown::sleep_or_shutdown_or_drain(Duration::from_millis(500)).await)
+            };
+            match tick {
+                Ok(result) => {
+                    commands_run = None;
+                    if let Some(result) = result? {
+                        plan.commands = Some(PlanCommands {
+                            section: result.section,
+                            passed: result.passed,
+                        });
+                        plan.commands_pending = false;
+                        save_plan(row_id, &plan).await?;
+                    } else {
+                        // The workspace paused before the next command started: the pass hands
+                        // over and re-runs the commands on resume.
+                        agent_messages::code_handover(&conv.id, row_id, true).await;
+                        return Ok(());
+                    }
+                }
+                Err(false) => {
+                    // A forced cut leaves the row `running` so the sweep counts a death; a
+                    // graceful drain returns it to `queued` without spending an attempt.
+                    agent_messages::code_handover(&conv.id, row_id, false).await;
+                    return Ok(());
+                }
+                Err(true) => {}
             }
             continue;
         }
@@ -566,6 +616,7 @@ async fn build_plan(
         staffing,
         slots,
         commands: None,
+        commands_pending: false,
         review_ran,
         review_skipped,
         review_head,
@@ -591,6 +642,38 @@ async fn save_plan(row_id: i64, plan: &StagePlan) -> anyhow::Result<()> {
     })
     .await?;
     Ok(())
+}
+
+/// Start the pass's pending project-commands run. A resumed pass whose workspace no longer
+/// configures commands clears the debt; a missing workspace stops the pass.
+async fn start_project_commands(
+    row_id: i64,
+    ws_name: &str,
+    plan: &mut StagePlan,
+) -> anyhow::Result<ProjectCommandsStart> {
+    if !plan.commands_pending {
+        return Ok(ProjectCommandsStart::Idle);
+    }
+    let Some(ws) = crate::workspace::get_by_name(ws_name).await? else {
+        stop_pass(row_id, "the workspace no longer exists").await?;
+        return Ok(ProjectCommandsStart::Stopped);
+    };
+    let commands = crate::workspace::store()
+        .get_diagnostics(&ws.name)
+        .await
+        .ok()
+        .flatten();
+    if commands
+        .as_ref()
+        .is_none_or(crate::DiagnosticsCommands::is_empty)
+    {
+        plan.commands_pending = false;
+        save_plan(row_id, plan).await?;
+        return Ok(ProjectCommandsStart::Idle);
+    }
+    Ok(ProjectCommandsStart::Run(Box::pin(async move {
+        verification::run_project_commands(commands.as_ref(), &ws).await
+    })))
 }
 
 async fn staffed_for(profile: &Profile, slot: Slot) -> Option<Staffed> {
@@ -1655,6 +1738,7 @@ async fn consolidate_and_advance(
             if plan.review_skipped {
                 verdict_comment.insert_str(0, verification::SKIPPED_REVIEW_NOTE);
             }
+            // The loop only consolidates after the pending run has recorded its result.
             let commands_passed = plan.commands.as_ref().is_none_or(|c| c.passed);
             let mut comment = match plan.commands.as_ref().map(|c| c.section.as_str()) {
                 Some(section) if !section.is_empty() => {
@@ -1956,6 +2040,7 @@ mod tests {
             staffing: serde_json::json!({}),
             slots,
             commands: None,
+            commands_pending: false,
             review_ran: false,
             review_skipped: false,
             review_head: None,
@@ -1978,13 +2063,8 @@ mod tests {
         plan_with(TicketPhase::Analysis, slots)
     }
 
-    async fn insert_done_slot_row(
-        conn: &Connection,
-        stage_row: i64,
-        addressee: &str,
-        step: i64,
-        answer: &str,
-    ) {
+    async fn insert_slot_row(stage_row: i64, addressee: &str, step: i64) -> i64 {
+        let conn = &crate::session::store().conn;
         let tx = conn.begin_tx().await.unwrap();
         let id = agent_messages::insert_tx(
             &tx,
@@ -1997,13 +2077,23 @@ mod tests {
         .await
         .unwrap()
         .unwrap();
-        tx.execute(
+        tx.commit().await.unwrap();
+        id
+    }
+
+    async fn finish_slot_row(id: i64, answer: &str) {
+        let conn = &crate::session::store().conn;
+        conn.execute(
             "UPDATE messages SET status = 'done', answer = ?1, finished_at = ?2 WHERE id = ?3",
             params![answer, db::now().as_str(), id],
         )
         .await
         .unwrap();
-        tx.commit().await.unwrap();
+    }
+
+    async fn insert_done_slot_row(stage_row: i64, addressee: &str, step: i64, answer: &str) {
+        let id = insert_slot_row(stage_row, addressee, step).await;
+        finish_slot_row(id, answer).await;
     }
 
     #[test]
@@ -2154,6 +2244,7 @@ mod tests {
                 section: "cargo test: passed".to_string(),
                 passed: true,
             }),
+            commands_pending: false,
             review_ran: true,
             review_skipped: false,
             review_head: Some("abc".to_string()),
@@ -2174,6 +2265,7 @@ mod tests {
         assert!(!restored.review_skipped);
         assert_eq!(restored.review_head.as_deref(), Some("abc"));
         assert_eq!(restored.review_tree.as_deref(), Some("def"));
+        assert!(!restored.commands_pending);
         let commands = restored.commands.unwrap();
         assert_eq!(commands.section, "cargo test: passed");
         assert!(commands.passed);
@@ -2192,6 +2284,7 @@ mod tests {
         assert_eq!(plan.pass, 1);
         assert!(plan.slots.is_empty());
         assert!(plan.commands.is_none());
+        assert!(!plan.commands_pending);
         assert!(!plan.review_ran);
         assert!(!plan.review_skipped);
         assert!(plan.review_head.is_none());
@@ -2451,6 +2544,410 @@ mod tests {
         assert!(comment.contains("raw tester prose"), "{comment}");
     }
 
+    async fn saved_plan(stage_row: i64) -> StagePlan {
+        serde_json::from_value(
+            agent_messages::get(&crate::session::store().conn, stage_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .work
+                .unwrap(),
+        )
+        .unwrap()
+    }
+
+    async fn wait_for_plan(stage_row: i64) -> StagePlan {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(work) = agent_messages::get(&crate::session::store().conn, stage_row)
+                .await
+                .unwrap()
+                .and_then(|row| row.work)
+            {
+                return serde_json::from_value(work).unwrap();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the plan was not persisted");
+    }
+
+    async fn wait_for_commands(stage_row: i64) -> PlanCommands {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(commands) = saved_plan(stage_row).await.commands {
+                return commands;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the project commands did not finish");
+    }
+
+    async fn wait_for_slot_row(stage_row: i64) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if !agent_messages::slot_rows(&crate::session::store().conn, stage_row, 0)
+                .await
+                .unwrap()
+                .is_empty()
+            {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("the slot row was not placed");
+    }
+
+    #[cfg(unix)]
+    fn process_alive(pid: i32) -> bool {
+        // SAFETY: signal 0 only probes for existence; no signal is delivered.
+        unsafe { libc::kill(pid, 0) == 0 }
+    }
+
+    fn verification_plan_with_one_tester() -> StagePlan {
+        let mut plan = plan_with(
+            TicketPhase::Verification,
+            vec![SlotPlan {
+                idx: 0,
+                role: "qa".to_string(),
+                task: "verify".to_string(),
+                cohort: "tester".to_string(),
+            }],
+        );
+        plan.commands_pending = true;
+        plan
+    }
+
+    async fn verification_fixture(name: &str) -> (tempfile::TempDir, Ticket, Conversation, i64) {
+        let dir = tempfile::TempDir::new().unwrap();
+        let path = dir.path().to_string_lossy().to_string();
+        let (ticket, stage_conv, stage_row) =
+            stage_fixture(TicketPhase::Verification, &path, name).await;
+        (dir, ticket, stage_conv, stage_row)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_fresh_plan_is_persisted_before_its_project_commands_finish() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = "verification_fresh_commands_ws";
+        let (_dir, ticket, stage_conv, stage_row) = verification_fixture(name).await;
+        crate::workspace::store()
+            .set_diagnostics(
+                name,
+                &crate::DiagnosticsCommands {
+                    unit_test: Some("sleep 1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let mut slot_rows = Vec::new();
+        for idx in 0..4 {
+            slot_rows.push(insert_slot_row(stage_row, &stage_conv.id, idx).await);
+        }
+
+        let conv = stage_conv.clone();
+        let pass = tokio::spawn(async move { run_inner(&conv).await });
+        let plan = wait_for_plan(stage_row).await;
+        assert!(
+            plan.commands_pending && plan.commands.is_none(),
+            "the plan is persisted while the commands still run"
+        );
+        let commands = wait_for_commands(stage_row).await;
+        assert!(commands.passed);
+        assert!(commands.section.contains("PASSED"), "{}", commands.section);
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::Verification,
+            "the round waits for its slot as well as its commands"
+        );
+        for slot_row in slot_rows {
+            finish_slot_row(slot_row, r#"{"score":10,"issues":[]}"#).await;
+        }
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass finishes once slot and commands are done")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::InSanitation
+        );
+        let saved = saved_plan(stage_row).await;
+        assert!(!saved.commands_pending);
+        assert!(saved.commands.expect("commands result").passed);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_commands_run_while_the_slots_are_pending() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = "verification_resumed_commands_ws";
+        let (_dir, ticket, stage_conv, stage_row) = verification_fixture(name).await;
+        crate::workspace::store()
+            .set_diagnostics(
+                name,
+                &crate::DiagnosticsCommands {
+                    unit_test: Some("sleep 1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        save_plan(stage_row, &verification_plan_with_one_tester())
+            .await
+            .unwrap();
+        let slot_row = insert_slot_row(stage_row, &stage_conv.id, 0).await;
+
+        let conv = stage_conv.clone();
+        let pass = tokio::spawn(async move { run_inner(&conv).await });
+        let commands = wait_for_commands(stage_row).await;
+        assert!(commands.passed);
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::Verification,
+            "the commands finish while the slot is still pending"
+        );
+        finish_slot_row(slot_row, r#"{"score":10,"issues":[]}"#).await;
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass finishes once slot and commands are done")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::InSanitation
+        );
+    }
+
+    #[tokio::test]
+    async fn verification_pending_commands_failure_bounces_with_the_command_section() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = "verification_commands_fail_ws";
+        let (_dir, ticket, stage_conv, stage_row) = verification_fixture(name).await;
+        crate::workspace::store()
+            .set_diagnostics(
+                name,
+                &crate::DiagnosticsCommands {
+                    unit_test: Some("exit 1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        save_plan(stage_row, &verification_plan_with_one_tester())
+            .await
+            .unwrap();
+        insert_done_slot_row(stage_row, &stage_conv.id, 0, r#"{"score":10,"issues":[]}"#).await;
+
+        run_inner(&stage_conv).await.unwrap();
+
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::InDevelopment
+        );
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let comment = ticket
+            .comments
+            .iter()
+            .find(|c| c.role == verification::STAGE)
+            .map(|c| c.content.clone())
+            .expect("the verification comment");
+        assert!(comment.contains("**Project commands**"), "{comment}");
+        assert!(comment.contains("FAILED"), "{comment}");
+        let saved = saved_plan(stage_row).await;
+        assert!(!saved.commands_pending);
+        assert!(!saved.commands.expect("commands result").passed);
+    }
+
+    #[tokio::test]
+    async fn verification_failing_commands_keep_the_round_alive_until_slots_finish() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = "verification_commands_fail_pending_ws";
+        let (_dir, ticket, stage_conv, stage_row) = verification_fixture(name).await;
+        crate::workspace::store()
+            .set_diagnostics(
+                name,
+                &crate::DiagnosticsCommands {
+                    unit_test: Some("exit 1".to_string()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        save_plan(stage_row, &verification_plan_with_one_tester())
+            .await
+            .unwrap();
+        let slot_row = insert_slot_row(stage_row, &stage_conv.id, 0).await;
+
+        let conv = stage_conv.clone();
+        let pass = tokio::spawn(async move { run_inner(&conv).await });
+        let commands = wait_for_commands(stage_row).await;
+        assert!(!commands.passed);
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::Verification,
+            "the failing command does not end the round while its slot runs"
+        );
+        let saved = saved_plan(stage_row).await;
+        assert!(!saved.commands_pending);
+        assert!(!saved.commands.expect("commands result").passed);
+
+        finish_slot_row(slot_row, r#"{"score":10,"issues":[]}"#).await;
+        tokio::time::timeout(Duration::from_secs(5), pass)
+            .await
+            .expect("the pass finishes once the slot settles")
+            .unwrap()
+            .unwrap();
+
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::InDevelopment
+        );
+        let ticket = board::store()
+            .get_ticket(&ticket.id)
+            .await
+            .unwrap()
+            .unwrap();
+        let comment = ticket
+            .comments
+            .iter()
+            .find(|c| c.role == verification::STAGE)
+            .map(|c| c.content.clone())
+            .expect("the verification comment");
+        assert!(comment.contains("**Project commands**"), "{comment}");
+        assert!(comment.contains("FAILED"), "{comment}");
+        assert!(comment.contains("No issues found."), "{comment}");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn verification_slots_are_placed_and_woken_while_the_project_commands_run() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok("verified fine")
+                .ok(r#"{"score":10,"issues":[]}"#),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let name = "verification_slots_while_commands_ws";
+        let (dir, ticket, stage_conv, stage_row) = verification_fixture(name).await;
+        let command_done = dir.path().join("command_done");
+        crate::workspace::store()
+            .set_diagnostics(
+                name,
+                &crate::DiagnosticsCommands {
+                    unit_test: Some(format!("sleep 3 && touch {}", command_done.display())),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        save_plan(stage_row, &verification_plan_with_one_tester())
+            .await
+            .unwrap();
+
+        let conv = stage_conv.clone();
+        let pass = tokio::spawn(async move { run_inner(&conv).await });
+        wait_for_slot_row(stage_row).await;
+        assert!(
+            !command_done.exists(),
+            "the slot is placed while the command still runs"
+        );
+        let saved = saved_plan(stage_row).await;
+        assert!(saved.commands_pending && saved.commands.is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while fake.request_messages.lock().unwrap().is_empty()
+            && std::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !fake.request_messages.lock().unwrap().is_empty(),
+            "the placed slot conversation was woken and started its turn"
+        );
+        assert!(
+            !command_done.exists(),
+            "the agent started while the command still runs"
+        );
+        tokio::time::timeout(Duration::from_secs(10), pass)
+            .await
+            .expect("the pass finishes once the command and slot are done")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            crate::util::test::expect_ticket_phase(board::store(), &ticket.id).await,
+            TicketPhase::InSanitation
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn verification_pause_cancels_the_project_commands_with_the_pass() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = "verification_commands_pause_ws";
+        let (dir, _ticket, stage_conv, stage_row) = verification_fixture(name).await;
+        let pid_file = dir.path().join("child.pid");
+        let command = format!("sleep 30 & echo $! > {} && wait", pid_file.display());
+        crate::workspace::store()
+            .set_diagnostics(
+                name,
+                &crate::DiagnosticsCommands {
+                    unit_test: Some(command),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        save_plan(stage_row, &verification_plan_with_one_tester())
+            .await
+            .unwrap();
+        insert_slot_row(stage_row, &stage_conv.id, 0).await;
+
+        let conv = stage_conv.clone();
+        let pass = tokio::spawn(async move { run_inner(&conv).await });
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while !pid_file.exists() && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(pid_file.exists(), "the project command did not start");
+        let pid: i32 = std::fs::read_to_string(&pid_file)
+            .unwrap()
+            .trim()
+            .parse()
+            .unwrap();
+        assert!(process_alive(pid), "the command's child process is running");
+        crate::workspace::store()
+            .set_paused(name, true)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(2), pass)
+            .await
+            .expect("pause ends the pass without waiting for the command")
+            .unwrap()
+            .unwrap();
+        let saved = saved_plan(stage_row).await;
+        assert!(saved.commands_pending, "the interrupted run stays owed");
+        assert!(saved.commands.is_none());
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        while process_alive(pid) && std::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            !process_alive(pid),
+            "cancelling the pass kills the command's process tree"
+        );
+    }
+
     #[tokio::test]
     async fn clean_analysis_writes_no_comment() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
@@ -2619,14 +3116,12 @@ mod tests {
         let store = board::store();
         let plan = analysis_plan(&ticket);
         save_plan(stage_row, &plan).await.unwrap();
-        let conn = &crate::session::store().conn;
         let analyst_verdicts = [
             r#"{"issues":[{"text":"same blocker","grade":"blocker"},{"text":"minor nit","grade":"minor"}]}"#,
             r#"{"issues":[{"text":"same blocker restated","grade":"minor"}]}"#,
         ];
         for (step, answer) in analyst_verdicts.iter().enumerate() {
             insert_done_slot_row(
-                conn,
                 stage_row,
                 &stage_conv.id,
                 i64::try_from(step).unwrap(),
@@ -2636,7 +3131,7 @@ mod tests {
         }
         let blocker_verdict = r#"{"verdicts":[{"index":0,"kind":"main_path_blocker","severity":"high","impact":"blocks the main path","reasoning":"code confirms it"}]}"#;
         for step in 2..4 {
-            insert_done_slot_row(conn, stage_row, &stage_conv.id, step, blocker_verdict).await;
+            insert_done_slot_row(stage_row, &stage_conv.id, step, blocker_verdict).await;
         }
 
         run_inner(&stage_conv).await.unwrap();
