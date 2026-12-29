@@ -170,6 +170,8 @@ struct AgentCard {
     role: crate::Role,
     title: String,
     ticket: String,
+    /// The heading already shows the ticket, so the metrics line omits it.
+    heading_is_ticket: bool,
     stop_key: String,
 }
 
@@ -189,18 +191,21 @@ fn build_cards(agents: &[AgentHandle], rows: &[ActiveRow]) -> Vec<AgentCard> {
                     .unwrap_or(crate::Role::Engineer)
             };
             if let Some(row) = matched {
-                let conv = label::ConversationRef::from_row(row);
-                let role = label::role(&conv).unwrap_or_else(handle_role);
-                let ticket = if row.ticket.is_empty() {
-                    handle.work.ticket_id().unwrap_or("").to_string()
+                let mut conv = label::ConversationRef::from_row(row);
+                let ticket = if conv.ticket.is_empty() {
+                    handle.work.ticket_id().unwrap_or("")
                 } else {
-                    row.ticket.clone()
+                    conv.ticket
                 };
+                conv.ticket = ticket;
+                let role = label::role(&conv).unwrap_or_else(handle_role);
+                let heading = label::card_heading(&conv);
                 AgentCard {
                     handle: handle.clone(),
                     role,
-                    title: label::card_title(&conv),
-                    ticket,
+                    title: heading.title,
+                    heading_is_ticket: heading.is_ticket,
+                    ticket: ticket.to_string(),
                     stop_key: row.id.to_string(),
                 }
             } else {
@@ -212,6 +217,7 @@ fn build_cards(agents: &[AgentHandle], rows: &[ActiveRow]) -> Vec<AgentCard> {
                         .role_name
                         .clone()
                         .unwrap_or_else(|| role.display_label().to_string()),
+                    heading_is_ticket: false,
                     ticket: handle.work.ticket_id().unwrap_or("").to_string(),
                     stop_key: handle.agent_id.clone(),
                 }
@@ -329,7 +335,12 @@ fn render_agent_card(
         );
     }
     content = content.push(title_row);
-    content = content.push(render_metrics(&card.ticket, token_count, &elapsed));
+    let metrics_ticket = if card.heading_is_ticket {
+        ""
+    } else {
+        &card.ticket
+    };
+    content = content.push(render_metrics(metrics_ticket, token_count, &elapsed));
     // The line each visible group renders, and the card-level placeholder while none has one.
     let lines = visible_lines(&groups, expanded);
     if !lines.iter().any(|line| matches!(line, GroupLine::Line(_))) {
@@ -861,7 +872,7 @@ mod tests {
     }
 
     /// A live agent matched to an active row takes the row's conversation-derived role, title,
-    /// ticket and stop key.
+    /// ticket and stop key; a ticket heading is not repeated in the metrics.
     #[test]
     fn a_live_agent_matched_to_a_row_takes_the_rows_label_and_stop_key() {
         let mut row = active_row(7, None, "stage-slot", "", "work");
@@ -869,16 +880,47 @@ mod tests {
         row.role = "engineer".to_string();
         row.workspace = "project".to_string();
         row.ticket = "proj-3".to_string();
-        let agent = live_agent("conv-live");
+        let mut ticketed_handle = active_row(8, None, "stage-slot", "", "work");
+        ticketed_handle.addressee = "conv-ticketed".to_string();
+        ticketed_handle.role = "engineer".to_string();
+        ticketed_handle.workspace = "project".to_string();
+        let mut with_ticket = live_agent("conv-ticketed");
+        with_ticket.work = crate::work_unit::WorkUnit::Ticket {
+            id: "proj-4".to_string(),
+            title: None,
+            board: None,
+        };
+        let mut unticketed = active_row(9, None, "stage-slot", "", "work");
+        unticketed.addressee = "conv-plain".to_string();
+        unticketed.role = "engineer".to_string();
+        unticketed.workspace = "project".to_string();
 
-        let cards = build_cards(&[agent], &[row]);
+        let cards = build_cards(
+            &[
+                live_agent("conv-live"),
+                with_ticket,
+                live_agent("conv-plain"),
+            ],
+            &[row, ticketed_handle, unticketed],
+        );
 
-        assert_eq!(cards.len(), 1);
+        assert_eq!(cards.len(), 3);
         let card = &cards[0];
         assert_eq!(card.role, crate::Role::Engineer);
-        assert_eq!(card.title, "project");
+        assert_eq!(card.title, "proj-3");
+        assert!(card.heading_is_ticket);
         assert_eq!(card.ticket, "proj-3");
         assert_eq!(card.stop_key, "7");
+        let card = &cards[1];
+        assert_eq!(card.title, "proj-4");
+        assert!(card.heading_is_ticket);
+        assert_eq!(card.ticket, "proj-4");
+        assert_eq!(card.stop_key, "8");
+        let card = &cards[2];
+        assert_eq!(card.title, "project");
+        assert!(!card.heading_is_ticket);
+        assert_eq!(card.ticket, "");
+        assert_eq!(card.stop_key, "9");
     }
 
     /// A live agent with no active row falls back to its handle's role and title, and stops by its
@@ -894,6 +936,7 @@ mod tests {
         assert_eq!(cards.len(), 2);
         assert_eq!(cards[0].role, crate::Role::Worker);
         assert_eq!(cards[0].title, "Writer");
+        assert!(!cards[0].heading_is_ticket);
         assert_eq!(cards[0].ticket, "");
         assert_eq!(cards[0].stop_key, "conv-named");
         assert_eq!(cards[1].role, crate::Role::Worker);

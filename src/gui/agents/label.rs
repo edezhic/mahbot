@@ -83,6 +83,18 @@ fn first(parts: &[&str]) -> String {
         .unwrap_or_default()
 }
 
+/// A shipped role's ticket heading: the ticket id shown in place of the workspace.
+fn ticket_heading<'a>(conv: &ConversationRef<'a>) -> Option<&'a str> {
+    match conv.kind {
+        Some(Kind::StageSlot | Kind::RunAgent)
+            if !conv.ticket.is_empty() && role(conv).is_some_and(|r| r != crate::Role::Custom) =>
+        {
+            Some(conv.ticket)
+        }
+        _ => None,
+    }
+}
+
 /// A stage's label: its ticket and phase, whichever are present.
 fn stage_title(ticket: &str, phase: &str) -> String {
     match (ticket.is_empty(), phase.is_empty()) {
@@ -135,21 +147,25 @@ pub(crate) fn title(conv: &ConversationRef) -> String {
             }
         }
         Some(Kind::Stage) => stage_title(conv.ticket, conv.phase.unwrap_or("")),
-        // A shipped role shows the workspace it worked in; a custom role has no icon of its own,
-        // so its name stays the title.
-        Some(Kind::StageSlot | Kind::RunAgent)
-            if role(conv).is_some_and(|r| r != crate::Role::Custom)
-                && !conv.workspace.is_empty() =>
-        {
-            conv.workspace.to_string()
+        // A shipped role shows its ticket when it has one, else the workspace it worked in; a
+        // custom role has no icon of its own, so its name stays the title.
+        Some(Kind::StageSlot | Kind::RunAgent) => {
+            if let Some(ticket) = ticket_heading(conv) {
+                ticket.to_string()
+            } else if role(conv).is_some_and(|r| r != crate::Role::Custom)
+                && !conv.workspace.is_empty()
+            {
+                conv.workspace.to_string()
+            } else {
+                first(&[
+                    conv.name,
+                    conv.role,
+                    conv.workspace,
+                    conv.account,
+                    conv.kind_raw,
+                ])
+            }
         }
-        Some(Kind::StageSlot | Kind::RunAgent) => first(&[
-            conv.name,
-            conv.role,
-            conv.workspace,
-            conv.account,
-            conv.kind_raw,
-        ]),
         Some(Kind::Run) => match conv.analysis {
             Some("deep") => "Research".to_string(),
             Some("quick") => "Analysis".to_string(),
@@ -176,10 +192,34 @@ pub(crate) fn title(conv: &ConversationRef) -> String {
     }
 }
 
+/// A card's compact heading: its text and whether the text is the ticket id.
+pub(crate) struct CardHeading {
+    pub title: String,
+    pub is_ticket: bool,
+}
+
 /// The compact card title under [`CARD_TITLE_MAX_CHARS`], keeping the branch suffix for branch
-/// conversations.
+/// conversations. A ticket heading is shown in full.
+#[must_use]
+pub(crate) fn card_heading(conv: &ConversationRef) -> CardHeading {
+    if let Some(ticket) = ticket_heading(conv) {
+        return CardHeading {
+            title: ticket.to_string(),
+            is_ticket: true,
+        };
+    }
+    CardHeading {
+        title: compact_title(conv),
+        is_ticket: false,
+    }
+}
+
 #[must_use]
 pub(crate) fn card_title(conv: &ConversationRef) -> String {
+    card_heading(conv).title
+}
+
+fn compact_title(conv: &ConversationRef) -> String {
     let base = match conv.kind {
         Some(Kind::Branch) => Some("Worker"),
         Some(Kind::RoleBranch) if !conv.role.is_empty() => Some(conv.role),
@@ -304,11 +344,30 @@ mod tests {
                 "project",
                 "admin",
                 "t-7",
-                "project",
+                "t-7",
             ),
+            ("stage-slot", "engineer", "slot", "", "admin", "t-7", "t-7"),
             ("stage-slot", "engineer", "slot", "", "admin", "", "slot"),
+            (
+                "stage-slot",
+                "writer",
+                "",
+                "project",
+                "admin",
+                "t-7",
+                "writer",
+            ),
             ("stage-slot", "writer", "", "project", "admin", "", "writer"),
             ("stage-slot", "", "", "", "", "", "stage-slot"),
+            (
+                "run-agent",
+                "analyst",
+                "agent",
+                "project",
+                "admin",
+                "t-9",
+                "t-9",
+            ),
             (
                 "run-agent",
                 "analyst",
@@ -413,6 +472,26 @@ mod tests {
             role_card.chars().count() <= CARD_TITLE_MAX_CHARS && role_card.contains(" · "),
             "{role_card}"
         );
+    }
+
+    #[test]
+    fn a_ticket_heading_is_kept_in_full() {
+        let long_ticket = "a_very_long_workspace_name-1234-fix";
+        let s = session(
+            "stage-slot",
+            "engineer",
+            "slot",
+            "a_very_long_workspace_name",
+            "admin",
+            long_ticket,
+        );
+        let conv = ConversationRef::from_session(&s);
+        assert_eq!(title(&conv), long_ticket);
+        assert_eq!(card_title(&conv), long_ticket);
+        let heading = card_heading(&conv);
+        assert_eq!(heading.title, long_ticket);
+        assert!(heading.is_ticket);
+        assert_eq!(ticket_heading(&conv), Some(long_ticket));
     }
 
     #[test]
