@@ -905,6 +905,13 @@ async fn surface_chat_event(
                 correlation,
             })
         }
+        crate::ChatEvent::MessageStatus {
+            message_id,
+            user_name,
+            status,
+            workspace: event_workspace,
+        } => (user_name == user && event_workspace == workspace)
+            .then_some(SurfaceEvent::ChatMessageStatus { message_id, status }),
         crate::ChatEvent::Typing {
             user_name,
             is_typing,
@@ -1587,6 +1594,24 @@ mod tests {
                 assert!(message.plain_text().contains("live hello"));
             }
             other => panic!("expected a chat message event, got {other:?}"),
+        }
+
+        crate::CHAT_BROADCAST
+            .get()
+            .unwrap()
+            .send(crate::ChatEvent::MessageStatus {
+                message_id: 424_242,
+                user_name: user.clone(),
+                status: "failed".to_string(),
+                workspace: workspace.clone(),
+            })
+            .unwrap();
+        match next_event(&mut subscription.events).await {
+            SurfaceEvent::ChatMessageStatus { message_id, status } => {
+                assert_eq!(message_id, 424_242);
+                assert_eq!(status, "failed");
+            }
+            other => panic!("expected a chat status event, got {other:?}"),
         }
 
         crate::CHAT_BROADCAST

@@ -480,10 +480,12 @@ async fn fail_rows(conversation: &str, reason: &str) {
                 .is_some_and(|current| current.kind == Kind::Cleanup);
             let mut deliveries = Vec::new();
             let mut cleanup_works = Vec::new();
+            let mut failed_rows = Vec::new();
             for row in &rows {
                 if !agent_messages::fail_row_tx(tx, row.id, &reason).await? {
                     continue;
                 }
+                failed_rows.push(row.clone());
                 if cleanup {
                     cleanup_works.push(row.work.clone());
                 }
@@ -496,15 +498,22 @@ async fn fail_rows(conversation: &str, reason: &str) {
                     deliveries.push(delivery);
                 }
             }
-            Ok::<(Vec<Delivery>, Vec<Option<serde_json::Value>>), anyhow::Error>((
-                deliveries,
-                cleanup_works,
-            ))
+            Ok::<
+                (
+                    Vec<Delivery>,
+                    Vec<Option<serde_json::Value>>,
+                    Vec<AgentMessage>,
+                ),
+                anyhow::Error,
+            >((deliveries, cleanup_works, failed_rows))
         })
     })
     .await;
     match result {
-        Ok((deliveries, cleanup_works)) => {
+        Ok((deliveries, cleanup_works, failed_rows)) => {
+            for row in &failed_rows {
+                crate::chat::announce_row_status(row, agent_messages::Status::Failed);
+            }
             for work in &cleanup_works {
                 crate::agent_messages::free_cleanup_folder(work.as_ref()).await;
             }

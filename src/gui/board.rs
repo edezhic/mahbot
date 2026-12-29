@@ -301,6 +301,7 @@ impl BoardState {
                 self.refresh()
             }
             SurfaceEvent::ChatMessage { .. }
+            | SurfaceEvent::ChatMessageStatus { .. }
             | SurfaceEvent::ChatTyping { .. }
             | SurfaceEvent::ChatResync
             | SurfaceEvent::VoiceStatus { .. }

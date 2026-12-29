@@ -484,6 +484,14 @@ pub enum ChatEvent {
         /// The message being replied to (a thread link), if any.
         reply_to: Option<i64>,
     },
+    /// One existing row's stored status changed (`queued`, `running`, `done`, `failed`, `stopped`).
+    /// Carries no content: the subscriber updates the existing bubble in place.
+    MessageStatus {
+        message_id: i64,
+        user_name: String,
+        status: String,
+        workspace: String,
+    },
     Typing {
         user_name: String,
         is_typing: bool,

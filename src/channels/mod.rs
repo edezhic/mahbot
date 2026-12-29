@@ -751,6 +751,26 @@ pub(crate) fn broadcast_chat_event(
     }
 }
 
+/// Send a [`ChatEvent::MessageStatus`] to the broadcast channel — a row's stored status changed,
+/// carrying no content so subscribers update the existing bubble in place.
+pub(crate) fn broadcast_chat_status(
+    message_id: i64,
+    user_name: &str,
+    status: &str,
+    workspace: &str,
+) {
+    use crate::ChatEvent;
+
+    if let Some(tx) = crate::CHAT_BROADCAST.get() {
+        let _ = tx.send(ChatEvent::MessageStatus {
+            message_id,
+            user_name: user_name.to_string(),
+            status: status.to_string(),
+            workspace: workspace.to_string(),
+        });
+    }
+}
+
 /// One settled row's delivery: broadcast it to chat subscribers and send it to the user's channel
 /// bindings — the one path for answers and system notes. A silent channel is neither broadcast nor
 /// delivered.

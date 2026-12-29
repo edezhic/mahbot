@@ -77,7 +77,7 @@ struct DisplayMessage {
     pub parts: Vec<DisplayPart>,
     /// An optimistic placeholder the matching correlation replaces.
     pub is_optimistic: bool,
-    /// Row status on user rows when non-empty (`done`, `queued`, `running`, …).
+    /// Row status, from the stored row or a live status update; only `failed` renders a caption.
     pub status: Option<String>,
     /// The normalized snippet shown when this message is replied to.
     pub text_for_quote: String,
@@ -111,6 +111,12 @@ impl DisplayMessage {
             .flat_map(|part| part.attachments.iter())
             .map(|attachment| &attachment.media)
             .collect()
+    }
+
+    /// The status caption a user message shows: only `failed` deserves attention, while normal
+    /// states and `stopped` stay silent.
+    fn failed_caption(&self) -> Option<&'static str> {
+        (self.status.as_deref() == Some("failed")).then_some("failed")
     }
 
     /// Whether a stored user message is the durable copy of a pending send whose correlation was
@@ -921,6 +927,16 @@ impl HomeState {
         Some(self.maybe_snap())
     }
 
+    /// Apply a row's new status to an on-screen bubble. Returns `true` when the row is loaded; a
+    /// row outside the page is left alone (its status arrives with a history read).
+    fn update_message_status(&mut self, message_id: i64, status: &str) -> bool {
+        let Some(message) = self.messages.iter_mut().find(|m| m.id == message_id) else {
+            return false;
+        };
+        message.status = (!status.is_empty()).then(|| status.to_string());
+        true
+    }
+
     /// Append a durable message unless its id was already seen.
     fn append_durable(&mut self, message: ChatMessage) -> bool {
         if self.try_dedup(message.id) {
@@ -1037,10 +1053,12 @@ impl HomeState {
                     .into();
 
                 let bubble_body: Element<'_, HomeMessage> = if is_user {
-                    match msg.status.as_deref().filter(|status| !status.is_empty()) {
-                        Some(status) => column![
+                    match msg.failed_caption() {
+                        Some(caption) => column![
                             content,
-                            super::widgets::secondary_text(status, theme::TEXT_11),
+                            text(caption)
+                                .size(theme::TEXT_11)
+                                .color(theme::STATUS_ERROR),
                         ]
                         .spacing(theme::SPACE_4)
                         .into(),
@@ -1660,7 +1678,8 @@ impl HomeState {
     }
 
     /// Apply one chat subscription event idempotently: reconcile an optimistic send by correlation,
-    /// dedup by id, update typing and voice availability, or resync on a gap.
+    /// update an existing row's status in place, append a fresh row, update typing and voice
+    /// availability, or resync on a gap.
     fn apply_surface_event(&mut self, event: SurfaceEvent) -> Task<HomeMessage> {
         match event {
             SurfaceEvent::ChatMessage {
@@ -1671,11 +1690,19 @@ impl HomeState {
                     let fetch = self.fetch_missing_images();
                     return Task::batch([task, fetch]);
                 }
+                // A same-id event updates an on-screen row in place instead of reappending it.
+                if self.update_message_status(message.id, &message.status) {
+                    return Task::none();
+                }
                 let appended = self.append_durable(message);
                 if !appended {
                     return Task::none();
                 }
                 Task::batch([self.maybe_snap(), self.fetch_missing_images()])
+            }
+            SurfaceEvent::ChatMessageStatus { message_id, status } => {
+                self.update_message_status(message_id, &status);
+                Task::none()
             }
             SurfaceEvent::ChatTyping { typing } => {
                 self.typing = typing;
@@ -2575,10 +2602,67 @@ mod tests {
             ChatDirection::User,
             "2026-01-01T00:00:02+00:00",
         );
-        user.status = "done".to_string();
+        for status in ["queued", "running", "done", "stopped", ""] {
+            user.status = status.to_string();
+            assert_eq!(
+                DisplayMessage::from(user.clone()).failed_caption(),
+                None,
+                "the {status:?} state shows no caption"
+            );
+        }
+        user.status = "failed".to_string();
         let display = DisplayMessage::from(user);
-        assert_eq!(display.id, 6);
-        assert_eq!(display.status.as_deref(), Some("done"));
+        assert_eq!(display.status.as_deref(), Some("failed"));
+        assert_eq!(display.failed_caption(), Some("failed"));
+    }
+
+    #[test]
+    fn live_status_events_update_the_existing_bubble_in_place() {
+        let mut state = make_home_state();
+        let mut first = surface_message(
+            7,
+            "will fail",
+            ChatDirection::User,
+            "2026-01-01T00:00:00+00:00",
+        );
+        first.status = "queued".to_string();
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessage {
+            message: first,
+            correlation: None,
+        }));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].failed_caption(), None);
+
+        // A status event updates the loaded row without appending a second one.
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessageStatus {
+            message_id: 7,
+            status: "failed".to_string(),
+        }));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].status.as_deref(), Some("failed"));
+        assert_eq!(state.messages[0].failed_caption(), Some("failed"));
+
+        // A same-id message event is applied as an in-place update too, not a duplicate row.
+        let mut done = surface_message(
+            7,
+            "will fail",
+            ChatDirection::User,
+            "2026-01-01T00:00:00+00:00",
+        );
+        done.status = "done".to_string();
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessage {
+            message: done,
+            correlation: None,
+        }));
+        assert_eq!(state.messages.len(), 1);
+        assert_eq!(state.messages[0].failed_caption(), None);
+
+        // A row outside the loaded page is left alone.
+        let _ = state.update(HomeMessage::SurfaceEvent(SurfaceEvent::ChatMessageStatus {
+            message_id: 999,
+            status: "failed".to_string(),
+        }));
+        assert_eq!(state.messages.len(), 1);
     }
 
     #[test]

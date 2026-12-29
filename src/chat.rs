@@ -699,6 +699,25 @@ pub(crate) async fn announce_user_row(
     append_channel_refs(row.id, refs).await;
 }
 
+/// After commit, broadcast one user request row's new status to live chat subscribers. Only a
+/// user's own request row on a live chat surface carries a status; every other row and a silent
+/// channel are skipped. Called when a request row settles (`done` / `failed`): the other statuses
+/// render no caption, so the GUI never goes stale without them.
+pub(crate) fn announce_row_status(row: &AgentMessage, status: agent_messages::Status) {
+    let Some(user) = agent_messages::sender_user(&row.sender) else {
+        return;
+    };
+    if !row.is_request || row.channel.is_empty() || is_silent_channel(&row.channel) {
+        return;
+    }
+    crate::channels::broadcast_chat_status(
+        row.id,
+        user,
+        status.as_str(),
+        &crate::users::personal_workspace_name(user),
+    );
+}
+
 /// The reply reference of row `id`, when that row still exists.
 async fn reply_reference_of_id(conn: &Connection, id: i64) -> Result<Option<ReplyReference>> {
     let Some(row) = agent_messages::get(conn, id).await? else {

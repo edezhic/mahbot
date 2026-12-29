@@ -1644,6 +1644,8 @@ struct TurnCommit {
     cleanup_works: Vec<Option<Value>>,
     /// Whether at least one `running` row was settled.
     applied: bool,
+    /// Every settled row's new status, broadcast to live chat subscribers after commit.
+    statuses: Vec<(AgentMessage, Status)>,
     /// Every settled discovery row's own answer and work.
     discovery: Vec<DiscoveryAnswer>,
     /// The first done row of a settled maintainer round, whose recommendations are extracted
@@ -1989,6 +1991,10 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 deliveries: written,
                 cleanup_works,
                 applied: !settled_now.is_empty(),
+                statuses: settled_now
+                    .into_iter()
+                    .map(|settled_row| (settled_row.row, settled_row.status))
+                    .collect(),
                 discovery,
                 maintainer_row,
             })
@@ -1996,6 +2002,9 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
     })
     .await?;
 
+    for (row, status) in &commit.statuses {
+        crate::chat::announce_row_status(row, *status);
+    }
     // A settled research cleanup row frees its run folder after commit.
     for work in &commit.cleanup_works {
         free_cleanup_folder(work.as_ref()).await;
@@ -2396,6 +2405,9 @@ pub(crate) async fn sweep() -> Result<()> {
             })
         })
         .await?;
+        for row in &failed_now {
+            crate::chat::announce_row_status(row, Status::Failed);
+        }
         crate::agent::conversation_loop::perform_deliveries(deliveries).await;
         for row in &failed_now {
             let Some(conv) = cached_conversation(conn, &mut convs, &row.addressee)
@@ -3404,6 +3416,73 @@ mod tests {
         assert_eq!(row.status, Status::Done);
         assert_eq!(row.answer.as_deref(), Some("the answer"));
         assert!(row.finished_at.is_some());
+
+        remove_conversation(&conv.id).await;
+    }
+
+    fn chat_broadcast_receiver() -> tokio::sync::broadcast::Receiver<crate::ChatEvent> {
+        crate::CHAT_BROADCAST
+            .get_or_init(|| tokio::sync::broadcast::channel(256).0)
+            .subscribe()
+    }
+
+    async fn next_message_status(
+        events: &mut tokio::sync::broadcast::Receiver<crate::ChatEvent>,
+        message_id: i64,
+    ) -> String {
+        loop {
+            match tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+                .await
+                .expect("a chat event arrives")
+            {
+                Ok(crate::ChatEvent::MessageStatus {
+                    message_id: id,
+                    status,
+                    ..
+                }) if id == message_id => return status,
+                Ok(_) => {}
+                Err(error) => panic!("chat broadcast failed: {error}"),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn complete_turn_broadcasts_the_status_of_a_user_request_row() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let admin = crate::users::ADMIN_USER_NAME;
+        let conv = create_conversation(
+            Kind::Assistant,
+            &format!("status_account_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let request = |text: &str| {
+            NewMessage::new(conv.id.clone(), user_sender(admin), text.to_string())
+                .request(true)
+                .workspace(crate::users::personal_workspace_name(admin))
+                .account(admin)
+                .channel("gui")
+        };
+        let mut events = chat_broadcast_receiver();
+        let done_id = insert_message(request("hello")).await;
+        drain(&conv.id).await.expect("drain");
+        complete_turn(&conv.id, TurnResult::answered("hi there"))
+            .await
+            .expect("complete turn");
+        assert_eq!(
+            next_message_status(&mut events, done_id).await,
+            Status::Done.as_str()
+        );
+
+        let failed_id = insert_message(request("fail me")).await;
+        drain(&conv.id).await.expect("drain");
+        complete_turn(&conv.id, TurnResult::failed("boom"))
+            .await
+            .expect("complete failed turn");
+        assert_eq!(
+            next_message_status(&mut events, failed_id).await,
+            Status::Failed.as_str()
+        );
 
         remove_conversation(&conv.id).await;
     }

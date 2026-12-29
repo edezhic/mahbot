@@ -95,6 +95,12 @@ pub enum SurfaceEvent {
         message: ChatMessage,
         correlation: Option<String>,
     },
+    /// One existing message row's stored status changed; apply it to the bubble in place, never
+    /// append a new row.
+    ChatMessageStatus {
+        message_id: i64,
+        status: String,
+    },
     ChatTyping {
         typing: bool,
     },

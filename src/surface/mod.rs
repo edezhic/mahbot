@@ -127,6 +127,13 @@ mod tests {
         let back: SurfaceEvent = round_trip(&event);
         assert!(matches!(back, SurfaceEvent::ChatMessage { .. }));
 
+        let status = SurfaceEvent::ChatMessageStatus {
+            message_id: 7,
+            status: "failed".to_string(),
+        };
+        let back: SurfaceEvent = round_trip(&status);
+        assert!(matches!(back, SurfaceEvent::ChatMessageStatus { .. }));
+
         let board = SurfaceEvent::TicketUpserted {
             ticket: crate::util::test::TicketFixture::new("ws-1", TicketPhase::Queued).build(),
         };
