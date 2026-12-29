@@ -17,30 +17,95 @@ use std::fmt;
 use super::discovery::{EndpointInfo, Pricing, parse_price};
 use super::image_probe::ImageSupport;
 
-pub(crate) const USAGE_MIX_CACHED: f64 = 0.98;
-pub(crate) const USAGE_MIX_INPUT: f64 = 0.01;
-pub(crate) const USAGE_MIX_OUTPUT: f64 = 0.01;
+/// OpenRouter's measured usage mix over the last month (Activity tab): 98.19% cached / 1.34%
+/// input / 0.47% output.
+pub(crate) const DEFAULT_USAGE_MIX: UsageMix = UsageMix {
+    cached: 0.9819,
+    input: 0.0134,
+    output: 0.0047,
+};
+
+/// The cached / input / output token proportion blended into the prices and reported as
+/// `usage_mix`. Weights are fractions summing to 1.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct UsageMix {
+    pub cached: f64,
+    pub input: f64,
+    pub output: f64,
+}
+
+impl Default for UsageMix {
+    fn default() -> Self {
+        DEFAULT_USAGE_MIX
+    }
+}
+
+impl UsageMix {
+    /// Parse `cached,input,output` percentages summing to 100 into fractions.
+    ///
+    /// # Errors
+    ///
+    /// Any wrong count, unparseable, non-finite, negative or non-100% sum value.
+    pub(crate) fn parse(s: &str) -> Result<Self, String> {
+        let parts: Vec<&str> = s.split(',').map(str::trim).collect();
+        if parts.len() != 3 {
+            return Err(format!(
+                "usage mix must be three comma-separated percentages cached,input,output (got '{s}')"
+            ));
+        }
+        let mut pct = [0.0f64; 3];
+        for (slot, part) in pct.iter_mut().zip(&parts) {
+            *slot = part
+                .parse::<f64>()
+                .map_err(|_| format!("invalid usage mix value '{part}' (expected a number)"))?;
+            if !slot.is_finite() || *slot < 0.0 {
+                return Err(format!(
+                    "usage mix values must be non-negative finite numbers (got '{s}')"
+                ));
+            }
+        }
+        let sum = pct[0] + pct[1] + pct[2];
+        if (sum - 100.0).abs() > 1e-6 {
+            return Err(format!(
+                "usage mix must add up to 100% (cached {}% + input {}% + output {}% = {sum}%)",
+                pct[0], pct[1], pct[2]
+            ));
+        }
+        // Round to picofractions: dividing a decimal percentage can leave binary noise.
+        let [cached, input, output] = pct.map(|p| (p / 100.0 * 1e9).round() / 1e9);
+        Ok(Self {
+            cached,
+            input,
+            output,
+        })
+    }
+
+    /// Blended per-token price: the ONE place the blend is computed, and [`Self::to_json`]
+    /// publishes the same mix so the artifact cannot disagree with the math.
+    #[must_use]
+    pub(crate) fn blended_price_per_token(
+        &self,
+        cache_read: f64,
+        prompt: f64,
+        completion: f64,
+    ) -> f64 {
+        self.cached * cache_read + self.input * prompt + self.output * completion
+    }
+
+    /// The usage mix as report JSON.
+    #[must_use]
+    pub(crate) fn to_json(self) -> serde_json::Value {
+        serde_json::json!({
+            "cached": self.cached,
+            "input": self.input,
+            "output": self.output,
+        })
+    }
+}
 
 /// Hard ceiling on the endpoints one run benchmarks; the report's per-row `selected` flag
 /// disambiguates "never selected" from "selected but failed". An explicit allowlist is exempt.
 pub(crate) const MAX_SELECTED_ENDPOINTS: usize = 20;
-
-/// Blended per-token price: the ONE place the blend is computed, and [`usage_mix_json`] publishes
-/// the same constants so the artifact cannot disagree with the math.
-#[must_use]
-pub(crate) fn blended_price_per_token(cache_read: f64, prompt: f64, completion: f64) -> f64 {
-    USAGE_MIX_CACHED * cache_read + USAGE_MIX_INPUT * prompt + USAGE_MIX_OUTPUT * completion
-}
-
-/// The usage mix as JSON, from the cost math's own constants.
-#[must_use]
-pub(crate) fn usage_mix_json() -> serde_json::Value {
-    serde_json::json!({
-        "cached": USAGE_MIX_CACHED,
-        "input": USAGE_MIX_INPUT,
-        "output": USAGE_MIX_OUTPUT,
-    })
-}
 
 /// The price a cached prompt token is billed at, or the full prompt price where none is advertised,
 /// and whether that fallback stood in.
@@ -52,9 +117,9 @@ pub(crate) fn cache_read_price(pricing: &Pricing, prompt: f64) -> (f64, bool) {
     }
 }
 
-/// Blended cost for a whole run: [`blended_price_per_token`] over the token volume plus per-request
-/// fees. A provider with no `input_cache_read` price is billed at the prompt price and says so in
-/// `flags`. No discount factor — listed prices are already net.
+/// Blended cost for a whole run: [`UsageMix::blended_price_per_token`] over the token volume plus
+/// per-request fees. A provider with no `input_cache_read` price is billed at the prompt price and
+/// says so in `flags`. No discount factor — listed prices are already net.
 #[must_use]
 // usize→f64 is exact for request counts far below 2^53; cost math needs floats.
 #[expect(clippy::cast_precision_loss)]
@@ -62,6 +127,7 @@ pub(crate) fn estimate_cost(
     price: &Pricing,
     total_tokens: f64,
     requests: usize,
+    mix: UsageMix,
     flags: &mut Vec<String>,
 ) -> f64 {
     let prompt = price.prompt.as_deref().and_then(parse_price).unwrap_or(0.0);
@@ -81,7 +147,7 @@ pub(crate) fn estimate_cost(
         .and_then(parse_price)
         .unwrap_or(0.0);
 
-    let blended = blended_price_per_token(cache_read, prompt, completion);
+    let blended = mix.blended_price_per_token(cache_read, prompt, completion);
     blended * total_tokens + request * requests as f64
 }
 
@@ -503,7 +569,7 @@ mod tests {
     }
 
     #[test]
-    fn estimate_cost_uses_the_98_1_1_mix() {
+    fn estimate_cost_uses_the_default_mix() {
         let priced = Pricing {
             prompt: Some("0.000001".to_string()),
             completion: Some("0.000002".to_string()),
@@ -511,15 +577,44 @@ mod tests {
             input_cache_read: Some("0.0000001".to_string()),
         };
         let mut flags = Vec::new();
-        let est = estimate_cost(&priced, 1e9, 0, &mut flags);
+        let est = estimate_cost(&priced, 1e9, 0, UsageMix::default(), &mut flags);
         assert!(flags.is_empty());
-        let expected = 1e9 * (0.98 * 1e-7 + 0.01 * 1e-6 + 0.01 * 2e-6);
+        let expected = 1e9 * (0.9819 * 1e-7 + 0.0134 * 1e-6 + 0.0047 * 2e-6);
         assert!((est - expected).abs() < 1e-9, "est {est} vs {expected}");
 
-        let mix = usage_mix_json();
-        assert_eq!(mix["cached"], 0.98);
-        assert_eq!(mix["input"], 0.01);
-        assert_eq!(mix["output"], 0.01);
+        let mix = UsageMix::default().to_json();
+        assert_eq!(mix["cached"], 0.9819);
+        assert_eq!(mix["input"], 0.0134);
+        assert_eq!(mix["output"], 0.0047);
+    }
+
+    #[test]
+    fn usage_mix_parses_percentages_and_refuses_invalid_values() {
+        assert_eq!(UsageMix::parse("98.19,1.34,0.47"), Ok(UsageMix::default()));
+        assert_eq!(
+            UsageMix::parse(" 0, 50 , 50 "),
+            Ok(UsageMix {
+                cached: 0.0,
+                input: 0.5,
+                output: 0.5
+            })
+        );
+        for bad in [
+            "-1,51,50",
+            "50,60,-10",
+            "50,50,1",
+            "0.9819,0.0134,0.0047",
+            "1,2",
+            "1,2,3,4",
+            "nan,0,100",
+            "inf,0,0",
+            "a,1,2",
+        ] {
+            assert!(
+                UsageMix::parse(bad).is_err(),
+                "usage mix '{bad}' must be refused"
+            );
+        }
     }
 
     /// An outlier is dropped, a short healthy set padded to three.

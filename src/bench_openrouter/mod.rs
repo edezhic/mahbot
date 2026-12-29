@@ -45,8 +45,8 @@ use crate::bench_openrouter::image_probe::{
     IMAGE_PROBE_BUDGET_USD, ImageProbeOutcome, ImageSupport, probe_candidates,
 };
 use crate::bench_openrouter::select::{
-    ExclusionReason, SelectionDecision, SelectionInput, effective_target_count, estimate_cost,
-    plan_cost, select_providers,
+    ExclusionReason, SelectionDecision, SelectionInput, UsageMix, effective_target_count,
+    estimate_cost, plan_cost, select_providers,
 };
 
 const MIN_CONTEXT: i64 = 128_000;
@@ -74,6 +74,7 @@ pub(crate) struct BenchOptions {
     pub ladder_secs: Vec<u64>,
     pub providers: Option<Vec<String>>,
     pub prefix_chars: usize,
+    pub usage_mix: UsageMix,
     pub output_dir: PathBuf,
     pub dry_run: bool,
 }
@@ -159,6 +160,7 @@ impl BenchOptions {
         let mut ladder_secs: Vec<u64> = run::DEFAULT_LADDER_SECS.to_vec();
         let mut providers: Option<Vec<String>> = None;
         let mut prefix_chars: usize = 64_000;
+        let mut usage_mix = UsageMix::default();
         let mut output_dir: Option<PathBuf> = None;
         let mut dry_run = false;
 
@@ -204,6 +206,10 @@ impl BenchOptions {
                         ))
                     })?;
                 }
+                "--usage-mix" => {
+                    let v = next_value(args, &mut i, inline, "--usage-mix")?;
+                    usage_mix = UsageMix::parse(&v).map_err(CliError::Usage)?;
+                }
                 "--output-dir" => {
                     let v = next_value(args, &mut i, inline, "--output-dir")?;
                     output_dir = Some(PathBuf::from(v));
@@ -245,6 +251,7 @@ impl BenchOptions {
             ladder_secs,
             providers,
             prefix_chars,
+            usage_mix,
             output_dir,
             dry_run,
         })
@@ -533,6 +540,10 @@ Flags:
   --providers <csv>      Provider tag allowlist (e.g. streamlake/fp8,deepseek/auto).
                          An allowlist is exempt from the twenty-endpoint ceiling.
   --prefix-chars <usize> Estimated prompt prefix size in characters (default: 64000).
+  --usage-mix <c>,<i>,<o> Usage mix as percentages cached,input,output summing
+                         to 100 (default: 98.19,1.34,0.47 — measured from
+                         OpenRouter's Activity tab over the last month). Sets
+                         the blended static prices and the report's usage_mix.
   --output-dir <dir>     Exact report output directory override. Default:
                          ~/.mahbot/benchmarks/<model-slug>/ — a per-model
                          folder derived from the model id (path-safe, e.g.
@@ -652,7 +663,7 @@ fn build_selection(
             f.push("no pricing advertised; estimate assumes zero cost".to_string());
             &default_price
         };
-        let est_cost = estimate_cost(price, total_tokens, rounds, &mut f);
+        let est_cost = estimate_cost(price, total_tokens, rounds, opts.usage_mix, &mut f);
         inputs.push(SelectionInput {
             endpoint: ep.clone(),
             est_cost,
@@ -985,6 +996,7 @@ async fn full_run(opts: &BenchOptions, budget: &crate::db::read_limit::Budget) -
         cap_usd: opts.cap_usd,
         ladder_secs: opts.ladder_secs.clone(),
         prefix_chars: opts.prefix_chars,
+        usage_mix: opts.usage_mix,
         aborted,
         abort_reason,
         exit_code,
@@ -1074,7 +1086,13 @@ pub(crate) fn build_plan(data: &PlanData<'_>) -> serde_json::Value {
     let decisions = data.bundle.decisions.as_slice();
     let inputs = data.bundle.inputs.as_slice();
 
-    let providers = provider_entries(endpoints, decisions, inputs, &data.bundle.flags);
+    let providers = provider_entries(
+        endpoints,
+        decisions,
+        inputs,
+        &data.bundle.flags,
+        opts.usage_mix,
+    );
 
     let selected_count = decisions.iter().filter(|d| d.selected).count();
     let padding_count = decisions
@@ -1160,6 +1178,7 @@ fn provider_entries(
     decisions: &[SelectionDecision],
     inputs: &[SelectionInput],
     flags: &[Vec<String>],
+    usage_mix: UsageMix,
 ) -> Vec<serde_json::Value> {
     let mut order: Vec<usize> = (0..inputs.len()).collect();
     order.sort_by(|&a, &b| {
@@ -1189,7 +1208,10 @@ fn provider_entries(
                 "selected": decision.selected,
                 "selection_reason": selection_reason,
                 "image_support": inputs[i].image_support.label(),
-                "static_price_usd_per_1b": report::static_price_usd_per_1b(ep.pricing.as_ref()),
+                "static_price_usd_per_1b": report::static_price_usd_per_1b(
+                    ep.pricing.as_ref(),
+                    usage_mix,
+                ),
                 "flags": flags[i],
             })
         })
@@ -1284,6 +1306,7 @@ mod tests {
             ladder_secs: run::DEFAULT_LADDER_SECS.to_vec(),
             providers: None,
             prefix_chars: 64_000,
+            usage_mix: UsageMix::default(),
             output_dir: PathBuf::from("/tmp/benchmarks"),
             dry_run: true,
         }
@@ -1330,6 +1353,32 @@ mod tests {
             BenchOptions::parse(&["--ladder".to_string(), "0,x".to_string()], &budget),
             Err(CliError::Usage(_))
         ));
+        for v in ["50,50", "-1,51,50", "50,50,1", "0.9819,0.0134,0.0047"] {
+            assert!(
+                matches!(
+                    BenchOptions::parse(&["--usage-mix".to_string(), v.to_string()], &budget),
+                    Err(CliError::Usage(_))
+                ),
+                "--usage-mix {v} must be rejected"
+            );
+        }
+        let opts = BenchOptions::parse(
+            &[
+                "--model".to_string(),
+                "acme/model-1".to_string(),
+                "--usage-mix=25,25,50".to_string(),
+            ],
+            &budget,
+        )
+        .expect("a valid --usage-mix parses");
+        assert_eq!(
+            opts.usage_mix,
+            UsageMix {
+                cached: 0.25,
+                input: 0.25,
+                output: 0.5
+            }
+        );
 
         for model in [".", "..", "NUL", "acme/."] {
             assert!(
@@ -1388,7 +1437,7 @@ mod tests {
 
         let entry = &plan["providers"][0];
         assert_eq!(entry["selected"], true);
-        assert_eq!(entry["static_price_usd_per_1b"], 296.0);
+        assert_eq!(entry["static_price_usd_per_1b"], 260.78);
         assert!(entry.get("static_price_usd_per_m").is_none());
 
         for key in ["privacy", "privacy_source", "zdr", "zdr_source"] {

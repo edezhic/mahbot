@@ -23,8 +23,7 @@ use crate::bench_openrouter::image_probe::{ImageProbeOutcome, ImageSupport};
 use crate::bench_openrouter::privacy::{PrivacySnapshot, UNAVAILABLE};
 use crate::bench_openrouter::run::ProviderRun;
 use crate::bench_openrouter::select::{
-    MAX_SELECTED_ENDPOINTS, SelectionDecision, USAGE_MIX_CACHED, USAGE_MIX_INPUT, USAGE_MIX_OUTPUT,
-    blended_price_per_token, cache_read_price, usage_mix_json,
+    MAX_SELECTED_ENDPOINTS, SelectionDecision, UsageMix, cache_read_price,
 };
 use crate::bench_openrouter::zdr::{self, ZdrSnapshot};
 use crate::bench_openrouter::{
@@ -169,6 +168,7 @@ pub(crate) fn build_manifest(
             "ladder_secs": opts.ladder_secs,
             "providers_allowlist": opts.providers.clone(),
             "prefix_chars": opts.prefix_chars,
+            "usage_mix": opts.usage_mix.to_json(),
             "output_dir": opts.output_dir.display().to_string(),
         },
         "outcome": {
@@ -199,6 +199,7 @@ pub(crate) struct RunMeta {
     pub cap_usd: f64,
     pub ladder_secs: Vec<u64>,
     pub prefix_chars: usize,
+    pub usage_mix: UsageMix,
     pub aborted: bool,
     pub abort_reason: Option<String>,
     pub exit_code: i32,
@@ -249,7 +250,10 @@ pub(crate) fn build_report(
                 "selection_reason": decision.reason_text(),
                 "image_support": image_support.label(),
                 "image_support_detail": image_support.detail(),
-                "static_price_usd_per_1b": static_price_usd_per_1b(ep.pricing.as_ref()),
+                "static_price_usd_per_1b": static_price_usd_per_1b(
+                    ep.pricing.as_ref(),
+                    meta.usage_mix,
+                ),
                 "cache_hold": cache_hold,
                 "privacy_opt_in_required": privacy.value_for(&ep.tag).as_str(),
                 "zdr": zdr_reading.as_str(),
@@ -286,7 +290,7 @@ pub(crate) fn build_report(
             "aborted": meta.aborted,
             "abort_reason": meta.abort_reason,
             "exit_code": meta.exit_code,
-            "usage_mix": usage_mix_json(),
+            "usage_mix": meta.usage_mix.to_json(),
             "privacy_source": privacy_source,
             "zdr_source": zdr.source_label(),
             "ladder_completed": ladder_completed,
@@ -351,6 +355,22 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     // Read from the report, so no figure the JSON lacks is stated; a missing key is a contract
     // break.
     let run = &report["run"];
+    let usage_mix = &run["usage_mix"];
+    let cached_pct = mix_pct_label(
+        usage_mix["cached"]
+            .as_f64()
+            .expect("build_report writes run.usage_mix.cached"),
+    );
+    let input_pct = mix_pct_label(
+        usage_mix["input"]
+            .as_f64()
+            .expect("build_report writes run.usage_mix.input"),
+    );
+    let output_pct = mix_pct_label(
+        usage_mix["output"]
+            .as_f64()
+            .expect("build_report writes run.usage_mix.output"),
+    );
     let privacy_source = run["privacy_source"]
         .as_str()
         .expect("build_report writes run.privacy_source");
@@ -493,9 +513,6 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
          was obtained without it, `unknown` that the list could not be obtained. A listed endpoint \
          marked `(safety retention)` (`safety_retention=true`) may retain prompts for abuse \
          prevention. No ZDR routing parameter is sent and selection is unaffected.",
-        cached_pct = USAGE_MIX_CACHED * 100.0,
-        input_pct = USAGE_MIX_INPUT * 100.0,
-        output_pct = USAGE_MIX_OUTPUT * 100.0,
     );
     let _ = writeln!(out);
 
@@ -510,16 +527,22 @@ pub(crate) fn build_summary_md(meta: &RunMeta, report: &serde_json::Value) -> St
     out
 }
 
+/// A usage-mix fraction as a percent label without float noise (`0.0047` → `0.47`).
+fn mix_pct_label(fraction: f64) -> String {
+    let s = format!("{:.4}", fraction * 100.0);
+    s.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
 /// Static price per [`PRICE_TOKENS`] tokens at the usage mix, no per-request fee and no discount.
 /// `None` when pricing is absent or its prompt/completion price is missing or unparseable.
 #[must_use]
-pub(crate) fn static_price_usd_per_1b(pricing: Option<&Pricing>) -> Option<f64> {
+pub(crate) fn static_price_usd_per_1b(pricing: Option<&Pricing>, mix: UsageMix) -> Option<f64> {
     let p = pricing?;
     let prompt = p.prompt.as_deref().and_then(parse_price)?;
     // The advertised cache-read price, or the prompt price: the same fallback `estimate_cost` uses.
     let (cache_read, _) = cache_read_price(p, prompt);
     let completion = p.completion.as_deref().and_then(parse_price)?;
-    let price = PRICE_TOKENS * blended_price_per_token(cache_read, prompt, completion);
+    let price = PRICE_TOKENS * mix.blended_price_per_token(cache_read, prompt, completion);
     // Round to micro-dollars: the blend's float noise (`15.399999999999999`) is not a price.
     Some((price * PRICE_SCALE).round() / PRICE_SCALE)
 }
@@ -576,6 +599,7 @@ mod tests {
             ladder_secs: vec![0, 5],
             providers: None,
             prefix_chars: 64_000,
+            usage_mix: UsageMix::default(),
             output_dir: PathBuf::from("/tmp/out"),
             dry_run: false,
         };
@@ -629,6 +653,7 @@ mod tests {
             cap_usd: 2.0,
             ladder_secs: crate::bench_openrouter::run::DEFAULT_LADDER_SECS.to_vec(),
             prefix_chars: 64_000,
+            usage_mix: UsageMix::default(),
             aborted: false,
             abort_reason: None,
             exit_code: 0,
@@ -636,7 +661,7 @@ mod tests {
         }
     }
 
-    /// At 98/1/1 the blend is 2.96e-7 per token, i.e. $296 per 1B.
+    /// At the measured 98.19/1.34/0.47 mix the blend is 2.6078e-7 per token, i.e. $260.78 per 1B.
     fn pricing() -> serde_json::Value {
         serde_json::json!({
             "prompt": "0.000002",
@@ -750,7 +775,7 @@ mod tests {
 
         assert_eq!(
             report["run"]["usage_mix"],
-            json!({"cached": 0.98, "input": 0.01, "output": 0.01})
+            json!({"cached": 0.9819, "input": 0.0134, "output": 0.0047})
         );
         assert_eq!(report["run"]["privacy_source"], "provider");
         assert_eq!(report["run"]["zdr_source"], "openrouter");
@@ -791,7 +816,7 @@ mod tests {
         assert_eq!(rows[0]["selected"], true);
         assert_eq!(rows[0]["selection_reason"], "selected");
         assert_eq!(rows[0]["image_support"], "supported");
-        assert_eq!(rows[0]["static_price_usd_per_1b"], 296.0);
+        assert_eq!(rows[0]["static_price_usd_per_1b"], 260.78);
         assert_eq!(rows[0]["cache_hold"], "≥1h");
         assert_eq!(rows[0]["privacy_opt_in_required"], "yes");
         assert_eq!(rows[0]["zdr"], "yes");
@@ -821,13 +846,13 @@ mod tests {
         );
         assert!(
             summary.contains(
-                "| acme-a | 296.00 | ≥1h | supported | selected | yes | yes (safety retention) |"
+                "| acme-a | 260.78 | ≥1h | supported | selected | yes | yes (safety retention) |"
             ),
             "{summary}"
         );
         assert!(
             summary.contains(
-                "| acme-c | 296.00 | not measured | unsupported | lacks image support | unknown | yes |"
+                "| acme-c | 260.78 | not measured | unsupported | lacks image support | unknown | yes |"
             ),
             "{summary}"
         );
@@ -839,19 +864,55 @@ mod tests {
         let flat = endpoint(
             "acme-a",
             &json!({
-                "prompt": "0.00000001",
-                "completion": "0.00000001",
+                "prompt": "0.00000002",
+                "completion": "0.00000002",
                 "request": "0",
                 "input_cache_read": "0.00000001",
             }),
         );
         let pricing = flat.pricing.as_ref().expect("pricing");
-        let raw = PRICE_TOKENS * blended_price_per_token(1e-8, 1e-8, 1e-8);
-        assert_ne!(raw, 10.0, "the fixture exercises the float noise: {raw:?}");
+        let raw = PRICE_TOKENS * UsageMix::default().blended_price_per_token(1e-8, 2e-8, 2e-8);
+        assert_ne!(
+            raw, 10.181,
+            "the fixture exercises the float noise: {raw:?}"
+        );
         assert_eq!(
-            static_price_usd_per_1b(Some(pricing)),
-            Some(10.0),
+            static_price_usd_per_1b(Some(pricing), UsageMix::default()),
+            Some(10.181),
             "the artifact carries the price, not the noise"
+        );
+    }
+
+    /// A custom usage mix is reported verbatim and drives the blended static price.
+    #[test]
+    fn report_uses_the_configured_usage_mix() {
+        let mix = UsageMix {
+            cached: 0.5,
+            input: 0.25,
+            output: 0.25,
+        };
+        let mut meta = meta();
+        meta.usage_mix = mix;
+        let report = build_report(
+            &meta,
+            &[endpoint("acme-a", &pricing())],
+            &[],
+            &decisions(&[true]),
+            &image_probe(vec![ImageSupport::Supported]),
+            &privacy(),
+            &zdr(),
+            "acme/m1",
+            Path::new("/tmp/out/run"),
+        );
+        assert_eq!(
+            report["run"]["usage_mix"],
+            json!({"cached": 0.5, "input": 0.25, "output": 0.25})
+        );
+        assert_eq!(report["providers"][0]["static_price_usd_per_1b"], 2600.0);
+        let summary = build_summary_md(&meta, &report);
+        assert!(
+            summary.contains("50% cached / 25% input / 25% output usage mix"),
+            "{summary}"
         );
     }
 
