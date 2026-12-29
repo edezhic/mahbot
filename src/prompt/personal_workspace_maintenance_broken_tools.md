@@ -1,0 +1,1 @@
+Custom tools with a broken structure — the file cannot be read or its header cannot be parsed, so they are unusable: {{names}}. Fix them tonight: make each file readable and its header parse again so the tool works.

@@ -83,10 +83,16 @@ async fn inventory_pass() {
             continue;
         }
 
+        let broken_tools = if is_admin {
+            broken_tool_names().await
+        } else {
+            Vec::new()
+        };
+
         let conv_id = match crate::db::write_tx(&store.conn, {
             let user = user.clone();
             let today = today.clone();
-            let reminder = notice(is_admin);
+            let reminder = notice(is_admin, &broken_tools);
             move |tx| {
                 let user = user.clone();
                 let today = today.clone();
@@ -126,14 +132,62 @@ async fn read_memory(user: &str) -> String {
     tokio::fs::read_to_string(path).await.unwrap_or_default()
 }
 
-/// The reminder text: the asset's first section for the admin, its second for guests.
-fn notice(is_admin: bool) -> String {
+/// The broken custom tools, by name in the GUI's sorted order. A folder that cannot be read is
+/// nothing to report: the reminder goes out as it is today.
+async fn broken_tool_names() -> Vec<String> {
+    crate::tools::custom::list_tool_listings()
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|listing| match listing {
+            crate::tools::custom::ToolListing::Broken(name) => Some(name),
+            crate::tools::custom::ToolListing::Usable(_) => None,
+        })
+        .collect()
+}
+
+/// A tool name made safe for the reminder's list: control characters and the characters that
+/// would break the wrapper tag, the placeholder syntax or the comma-separated list become `_`.
+fn safe_tool_name(name: &str) -> String {
+    name.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c, '<' | '>' | '{' | '}' | ',') {
+                '_'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
+/// The broken-tools paragraph for the admin reminder, wrapping the verbatim paragraph asset.
+fn broken_tools_paragraph(names: &[String]) -> String {
+    let names = names
+        .iter()
+        .map(|name| safe_tool_name(name))
+        .collect::<Vec<_>>()
+        .join(", ");
+    crate::prompt::substitute(
+        crate::prompt::load_prompt("personal_workspace_maintenance_broken_tools.md").trim(),
+        &[("{{names}}", &names)],
+    )
+}
+
+/// The reminder text: the asset's first section for the admin, its second for guests. The admin
+/// section gains the broken-tools paragraph only when the admin has at least one.
+fn notice(is_admin: bool, broken_tools: &[String]) -> String {
     let sections =
         crate::prompt::load_prompt_sections("personal_workspace_maintenance_reminder.md");
-    sections
+    let text = sections
         .get(usize::from(!is_admin))
         .cloned()
-        .unwrap_or_default()
+        .unwrap_or_default();
+    let paragraph = if is_admin && !broken_tools.is_empty() {
+        format!("\n{}\n", broken_tools_paragraph(broken_tools))
+    } else {
+        String::new()
+    };
+    crate::prompt::substitute(&text, &[("{{broken_tools_paragraph}}", &paragraph)])
 }
 
 /// Wait for the assistant's queued turn, so accounts are asked one at a time; `false` means
@@ -182,7 +236,7 @@ mod tests {
 
     #[test]
     fn each_notice_has_its_own_text_and_tag() {
-        let admin = notice(true);
+        let admin = notice(true, &[]);
         assert!(
             admin.starts_with("<personal-workspace-maintenance-reminder>"),
             "{admin}"
@@ -196,9 +250,11 @@ mod tests {
         assert!(admin.contains("Managed workspaces' plans:"), "{admin}");
         assert!(admin.contains("delete or archive"), "{admin}");
         assert!(admin.contains("call `sleep`"), "{admin}");
+        assert!(!admin.contains("broken structure"), "{admin}");
+        assert!(admin.contains("few words.\n\nAutomations:"), "{admin}");
         assert!(!admin.contains("{{"), "{admin}");
 
-        let guest = notice(false);
+        let guest = notice(false, &[]);
         assert!(
             guest.starts_with("<personal-workspace-maintenance-reminder>"),
             "{guest}"
@@ -220,5 +276,90 @@ mod tests {
         assert!(!guest.contains("Custom tools:"), "{guest}");
         assert!(!guest.contains("Managed workspaces' plans:"), "{guest}");
         assert!(!guest.contains("{{"), "{guest}");
+    }
+
+    #[test]
+    fn broken_custom_tools_are_named_after_the_custom_tools_paragraph() {
+        let names = vec!["bench_openrouter".to_string(), "other_tool".to_string()];
+        let admin = notice(true, &names);
+        assert!(
+            admin.contains(
+                "few words.\n\nCustom tools with a broken structure — the file cannot be read or \
+                 its header cannot be parsed, so they are unusable: bench_openrouter, other_tool. \
+                 Fix them tonight: make each file readable and its header parse again so the tool \
+                 works.\n\nAutomations:"
+            ),
+            "{admin}"
+        );
+        assert!(
+            admin.starts_with("<personal-workspace-maintenance-reminder>"),
+            "{admin}"
+        );
+        assert!(
+            admin.ends_with("</personal-workspace-maintenance-reminder>"),
+            "{admin}"
+        );
+        // The guest reminder never gains the paragraph, even if handed names.
+        assert_eq!(notice(false, &names), notice(false, &[]));
+    }
+
+    #[test]
+    fn unusual_tool_names_cannot_break_the_reminder_structure() {
+        let names = vec!["bad\n<name>,{{x}}".to_string()];
+        let admin = notice(true, &names);
+        assert!(
+            admin.contains("unusable: bad__name____x__. Fix them tonight:"),
+            "{admin}"
+        );
+        assert_eq!(
+            admin
+                .matches("<personal-workspace-maintenance-reminder>")
+                .count(),
+            1,
+            "{admin}"
+        );
+        assert_eq!(
+            admin
+                .matches("</personal-workspace-maintenance-reminder>")
+                .count(),
+            1,
+            "{admin}"
+        );
+        assert!(!admin.contains("{{"), "{admin}");
+        assert_eq!(
+            admin
+                .matches("Custom tools with a broken structure")
+                .count(),
+            1,
+            "{admin}"
+        );
+    }
+
+    #[tokio::test]
+    async fn only_tools_with_no_usable_file_are_reported_broken() {
+        crate::util::test::init_test_stores().await;
+        let dir = crate::tools::custom::shared_dir();
+        std::fs::create_dir_all(&dir).expect("create the shared folder");
+        let broken = crate::util::test::ProbeFile(dir.join("inventory_broken_probe.ts"));
+        std::fs::write(&broken.0, "// @param city string required\n")
+            .expect("write the broken probe");
+        let usable = crate::util::test::ProbeFile(dir.join("inventory_usable_probe.ts"));
+        std::fs::write(&usable.0, "// @description Usable probe.\n")
+            .expect("write the usable probe");
+        // A same-stem usable sibling makes the name usable, not broken.
+        let mended_bad = crate::util::test::ProbeFile(dir.join("inventory_mended_probe.js"));
+        std::fs::write(&mended_bad.0, "// @param city string required\n")
+            .expect("write the broken sibling");
+        let mended_good = crate::util::test::ProbeFile(dir.join("inventory_mended_probe.ts"));
+        std::fs::write(&mended_good.0, "// @description Mended probe.\n")
+            .expect("write the good sibling");
+
+        let names = broken_tool_names().await;
+        assert_eq!(names, vec!["inventory_broken_probe".to_string()]);
+        let admin = notice(true, &names);
+        assert!(
+            admin.contains("unusable: inventory_broken_probe. Fix them tonight:"),
+            "{admin}"
+        );
     }
 }

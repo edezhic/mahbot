@@ -6,7 +6,7 @@ Make an inventory of what you keep. It is time to review what is still relevant 
 Memory and notes: go through your memory and your notes, keeping what is still useful to the owner and removing what is stale, contradictory or duplicated.
 
 Custom tools: shorten descriptions that have grown bloated — the `@description` and the parameter meanings in the script's header — and merge or drop tools that duplicate one another, so that the catalogue stays short and each tool says what it does in a few words.
-
+{{broken_tools_paragraph}}
 Automations: shorten texts that have grown bloated, and remove automations that are no longer needed. When an automation fires often but what it reports is noise, refine its logic so that it fires only on genuinely relevant events.
 
 Managed workspaces' plans: go through the plans folder of every managed workspace and keep it current — finished plans go, stale details are refreshed — and keep what belongs to a workspace in that workspace's plans rather than in your personal notes.
