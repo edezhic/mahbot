@@ -392,6 +392,11 @@ impl Role {
                 McpTool::granted(account.mcp_connections())
             }));
         }
+        // The browser tool drives the owner's real, logged-in Chrome, so a guest's Assistant must
+        // not hold it.
+        if is_admin {
+            t.push(Box::new(ChromeTool::new(std::sync::Arc::clone(sessions))));
+        }
         t
     }
 
@@ -681,6 +686,7 @@ mod tests {
             "computer",
             "say",
             "show_tab",
+            "chrome",
             "config",
             "users",
             "workspace",
@@ -729,6 +735,7 @@ mod tests {
             [
                 "agents",
                 "automations",
+                "chrome",
                 "computer",
                 "config",
                 "custom",
@@ -875,6 +882,10 @@ mod tests {
         assert!(
             catalog.contains(&"sleep"),
             "sleep must be selectable — it is how a role ends a quiet turn"
+        );
+        assert!(
+            catalog.contains(&"chrome"),
+            "chrome must be selectable for a custom role"
         );
         let sessions = test_sessions();
         let mut expected: Vec<&str> = Role::assistant_core_tools(&AccountTools::admin(), &sessions)
@@ -1084,8 +1095,8 @@ mod tests {
         );
         let admin = crate::Role::Assistant.tools(&ws, &AccountTools::admin(), test_sessions());
 
-        // `computer` is admin-only wherever the platform can serve it.
-        for &name in &["shell", "computer"] {
+        // `computer` and `chrome` are admin-only wherever the platform can serve them.
+        for &name in &["shell", "computer", "chrome"] {
             assert!(
                 !guest.iter().any(|t| t.name() == name),
                 "a guest's Assistant toolset must not contain '{name}'"
@@ -1143,6 +1154,9 @@ mod tests {
         fn assistant_or_manager(role: crate::Role, _is_admin: bool) -> bool {
             matches!(role, crate::Role::Assistant | crate::Role::Manager)
         }
+        fn admin_assistant_or_analyst(role: crate::Role, is_admin: bool) -> bool {
+            role == crate::Role::Analyst || (role == crate::Role::Assistant && is_admin)
+        }
 
         /// A tool name and the roles that may hold it.
         type Rule = (&'static str, fn(crate::Role, bool) -> bool);
@@ -1150,6 +1164,7 @@ mod tests {
         let ws = crate::workspace::test_ws("test");
         let rules: Vec<Rule> = vec![
             ("config", admin_assistant),
+            ("chrome", admin_assistant_or_analyst),
             ("users", admin_assistant),
             ("debug", admin_assistant),
             ("workspace", admin_assistant),
