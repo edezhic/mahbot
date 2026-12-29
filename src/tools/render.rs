@@ -461,10 +461,12 @@ fn render_png(
         // The engine's own font selection over the database `fonts` built: the machine's faces,
         // with the shipped font answering what they cannot.
         font_family: fonts.family.clone(),
-        fontdb: Arc::clone(&fonts.db),
-        image_href_resolver: usvg::ImageHrefResolver {
+        ..usvg::Options::default()
+    };
+    let resolvers = usvg::Resolvers {
+        image_href: usvg::ImageHrefResolver {
             resolve_data: usvg::ImageHrefResolver::default_data_resolver(),
-            resolve_string: Box::new(move |href, options| {
+            resolve_string: Box::new(move |href, options, resolvers| {
                 let candidate = super::path::normalize_path(&options.get_abs_path(Path::new(href)));
                 // Both rules at once: the caller may read it, and it sits inside the drawing's
                 // folder. Outside either it is simply not drawn, not a refusal.
@@ -479,13 +481,13 @@ fn render_png(
                     );
                     return None;
                 };
-                load_reference(&approved.to_string_lossy(), options)
+                load_reference(&approved.to_string_lossy(), options, resolvers)
             }),
         },
-        ..usvg::Options::default()
+        font: &fonts.resolver,
     };
-    let tree =
-        usvg::Tree::from_data(&markup, &render_options).map_err(|error| refusal(name, &error))?;
+    let tree = usvg::Tree::from_data(&markup, &render_options, &resolvers)
+        .map_err(|error| refusal(name, &error))?;
     let size = tree.size();
     let scale = render_scale(size);
     let (width, height) = (pixels(size.width() * scale), pixels(size.height() * scale));
@@ -564,7 +566,7 @@ fn refusal(name: &str, error: &usvg::Error) -> anyhow::Error {
 }
 
 struct Fonts {
-    db: Arc<fontdb::Database>,
+    resolver: usvg::FontdbResolver,
     family: String,
 }
 
@@ -587,8 +589,9 @@ fn fonts() -> &'static Fonts {
         // The engine ends every family list with its generic `serif`, so that generic is pointed at
         // the font the product ships.
         db.set_serif_family(family.clone());
+        let db = Arc::new(db);
         Fonts {
-            db: Arc::new(db),
+            resolver: usvg::FontdbResolver::new(move || db),
             family,
         }
     })

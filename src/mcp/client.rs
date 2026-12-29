@@ -2162,10 +2162,10 @@ mod tests {
         );
     }
 
-    /// A browser step beside the call is not a confirmation: the request is answered with an error
-    /// naming the link.
+    /// A browser step beside the call is not a confirmation and the client declares form mode
+    /// only, so the spec refuses the undeclared mode before the call is made.
     #[tokio::test]
-    async fn a_browser_sign_in_beside_the_call_is_refused_with_its_link() {
+    async fn a_browser_sign_in_beside_the_call_is_refused_as_an_undeclared_mode() {
         let (service, server) = legacy_stub(
             serde_json::json!({
                 "jsonrpc": "2.0",
@@ -2179,11 +2179,12 @@ mod tests {
             }),
             |answer| {
                 assert_eq!(answer["id"], "ask-1");
+                assert_eq!(answer["error"]["code"], -32602);
                 let said = answer["error"]["message"]
                     .as_str()
                     .expect("an error reply, not a decline");
                 assert!(
-                    said.contains("https://accounts.example.test/authorize"),
+                    said.contains("does not support elicitation mode \"url\""),
                     "{said}"
                 );
                 serde_json::json!({

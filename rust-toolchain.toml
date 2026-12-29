@@ -3,9 +3,10 @@
 # installs the same version). Pinned rather than following `stable`, because
 # `turso_core` 0.8.3 stops compiling on 1.100.0 — the stabilised allocator API
 # gives `Vec` an inherent `new_in` that shadows the extension trait its
-# full-text-search feature calls through — and no stable `turso` newer than 0.8.3
-# exists. The package declares this same version as its `rust-version`: the
-# minimum it promises and the compiler it is built with are one number.
+# full-text-search feature calls through. The turso family is held at 0.8.3
+# (`turso` 0.8.4 exists but is not taken). The package declares this same
+# version as its `rust-version`: the minimum it promises and the compiler it is
+# built with are one number.
 #
 # The pin lifts with a final engine release that compiles on 1.100.0, not with
 # any build that compiles: a pre-release already qualifies and the owner declined

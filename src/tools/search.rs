@@ -11,7 +11,7 @@ use crate::Tool;
 use crate::workspace_index;
 use async_trait::async_trait;
 use fff_search::file_picker::FuzzySearchOptions;
-use fff_search::grep::{GrepMode, GrepSearchOptions};
+use fff_search::grep::{DefinitionMode, GrepMode, GrepSearchOptions};
 use fff_search::parse_grep_query;
 use grep_searcher::{Searcher, Sink, SinkContext, SinkContextKind, SinkMatch};
 use ignore::WalkBuilder;
@@ -250,7 +250,7 @@ impl SearchTool {
             enforce_time_budget: false,
             before_context: context_lines,
             after_context: context_lines,
-            classify_definitions: false,
+            classify_definitions: DefinitionMode::Off,
             trim_whitespace: true,
             abort_signal: None,
         };

@@ -1,6 +1,7 @@
 //! The tray icon: a click brings the window up and its one-item menu quits — the only in-app way
 //! back to a window a close hid, and the only in-app quit. Linux has no tray. A tray that cannot be
 //! created is reported.
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use tray_icon::TrayIconBuilder;
 use tray_icon::menu::{Menu, MenuEvent, MenuItem};
@@ -24,11 +25,11 @@ pub(crate) fn available() -> bool {
 
 /// Install the icon once per process, before iced runs; gestures go to [`crate::window_requests`].
 pub fn install() {
-    MenuEvent::set_event_handler(Some(|event: MenuEvent| {
+    MenuEvent::set_event_handler(Some(Arc::new(|event: MenuEvent| {
         if event.id.as_ref() == QUIT_ITEM {
             window_requests::quit();
         }
-    }));
+    })));
 
     #[cfg(target_os = "macos")]
     macos::install();
