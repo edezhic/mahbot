@@ -384,6 +384,7 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     let reply_target = newest.reply_target.clone();
     let channel = newest.channel.clone();
     let intake_account = newest.intake_account.clone();
+    let intake_claim = newest.intake_claim.clone();
     let intake = parts
         .iter_mut()
         .flat_map(|part| std::mem::take(&mut part.intake))
@@ -395,6 +396,7 @@ fn group_message(mut parts: Vec<ChannelMessage>) -> ChannelMessage {
     message.rich = rich;
     message.intake = intake;
     message.intake_account = intake_account;
+    message.intake_claim = intake_claim;
     message
 }
 
@@ -752,10 +754,12 @@ mod tests {
         first.attachment_dirs = vec!["dir-one".to_string()];
         first.intake = vec![11];
         first.intake_account = Some("42".to_string());
+        first.intake_claim = Some("run-1".to_string());
         let mut second = part("alice", "chat", "two");
         second.attachment_dirs = vec!["dir-two".to_string()];
         second.intake = vec![12];
         second.intake_account = Some("42".to_string());
+        second.intake_claim = Some("run-1".to_string());
         for id in [11, 12] {
             intake
                 .hold(&[&serde_json::json!({ "update_id": id })])
@@ -788,6 +792,7 @@ mod tests {
         assert!(group.parts[1].intake.is_empty());
         assert_eq!(group.intake, vec![11, 12]);
         assert_eq!(group.intake_account.as_deref(), Some("42"));
+        assert_eq!(group.intake_claim.as_deref(), Some("run-1"));
         assert_eq!(
             group
                 .parts

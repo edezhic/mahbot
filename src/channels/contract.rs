@@ -126,6 +126,10 @@ pub struct ChannelMessage {
     /// The platform account the intake ledger entries belong to.
     #[serde(skip)]
     pub intake_account: Option<String>,
+    /// The claim the channel took the ledger entries under, so a transient failure releases only
+    /// its own claim and never a newer run's.
+    #[serde(skip)]
+    pub intake_claim: Option<String>,
     /// The platform chat this message came from, when the channel can name it: the key a delivery's
     /// `chat` is matched by when a reply resolves its row. `None` when the channel cannot.
     #[serde(default)]
@@ -448,6 +452,9 @@ pub trait IntakeJournal: Send + Sync {
     /// read is the one case where the body is the record of what arrived.
     async fn settle_keeping_payload(&self, ids: &[i64]) -> bool;
 
+    /// Take up the events the record holds and this run is not already handling. A taken-up event
+    /// is re-staged from its own ledger payload by the channel: the staged uploads of a failed send
+    /// are discarded.
     async fn take_over(&self) -> anyhow::Result<Vec<serde_json::Value>>;
 
     /// Record a released burst. Fail-open: a failure must not cost the message its hand-over.
@@ -532,40 +539,14 @@ pub trait Accounts: Send + Sync {
     async fn known_addresses(&self, channel: &str) -> Vec<String>;
 }
 
-/// The `/errors` reply: a plain notice, or the newest log issues to render as code blocks.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ErrorsListing {
-    /// A plain-text answer: refusal, empty store or load failure.
-    Notice(String),
-    /// The newest log issues, each formatted in full.
-    Entries(Vec<String>),
-}
-
-/// The product's answers to the channel's control plane: the board, active agents, archive and log
-/// issues, a conversation's session, the update flow and the Issues view.
-///
-/// A method that answers a person returns the text already worded — the channel never decides what
-/// a person is told — while a method that acts returns nothing and does its own delivery.
+/// The product's presentation-only answers to a channel: the wording of an unreadable notice and
+/// the Issues-view records a marker refusal leaves. Every control command calls a surface
+/// operation and renders its reply in the channel.
 #[async_trait]
 pub trait Operations: Send + Sync {
-    async fn board_listing(&self, user_name: &str) -> String;
-
-    /// The `/agents` reply: a readable listing of active agents for this caller's account.
-    async fn agents_listing(&self, user_name: &str) -> String;
-
-    async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String;
-
-    /// The `/errors` reply: a plain notice, or the newest log issues each in full.
-    async fn errors_listing(&self, user_name: &str) -> ErrorsListing;
-
-    /// Clear the session `message` belongs to and deliver the reply.
-    async fn clear_session(&self, message: &ChannelMessage);
-
     fn unreadable_notice(&self) -> &'static str;
 
     async fn note_unreadable(&self, user_name: &str, kind: &'static str);
-
-    async fn request_update(&self, message: &ChannelMessage);
 
     /// Record a refused media marker in the Issues view, attributed to the workspace `path` belongs
     /// to among `roots`; `written` is the target as the refusal quotes it, `reason` why it failed.
@@ -646,6 +627,7 @@ pub enum MediaMarkerKind {
     Image,
     Audio,
     Video,
+    Voice,
     File,
 }
 
@@ -656,6 +638,7 @@ impl MediaMarkerKind {
             Self::Image => "IMAGE",
             Self::Audio => "AUDIO",
             Self::Video => "VIDEO",
+            Self::Voice => "VOICE",
             Self::File => "FILE",
         }
     }
@@ -666,9 +649,10 @@ impl MediaMarkerKind {
     }
 }
 
-/// Matches `[IMAGE:path]`, `[AUDIO:path]`, `[VIDEO:path]` or `[FILE:path]`, any casing.
-/// **Invariant:** enrichment strips only AUDIO and VIDEO; IMAGE markers stay for native image parts
-/// and FILE ones for the workspace handle.
+/// Matches `[IMAGE:path]`, `[AUDIO:path]`, `[VIDEO:path]`, `[VOICE:path]` or `[FILE:path]`, any
+/// casing. **Invariant:** enrichment strips AUDIO and VIDEO from model text; a VOICE marker stays
+/// in the display (the recording reference) while its model text carries the transcript; IMAGE
+/// markers stay for native image parts and FILE ones for the workspace handle.
 pub static MEDIA_MARKER_RE: LazyLock<regex::Regex> = LazyLock::new(|| {
     use strum::IntoEnumIterator as _;
     let kinds = MediaMarkerKind::iter()

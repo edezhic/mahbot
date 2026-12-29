@@ -4,19 +4,21 @@
 use serde::{Deserialize, Serialize};
 
 use super::types::{
-    BoardFilter, ChatHistoryQuery, ChatMessage, ChatSendOutcome, ChatSendRequest, ChatState,
-    CommitDiff, CommitStats, MediaBytes, MediaRef, MediaUpload, Ticket, TicketPhase,
-    VoiceAvailability,
+    ActiveAgent, BoardFilter, BoardListingEntry, ChatHistoryQuery, ChatMessage, ChatSendOutcome,
+    ChatSendRequest, ChatState, CommitDiff, CommitStats, MediaBytes, MediaRef, MediaUpload, Ticket,
+    TicketPhase, UpdateOrigin, UpdateOutcome, VoiceAvailability,
 };
 
 /// The most tickets one board search may return.
 const MAX_BOARD_SEARCH_LIMIT: usize = 100;
 
-/// Who a request is made on behalf of. Local clients are the admin; other roles are out of scope.
+/// The most log issues one `/errors` listing may return.
+const MAX_LOG_ERRORS_LIMIT: usize = 100;
+
+/// Who a request is made on behalf of.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Identity {
     pub account: String,
-    pub role: String,
 }
 
 impl Identity {
@@ -24,7 +26,6 @@ impl Identity {
     pub fn admin() -> Self {
         Self {
             account: crate::users::ADMIN_USER_NAME.to_string(),
-            role: "admin".to_string(),
         }
     }
 
@@ -32,7 +33,6 @@ impl Identity {
     pub fn for_account(account: impl Into<String>) -> Self {
         Self {
             account: account.into(),
-            role: "admin".to_string(),
         }
     }
 }
@@ -79,8 +79,22 @@ pub enum SurfaceOp {
     TicketCancel { ticket_id: String },
     /// Archive one ticket.
     TicketArchive { ticket_id: String },
-    /// Archive every done and cancelled ticket.
-    TicketArchiveAllCompleted,
+    /// Archive every done and cancelled ticket, or only one workspace's when named.
+    TicketArchiveAllCompleted {
+        #[serde(default)]
+        workspace: Option<String>,
+    },
+    /// The active-agents listing for the requester (viewer-scoped, code-kind rows excluded).
+    ActiveAgents,
+    /// The board listing across all workspaces, in board display order with diff statistics.
+    BoardListing,
+    /// The newest log issues (ERROR/WARN), up to `limit`.
+    LogErrors { limit: usize },
+    /// Request an update: refuse when one is in progress or none is available, else claim and run.
+    UpdateRequest {
+        #[serde(default)]
+        origin: Option<UpdateOrigin>,
+    },
     /// Leave a comment on a ticket, authored as the admin account.
     TicketComment {
         ticket_id: String,
@@ -124,6 +138,18 @@ impl SurfaceOp {
             Self::BoardSearch { limit, .. } => {
                 *limit = (*limit).min(MAX_BOARD_SEARCH_LIMIT);
             }
+            Self::LogErrors { limit } => {
+                *limit = (*limit).min(MAX_LOG_ERRORS_LIMIT);
+            }
+            Self::TicketArchiveAllCompleted {
+                workspace: Some(name),
+            } => {
+                let trimmed = name.trim();
+                if trimmed.len() != name.len() {
+                    let trimmed = trimmed.to_string();
+                    *name = trimmed;
+                }
+            }
             _ => {}
         }
         self
@@ -141,6 +167,9 @@ impl SurfaceOp {
                 | Self::BoardList { .. }
                 | Self::BoardGet { .. }
                 | Self::BoardSearch { .. }
+                | Self::BoardListing
+                | Self::ActiveAgents
+                | Self::LogErrors { .. }
                 | Self::CommitStats { .. }
                 | Self::CommitDiff { .. }
                 | Self::MediaFetch { .. }
@@ -151,7 +180,6 @@ impl SurfaceOp {
 /// The response matching one [`SurfaceOp`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "response", rename_all = "snake_case")]
-#[expect(clippy::large_enum_variant)]
 pub enum SurfaceResponse {
     ChatHistory {
         messages: Vec<super::types::ChatMessage>,
@@ -160,6 +188,8 @@ pub enum SurfaceResponse {
     ChatSend(ChatSendOutcome),
     ChatClear,
     OnboardingKickoff,
+    /// The requester is not the admin.
+    NotAdmin,
     VoiceStatus(VoiceAvailability),
     BoardList {
         tickets: Vec<Ticket>,
@@ -176,6 +206,16 @@ pub enum SurfaceResponse {
     TicketArchiveAllCompleted {
         count: u64,
     },
+    ActiveAgents {
+        agents: Vec<ActiveAgent>,
+    },
+    BoardListing {
+        entries: Vec<BoardListingEntry>,
+    },
+    LogErrors {
+        entries: Vec<crate::logs::LogEntry>,
+    },
+    UpdateRequest(UpdateOutcome),
     TicketComment {
         ticket_id: String,
     },
@@ -259,6 +299,14 @@ impl SurfaceResponse {
     pub fn into_media_fetch(self) -> Result<MediaBytes, String> {
         match self {
             Self::MediaFetch(bytes) => Ok(bytes),
+            _ => Err(Self::unexpected()),
+        }
+    }
+
+    /// The outcome of a [`SurfaceOp::UpdateRequest`] answer.
+    pub fn into_update_outcome(self) -> Result<UpdateOutcome, String> {
+        match self {
+            Self::UpdateRequest(outcome) => Ok(outcome),
             _ => Err(Self::unexpected()),
         }
     }

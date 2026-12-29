@@ -5,8 +5,9 @@ use serde::{Deserialize, Serialize};
 
 pub use crate::pipeline::board::{Ticket, TicketPhase};
 
-/// What kind of media an object is. `Voice` is a recording the head transcribes and never saves;
-/// `Audio` is an attached audio file that stays a file.
+/// What kind of media an object is. `Voice` is a recording saved in the workspace's
+/// `uploads/voice-messages/` folder and transcribed; `Audio` is an attached audio file that stays
+/// a file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaKind {
@@ -18,16 +19,15 @@ pub enum MediaKind {
 }
 
 impl MediaKind {
-    /// The marker token this kind is written as in stored text, or `None` for a kind that is
-    /// never stored (a recording becomes its transcript).
+    /// The marker token this kind is written as in stored text.
     #[must_use]
-    pub fn marker(self) -> Option<crate::channels::MediaMarkerKind> {
+    pub fn marker(self) -> crate::channels::MediaMarkerKind {
         match self {
-            Self::Image => Some(crate::channels::MediaMarkerKind::Image),
-            Self::Video => Some(crate::channels::MediaMarkerKind::Video),
-            Self::Audio => Some(crate::channels::MediaMarkerKind::Audio),
-            Self::File => Some(crate::channels::MediaMarkerKind::File),
-            Self::Voice => None,
+            Self::Image => crate::channels::MediaMarkerKind::Image,
+            Self::Video => crate::channels::MediaMarkerKind::Video,
+            Self::Audio => crate::channels::MediaMarkerKind::Audio,
+            Self::Voice => crate::channels::MediaMarkerKind::Voice,
+            Self::File => crate::channels::MediaMarkerKind::File,
         }
     }
 
@@ -37,6 +37,7 @@ impl MediaKind {
             crate::channels::MediaMarkerKind::Image => Self::Image,
             crate::channels::MediaMarkerKind::Video => Self::Video,
             crate::channels::MediaMarkerKind::Audio => Self::Audio,
+            crate::channels::MediaMarkerKind::Voice => Self::Voice,
             crate::channels::MediaMarkerKind::File => Self::File,
         }
     }
@@ -250,22 +251,53 @@ pub struct VoiceAvailability {
     pub transcribing: bool,
 }
 
-/// One chat send: text, uploaded media references, optional reply target, idempotency key and the
-/// caller's origin channel. `correlation` is echoed back in the result and the event so the
-/// subscriber reconciles its optimistic bubble.
+/// One part of a sent message: its text, the media it carries, and the channel's quoted reply
+/// reference.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct ChatSendRequest {
+pub struct ChatSendPart {
     pub text: String,
     #[serde(default)]
     pub media: Vec<MediaRef>,
+    /// The channel's quoted reply reference, kept for the mirrored quote and the work JSON.
+    #[serde(default)]
+    pub reply_reference: Option<crate::channels::ReplyReference>,
+}
+
+/// How a chat send's idempotency key is scoped: a local surface send keys in the surface's own
+/// space; a channel send keys in the channel's own space, under its ledger account when it has one.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ChatSendScope {
+    /// A local surface client (GUI, CLI, wake-word): keyed in the surface space.
+    #[default]
+    Surface,
+    /// A channel: keyed in the channel's space under its optional ledger account.
+    Channel {
+        #[serde(default)]
+        account: Option<String>,
+    },
+}
+
+/// One chat send: its parts (a burst is several, a lone message one), optional reply target,
+/// idempotency key and the caller's origin channel. `correlation` is echoed back in the result and
+/// the event so the subscriber reconciles its optimistic bubble.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChatSendRequest {
+    #[serde(default)]
+    pub parts: Vec<ChatSendPart>,
     #[serde(default)]
     pub reply_to: Option<i64>,
     #[serde(default)]
     pub idempotency_key: Option<String>,
     #[serde(default)]
+    pub idempotency_scope: ChatSendScope,
+    #[serde(default)]
     pub channel: Option<String>,
     #[serde(default)]
     pub correlation: Option<String>,
+    /// The transport's bound for whole-file attachment processing, in bytes.
+    #[serde(default)]
+    pub attachment_limit: Option<u64>,
 }
 
 /// The outcome of a chat send.
@@ -278,18 +310,20 @@ pub struct ChatSendRequest {
 pub enum ChatSendOutcome {
     /// The message was accepted; `duplicate` marks a repeated idempotency key. `resync` is set when
     /// the accepted row's metadata could not be read back, so the echo's thread may not match the
-    /// stored one: the client should refresh its history.
+    /// stored one: the client should refresh its history. `notices` are the enrichment notices the
+    /// sender should be shown (already persisted and broadcast head-side); a channel also delivers
+    /// them through its own transport.
     Accepted {
         message: ChatMessage,
         correlation: Option<String>,
         duplicate: bool,
         #[serde(default)]
         resync: bool,
+        #[serde(default)]
+        notices: Vec<String>,
     },
-    /// The recording caught no speech and carried nothing else: a notice was posted head-side.
-    NoSpeech,
-    /// The recording could not be transcribed: a notice was posted head-side, nothing was sent.
-    TranscriptionFailed,
+    /// The account is not registered with the product.
+    UnknownAccount,
 }
 
 /// Which tickets a board query lists. `managed_only` restricts to managed workspaces and validates
@@ -333,4 +367,67 @@ pub struct CommitDiff {
     pub commit_hash: String,
     pub message: Option<String>,
     pub files: Vec<CommitDiffFile>,
+}
+
+/// One active agent of the viewer-scoped listing.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ActiveAgent {
+    pub agent_id: String,
+    pub conversation_id: String,
+    pub row_id: Option<i64>,
+    /// The display role: a custom role's name when it has one, else the role token.
+    pub role: String,
+    /// The built-in or `custom` role token, for icon lookup.
+    #[serde(default)]
+    pub role_token: String,
+    pub branch: Option<String>,
+    pub workspace: String,
+    pub ticket: Option<String>,
+    pub activity: String,
+    /// RFC 3339 start time; consumers derive elapsed time from it.
+    pub started_at: String,
+}
+
+impl ActiveAgent {
+    /// The start time as UTC, falling back to `now` when the stored timestamp is unreadable.
+    #[must_use]
+    pub fn started_at_or(
+        &self,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::parse_from_rfc3339(&self.started_at)
+            .map_or(now, |started| started.with_timezone(&chrono::Utc))
+    }
+}
+
+/// One ticket of the `/board` listing, with the diff statistic its line shows.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BoardListingEntry {
+    pub ticket: Ticket,
+    #[serde(default)]
+    pub diff_stat: Option<DiffStat>,
+}
+
+/// Added/removed line counts shown beside a ticket.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffStat {
+    pub added: i64,
+    pub removed: i64,
+}
+
+/// Where a channel's update request came from, so a post-spawn failure can reach it.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateOrigin {
+    pub channel: String,
+    pub reply_target: String,
+}
+
+/// The result of requesting an update.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum UpdateOutcome {
+    Requested,
+    InProgress,
+    Unavailable,
+    CargoMissing { reason: String },
 }

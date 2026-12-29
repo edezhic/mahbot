@@ -19,7 +19,7 @@ use tracing::{debug, error, info, warn};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use mahbot::channels::{Channel, ChannelMessage, broadcast_and_persist_notice};
+use mahbot::channels::{Channel, ChannelMessage};
 use mahbot::cli::EntryPoint;
 use mahbot::gui::{Dashboard, JETBRAINS_MONO, Message as DashboardMessage};
 use mahbot::logs::LogStore;
@@ -809,6 +809,12 @@ fn main() -> Result<()> {
             std::process::exit(rt.block_on(mahbot::cli::run_chat(&command_line_args())));
         }
 
+        // Request a self-update of the running product.
+        EntryPoint::Update => {
+            let rt = command_line_runtime()?;
+            std::process::exit(rt.block_on(mahbot::cli::run_update(&command_line_args())));
+        }
+
         // Frontends onto the product's own tools: the operations run IN the instance.
         EntryPoint::Family(cli) => {
             let rt = command_line_runtime()?;
@@ -1211,141 +1217,7 @@ async fn run_message_dispatch_loop(mut rx: tokio::sync::mpsc::Receiver<ChannelMe
             )
             .await;
         } else {
-            spawn(process_channel_message(msg));
-        }
-    }
-}
-
-/// The inbound identity of an inbound message: the Telegram composite
-/// `inbound:<channel>:<account>:<sorted ids joined by _>`.
-fn inbound_identity(
-    channel: &str,
-    intake_account: Option<&str>,
-    intake_ids: &[i64],
-) -> Option<String> {
-    if intake_ids.is_empty() {
-        return None;
-    }
-    let mut ids: Vec<i64> = intake_ids.to_vec();
-    ids.sort_unstable();
-    ids.dedup();
-    let ids = ids
-        .iter()
-        .map(ToString::to_string)
-        .collect::<Vec<_>>()
-        .join("_");
-    Some(format!(
-        "inbound:{channel}:{}:{ids}",
-        intake_account.unwrap_or("")
-    ))
-}
-
-/// The raw typed text of each part, so the message row stores what the user wrote, not the enriched
-/// form.
-fn log_originals(parts: &[ChannelMessage]) -> Vec<String> {
-    let mut originals = Vec::with_capacity(parts.len());
-    for part in parts {
-        tracing::info!(
-            "💬 [{}] from {}: {}",
-            part.channel,
-            part.user_name,
-            mahbot::util::truncate(&part.content, 80)
-        );
-        originals.push(part.content.clone());
-    }
-    originals
-}
-
-/// The single channel reply for an unknown sender: no row is created, the ledger settles at once.
-const UNKNOWN_SENDER_REPLY: &str =
-    "This account is not registered with MahBot. Ask the owner to add you before sending messages.";
-
-async fn process_channel_message(msg: ChannelMessage) {
-    // A burst is one message whose `parts` are in send order; a lone message is the one-part case.
-    let user_name = msg.user_name.clone();
-    let channel = msg.channel.clone();
-    let reply_target = msg.reply_target.clone();
-    let intake = msg.intake.clone();
-    let intake_account = msg.intake_account.clone();
-    let mut parts = if msg.parts.is_empty() {
-        vec![msg]
-    } else {
-        msg.parts
-    };
-    // Every account routes to the single Assistant role, which always works in the user's personal
-    // workspace — resolved before enrichment, so uploads, broadcast, persist and the row
-    // agree.
-    let ws = mahbot::users::resolve_workspace_for_user_name(&user_name);
-    let identity = inbound_identity(&channel, intake_account.as_deref(), &intake);
-    // On every part, so downstream broadcasts and row writes carry the effective one.
-    for part in &mut parts {
-        part.workspace.clone_from(&ws.name);
-    }
-    // The raw typed text, so the row stores what the user wrote, not the enriched form.
-    let originals = log_originals(&parts);
-    // Enrichment happens before acceptance: images become native data-URI parts, videos a
-    // workspace copy plus the clip's timeline, a recording a workspace copy plus its transcript.
-    let notices = futures_util::future::join_all(
-        parts
-            .iter_mut()
-            .map(|part| mahbot::channels::enrich_message(part, Some(ws.as_path()))),
-    )
-    .await;
-
-    // Each part in send order: the row keeps the user's raw text (parts joined by the burst
-    // separator), the enrichment (model text and bubble display) lives in `work`, and the reply
-    // marker is assembled at context build.
-    let mut links = mahbot::channels::LinkBudget::per_message();
-    let mut incoming_parts = Vec::with_capacity(parts.len());
-    let mut pending_notices: Vec<(ChannelMessage, String)> = Vec::new();
-    for ((part, original_content), enriched) in parts.iter_mut().zip(&originals).zip(notices) {
-        let display_enriched = part
-            .display_content
-            .clone()
-            .unwrap_or_else(|| part.content.clone());
-        let display = mahbot::channels::persist_content(original_content, &display_enriched);
-        for notice in enriched.notices {
-            pending_notices.push((part.clone(), notice));
-        }
-        incoming_parts.push(
-            mahbot::channels::prepare_part(
-                part,
-                original_content,
-                display,
-                &mut links,
-                enriched.model,
-            )
-            .await,
-        );
-    }
-
-    match mahbot::channels::accept_user_message(
-        &user_name,
-        &ws.name,
-        &channel,
-        identity,
-        intake_account.as_deref(),
-        &intake,
-        incoming_parts,
-    )
-    .await
-    {
-        Ok(mahbot::channels::AcceptOutcome::Accepted(row_id)) => {
-            for (part, notice) in pending_notices {
-                broadcast_and_persist_notice(&part, &notice, Some(row_id)).await;
-            }
-        }
-        Ok(mahbot::channels::AcceptOutcome::Duplicate) => {}
-        Ok(mahbot::channels::AcceptOutcome::UnknownAccount) => {
-            if let Err(e) =
-                mahbot::channels::send_text(&channel, &reply_target, UNKNOWN_SENDER_REPLY).await
-            {
-                tracing::warn!(channel = %channel, error = %e, "Failed to reply to an unknown sender");
-            }
-            mahbot::channels::settle_inbound(&channel, intake_account.as_deref(), &intake).await;
-        }
-        Err(e) => {
-            tracing::error!(channel = %channel, error = %format!("{e:#}"), "Failed to accept a user message");
+            spawn(mahbot::channels::process_channel_message(msg));
         }
     }
 }

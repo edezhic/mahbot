@@ -18,7 +18,8 @@
 
 use anyhow::Result;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 
 use crate::channels::BurstRecord;
 use crate::db;
@@ -105,44 +106,81 @@ pub(crate) async fn purge_all(channel: &str) -> Result<()> {
     store().purge_all(channel).await
 }
 
-/// Settle these events for `account_id` once the pipeline has durably accepted them, regardless of
-/// the listener run that originally claimed them.
-pub(crate) async fn settle_events(account_id: &str, ids: &[i64]) -> bool {
-    Intake::new(
-        store().clone(),
-        "pipeline",
-        Arc::from("pipeline-ack"),
-        account_id,
-    )
-    .settle(ids)
-    .await
-}
-
-/// Settle `ids` inside the caller's transaction (the acceptance transaction of an inbound message):
-/// the ledger row closes in the same transaction that inserts the message row.
-pub(crate) async fn settle_events_tx(
-    tx: &crate::db::TxGuard<'_>,
-    account_id: &str,
-    ids: &[i64],
-) -> anyhow::Result<()> {
-    if ids.is_empty() {
-        return Ok(());
+impl IntakeLedgerStore {
+    /// Settle these events for `account_id` once the pipeline has durably accepted them, regardless
+    /// of the listener run that originally claimed them.
+    pub(crate) async fn settle_events(&self, account_id: &str, ids: &[i64]) -> Result<()> {
+        self.resolve_events(account_id, ids, false).await
     }
-    let mut values = Vec::with_capacity(ids.len() + 3);
-    values.push(db::Value::from(DONE));
-    values.push(db::Value::from(db::now()));
-    values.push(db::Value::from(account_id));
-    values.extend(ids.iter().copied().map(db::Value::from));
-    tx.execute(
-        &format!(
-            "UPDATE telegram_intake SET state = ?, decided_at = ?, payload = NULL \
-             WHERE account_id = ? AND update_id IN ({})",
-            db::sql_in_placeholders(ids.len())
-        ),
-        values,
-    )
-    .await?;
-    Ok(())
+
+    /// Return these events to the record unclaimed for `account_id`, so a later poll takes them up
+    /// again after a transient failure left the message unhandled. Only rows still claimed by
+    /// `claim` are released: an older task never clears a newer claim. Without a claim only
+    /// unclaimed in-progress rows are released; a claimed row is left to its claim holder. The
+    /// payload stays — it is what the retry reads.
+    pub(crate) async fn release_events(
+        &self,
+        account_id: &str,
+        claim: Option<&str>,
+        ids: &[i64],
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut values = Vec::with_capacity(ids.len() + 3);
+        values.push(db::Value::from(account_id));
+        values.push(db::Value::from(IN_PROGRESS));
+        let claim_filter = if let Some(claim) = claim {
+            values.push(db::Value::from(claim));
+            "AND claimed_by = ? "
+        } else {
+            "AND claimed_by IS NULL "
+        };
+        values.extend(ids.iter().copied().map(db::Value::from));
+        self.conn
+            .execute(
+                &format!(
+                    "UPDATE telegram_intake SET claimed_by = NULL \
+                     WHERE account_id = ? AND state = ? {claim_filter}\
+                       AND update_id IN ({})",
+                    db::sql_in_placeholders(ids.len())
+                ),
+                values,
+            )
+            .await?;
+        Ok(())
+    }
+
+    /// Write the decision for these events in one statement, so a unit settles whole or not at all:
+    /// half-settled album members would read as a duplicate on a later start. The payload goes
+    /// unless the caller keeps it.
+    async fn resolve_events(
+        &self,
+        account_id: &str,
+        ids: &[i64],
+        keep_payload: bool,
+    ) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut values = Vec::with_capacity(ids.len() + 3);
+        values.push(db::Value::from(DONE));
+        values.push(db::Value::from(db::now()));
+        values.push(db::Value::from(account_id));
+        values.extend(ids.iter().copied().map(db::Value::from));
+        let drop_payload = if keep_payload { "" } else { ", payload = NULL" };
+        self.conn
+            .execute(
+                &format!(
+                    "UPDATE telegram_intake SET state = ?, decided_at = ?{drop_payload} \
+                     WHERE account_id = ? AND update_id IN ({})",
+                    db::sql_in_placeholders(ids.len())
+                ),
+                values,
+            )
+            .await?;
+        Ok(())
+    }
 }
 
 /// One run's handle onto the ledger: the channel whose events it takes, the identity it claims them
@@ -153,6 +191,8 @@ pub(crate) struct Intake {
     channel: &'static str,
     claim: Arc<str>,
     pub(crate) account_id: Arc<str>,
+    /// Held events whose payload could not be taken up, warned about once per run.
+    warned_unreadable: Arc<Mutex<HashSet<i64>>>,
 }
 
 impl Intake {
@@ -169,6 +209,7 @@ impl Intake {
             channel,
             claim,
             account_id: Arc::from(account_id),
+            warned_unreadable: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -232,7 +273,11 @@ impl Intake {
         if ids.is_empty() {
             return true;
         }
-        if let Err(err) = self.resolve(ids, keep_payload).await {
+        if let Err(err) = self
+            .store
+            .resolve_events(self.account_id.as_ref(), ids, keep_payload)
+            .await
+        {
             tracing::warn!(
                 channel = self.channel,
                 ?ids,
@@ -276,35 +321,11 @@ impl Intake {
         }
     }
 
-    /// Write the decision for these events in one statement, so a unit settles whole or not at all:
-    /// half-settled album members would read as a duplicate on a later start. The payload goes
-    /// unless the caller keeps it.
-    async fn resolve(&self, ids: &[i64], keep_payload: bool) -> Result<()> {
-        let mut values = Vec::with_capacity(ids.len() + 3);
-        values.push(db::Value::from(DONE));
-        values.push(db::Value::from(db::now()));
-        values.push(db::Value::from(self.account_id.as_ref()));
-        values.extend(ids.iter().copied().map(db::Value::from));
-        let drop_payload = if keep_payload { "" } else { ", payload = NULL" };
-        self.store
-            .conn
-            .execute(
-                &format!(
-                    "UPDATE telegram_intake SET state = ?, decided_at = ?{drop_payload} \
-                     WHERE account_id = ? AND update_id IN ({})",
-                    db::sql_in_placeholders(ids.len())
-                ),
-                values,
-            )
-            .await?;
-        Ok(())
-    }
-
     /// Take up the events this account holds and this run is not already handling — what a previous
-    /// run left behind — claimed and read in ONE statement, so two runs never take up the same
-    /// event. A row whose payload is missing, unparseable or carries no integer `update_id` is
-    /// skipped: nothing this intake writes can be in that state, so the guard is for a row another
-    /// revision wrote, and the retention sweep removes it.
+    /// run or a released transient failure left behind — claimed and read in ONE statement, so two
+    /// runs never take up the same event. A row whose payload is missing, unparseable or carries no
+    /// integer `update_id` is skipped: nothing this intake writes can be in that state, so the guard
+    /// is for a row another revision wrote, and the retention sweep removes it.
     pub(crate) async fn take_over(&self) -> Result<Vec<Value>> {
         let rows = self
             .store
@@ -326,7 +347,12 @@ impl Intake {
                 .filter(|update| update["update_id"].as_i64().is_some());
             if let Some(update) = takeable {
                 events.push(update);
-            } else {
+            } else if self
+                .warned_unreadable
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .insert(id)
+            {
                 tracing::warn!(
                     channel = self.channel,
                     account_id = %self.account_id,
@@ -369,6 +395,19 @@ impl IntakeLedgerStore {
         self.conn
             .query(
                 "SELECT payload FROM telegram_intake WHERE account_id = ?1 AND update_id = ?2",
+                db::params![account_id, update_id],
+            )
+            .await
+            .expect("read the ledger")
+            .into_iter()
+            .next()
+            .and_then(|row| row.get::<Option<String>>(0).ok().flatten())
+    }
+
+    pub(crate) async fn claimed_by(&self, account_id: &str, update_id: i64) -> Option<String> {
+        self.conn
+            .query(
+                "SELECT claimed_by FROM telegram_intake WHERE account_id = ?1 AND update_id = ?2",
                 db::params![account_id, update_id],
             )
             .await
@@ -489,6 +528,79 @@ mod tests {
             Some(&*kept.to_string())
         );
         assert_eq!(store.payload_of("1", 12).await, None);
+    }
+
+    /// A release is scoped to the claim that took the event: an older run never clears a newer
+    /// run's claim, while the claim holder's release returns the event to the record.
+    #[tokio::test]
+    async fn a_release_is_scoped_to_the_claim_that_took_the_event() {
+        let (store, _tmp) = test_store().await;
+        let event = json!({ "update_id": 21, "message": { "text": "retry" } });
+        let run = intake(&store, "run-a", "1");
+        run.hold(&[&event]).await.expect("hold");
+        assert!(
+            run.take_over().await.expect("take over").is_empty(),
+            "a run does not take up an event it already claimed"
+        );
+        assert_eq!(
+            intake(&store, "run-b", "1")
+                .take_over()
+                .await
+                .expect("take over")
+                .len(),
+            1
+        );
+        assert_eq!(
+            store.claimed_by("1", 21).await.as_deref(),
+            Some("run-b"),
+            "the newer run holds the claim"
+        );
+        store
+            .release_events("1", Some("run-a"), &[21])
+            .await
+            .expect("release succeeds");
+        assert_eq!(
+            store.claimed_by("1", 21).await.as_deref(),
+            Some("run-b"),
+            "an older run's release never clears a newer claim"
+        );
+        store
+            .release_events("1", Some("run-b"), &[21])
+            .await
+            .expect("release succeeds");
+        assert_eq!(
+            store.claimed_by("1", 21).await,
+            None,
+            "the claim holder's release unclaims the event"
+        );
+        store
+            .release_events("1", None, &[21])
+            .await
+            .expect("claim-less release succeeds");
+        assert_eq!(
+            store.claimed_by("1", 21).await,
+            None,
+            "a release without a claim leaves an unclaimed event unclaimed"
+        );
+        assert_eq!(
+            run.take_over()
+                .await
+                .expect("take over")
+                .iter()
+                .filter_map(|update| update["update_id"].as_i64())
+                .collect::<Vec<_>>(),
+            vec![21],
+            "a released event is taken up again"
+        );
+        store
+            .release_events("1", None, &[21])
+            .await
+            .expect("claim-less release succeeds");
+        assert_eq!(
+            store.claimed_by("1", 21).await.as_deref(),
+            Some("run-a"),
+            "a release without a claim never clears another run's claim"
+        );
     }
 
     /// A second hold for the same event reports that the record already holds it rather than

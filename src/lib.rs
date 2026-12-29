@@ -57,6 +57,8 @@ pub(crate) mod stop;
 // Which agent the product is talking to: one type, one formatter, one parse (the legacy id form
 // the migration from the old tables reads).
 pub(crate) mod address;
+// The one active-agents listing every consumer reads.
+pub(crate) mod active_agents;
 // What one agent invocation works for: its ticket, round, run, chain step or plain turn.
 pub(crate) mod work_unit;
 // The per-workspace file index shared by search, read and edit.

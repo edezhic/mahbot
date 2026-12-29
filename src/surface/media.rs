@@ -329,12 +329,13 @@ pub(crate) async fn fetch(media_id: &str) -> Result<MediaBytes> {
 }
 
 /// Discard an unsent staged upload: its file, staging directory and row. A media object that is
-/// not a staged upload is left alone.
+/// not a staged upload keeps its file and row, unless its file is already gone and only the stale
+/// row remains.
 pub(crate) async fn discard_upload(media_id: &str) {
     let Ok((media, path)) = resolve(media_id).await else {
         return;
     };
-    if crate::staging::remove_upload(&path).await {
+    if crate::staging::remove_upload(&path).await || !path.exists() {
         remove_row(&media.id).await;
     }
 }

@@ -303,7 +303,8 @@ impl BoardState {
             SurfaceEvent::ChatMessage { .. }
             | SurfaceEvent::ChatTyping { .. }
             | SurfaceEvent::ChatResync
-            | SurfaceEvent::VoiceStatus { .. } => Task::none(),
+            | SurfaceEvent::VoiceStatus { .. }
+            | SurfaceEvent::ActiveAgents { .. } => Task::none(),
         }
     }
 
@@ -885,9 +886,11 @@ impl BoardState {
             }
             BoardMessage::ArchiveAllCompleted => Task::perform(
                 async move {
-                    super::surface_client::request(SurfaceOp::TicketArchiveAllCompleted)
-                        .await?
-                        .into_archive_all_count()
+                    super::surface_client::request(SurfaceOp::TicketArchiveAllCompleted {
+                        workspace: None,
+                    })
+                    .await?
+                    .into_archive_all_count()
                 },
                 BoardMessage::ArchiveAllCompletedResult,
             ),

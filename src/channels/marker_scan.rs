@@ -214,7 +214,10 @@ fn classify_marker(
                 kind,
                 name: "image".to_string(),
             }),
-            MediaMarkerKind::Audio | MediaMarkerKind::Video | MediaMarkerKind::File => {
+            MediaMarkerKind::Audio
+            | MediaMarkerKind::Video
+            | MediaMarkerKind::Voice
+            | MediaMarkerKind::File => {
                 MarkerReplacement::Text(media_target::inline_marker_refusal(kind))
             }
         }),

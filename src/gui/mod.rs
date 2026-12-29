@@ -251,6 +251,12 @@ pub enum Message {
     ToastExpired(u64),
     /// Coalesced: the agent registries, live transcript or voice status changed.
     RuntimeChanged,
+    /// The active-agents subscription's snapshot.
+    ActiveAgentsSnapshot(Vec<crate::surface::ActiveAgent>),
+    /// One live active-agents event.
+    ActiveAgentsEvent(crate::surface::SurfaceEvent),
+    /// The active-agents subscription failed to start.
+    ActiveAgentsError(String),
     /// A workspaces row changed (or the CDC stream lagged): one full map reload.
     WorkspacesCdcChanged,
     UsersCdcChanged,
@@ -651,6 +657,8 @@ pub struct Dashboard {
     show_diff_modal: bool,
     /// The workspace whose commit the diff modal shows.
     diff_workspace: String,
+    /// The viewer-scoped active agents the header badges render, fed by the surface subscription.
+    active_agents: Vec<crate::surface::ActiveAgent>,
 }
 
 impl Dashboard {
@@ -680,6 +688,7 @@ impl Dashboard {
             settings_state: settings::SettingsState::new(),
             show_diff_modal: false,
             diff_workspace: String::new(),
+            active_agents: Vec::new(),
         }
     }
 
@@ -1171,6 +1180,20 @@ impl Dashboard {
             Message::ToastExpired(id) => {
                 // An already-expired or unknown id is a safe no-op.
                 self.toasts.retain(|t| t.id != id);
+                Task::none()
+            }
+            Message::ActiveAgentsSnapshot(agents) => {
+                self.active_agents = agents;
+                Task::none()
+            }
+            Message::ActiveAgentsEvent(event) => {
+                if let crate::surface::SurfaceEvent::ActiveAgents { agents } = event {
+                    self.active_agents = agents;
+                }
+                Task::none()
+            }
+            Message::ActiveAgentsError(error) => {
+                tracing::debug!(%error, "active agents subscription failed");
                 Task::none()
             }
             Message::RuntimeChanged => {
@@ -1793,6 +1816,8 @@ impl Dashboard {
             provider_gate_tick(),
             // Board tickets from the surface subscription instead of a 1s full re-poll.
             board::BoardState::subscription().map(Message::Board),
+            // The header's active-agent badges from the surface subscription.
+            iced::Subscription::run(active_agents_surface_stream),
             // Workspaces change-stream: a full map reload whenever a row changes (or the stream
             // lags).
             iced::Subscription::run(workspaces_cdc_subscription),
@@ -1904,6 +1929,17 @@ fn window_ready(id: window::Id) -> Task<Message> {
     {
         Task::none()
     }
+}
+
+/// The active-agents subscription: the initial snapshot, then each changed list.
+fn active_agents_surface_stream() -> impl futures_util::Stream<Item = Message> {
+    surface_client::subscribe(
+        crate::surface::SubscriptionTopic::ActiveAgents,
+        crate::surface::SurfaceSnapshot::into_active_agents,
+        |snapshot| Message::ActiveAgentsSnapshot(snapshot.agents),
+        Message::ActiveAgentsEvent,
+        Message::ActiveAgentsError,
+    )
 }
 
 /// Emits [`Message::RuntimeChanged`] (coalesced) when a source the GUI renders directly changes.
@@ -2020,7 +2056,7 @@ impl Dashboard {
         if let Some(update) = Self::update_entry() {
             entries.push(update);
         }
-        entries.extend(Self::agent_entries());
+        entries.extend(self.agent_entries());
         if let Some(voice) = Self::voice_entry() {
             entries.push(voice);
         }
@@ -2211,11 +2247,10 @@ impl Dashboard {
         ))
     }
 
-    fn running_roles() -> Vec<(Role, usize)> {
-        let handles = crate::agent::registry::AGENT_REGISTRY.list();
+    fn running_roles(&self) -> Vec<(Role, usize)> {
         let mut counts: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
-        for h in &handles {
-            *counts.entry(h.role.as_str()).or_insert(0) += 1;
+        for agent in &self.active_agents {
+            *counts.entry(agent.role_token.as_str()).or_insert(0) += 1;
         }
         counts
             .into_iter()
@@ -2246,8 +2281,8 @@ impl Dashboard {
         )
     }
 
-    fn agent_entries() -> Vec<Element<'static, Message>> {
-        Self::running_roles()
+    fn agent_entries(&self) -> Vec<Element<'static, Message>> {
+        self.running_roles()
             .into_iter()
             .map(|(role, count)| Self::running_role_indicator(role, count))
             .collect()
@@ -2603,6 +2638,35 @@ mod tests {
         let mut dash = Dashboard::loading(&WindowState::default(), &screen::Desktop::default());
         dash.ready = true;
         dash
+    }
+
+    /// The header badges follow both the initial active-agents snapshot and each live event.
+    #[test]
+    fn active_agent_events_refresh_the_header_badges() {
+        let agent = |role: &str, role_token: &str| crate::surface::ActiveAgent {
+            agent_id: format!("conv-{role}"),
+            conversation_id: format!("conv-{role}"),
+            row_id: None,
+            role: role.to_string(),
+            role_token: role_token.to_string(),
+            branch: None,
+            workspace: "ws".to_string(),
+            ticket: None,
+            activity: String::new(),
+            started_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        let mut dash = ready_dashboard();
+        assert!(dash.running_roles().is_empty());
+        drop(dash.update(Message::ActiveAgentsSnapshot(vec![agent(
+            "worker", "worker",
+        )])));
+        assert_eq!(dash.running_roles(), vec![(Role::Worker, 1)]);
+        drop(dash.update(Message::ActiveAgentsEvent(
+            crate::surface::SurfaceEvent::ActiveAgents {
+                agents: vec![agent("engineer", "engineer"), agent("engineer", "engineer")],
+            },
+        )));
+        assert_eq!(dash.running_roles(), vec![(Role::Engineer, 2)]);
     }
 
     /// The monitors a test desktop has, primary first: one at the origin, one to its left with a

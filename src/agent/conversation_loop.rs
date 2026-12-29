@@ -420,7 +420,6 @@ pub(crate) async fn perform_deliveries(deliveries: Vec<Delivery>) {
                 let Some(row_id) = delivery.row_id else {
                     continue;
                 };
-                let workspace = crate::users::personal_workspace_name(user);
                 let (created_at, status) =
                     crate::agent_messages::get(&crate::session::store().conn, row_id)
                         .await
@@ -430,25 +429,21 @@ pub(crate) async fn perform_deliveries(deliveries: Vec<Delivery>) {
                             || (crate::db::now(), String::new()),
                             |row| (row.created_at, row.status.as_str().to_string()),
                         );
-                crate::channels::broadcast_chat_event(
-                    row_id,
-                    user,
-                    &delivery.text,
-                    crate::ChatDirection::Agent,
-                    &delivery.channel,
-                    &status,
-                    delivery.role.clone(),
-                    &workspace,
-                    None,
-                    None,
-                    &created_at,
-                );
-                let (arrived, lost, refs) = crate::chat::deliver_to_user_channels(
-                    user,
-                    &delivery.text,
-                    &delivery.workspaces,
-                )
-                .await;
+                let (arrived, lost, refs) =
+                    crate::channels::deliver_row(crate::channels::RowDelivery {
+                        message_id: row_id,
+                        user,
+                        text: &delivery.text,
+                        channel: &delivery.channel,
+                        status: &status,
+                        direction: crate::ChatDirection::Agent,
+                        role: delivery.role.clone(),
+                        correlation: None,
+                        reply_to: None,
+                        timestamp: &created_at,
+                        workspaces: &delivery.workspaces,
+                    })
+                    .await;
                 crate::chat::append_channel_refs(row_id, refs).await;
                 announce_media_failures(user, arrived, lost).await;
             }

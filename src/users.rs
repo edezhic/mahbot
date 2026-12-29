@@ -747,6 +747,8 @@ pub(crate) fn is_valid_personal_user_name(user_name: &str) -> bool {
 /// The product-owned top-level folder names of a personal workspace, as exact on-disk names.
 pub(crate) const GENERATED_DIR: &str = "generated";
 pub(crate) const UPLOADS_DIR: &str = "uploads";
+/// The voice-recordings folder inside a workspace's uploads area.
+pub(crate) const VOICE_MESSAGES_DIR: &str = "voice-messages";
 pub(crate) const NOTES_DIR: &str = "notes";
 pub(crate) const ARCHIVE_DIR: &str = "archive";
 /// The Assistant's compaction dumps: non-hidden and open to every tool, hidden only from the

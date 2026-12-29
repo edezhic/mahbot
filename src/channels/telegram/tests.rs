@@ -163,6 +163,22 @@ fn parse_cloud_markers(
 }
 
 #[test]
+fn a_voice_note_maps_to_the_voice_marker_and_audio_stays_audio() {
+    let path = std::path::Path::new("recording.ogg");
+    assert_eq!(
+        format_attachment_content(IncomingAttachmentKind::Voice, path, Some("audio/ogg")),
+        format!("[VOICE:{}]", path.display()),
+        "a voice note is a recording, not an ordinary audio attachment"
+    );
+    let audio = std::path::Path::new("song.mp3");
+    assert_eq!(
+        format_attachment_content(IncomingAttachmentKind::Audio, audio, Some("audio/mpeg")),
+        format!("[AUDIO:{}]", audio.display()),
+        "attached audio keeps the audio marker"
+    );
+}
+
+#[test]
 fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     let dir = tempfile::tempdir().unwrap();
     let png = dir.path().join("a.png");
@@ -2641,6 +2657,42 @@ async fn restart_takes_up_the_event_a_previous_listener_held() {
     listener.abort();
 }
 
+/// A send that fails transiently releases its event back to the record; the running listener takes
+/// it up again instead of leaving it until a restart.
+#[tokio::test(flavor = "multi_thread")]
+#[serial_test::serial(drain)] // serializes the process-global drain flag
+async fn a_released_event_is_retried_by_the_running_listener() {
+    let fake = FakeTelegram::start(&[("token-a", 700)]);
+    fake.push_batch("token-a", vec![test_update(&[])]);
+    let (store, _dir) = test_store().await;
+    let telegram =
+        channel("token-a", &fake, &store).with_held_retry_interval(Duration::from_millis(100));
+    let (tx, mut rx) = tokio::sync::mpsc::channel(8);
+    let listener = tokio::spawn(async move {
+        let _ = telegram.listen(tx).await;
+    });
+
+    let msg = next_message(&mut rx, "the fresh event").await;
+    assert_eq!(msg.intake, vec![1]);
+    crate::channels::MessageIntake {
+        channel: NAME,
+        account: msg.intake_account.as_deref(),
+        claim: msg.intake_claim.as_deref(),
+        ids: &msg.intake,
+    }
+    .record(&store, crate::channels::IntakeDecision::Release)
+    .await;
+    let retried = next_message(&mut rx, "the released event retried").await;
+    assert_eq!(retried.content, "hello");
+    assert_eq!(retried.intake, vec![1]);
+    ack_intake(&store, &retried).await;
+    until("the retried event is settled", || async {
+        store.held_ids("700").await.is_empty()
+    })
+    .await;
+    listener.abort();
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[serial_test::serial(drain)] // serializes the process-global drain flag
 async fn an_album_is_taken_up_and_settled_as_one_event() {
@@ -3486,97 +3538,21 @@ async fn a_send_transport_failure_never_names_the_token() {
 
 // --- The control plane hands every decision to the product -------------------------------------
 
-/// The product's control-plane answers, recording what a handler asked it and returning the reply
-/// it is told to show.
-struct RecordingOperations {
-    /// `None` when a check only needs the answers: nothing then accumulates in the process-global
-    /// [`test_operations`] keeps.
-    calls: Option<std::sync::Mutex<Vec<String>>>,
-    reply: &'static str,
-    /// Non-empty makes `/errors` answer with entries instead of a notice.
-    errors_blocks: &'static [&'static str],
-}
+/// The product's presentation-only answers: a channel's control commands call the surface, not
+/// these, so the recording is only what the remaining presentation bits ask for.
+struct RecordingOperations;
 
 impl RecordingOperations {
-    fn answering(reply: &'static str) -> Self {
-        Self {
-            calls: Some(std::sync::Mutex::new(Vec::new())),
-            reply,
-            errors_blocks: &[],
-        }
-    }
-
-    fn answering_errors(blocks: &'static [&'static str]) -> Self {
-        Self {
-            calls: Some(std::sync::Mutex::new(Vec::new())),
-            reply: "",
-            errors_blocks: blocks,
-        }
-    }
-
-    const SILENT: Self = Self {
-        calls: None,
-        reply: "",
-        errors_blocks: &[],
-    };
-
-    fn record(&self, call: String) {
-        if let Some(calls) = &self.calls {
-            calls.lock().unwrap().push(call);
-        }
-    }
-
-    fn calls(&self) -> Vec<String> {
-        self.calls
-            .as_ref()
-            .map(|calls| calls.lock().unwrap().clone())
-            .unwrap_or_default()
-    }
+    const SILENT: Self = Self;
 }
 
 #[async_trait::async_trait]
 impl crate::channels::Operations for RecordingOperations {
-    async fn board_listing(&self, user_name: &str) -> String {
-        self.record(format!("board:{user_name}"));
-        self.reply.to_string()
-    }
-
-    async fn agents_listing(&self, user_name: &str) -> String {
-        self.record(format!("agents:{user_name}"));
-        self.reply.to_string()
-    }
-
-    async fn archive(&self, user_name: &str, command: &str, stray: bool) -> String {
-        self.record(format!("archive:{user_name}:{command}:{stray}"));
-        self.reply.to_string()
-    }
-    async fn errors_listing(&self, user_name: &str) -> crate::channels::ErrorsListing {
-        self.record(format!("errors:{user_name}"));
-        if self.errors_blocks.is_empty() {
-            crate::channels::ErrorsListing::Notice(self.reply.to_string())
-        } else {
-            crate::channels::ErrorsListing::Entries(
-                self.errors_blocks
-                    .iter()
-                    .map(|block| (*block).to_string())
-                    .collect(),
-            )
-        }
-    }
-
-    async fn clear_session(&self, message: &ChannelMessage) {
-        self.record(format!("clear:{}", message.user_name));
-    }
-
     fn unreadable_notice(&self) -> &'static str {
         "unreadable"
     }
 
     async fn note_unreadable(&self, _user_name: &str, _kind: &'static str) {}
-
-    async fn request_update(&self, message: &ChannelMessage) {
-        self.record(format!("update:{}", message.user_name));
-    }
 
     fn record_refused_marker(
         &self,
@@ -3775,104 +3751,138 @@ fn test_staging() -> &'static dyn Staging {
     &STAGING
 }
 
-/// `/board` and `/archive` ask the product for the text and send exactly what they are handed;
-/// `/agents` sends its listing literally, and `/errors` sends a notice literally and entries as
-/// code blocks.
+/// Control commands call the surface operations and format their replies for Telegram: `/board`
+/// lists every non-archived ticket, `/archive` archives done and cancelled tickets, `/agents` sends
+/// its listing literally, `/clear` answers, and a non-admin is refused `/update`.
 #[tokio::test]
-async fn control_commands_hand_every_decision_to_the_product() {
+async fn control_commands_answer_through_the_surface() {
     use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
 
-    let operations = Arc::new(RecordingOperations::answering("the product's answer"));
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let admin = crate::users::ADMIN_USER_NAME;
     let outbound = Arc::new(RecordingOutbound::default());
-    let services = recording_services(operations.clone(), outbound.clone());
+    let services = recording_services(Arc::new(RecordingOperations::SILENT), outbound.clone());
 
-    for (command, content, expected_call) in [
-        (BotCommand::Board, "/board", "board:alice"),
-        (
-            BotCommand::Archive,
-            "/archive",
-            "archive:alice:/archive:false",
-        ),
-    ] {
-        let msg = telegram_msg("alice", content);
-        handle_bot_command(&msg, command, &services).await;
-        assert_eq!(
-            operations.calls().last().map(String::as_str),
-            Some(expected_call),
-            "{command:?} must ask the product"
-        );
-        assert_eq!(
-            outbound.replies().last().cloned(),
-            Some(("telegram".to_string(), "the product's answer".to_string())),
-            "{command:?} must send the product's text"
-        );
-    }
+    let msg = telegram_msg(admin, "/board");
+    handle_bot_command(&msg, BotCommand::Board, &services).await;
+    let (_, board) = outbound.replies().last().cloned().expect("board reply");
+    assert!(board.starts_with("All workspaces — "), "{board}");
 
-    let msg = telegram_msg("alice", "/agents");
+    let msg = telegram_msg(admin, "/archive");
+    handle_bot_command(&msg, BotCommand::Archive, &services).await;
+    let (_, archive) = outbound.replies().last().cloned().expect("archive reply");
+    assert!(archive.starts_with("Archived "), "{archive}");
+
+    let msg = telegram_msg(admin, "/archive foo");
+    handle_bot_command(&msg, BotCommand::Archive, &services).await;
+    let (_, stray) = outbound.replies().last().cloned().expect("stray reply");
+    assert!(stray.contains("takes no other text"), "{stray}");
+
+    let msg = telegram_msg(admin, "/agents");
     handle_bot_command(&msg, BotCommand::Agents, &services).await;
     assert_eq!(
-        operations.calls().last().map(String::as_str),
-        Some("agents:alice")
-    );
-    assert_eq!(
         outbound.literal_replies().last().cloned(),
-        Some(("telegram".to_string(), "the product's answer".to_string())),
+        Some(("telegram".to_string(), "No active agents.".to_string())),
         "/agents must send the listing literally so markdown never mangles it"
     );
 
-    let msg = telegram_msg("alice", "/errors");
+    let msg = telegram_msg(admin, "/clear");
+    handle_bot_command(&msg, BotCommand::Clear, &services).await;
+    let (_, clear) = outbound.replies().last().cloned().expect("clear reply");
+    assert!(clear.contains("Session cleared"), "{clear}");
+
+    let guest = "control_commands_guest";
+    crate::users::store()
+        .add_user(guest)
+        .await
+        .expect("the guest account");
+    let msg = telegram_msg(guest, "/update");
+    handle_bot_command(&msg, BotCommand::Update, &services).await;
+    let (_, refused) = outbound
+        .literal_replies()
+        .last()
+        .cloned()
+        .expect("update refusal");
+    assert_eq!(refused, crate::self_update::ADMIN_ONLY_CMD_MSG);
+
+    let msg = telegram_msg(guest, "/board");
+    handle_bot_command(&msg, BotCommand::Board, &services).await;
+    let (_, refused) = outbound
+        .literal_replies()
+        .last()
+        .cloned()
+        .expect("board refusal");
+    assert_eq!(refused, crate::self_update::ADMIN_ONLY_CMD_MSG);
+
+    let msg = telegram_msg(guest, "/archive foo");
+    handle_bot_command(&msg, BotCommand::Archive, &services).await;
+    let (_, refused) = outbound
+        .literal_replies()
+        .last()
+        .cloned()
+        .expect("archive refusal");
+    assert_eq!(
+        refused,
+        crate::self_update::ADMIN_ONLY_CMD_MSG,
+        "admin gating comes before the stray-argument refusal"
+    );
+}
+
+/// `/errors` calls the surface's log-errors operation: an empty log answers with a literal notice,
+/// entries go out as separate code blocks limited to the channel's three, and a guest is refused.
+#[tokio::test]
+#[serial_test::serial(log_surface)] // the telemetry store seam is process-global
+async fn errors_command_replies_with_entries_or_notice() {
+    use crate::channels::telegram::commands::{BotCommand, handle_bot_command};
+
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let (store, _store_tmp) = crate::open_test_store!(crate::logs::LogStore, "log");
+    let _seam = crate::util::test::install_test_log_store(store.clone());
+    let admin = crate::users::ADMIN_USER_NAME;
+    let outbound = Arc::new(RecordingOutbound::default());
+    let services = recording_services(Arc::new(RecordingOperations::SILENT), outbound.clone());
+
+    let msg = telegram_msg(admin, "/errors");
     handle_bot_command(&msg, BotCommand::Errors, &services).await;
     assert_eq!(
-        operations.calls().last().map(String::as_str),
-        Some("errors:alice")
-    );
-    assert_eq!(
         outbound.literal_replies().last().cloned(),
-        Some(("telegram".to_string(), "the product's answer".to_string())),
-        "/errors must send a plain notice literally"
+        Some(("telegram".to_string(), "No errors or warnings.".to_string())),
+        "an empty log answers with a literal notice"
     );
     assert!(outbound.code_block_replies().is_empty());
 
-    for (command, expected_call) in [
-        (BotCommand::Clear, "clear:alice"),
-        (BotCommand::Update, "update:alice"),
-    ] {
-        let msg = telegram_msg("alice", "/command");
-        handle_bot_command(&msg, command, &services).await;
-        assert_eq!(
-            operations.calls().last().map(String::as_str),
-            Some(expected_call),
-            "{command:?} must ask the product"
-        );
-    }
-    // `/clear` and `/update` deliver their own answer through the product, so the channel sent
-    // nothing for them: only `/board` and `/archive` appear here.
-    assert_eq!(outbound.replies().len(), 2);
-    assert_eq!(outbound.literal_replies().len(), 2);
-    assert_eq!(outbound.code_block_replies().len(), 0);
-
-    // Entries are handed to the channel as separate blocks, never joined.
-    let operations = Arc::new(RecordingOperations::answering_errors(&[
-        "first <entry>",
-        "second & entry",
-    ]));
-    let outbound = Arc::new(RecordingOutbound::default());
-    let services = recording_services(operations.clone(), outbound.clone());
-    let msg = telegram_msg("alice", "/errors");
+    let entries: Vec<crate::logs::LogEntry> = (0..4)
+        .map(|i| crate::logs::LogEntry {
+            timestamp: format!("2026-01-0{}T00:00:00Z", i + 1),
+            level: "ERROR".to_string(),
+            target: "test".to_string(),
+            message: format!("boom {i}"),
+            ..crate::logs::LogEntry::default()
+        })
+        .collect();
+    store.insert_batch(&entries).await.expect("seed logs");
+    let msg = telegram_msg(admin, "/errors");
     handle_bot_command(&msg, BotCommand::Errors, &services).await;
-    assert_eq!(
-        operations.calls().last().map(String::as_str),
-        Some("errors:alice")
+    let (_, blocks) = outbound
+        .code_block_replies()
+        .last()
+        .cloned()
+        .expect("errors blocks");
+    assert_eq!(blocks.len(), 3, "the channel's three-entry limit");
+    assert!(
+        blocks.iter().all(|block| block.contains("boom")),
+        "{blocks:?}"
     );
-    assert_eq!(
-        outbound.code_block_replies().last().cloned(),
-        Some((
-            "telegram".to_string(),
-            vec!["first <entry>".to_string(), "second & entry".to_string()],
-        )),
-        "/errors must send the entries as separate code blocks"
-    );
-    assert!(outbound.literal_replies().is_empty());
+
+    let guest = "errors_command_guest";
+    crate::users::store()
+        .add_user(guest)
+        .await
+        .expect("the guest account");
+    let msg = telegram_msg(guest, "/errors");
+    handle_bot_command(&msg, BotCommand::Errors, &services).await;
+    let (_, refused) = outbound.literal_replies().last().cloned().expect("refusal");
+    assert_eq!(refused, crate::self_update::ADMIN_ONLY_CMD_MSG);
 }
 
 /// Typed commands ignore trailing arguments. `/errors` is typed-only and never listed in the menu
@@ -4123,25 +4133,23 @@ async fn a_partial_text_send_failure_keeps_the_delivered_ids() {
 /// left to the agent.
 #[tokio::test]
 async fn the_channel_answers_only_its_own_control_input() {
-    let operations = Arc::new(RecordingOperations::answering("the product's answer"));
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let admin = crate::users::ADMIN_USER_NAME;
     let outbound = Arc::new(RecordingOutbound::default());
     let channel = TelegramChannel::new_with(
         "token-a".into(),
         CLOUD_API_BASE.into(),
         false,
-        recording_services(operations.clone(), outbound.clone()),
+        recording_services(Arc::new(RecordingOperations::SILENT), outbound.clone()),
     );
 
-    assert!(
-        channel
-            .handle_control(&telegram_msg("alice", "/board"))
-            .await
-    );
+    assert!(channel.handle_control(&telegram_msg(admin, "/board")).await);
+    let (channel_name, reply) = outbound.replies().last().cloned().expect("a board reply");
     assert_eq!(
-        outbound.replies().last().cloned(),
-        Some((NAME.to_string(), "the product's answer".to_string())),
+        channel_name, NAME,
         "a command is answered on the channel it arrived on"
     );
+    assert!(reply.starts_with("All workspaces — "), "{reply}");
 
     let mut rich = telegram_msg("alice", "/clear");
     rich.rich = true;
@@ -4320,25 +4328,24 @@ async fn the_dispatch_hands_a_command_to_the_registered_transport() {
     let _mirror = acquire_mirror_lock().await;
     let registry =
         crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
-    let operations = Arc::new(RecordingOperations::answering("the product's answer"));
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let admin = crate::users::ADMIN_USER_NAME;
     let outbound = Arc::new(RecordingOutbound::default());
     let channel: Arc<dyn Channel> = Arc::new(TelegramChannel::new_with(
         "token-a".into(),
         CLOUD_API_BASE.into(),
         false,
-        recording_services(operations.clone(), outbound),
+        recording_services(Arc::new(RecordingOperations::SILENT), outbound.clone()),
     ));
     // `replace`, not `register`: the spy may already hold the name.
     let previous = registry.replace(Arc::clone(&channel));
 
     assert!(
-        crate::channels::dispatch_control_input(&telegram_msg("alice", "/board")).await,
+        crate::channels::dispatch_control_input(&telegram_msg(admin, "/board")).await,
         "a command that arrived on this transport is answered"
     );
-    assert_eq!(
-        operations.calls().last().map(String::as_str),
-        Some("board:alice")
-    );
+    let (_, reply) = outbound.replies().last().cloned().expect("a board reply");
+    assert!(reply.starts_with("All workspaces — "), "{reply}");
     assert!(
         !crate::channels::dispatch_control_input(&test_msg("alice", "/board", "gui", "chat")).await,
         "another channel's content is never read as this transport's command"

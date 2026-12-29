@@ -316,7 +316,7 @@ pub fn normalize_reply_text(raw: &str) -> String {
         .replace_all(&text, |caps: &regex::Captures| {
             match parse_media_marker(caps).0 {
                 MediaMarkerKind::Image => "[Photo]",
-                MediaMarkerKind::Audio => "[Voice message]",
+                MediaMarkerKind::Audio | MediaMarkerKind::Voice => "[Voice message]",
                 MediaMarkerKind::Video => "[Video]",
                 MediaMarkerKind::File => "[File]",
             }

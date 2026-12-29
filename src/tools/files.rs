@@ -26,9 +26,13 @@ use crate::{Tool, Workspace};
 /// Folders that are not operands, though what they hold is; none is a destination.
 const SERVICE_AREAS: &[&str] = &[GENERATED_DIR, UPLOADS_DIR, ARCHIVE_DIR];
 
-/// Whether the media sweep empties `area`; `archive/` is the one it never visits.
-fn is_swept(area: &str) -> bool {
-    !area.eq_ignore_ascii_case(ARCHIVE_DIR)
+/// Whether the media sweep empties `relative`: the temporary `generated/` and `uploads/` areas;
+/// `archive/` is never swept.
+fn is_swept(relative: &Path) -> bool {
+    let Some(area) = first_area(relative) else {
+        return false;
+    };
+    area != ARCHIVE_DIR
 }
 
 /// Entries a partly failed delete names.
@@ -213,26 +217,26 @@ fn refuse_reserved(target: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Nothing lands in `generated/` or `uploads/` (the sweep empties both), and `archive/` is entered
+/// Nothing lands in a swept temporary folder (`generated/`, `uploads/`), and `archive/` is entered
 /// only through its own destination.
 fn refuse_destination(source: &Path, target: &Path) -> Result<()> {
     refuse_reserved(target)?;
     let Some(area) = first_area(target) else {
         return Ok(());
     };
-    if is_swept(area) {
+    if is_swept(target) {
         anyhow::bail!(
-            "cannot put it there: `{area}/` is one of the two folders the media sweep empties — \
-             move the item into a folder of your own instead"
+            "cannot put it there: `{area}/` is a temporary folder the media sweep empties — move \
+             the item into a folder of your own instead"
         );
     }
-    if first_area(source).is_some_and(|area| !is_swept(area)) {
-        return Ok(());
+    if area == ARCHIVE_DIR && first_area(source) != Some(ARCHIVE_DIR) {
+        anyhow::bail!(
+            "cannot put it there: `archive/` takes an item through the `archive` destination, which \
+             shelves it under today's date"
+        );
     }
-    anyhow::bail!(
-        "cannot put it there: `archive/` takes an item through the `archive` destination, which \
-         shelves it under today's date"
-    )
+    Ok(())
 }
 
 /// One bare component, no folder and no `..`.
@@ -289,8 +293,9 @@ async fn move_item(root: &Path, source: &Item, args: &serde_json::Value) -> Resu
         .to_str()
         .is_some_and(|spelled| spelled.eq_ignore_ascii_case(ARCHIVE_DIR));
     let mut target = if archive {
-        // A swept item keeps its provenance; one already on the shelf is not nested again.
-        let mirrored = if first_area(&source.relative).is_some_and(|area| !is_swept(area)) {
+        // An item already on the shelf is shelved under its bare name, not nested again; anything
+        // else keeps its relative path underneath as provenance.
+        let mirrored = if first_area(&source.relative) == Some(ARCHIVE_DIR) {
             PathBuf::from(source.relative.file_name().unwrap_or_default())
         } else {
             source.relative.clone()
@@ -323,10 +328,10 @@ async fn move_item(root: &Path, source: &Item, args: &serde_json::Value) -> Resu
 
 async fn rename_item(root: &Path, source: &Item, args: &serde_json::Value) -> Result<String> {
     refuse_source(source, "rename").await?;
-    if first_area(&source.relative).is_some_and(is_swept) {
+    if is_swept(&source.relative) {
         anyhow::bail!(
-            "cannot rename {}: `generated/` and `uploads/` are temporary — move the item into a \
-             folder of your own under the name you want instead",
+            "cannot rename {}: that is inside a temporary folder the media sweep empties — move the \
+             item into a folder of your own under the name you want instead",
             source.relative.display()
         );
     }
@@ -570,6 +575,28 @@ mod tests {
             assert!(err.to_string().contains("temporary"), "{err}");
             assert!(root.join(swept).exists(), "{swept} must be untouched");
         }
+    }
+
+    #[tokio::test]
+    async fn voice_messages_is_ordinary_uploads_content() {
+        let (_dir, root, ws) = setup();
+        let recording = root.join("uploads/voice-messages/rec.oga");
+        std::fs::create_dir_all(recording.parent().unwrap()).unwrap();
+        std::fs::write(&recording, "voice").unwrap();
+        let err = run(
+            &ws,
+            json!({"operation": "rename", "path": "uploads/voice-messages/rec.oga", "name": "kept.oga"}),
+        )
+        .await
+        .expect_err("a recording is refused a rename like any other upload");
+        assert!(err.to_string().contains("temporary"), "{err}");
+        run(
+            &ws,
+            json!({"operation": "move", "path": "uploads/voice-messages/rec.oga", "to": "notes"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(read(&root, "notes/rec.oga"), "voice");
     }
 
     #[tokio::test]

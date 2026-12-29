@@ -39,6 +39,9 @@ Usage:
   mahbot                 Launch the GUI dashboard daemon
   mahbot paused          Launch the daemon with every managed workspace
                          paused (no ticket is claimed or advanced)
+  mahbot update          Request a self-update of the RUNNING product — refuse
+                         when one is already in progress or none is available,
+                         else run it and restart
   mahbot chrome <args>   Browser automation CLI over the shared chrome core
   mahbot debug           Read-only SQL query tool against the live stores
   mahbot trace [flags]   Read the tail or a byte range of the product's own record
@@ -878,6 +881,17 @@ pub(crate) const FAMILIES: &[Family] = &[
             PROFILE_CONFIRM,
             PROFILE_SET,
             PROFILE_RESET,
+            operation(
+                "archive",
+                "Archive a workspace's done and cancelled tickets, or every workspace's \
+                 when none is named",
+                &[flag(
+                    "workspace",
+                    FlagKind::Value,
+                    "The managed workspace whose tickets are archived; omit it to archive \
+                     every workspace's",
+                )],
+            ),
             operation(
                 "board",
                 "List the tickets of one workspace, or of every one, by phase",
@@ -1728,6 +1742,8 @@ pub enum EntryPoint {
     Ask,
     /// `mahbot chat` — the user's chat log, state and sending, served on its own branch.
     Chat,
+    /// `mahbot update` — request a self-update of the running product.
+    Update,
     Family(Cli),
 }
 
@@ -1766,6 +1782,7 @@ pub fn entry_point(word: Option<&str>) -> Option<EntryPoint> {
         Some("chrome") => EntryPoint::Chrome,
         Some(crate::ask::OPERATION) => EntryPoint::Ask,
         Some("chat") => EntryPoint::Chat,
+        Some("update") => EntryPoint::Update,
         Some(word) => EntryPoint::Family(family(word)?),
     })
 }
@@ -2560,8 +2577,8 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
         Err(code) => return code,
     };
 
-    // The workspace family's board, ticket and comment operations share the main page's typed
-    // surface instead of the tool channel.
+    // The workspace family's board, ticket, comment and archive operations share the main page's
+    // typed surface instead of the tool channel.
     if family.word == "workspace" {
         match workspace_surface_request(&parsed.args) {
             Ok(Some(request)) => {
@@ -2573,6 +2590,17 @@ pub async fn run(cli: Cli, args: &[String]) -> i32 {
                 return Exit::Failed.code();
             }
         }
+    }
+
+    // The agents family's `list` uses the surface's one active-agents query.
+    if family.word == "agents"
+        && parsed
+            .args
+            .get("action")
+            .and_then(serde_json::Value::as_str)
+            == Some("list")
+    {
+        return run_agents_list(&root).await;
     }
 
     let call = CallRequest {
@@ -2848,6 +2876,53 @@ struct ChatUpload {
     name: String,
 }
 
+/// Run `mahbot update`, returning the process exit code: request a self-update of the running
+/// product through the surface's update-request operation.
+pub async fn run_update(args: &[String]) -> i32 {
+    if let Some(first) = args.first() {
+        if grammar::is_help(first) {
+            crate::util::print_stdout(
+                "Usage: mahbot update\n\n\
+                 Request a self-update of the running product. Refused when an update is already \
+                 in progress or none is available; otherwise the update runs in the background and \
+                 restarts the daemon.\n",
+            );
+            return Exit::Ok.code();
+        }
+        return misuse("update", "unexpected argument");
+    }
+    let root = match running_root("update").await {
+        Ok(root) => root,
+        Err(code) => return code,
+    };
+    let request = SurfaceRequest {
+        identity: Identity::admin(),
+        op: SurfaceOp::UpdateRequest { origin: None },
+    };
+    let attempt = crate::db::ipc::ipc_surface_with_wait(&root, &request).await;
+    let decision = surface_verdict("update", attempt, false, |response| {
+        if matches!(response, SurfaceResponse::NotAdmin) {
+            return Err(crate::self_update::ADMIN_ONLY_CMD_MSG.to_string());
+        }
+        let outcome = response.into_update_outcome()?;
+        match outcome {
+            crate::surface::UpdateOutcome::Requested => {
+                Ok(crate::self_update::UPDATE_TRIGGERED_MSG.to_string())
+            }
+            crate::surface::UpdateOutcome::InProgress => {
+                Err(crate::self_update::UPDATE_IN_PROGRESS_MSG.to_string())
+            }
+            crate::surface::UpdateOutcome::Unavailable => {
+                Err(crate::self_update::UPDATE_UNAVAILABLE_MSG.to_string())
+            }
+            crate::surface::UpdateOutcome::CargoMissing { reason } => {
+                Err(format!("Cannot start the update: {reason}"))
+            }
+        }
+    });
+    report_verdict(decision)
+}
+
 /// Run `mahbot chat`, returning the process exit code. It judges its own syntax ([`parse_chat`]).
 pub async fn run_chat(args: &[String]) -> i32 {
     let parsed = match parse_chat(args) {
@@ -2929,12 +3004,16 @@ async fn run_chat_send(root: &std::path::Path, plan: ChatSendPlan) -> i32 {
     let request = SurfaceRequest {
         identity: plan.identity.clone(),
         op: SurfaceOp::ChatSend(ChatSendRequest {
-            text: plan.text,
-            media,
+            parts: vec![crate::surface::ChatSendPart {
+                text: plan.text,
+                media,
+                ..crate::surface::ChatSendPart::default()
+            }],
             reply_to: plan.reply_to,
             idempotency_key: plan.idempotency_key,
             channel: plan.channel,
             correlation: plan.correlation,
+            ..ChatSendRequest::default()
         }),
     };
     let response = match call_surface_request("chat", root, &request).await {
@@ -2946,7 +3025,7 @@ async fn run_chat_send(root: &std::path::Path, plan: ChatSendPlan) -> i32 {
             return report_verdict(failure.verdict);
         }
     };
-    // Acceptance consumes the uploads; any other answer — a voice outcome, or an unexpected
+    // Acceptance consumes the uploads; any other answer — an unknown account or an unexpected
     // response — leaves them unsent, so discard them here.
     if !matches!(
         response,
@@ -3076,17 +3155,24 @@ fn render_state(state: &crate::surface::ChatState) -> String {
 fn render_chat_send(outcome: &crate::surface::ChatSendOutcome) -> Result<String, String> {
     match outcome {
         crate::surface::ChatSendOutcome::Accepted {
-            message, duplicate, ..
-        } => Ok(if *duplicate {
-            format!("Already accepted — message id {}.", message.id)
-        } else {
-            format!("Sent — message id {}.", message.id)
-        }),
-        crate::surface::ChatSendOutcome::NoSpeech => {
-            Err("the voice recording caught no speech — nothing was sent".to_string())
+            message,
+            duplicate,
+            notices,
+            ..
+        } => {
+            let mut answer = if *duplicate {
+                format!("Already accepted — message id {}.", message.id)
+            } else {
+                format!("Sent — message id {}.", message.id)
+            };
+            for notice in notices {
+                answer.push('\n');
+                answer.push_str(notice);
+            }
+            Ok(answer)
         }
-        crate::surface::ChatSendOutcome::TranscriptionFailed => {
-            Err("the voice recording could not be transcribed — nothing was sent".to_string())
+        crate::surface::ChatSendOutcome::UnknownAccount => {
+            Err("the account is not registered with MahBot".to_string())
         }
     }
 }
@@ -3615,7 +3701,25 @@ async fn call_surface_request(
     }
 }
 
-/// Run the workspace family's `board`, `ticket` and `comment` operations over the surface.
+/// `mahbot agents list` — the surface's active-agents query, rendered the tool's own way.
+async fn run_agents_list(root: &std::path::Path) -> i32 {
+    let request = SurfaceRequest {
+        identity: Identity::admin(),
+        op: SurfaceOp::ActiveAgents,
+    };
+    let attempt = crate::db::ipc::ipc_surface_with_wait(root, &request).await;
+    let decision = surface_verdict("agents", attempt, true, |response| match response {
+        SurfaceResponse::ActiveAgents { agents } => Ok(crate::tools::agents::render_tool_listing(
+            &agents,
+            chrono::Utc::now(),
+        )),
+        _ => Err(UNEXPECTED_ANSWER.to_string()),
+    });
+    report_verdict(decision)
+}
+
+/// Run the workspace family's `board`, `ticket`, `comment` and `archive` operations over the
+/// surface.
 async fn run_workspace_surface(
     word: &str,
     args: &serde_json::Value,
@@ -3632,6 +3736,10 @@ async fn run_workspace_surface(
         .get("full")
         .and_then(serde_json::Value::as_bool)
         .unwrap_or(false);
+    let workspace_name = args
+        .get("workspace")
+        .and_then(serde_json::Value::as_str)
+        .map(|name| name.trim().to_string());
     let is_read = request.op.is_read();
     let attempt = crate::db::ipc::ipc_surface_with_wait(root, &request).await;
     let decision = surface_verdict(word, attempt, is_read, |response| match response {
@@ -3645,6 +3753,14 @@ async fn run_workspace_surface(
         SurfaceResponse::TicketComment { ticket_id } => {
             Ok(format!("Note added to ticket {ticket_id} as 'admin'."))
         }
+        SurfaceResponse::TicketArchiveAllCompleted { count } => {
+            let noun = if count == 1 { "" } else { "s" };
+            Ok(match workspace_name.as_deref() {
+                Some(name) => format!("Archived {count} ticket{noun} in workspace '{name}'."),
+                None => format!("Archived {count} ticket{noun} across all workspaces."),
+            })
+        }
+        SurfaceResponse::NotAdmin => Err(crate::self_update::ADMIN_ONLY_CMD_MSG.to_string()),
         _ => Err(UNEXPECTED_ANSWER.to_string()),
     });
     report_verdict(decision)
@@ -3658,6 +3774,12 @@ fn workspace_surface_request(args: &serde_json::Value) -> Result<Option<SurfaceR
     };
     let identity = Identity::admin();
     let op = match action {
+        "archive" => SurfaceOp::TicketArchiveAllCompleted {
+            workspace: args
+                .get("workspace")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_string),
+        },
         "board" => {
             let workspace = args
                 .get("workspace")
@@ -3808,8 +3930,13 @@ mod tests {
         ));
         assert!(matches!(entry_point(Some("ask")), Some(EntryPoint::Ask)));
         assert!(matches!(entry_point(Some("chat")), Some(EntryPoint::Chat)));
+        assert!(matches!(
+            entry_point(Some("update")),
+            Some(EntryPoint::Update)
+        ));
         for word in [
             "paused",
+            "update",
             "chrome",
             "ask",
             "chat",
@@ -4013,9 +4140,12 @@ mod tests {
                 continue;
             };
             let tool = family.tool;
+            // `archive` is CLI-only over the surface's archive-all operation: the agent-facing
+            // workspace tool keeps its own action set.
             let ours: Vec<&str> = operations
                 .iter()
                 .map(|operation| operation.action)
+                .filter(|action| !(family.word == "workspace" && *action == "archive"))
                 .collect();
             assert!(
                 !ours.is_empty(),
@@ -5004,6 +5134,34 @@ mod tests {
     }
 
     #[test]
+    fn chat_send_renders_enrichment_notices() {
+        let outcome = crate::surface::ChatSendOutcome::Accepted {
+            message: crate::surface::ChatMessage {
+                id: 7,
+                direction: crate::ChatDirection::User,
+                role: None,
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+                finished_at: None,
+                channel: "chat_api".to_string(),
+                status: "queued".to_string(),
+                reply_to: None,
+                thread: 7,
+                parts: Vec::new(),
+            },
+            correlation: None,
+            duplicate: false,
+            resync: false,
+            notices: vec!["the recording could not be transcribed".to_string()],
+        };
+        let text = render_chat_send(&outcome).expect("rendered");
+        assert!(text.contains("Sent — message id 7."), "{text}");
+        assert!(
+            text.contains("the recording could not be transcribed"),
+            "a transcription failure notice must reach the CLI sender: {text}"
+        );
+    }
+
+    #[test]
     fn chat_refuses_misuse_and_answers_help_at_any_operation() {
         for tokens in [
             Vec::<&str>::new(),
@@ -5136,6 +5294,26 @@ mod tests {
                 content,
                 managed_only: true
             } if ticket_id == "ws1-7" && content == "a note"
+        ));
+
+        let request = workspace_surface_request(&serde_json::json!({
+            "action": "archive",
+            "workspace": "ws1",
+        }))
+        .expect("archive request")
+        .expect("a surface request");
+        assert!(matches!(
+            request.op,
+            SurfaceOp::TicketArchiveAllCompleted {
+                workspace: Some(name),
+            } if name == "ws1"
+        ));
+        let request = workspace_surface_request(&serde_json::json!({ "action": "archive" }))
+            .expect("archive all request")
+            .expect("a surface request");
+        assert!(matches!(
+            request.op,
+            SurfaceOp::TicketArchiveAllCompleted { workspace: None }
         ));
 
         // Other workspace operations stay on the tool channel.

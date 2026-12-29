@@ -601,6 +601,7 @@ telegram_attachment_kinds! {
     Document => File,
     Video => Video,
     Audio => Audio,
+    Voice => Voice,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -631,7 +632,7 @@ impl TelegramAttachmentKind {
                 form_field: "document",
                 disable_content_type_detection: true,
             },
-            Self::Audio => AttachmentMeta {
+            Self::Audio | Self::Voice => AttachmentMeta {
                 api_method: "sendAudio",
                 form_field: "audio",
                 disable_content_type_detection: false,
@@ -750,8 +751,10 @@ fn build_reply_reference(message: &serde_json::Value) -> Option<ReplyReference> 
     ))
 }
 
-/// The user-facing content for an inbound attachment: `[IMAGE:]`, `[VIDEO:]`, `[AUDIO:]` or
-/// `[FILE:]`, the bytes deciding when name and MIME do not.
+/// The user-facing content for an inbound attachment: `[IMAGE:]`, `[VIDEO:]`, `[AUDIO:]`,
+/// `[VOICE:]` or `[FILE:]`, the bytes deciding when name and MIME do not. A voice note is a
+/// recording (saved in `uploads/voice-messages/` and transcribed); attached audio stays an ordinary
+/// file.
 fn format_attachment_content(
     kind: IncomingAttachmentKind,
     local_path: &Path,
@@ -768,7 +771,10 @@ fn format_attachment_content(
         IncomingAttachmentKind::Video | IncomingAttachmentKind::Document if is_video => {
             format!("[VIDEO:{}]", local_path.display())
         }
-        IncomingAttachmentKind::Audio | IncomingAttachmentKind::Voice => {
+        IncomingAttachmentKind::Voice => {
+            format!("[VOICE:{}]", local_path.display())
+        }
+        IncomingAttachmentKind::Audio => {
             format!("[AUDIO:{}]", local_path.display())
         }
         _ => {
@@ -1664,6 +1670,10 @@ pub struct TelegramChannel {
     /// shortened by a check. Absent from a production build.
     #[cfg(test)]
     record_failure_backoff: Duration,
+    /// How often the processor takes held events up again — [`HELD_RETRY_INTERVAL`], shortened by a
+    /// check. Absent from a production build.
+    #[cfg(test)]
+    held_retry_interval: Duration,
 }
 
 fn extract_chat_context(message: &serde_json::Value) -> Option<(String, String)> {
@@ -1960,6 +1970,8 @@ impl TelegramChannel {
             windows: crate::channels::telegram::group::Windows::default(),
             #[cfg(test)]
             record_failure_backoff: RECORD_FAILURE_BACKOFF,
+            #[cfg(test)]
+            held_retry_interval: HELD_RETRY_INTERVAL,
         }
     }
 
@@ -1980,6 +1992,13 @@ impl TelegramChannel {
     #[must_use]
     fn with_record_failure_backoff(mut self, pause: Duration) -> Self {
         self.record_failure_backoff = pause;
+        self
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    fn with_held_retry_interval(mut self, interval: Duration) -> Self {
+        self.held_retry_interval = interval;
         self
     }
 
@@ -3439,6 +3458,7 @@ impl TelegramChannel {
         };
         let mut msg = Self::take_parsed(update_id, parsed)?;
         msg.intake_account = Some(intake.account_id().to_string());
+        msg.intake_claim = Some(self.intake_claim.to_string());
         if origin == BatchOrigin::Stale && is_control_message(&msg) {
             self.refuse_unacted_control(intake, &msg).await;
             return None;
@@ -3553,6 +3573,7 @@ impl TelegramChannel {
             return true;
         };
         msg.intake_account = Some(intake.account_id().to_string());
+        msg.intake_claim = Some(self.intake_claim.to_string());
         tx.send(msg).await.is_ok()
     }
 
@@ -3567,9 +3588,9 @@ impl TelegramChannel {
         // A failed take-over leaves every row it would have claimed held until a whole listener
         // rebuild, so a transient failure is worth another try.
         let mut attempt = 0;
-        let updates = loop {
-            match intake.take_over().await {
-                Ok(updates) => break updates,
+        loop {
+            match self.take_over_held(intake, parts_tx).await {
+                Ok(alive) => return alive,
                 Err(err) => {
                     attempt += 1;
                     if attempt == TAKE_OVER_ATTEMPTS {
@@ -3584,9 +3605,19 @@ impl TelegramChannel {
                     self.intake_pause(TAKE_OVER_RETRY).await;
                 }
             }
-        };
+        }
+    }
+
+    /// Take up the events the record holds and hand them to the collector, reporting whether the
+    /// pipeline is still alive.
+    async fn take_over_held(
+        &self,
+        intake: &std::sync::Arc<dyn IntakeJournal>,
+        parts_tx: &tokio::sync::mpsc::Sender<ChannelMessage>,
+    ) -> anyhow::Result<bool> {
+        let updates = intake.take_over().await?;
         if updates.is_empty() {
-            return true;
+            return Ok(true);
         }
         tracing::info!(
             account_id = %intake.account_id(),
@@ -3598,15 +3629,95 @@ impl TelegramChannel {
             .filter_map(|update| update["update_id"].as_i64())
             .collect();
         let plan = poll_plan(&updates);
-        self.process_updates(
-            parts_tx,
-            intake,
-            &mut fresh,
-            BatchOrigin::Stale,
-            updates,
-            &plan,
-        )
-        .await
+        Ok(self
+            .process_updates(
+                parts_tx,
+                intake,
+                &mut fresh,
+                BatchOrigin::Stale,
+                updates,
+                &plan,
+            )
+            .await)
+    }
+
+    /// Process recorded batches as they arrive, taking held events up again on each retry tick.
+    async fn process_batches(
+        &self,
+        mut batch_rx: tokio::sync::mpsc::Receiver<HeldBatch>,
+        parts_tx: tokio::sync::mpsc::Sender<ChannelMessage>,
+        intake: std::sync::Arc<dyn IntakeJournal>,
+    ) {
+        // What a previous run held is taken over first: it is older than anything now on offer.
+        let mut pipeline_closed = !self.recover(&intake, &parts_tx).await;
+        if !pipeline_closed {
+            #[cfg(test)]
+            let retry_interval = self.held_retry_interval;
+            #[cfg(not(test))]
+            let retry_interval = HELD_RETRY_INTERVAL;
+            let mut held_retry = tokio::time::interval(retry_interval);
+            held_retry.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            held_retry.tick().await;
+            loop {
+                tokio::select! {
+                    batch = batch_rx.recv() => {
+                        let Some(HeldBatch {
+                            updates,
+                            plan,
+                            origin,
+                            mut fresh,
+                        }) = batch
+                        else {
+                            break;
+                        };
+                        // A stop refuses new work as the poll loop does: the batch stays recorded, so
+                        // the next listener finds it instead of it being half-handled here.
+                        if self.services.wind_down.is_aborting() {
+                            tracing::info!(
+                                "Telegram listener stopping: recorded batches left for the next run"
+                            );
+                            break;
+                        }
+                        if !self
+                            .process_updates(
+                                &parts_tx,
+                                &intake,
+                                &mut fresh,
+                                origin,
+                                updates,
+                                &plan,
+                            )
+                            .await
+                        {
+                            pipeline_closed = true;
+                            break;
+                        }
+                    }
+                    // A message whose send failed transiently was released back to the record; take it
+                    // up again so a long-running listener retries it.
+                    _ = held_retry.tick() => {
+                        match self.take_over_held(&intake, &parts_tx).await {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                pipeline_closed = true;
+                                break;
+                            }
+                            Err(err) => {
+                                tracing::warn!(
+                                    %err,
+                                    "Telegram intake: could not take up held events; retrying later"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if pipeline_closed {
+            tracing::warn!("Telegram listener stopping: the message pipeline is closed");
+        }
+        // Returning drops the last sender, releasing an open burst: the collector hands it to the
+        // pipeline, which settles it once the message is durably accepted.
     }
 
     async fn age_out_record(&self) {
@@ -3734,6 +3845,9 @@ fn merge_album_member(album: Option<ChannelMessage>, member: ChannelMessage) -> 
             if album.intake_account.is_none() {
                 album.intake_account = member.intake_account;
             }
+            if album.intake_claim.is_none() {
+                album.intake_claim = member.intake_claim;
+            }
             album.forwarded |= member.forwarded;
             // An album is one message: an article when any of its members is, so its body is
             // never read as control input.
@@ -3813,6 +3927,10 @@ const LISTENER_STOP_WAIT: Duration = Duration::from_secs(30);
 /// the next run: contention is worth a retry, an unusable store must not delay the listener.
 const TAKE_OVER_ATTEMPTS: u32 = 3;
 const TAKE_OVER_RETRY: Duration = Duration::from_secs(1);
+
+/// How often a running listener takes held events up again: a transient send failure releases its
+/// event back to the record, and the next poll retries it.
+const HELD_RETRY_INTERVAL: Duration = Duration::from_secs(30);
 
 /// What a user whose control input was never acted on is told: it arrived in a batch of unknown
 /// age, so it must be repeated.
@@ -4045,7 +4163,7 @@ impl Channel for TelegramChannel {
 
         // Two halves, one future: the poll loop records a batch and queues it, the processor parses
         // it and hands the parts to the collector. The offset advances only on what was recorded.
-        let (batch_tx, mut batch_rx) = tokio::sync::mpsc::channel::<HeldBatch>(BATCH_QUEUE);
+        let (batch_tx, batch_rx) = tokio::sync::mpsc::channel::<HeldBatch>(BATCH_QUEUE);
         let fetch_intake = intake.clone();
         let fetch = async move {
             self.intake_loop(&batch_tx, &fetch_intake, slot.updates, aged_at)
@@ -4053,46 +4171,8 @@ impl Channel for TelegramChannel {
         };
         let process_intake = intake.clone();
         let process = async move {
-            // What a previous run held is taken over first: it is older than anything now on offer.
-            if self.recover(&process_intake, &parts_tx).await {
-                while let Some(HeldBatch {
-                    updates,
-                    plan,
-                    origin,
-                    mut fresh,
-                }) = batch_rx.recv().await
-                {
-                    // A stop refuses new work as the poll loop does: the batch stays recorded, so
-                    // the next listener finds it instead of it being half-handled here.
-                    if self.services.wind_down.is_aborting() {
-                        tracing::info!(
-                            "Telegram listener stopping: recorded batches left for the next run"
-                        );
-                        break;
-                    }
-                    if !self
-                        .process_updates(
-                            &parts_tx,
-                            &process_intake,
-                            &mut fresh,
-                            origin,
-                            updates,
-                            &plan,
-                        )
-                        .await
-                    {
-                        tracing::warn!(
-                            "Telegram listener stopping: the message pipeline is closed"
-                        );
-                        break;
-                    }
-                }
-            } else {
-                tracing::warn!("Telegram listener stopping: the message pipeline is closed");
-            }
-            // Dropping the last sender releases an open burst: the collector hands it to the
-            // pipeline, which settles it once the message is durably accepted.
-            drop(parts_tx);
+            self.process_batches(batch_rx, parts_tx, process_intake)
+                .await;
         };
         tokio::pin!(fetch, process);
         tokio::select! {

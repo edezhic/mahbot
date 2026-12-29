@@ -378,12 +378,7 @@ pub fn is_transcribing() -> bool {
 }
 
 async fn broadcast_notice(message: &str) {
-    let user_name = crate::users::ADMIN_USER_NAME;
-    let ws = crate::users::resolve_workspace_for_user_name(user_name);
-    crate::channels::broadcast_and_persist_agent_response(
-        user_name, "voice", message, &ws.name, None,
-    )
-    .await;
+    crate::channels::post_notice(crate::users::ADMIN_USER_NAME, "voice", message, None).await;
 }
 
 /// When each voice notice class last reached the chat.
@@ -417,15 +412,19 @@ async fn send_dictation(marked: String) {
     if crate::session::SESSIONS.get().is_none() {
         return;
     }
-    let result = crate::chat::send_surface(&crate::chat::SurfaceSendArgs {
+    let result = crate::chat::send_chat(&crate::chat::SendRequest {
         user: crate::users::ADMIN_USER_NAME.to_string(),
         channel: "voice".to_string(),
-        text: String::new(),
+        parts: vec![crate::chat::SendPart {
+            text: marked,
+            attachments: Vec::new(),
+            reply_reference: None,
+        }],
         reply_to: None,
-        idempotency_key: None,
+        inbound_id: None,
         correlation: None,
-        attachments: Vec::new(),
-        voice_transcript: Some(marked),
+        attachment_limit: None,
+        retain_media_on_failure: true,
     })
     .await;
     if let Err(error) = result {

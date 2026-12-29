@@ -32,7 +32,6 @@
 //! Deleting the spawn target during code-signing validation makes macOS `syspolicyd` SIGKILL the
 //! child, so the target is always the working file, never a temp root.
 
-use crate::channels::ChannelMessage;
 use crate::util::UnwrapPoison;
 use anyhow::{Context, Result, anyhow};
 use std::ffi::OsStr;
@@ -1683,10 +1682,16 @@ pub(crate) fn update_failure_notification(err: &anyhow::Error) -> String {
     format!("❌ {statement}")
 }
 
-/// Report a failed update to the admin as the manual callers do: the shared failure line, to every
-/// bound channel.
+/// Report a failed update to the admin: the shared failure line as a durable chat notice row and to
+/// every bound admin channel, so a dashboard-only instance still keeps a visible trace.
 pub(crate) async fn report_update_failure(err: &anyhow::Error) {
-    notify_admin(&update_failure_notification(err)).await;
+    announce_update_failure(&update_failure_notification(err)).await;
+}
+
+/// Persist an update-failure line as a chat notice row and send it to every bound admin channel.
+async fn announce_update_failure(failure: &str) {
+    crate::channels::post_notice(crate::users::ADMIN_USER_NAME, "gui", failure, None).await;
+    notify_admin(failure).await;
 }
 
 /// The ordinary "back online" start-up line, naming the running version's build — what says the
@@ -1716,75 +1721,67 @@ pub async fn announce_startup(started_paused: bool) {
 /// Reply when a command needs the admin, shared by the bin's dispatch and `/update` to agree.
 pub const ADMIN_ONLY_CMD_MSG: &str = "This command is only available to the admin.";
 
-const UPDATE_IN_PROGRESS_MSG: &str =
+/// Reply when an update is already running.
+pub const UPDATE_IN_PROGRESS_MSG: &str =
     "An update is already in progress. Please wait for it to complete.";
 
-/// Handle a chat `/update` command, gated on the shared availability cache (admin + update
-/// available). The update runs as a spawned task so it does not block the dispatch loop; a failure
-/// is reported to the invoker. NO confirmation modal — invoking `/update` is itself sufficient.
-pub async fn handle_update_command(msg: &ChannelMessage) {
-    if !crate::users::is_admin(&msg.user_name).await {
-        let _ = crate::channels::reply_to(msg, ADMIN_ONLY_CMD_MSG).await;
-        return;
-    }
+/// Reply when no update is available.
+pub const UPDATE_UNAVAILABLE_MSG: &str = "No update is available at the moment.";
 
+/// Reply when an update was claimed and started.
+pub const UPDATE_TRIGGERED_MSG: &str =
+    "✅ Update triggered — it will run in the background and restart the daemon when complete.";
+
+/// Request an update: refuse when one is in progress or none is available; else claim and run it
+/// in the background. `origin` is the invoking channel and target for a post-spawn failure
+/// fallback. NO confirmation modal — invoking the operation is sufficient. The caller has already
+/// checked the requester is the admin.
+pub(crate) async fn request_update(origin: Option<(&str, &str)>) -> crate::surface::UpdateOutcome {
+    use crate::surface::UpdateOutcome;
     let availability = update_availability();
     if availability.in_progress {
-        let _ = crate::channels::reply_to(msg, UPDATE_IN_PROGRESS_MSG).await;
-        return;
+        return UpdateOutcome::InProgress;
     }
-
     if !should_show_update(availability) {
-        let _ = crate::channels::reply_to(msg, "No update is available at the moment.").await;
-        return;
+        return UpdateOutcome::Unavailable;
     }
-
-    // Synchronous pre-check so the early-failure reply is guaranteed before the update is spawned.
-    // `cargo --version` briefly awaits a subprocess inline in the dispatch loop — accepted so the
-    // invoker gets an immediate answer. Only a source copy needs cargo.
+    // Synchronous pre-check so the early-failure answer is guaranteed before the update is
+    // spawned. Only a source copy needs cargo.
     if update_mode() == UpdateMode::SourceTree
         && let Err(e) = verify_cargo_on_path("perform the update").await
     {
-        let _ = crate::channels::reply_to(msg, format!("Cannot start the update: {e}")).await;
-        return;
+        return UpdateOutcome::CargoMissing {
+            reason: format!("{e}"),
+        };
     }
-
     // Claimed before spawning, closing the TOCTOU with `UPDATE_MUTEX.try_lock` inside
     // `execute_update`.
     if !claim_update_start() {
-        let _ = crate::channels::reply_to(msg, UPDATE_IN_PROGRESS_MSG).await;
-        return;
+        return UpdateOutcome::InProgress;
     }
-
-    let _ = crate::channels::reply_to(
-        msg,
-        "✅ Update triggered — it will run in the background and restart the daemon when complete.",
-    )
-    .await;
-
-    // Fire-and-forget: the update must not block the dispatch loop. On failure the invoking chat is
-    // also told directly.
-    let invoker_channel = msg.channel.clone();
-    let invoker_target = msg.reply_target.clone();
+    let origin = origin.map(|(channel, target)| (channel.to_string(), target.to_string()));
     tokio::spawn(async move {
         if let Err(e) = execute_update(None).await {
+            error!(error = %e, "The requested update did not complete");
             let failure = update_failure_notification(&e);
-            notify_admin(&failure).await;
-            let reached = crate::users::store()
-                .get_user_channels(crate::users::ADMIN_USER_NAME)
-                .await
-                .unwrap_or_default()
-                .iter()
-                .any(|binding| {
-                    binding.channel == invoker_channel
-                        && binding.reply_target.as_deref() == Some(invoker_target.as_str())
-                });
-            if !reached {
-                let _ =
-                    crate::channels::send_text(&invoker_channel, &invoker_target, &failure).await;
+            announce_update_failure(&failure).await;
+            if let Some((channel, target)) = origin {
+                let reached = crate::users::store()
+                    .get_user_channels(crate::users::ADMIN_USER_NAME)
+                    .await
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|binding| {
+                        binding.channel == channel
+                            && binding.reply_target.as_deref() == Some(target.as_str())
+                    });
+                if !reached {
+                    let _ = crate::channels::send_text(&channel, &target, &failure).await;
+                }
             }
         }
     });
+    UpdateOutcome::Requested
 }
 
 /// The argv a replacement is started with: the launcher's mode, never the old argv — a word with no
@@ -2540,5 +2537,40 @@ mod tests {
         );
         assert_eq!(linux_refusal(None, false), None);
         assert_eq!(linux_refusal(Some("musl libc (x86_64)"), false), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(update_availability)]
+    async fn request_update_refuses_when_no_update_is_available() {
+        let cache = update_cache();
+        let available = cache.available.swap(false, Ordering::SeqCst);
+        let in_progress = cache.in_progress.swap(false, Ordering::SeqCst);
+        let outcome = request_update(None).await;
+        cache.available.store(available, Ordering::SeqCst);
+        cache.in_progress.store(in_progress, Ordering::SeqCst);
+        assert_eq!(outcome, crate::surface::UpdateOutcome::Unavailable);
+    }
+
+    #[tokio::test]
+    async fn a_failed_update_leaves_a_chat_notice_for_a_dashboard_only_admin() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::users::store()
+            .add_user(crate::users::ADMIN_USER_NAME)
+            .await
+            .expect("add admin");
+        report_update_failure(&anyhow::anyhow!("the build failed")).await;
+        let rows = crate::session::store()
+            .conn
+            .query(
+                "SELECT text FROM messages WHERE addressee = ?1 AND channel = 'gui'",
+                crate::db::params![crate::agent_messages::user_sender(
+                    crate::users::ADMIN_USER_NAME
+                )],
+            )
+            .await
+            .expect("query notices");
+        assert_eq!(rows.len(), 1, "the failure leaves one chat notice row");
+        let text: String = rows[0].get(0).expect("text");
+        assert!(text.contains("the build failed"), "{text}");
     }
 }

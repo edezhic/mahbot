@@ -79,8 +79,35 @@ impl AudioTranscription {
     }
 }
 
+/// A transcription currently running on the head, so voice availability reports it.
+static TRANSCRIBING: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Whether any audio or voice transcription is running on the head.
+#[must_use]
+pub(crate) fn is_transcribing() -> bool {
+    TRANSCRIBING.load(std::sync::atomic::Ordering::Acquire) > 0
+}
+
+pub(crate) struct TranscribingGuard;
+
+impl TranscribingGuard {
+    pub(crate) fn begin() -> Self {
+        TRANSCRIBING.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        crate::runtime_events::publish_voice();
+        Self
+    }
+}
+
+impl Drop for TranscribingGuard {
+    fn drop(&mut self) {
+        TRANSCRIBING.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
+        crate::runtime_events::publish_voice();
+    }
+}
+
 /// One recording into words; logs why a failure happened.
 async fn transcribe_audio_marker(path: &std::path::Path) -> AudioTranscription {
+    let _guard = TranscribingGuard::begin();
     // The 10-minute engine bound: attached audio can be arbitrarily long.
     match crate::speech::transcribe_file_async(path, crate::speech::INFERENCE_TIMEOUT).await {
         Ok(text) => {
@@ -112,16 +139,21 @@ struct SavedMedia {
     dest: std::path::PathBuf,
 }
 
-/// Copy a media file into `uploads/` as `upload_<millis>.<ext>`; `None` on failure. The source's
-/// extension is kept; `fallback_ext` names one only where the source has none, so a recording
-/// passes `None` and an unknown container is not renamed to one it is not.
+/// Copy a media file into `uploads/` (or `uploads/<subdir>/`) as `upload_<millis>.<ext>`; `None`
+/// on failure. The source's extension is kept; `fallback_ext` names one only where the source has
+/// none, so a recording passes `None` and an unknown container is not renamed to one it is not.
 async fn save_media_to_workspace(
     media_path: &std::path::Path,
     uploads_dir: Option<&std::path::Path>,
     label: &str,
     fallback_ext: Option<&str>,
+    subdir: Option<&str>,
 ) -> Option<SavedMedia> {
     let dir = uploads_dir?;
+    let dir = match subdir {
+        Some(subdir) => dir.join(subdir),
+        None => dir.to_path_buf(),
+    };
     let millis = crate::util::unix_millis();
     let name = match media_path
         .extension()
@@ -131,7 +163,7 @@ async fn save_media_to_workspace(
         Some(ext) => format!("upload_{millis}.{ext}"),
         None => format!("upload_{millis}"),
     };
-    let dest = copy_to_uploads(media_path, dir, &name).await?;
+    let dest = copy_to_uploads(media_path, &dir, &name).await?;
     Some(SavedMedia {
         annotation: format!("[Saved {label}: {}]", dest.display()),
         dest,
@@ -194,6 +226,8 @@ enum ImageAction {
         /// surface renders the picture without an unbounded data URI.
         display_replacement: String,
         upload_annotation: Option<String>,
+        /// The workspace copy made for this message, if any.
+        created: Option<std::path::PathBuf>,
         delete_temp: bool,
     },
     /// The target is not a decodable local raster. Each caller phrases its own note — a typed
@@ -201,16 +235,6 @@ enum ImageAction {
     /// about the page, whose path is a temp artifact that must never reach model-visible content.
     /// `delete_temp` is set when the file was in this message's inbound attachments.
     Invalid { delete_temp: bool },
-}
-
-impl ImageAction {
-    /// `false` for [`Self::Keep`] — an HTTP/HTTPS URL has no local file — and out of scope.
-    fn delete_temp(&self) -> bool {
-        match self {
-            Self::Keep => false,
-            Self::Replace { delete_temp, .. } | Self::Invalid { delete_temp } => *delete_temp,
-        }
-    }
 }
 
 /// A data-URI under the encoded-payload cap; over-cap re-encodes, then fails closed.
@@ -257,6 +281,7 @@ async fn handle_image(
             display_replacement,
             replacement,
             upload_annotation: None,
+            created: None,
             delete_temp: false,
         };
     }
@@ -277,7 +302,7 @@ async fn handle_image(
     };
     let replacement = ModelText::trusted(format!("[IMAGE:{data_uri}]"));
     // The workspace copy waits until the image converts, so a dead file leaves no junk.
-    let saved = save_media_to_workspace(path_obj, uploads_dir, "image", Some("png")).await;
+    let saved = save_media_to_workspace(path_obj, uploads_dir, "image", Some("png"), None).await;
     let display_replacement = saved.as_ref().map_or_else(
         || replacement.plain(),
         |saved| format!("[IMAGE:{}]", saved.dest.display()),
@@ -286,7 +311,8 @@ async fn handle_image(
     ImageAction::Replace {
         replacement,
         display_replacement,
-        upload_annotation: saved.map(|saved| saved.annotation),
+        upload_annotation: saved.as_ref().map(|saved| saved.annotation.clone()),
+        created: saved.map(|saved| saved.dest),
         delete_temp: true,
     }
 }
@@ -294,18 +320,18 @@ async fn handle_image(
 /// What one VIDEO marker turned into.
 struct VideoAction {
     replacement: ModelText,
-    /// Whether the source temp file may be deleted.
-    delete_temp: bool,
     /// The clip's timeline: the model's with pictures, the bubble's without.
     timeline: Option<Annotation>,
+    /// The workspace copy made for this message, if any.
+    created: Option<std::path::PathBuf>,
 }
 
 impl VideoAction {
     fn annotation(replacement: ModelText) -> Self {
         Self {
             replacement,
-            delete_temp: false,
             timeline: None,
+            created: None,
         }
     }
 }
@@ -335,20 +361,22 @@ async fn handle_video(
             "]",
         ));
     }
-    if let Some(saved) = save_media_to_workspace(path_obj, uploads_dir, "video", Some("mp4")).await
+    if let Some(saved) =
+        save_media_to_workspace(path_obj, uploads_dir, "video", Some("mp4"), None).await
     {
         // Read the workspace copy, never the temp file.
+        let timeline = Some(video_timeline(&saved.dest).await);
         return VideoAction {
             replacement: ModelText::trusted(saved.annotation),
-            delete_temp: true,
-            timeline: Some(video_timeline(&saved.dest).await),
+            timeline,
+            created: Some(saved.dest),
         };
     }
-    // Copy failed: annotate without a timeline; the in-scope temp file is cleaned up.
+    // Copy failed: annotate without a timeline.
     VideoAction {
         replacement: annotated("[Video attached: ", file_name_or_path(path), "]"),
-        delete_temp: true,
         timeline: None,
+        created: None,
     }
 }
 
@@ -366,11 +394,56 @@ async fn video_timeline(path: &std::path::Path) -> Annotation {
     }
 }
 
+/// One recording marker handled: the saved copy and its transcription, or `None` when the marker is
+/// not an inbound staged file. `transcription` is `None` when the file exceeded the processing
+/// bound and was kept unread.
+struct Recording {
+    saved: Option<SavedMedia>,
+    transcription: Option<AudioTranscription>,
+}
+
+/// Save a staged recording into `uploads/` (or `uploads/<subdir>/`) and transcribe the saved copy.
+/// `None` when the marker is not an inbound staged file.
+async fn save_and_transcribe_recording(
+    path: &str,
+    path_obj: &std::path::Path,
+    uploads_dir: Option<&std::path::Path>,
+    subdir: Option<&str>,
+    staging_dirs: &[String],
+    processing_bound: Option<u64>,
+) -> Option<Recording> {
+    if !path_obj.is_file() || !crate::staging::is_staged(path_obj, staging_dirs).await {
+        tracing::warn!(
+            %path,
+            "Recording marker is not an inbound attachment file — annotating without transcription"
+        );
+        return None;
+    }
+    let too_large = match processing_bound {
+        Some(bound) => too_large_to_process(path_obj, bound).await,
+        None => false,
+    };
+    // Save first: a failed transcription must not take the file.
+    let saved = save_media_to_workspace(path_obj, uploads_dir, "audio", None, subdir).await;
+    let transcription = if too_large {
+        None
+    } else {
+        let source = saved
+            .as_ref()
+            .map_or(path_obj, |saved| saved.dest.as_path());
+        Some(transcribe_audio_marker(source).await)
+    };
+    Some(Recording {
+        saved,
+        transcription,
+    })
+}
+
 /// The outcome of handling one AUDIO marker.
 struct AudioAction {
     annotation: Annotation,
-    /// Whether the source temp file may be deleted.
-    delete_temp: bool,
+    /// The workspace copy made for this message, if any.
+    created: Option<std::path::PathBuf>,
     /// What the user is told, when the recording failed to transcribe.
     notice: Option<String>,
 }
@@ -383,39 +456,87 @@ async fn handle_audio(
     staging_dirs: &[String],
     processing_bound: Option<u64>,
 ) -> AudioAction {
-    if !path_obj.is_file() || !crate::staging::is_staged(path_obj, staging_dirs).await {
-        tracing::warn!(
-            %path,
-            "Audio marker is not an inbound attachment file — annotating without transcription"
-        );
+    let Some(Recording {
+        saved,
+        transcription,
+    }) = save_and_transcribe_recording(
+        path,
+        path_obj,
+        uploads_dir,
+        None,
+        staging_dirs,
+        processing_bound,
+    )
+    .await
+    else {
         return AudioAction {
             annotation: Annotation::trusted(AUDIO_UNTRANSCRIBED),
-            delete_temp: false,
+            created: None,
             notice: None,
         };
-    }
-
-    // Above the bound the recording is kept but not read.
-    let too_large = match processing_bound {
-        Some(bound) => too_large_to_process(path_obj, bound).await,
-        None => false,
     };
-
-    // Save first: a failed transcription must not take the file.
-    let saved = save_media_to_workspace(path_obj, uploads_dir, "audio", None).await;
-    let (transcript, notice) = if too_large {
-        (None, None)
-    } else {
-        let source = saved
-            .as_ref()
-            .map_or(path_obj, |saved| saved.dest.as_path());
-        transcribe_audio_marker(source)
-            .await
-            .resolve(saved.is_some())
-    };
+    let (transcript, notice) = transcription.map_or((None, None), |t| t.resolve(saved.is_some()));
     AudioAction {
         annotation: audio_annotation(saved.as_ref(), transcript),
-        delete_temp: saved.is_some(),
+        created: saved.as_ref().map(|saved| saved.dest.clone()),
+        notice,
+    }
+}
+
+/// The outcome of handling one VOICE marker: a recording saved in `voice-messages`, transcribed,
+/// and kept as a media reference in the bubble.
+struct VoiceAction {
+    /// The bubble text: the durable `[VOICE:…]` reference plus the transcript when there is one.
+    display: String,
+    /// The model text: the transcript under the saved-location note, or the note alone.
+    model: ModelText,
+    /// The workspace copy made for this message, if any.
+    created: Option<std::path::PathBuf>,
+    /// What the user is told when transcription failed.
+    notice: Option<String>,
+}
+
+/// Handle a VOICE marker: save the recording in the workspace's `voice-messages` folder under
+/// uploads, transcribe the saved copy, and keep the recording referenced in the bubble.
+async fn handle_voice(
+    path: &str,
+    path_obj: &std::path::Path,
+    uploads_dir: Option<&std::path::Path>,
+    staging_dirs: &[String],
+    processing_bound: Option<u64>,
+) -> VoiceAction {
+    let marker = format!("[VOICE:{path}]");
+    let Some(Recording {
+        saved,
+        transcription,
+    }) = save_and_transcribe_recording(
+        path,
+        path_obj,
+        uploads_dir,
+        Some(crate::users::VOICE_MESSAGES_DIR),
+        staging_dirs,
+        processing_bound,
+    )
+    .await
+    else {
+        return VoiceAction {
+            display: marker,
+            model: ModelText::trusted(AUDIO_UNTRANSCRIBED),
+            created: None,
+            notice: None,
+        };
+    };
+    let (transcript, notice) = transcription.map_or((None, None), |t| t.resolve(saved.is_some()));
+    let display = match (&saved, &transcript) {
+        (Some(saved), Some(text)) => format!("[VOICE:{}]\n\n{text}", saved.dest.display()),
+        (Some(saved), None) => format!("[VOICE:{}]", saved.dest.display()),
+        (None, Some(text)) => format!("{marker}\n\n{text}"),
+        (None, None) => marker,
+    };
+    VoiceAction {
+        display,
+        model: audio_annotation(saved.as_ref(), transcript).model,
+        created: saved.as_ref().map(|saved| saved.dest.clone()),
         notice,
     }
 }
@@ -456,14 +577,13 @@ async fn handle_file(
         return None;
     }
     let name = file_name_or_path(path);
-    if path_obj.is_file() {
-        batch.files_to_delete.push(path_obj.to_path_buf());
-    } else if path_obj.exists() {
-        return Some(file_note_plain(
-            name,
-            "the attachment is not a regular file",
-        ));
-    } else {
+    if !path_obj.is_file() {
+        if path_obj.exists() {
+            return Some(file_note_plain(
+                name,
+                "the attachment is not a regular file",
+            ));
+        }
         tracing::warn!(%path, "Inbound attachment missing for enrichment");
         return Some(file_note_plain(
             name,
@@ -478,10 +598,13 @@ async fn handle_file(
 
     let copy = copy_to_uploads(path_obj, uploads_dir, name).await;
     let (replacement, saved) = match copy {
-        Some(dest) => (
-            ModelText::trusted(format!("[FILE:{}]", dest.display())),
-            " — open the saved file directly",
-        ),
+        Some(dest) => {
+            batch.created.push(dest.clone());
+            (
+                ModelText::trusted(format!("[FILE:{}]", dest.display())),
+                " — open the saved file directly",
+            )
+        }
         None => (not_saved(), ""),
     };
 
@@ -519,9 +642,12 @@ async fn handle_file(
             let has_text = !text.trim().is_empty();
             // The reader failed on every page: naming an absence would report a failure.
             if !all_page_text_lost || has_text {
-                batch.annotations.push(
-                    extracted_text_annotation(uploads_dir, name, &text, images_complete).await,
-                );
+                let (annotation, created) =
+                    extracted_text_annotation(uploads_dir, name, &text, images_complete).await;
+                batch.annotations.push(annotation);
+                if let Some(path) = created {
+                    batch.created.push(path);
+                }
             }
             for line in &unshown {
                 batch.annotate(file_note(name, ModelText::untrusted(line.as_str())));
@@ -582,6 +708,7 @@ async fn deliver_document_images(
                 replacement,
                 display_replacement,
                 upload_annotation,
+                created,
                 delete_temp,
             } => {
                 delivered.kept += 1;
@@ -589,6 +716,9 @@ async fn deliver_document_images(
                 batch.appended_display_markers.push(display_replacement);
                 if let Some(annotation) = upload_annotation {
                     batch.upload_annotations.push(annotation);
+                }
+                if let Some(path) = created {
+                    batch.created.push(path);
                 }
                 if delete_temp {
                     batch.files_to_delete.push(image.clone());
@@ -620,26 +750,30 @@ async fn deliver_document_images(
 }
 
 /// Short text is inlined; longer text spills to `<uploads>/<stem>.extracted.txt`. The extracted
-/// text is untrusted; the product's framing note is trusted.
+/// text is untrusted; the product's framing note is trusted. Returns the annotation and the spill
+/// file when one was written.
 async fn extracted_text_annotation(
     uploads_dir: &std::path::Path,
     name: &str,
     text: &str,
     images_complete: bool,
-) -> Annotation {
+) -> (Annotation, Option<std::path::PathBuf>) {
     let text = text.trim();
     if text.is_empty() {
-        return Annotation::from_model(file_note_plain(
-            name,
-            crate::document::no_text_note(images_complete),
-        ));
+        return (
+            Annotation::from_model(file_note_plain(
+                name,
+                crate::document::no_text_note(images_complete),
+            )),
+            None,
+        );
     }
     let char_count = text.chars().count();
     if char_count <= INLINE_TEXT_MAX_CHARS {
         let mut annotation = file_note_plain(name, "extracted text follows");
         annotation.push_trusted("\n\n");
         annotation.push_untrusted(text);
-        return Annotation::from_model(annotation);
+        return (Annotation::from_model(annotation), None);
     }
     let spill_name =
         crate::util::neutralized_name(&format!("{}.extracted.txt", crate::util::name_stem(name)));
@@ -652,10 +786,13 @@ async fn extracted_text_annotation(
                 error = %e,
                 "Failed to save the extracted document text"
             );
-            return Annotation::from_model(file_note_plain(
-                name,
-                "the extracted text could not be saved to the workspace",
-            ));
+            return (
+                Annotation::from_model(file_note_plain(
+                    name,
+                    "the extracted text could not be saved to the workspace",
+                )),
+                None,
+            );
         }
     };
     let model = file_note_plain(
@@ -667,10 +804,13 @@ async fn extracted_text_annotation(
         &crate::document::spilled_text_display_note(char_count, &spill),
     )
     .plain();
-    Annotation {
-        model,
-        display: Some(display),
-    }
+    (
+        Annotation {
+            model,
+            display: Some(display),
+        },
+        Some(spill),
+    )
 }
 
 /// A product annotation around a user-controlled payload: trusted prefix + untrusted payload +
@@ -739,8 +879,10 @@ struct EnrichmentBatch {
     appended_markers: Vec<ModelText>,
     /// The bubble's form of [`Self::appended_markers`]: the durable copy's marker.
     appended_display_markers: Vec<String>,
-    /// Only this message's own attachments are queued.
+    /// Temp artifacts this pass wrote itself (extracted document pictures), deleted in `finish`.
     files_to_delete: Vec<std::path::PathBuf>,
+    /// The workspace copies made for this message, for cleanup if the send is not accepted.
+    created: Vec<std::path::PathBuf>,
     /// Plain notices the user should be shown in the chat this message came from.
     notices: Vec<String>,
 }
@@ -750,8 +892,9 @@ impl EnrichmentBatch {
         self.annotations.push(Annotation::from_model(model));
     }
 
-    /// Delete the queued artifacts and staging directories, then assemble the content: `body` is
-    /// the model's, `display_body` the bubble's (data URIs named by their durable copies).
+    /// Delete this pass's own temp artifacts and any now-empty staging directories, then assemble
+    /// the content: `body` is the model's, `display_body` the bubble's (data URIs named by their
+    /// durable copies). Staged uploads stay for the send path to consume.
     async fn finish(
         self,
         mut body: ModelText,
@@ -770,7 +913,8 @@ impl EnrichmentBatch {
             }
         }
 
-        // `remove_dir` removes only an empty directory; anything else is left to the OS sweep.
+        // `remove_dir` removes only an empty directory; anything else waits for the staged uploads'
+        // discard.
         let root = crate::staging::root();
         for staging_dir in staging_dirs {
             if !crate::staging::is_dir_name(staging_dir) {
@@ -866,14 +1010,17 @@ fn composed_display(annotations: &[Annotation], body: &str) -> String {
     }
 }
 
-/// One enriched message: the provenance-tagged model text and the plain notices the user should be
-/// shown in the chat this message came from.
+/// One enriched message: the provenance-tagged model text, the plain notices the user should be
+/// shown in the chat this message came from and the workspace copies it made.
 pub struct EnrichedMessage {
     pub model: ModelText,
     pub notices: Vec<String>,
+    /// Workspace copies created for this message (for cleanup when the send is not accepted).
+    pub created: Vec<std::path::PathBuf>,
 }
 
-/// Process every media marker in one pass; AUDIO and VIDEO are then stripped. `msg.content` and
+/// Process every media marker in one pass; AUDIO and VIDEO are stripped from the model text, while
+/// a VOICE marker stays in the display as the recording reference. `msg.content` and
 /// `msg.display_content` carry the plain text, while the returned model text keeps each piece's
 /// provenance.
 #[expect(clippy::too_many_lines)]
@@ -901,8 +1048,31 @@ pub async fn enrich_message(
         let (kind, path) = parse_media_marker(&caps);
         let path_obj = std::path::Path::new(path);
 
-        // FILE queues its temp file inside `handle_file`; the other kinds report it here.
-        let delete_temp = match kind {
+        // FILE queues its temp file inside `handle_file`.
+        match kind {
+            MediaMarkerKind::Voice => {
+                let VoiceAction {
+                    display,
+                    model,
+                    created,
+                    notice,
+                } = handle_voice(
+                    path,
+                    path_obj,
+                    uploads_dir.as_deref(),
+                    &staging_dirs,
+                    processing_bound,
+                )
+                .await;
+                display_body.push_str(&display);
+                body.push(model);
+                if let Some(path) = created {
+                    batch.created.push(path);
+                }
+                if let Some(notice) = notice {
+                    batch.notices.push(notice);
+                }
+            }
             MediaMarkerKind::File => {
                 // `None` = an out-of-scope user-typed marker, left verbatim as untrusted text.
                 if let Some(replacement) = handle_file(
@@ -921,13 +1091,9 @@ pub async fn enrich_message(
                     body.push_untrusted(whole.as_str());
                     display_body.push_str(whole.as_str());
                 }
-                false
             }
             MediaMarkerKind::Image => {
-                let action =
-                    handle_image(path, path_obj, uploads_dir.as_deref(), &staging_dirs).await;
-                let delete_temp = action.delete_temp();
-                match action {
+                match handle_image(path, path_obj, uploads_dir.as_deref(), &staging_dirs).await {
                     ImageAction::Keep => {
                         // An HTTP/HTTPS URL — no local file to clean up.
                         body.push_untrusted(whole.as_str());
@@ -943,6 +1109,7 @@ pub async fn enrich_message(
                         replacement,
                         display_replacement,
                         upload_annotation,
+                        created,
                         ..
                     } => {
                         body.push(replacement);
@@ -950,14 +1117,16 @@ pub async fn enrich_message(
                         if let Some(ann) = upload_annotation {
                             batch.upload_annotations.push(ann);
                         }
+                        if let Some(path) = created {
+                            batch.created.push(path);
+                        }
                     }
                 }
-                delete_temp
             }
             MediaMarkerKind::Audio => {
                 let AudioAction {
                     annotation,
-                    delete_temp,
+                    created,
                     notice,
                 } = handle_audio(
                     path,
@@ -968,30 +1137,30 @@ pub async fn enrich_message(
                 )
                 .await;
                 batch.annotations.push(annotation);
+                if let Some(path) = created {
+                    batch.created.push(path);
+                }
                 if let Some(notice) = notice {
                     batch.notices.push(notice);
                 }
                 body.push_untrusted(whole.as_str());
                 display_body.push_str(whole.as_str());
-                delete_temp
             }
             MediaMarkerKind::Video => {
                 let VideoAction {
                     replacement,
-                    delete_temp,
                     timeline,
+                    created,
                 } = handle_video(path, path_obj, uploads_dir.as_deref(), &staging_dirs).await;
                 display_body.push_str(&replacement.plain());
                 body.push(replacement);
                 if let Some(timeline) = timeline {
                     batch.annotations.push(timeline);
                 }
-                delete_temp
+                if let Some(path) = created {
+                    batch.created.push(path);
+                }
             }
-        };
-        // IMAGE, AUDIO and VIDEO temp files are cleaned up only when consumed from this message.
-        if delete_temp {
-            batch.files_to_delete.push(path_obj.to_path_buf());
         }
         cursor = end;
     }
@@ -999,23 +1168,15 @@ pub async fn enrich_message(
     display_body.push_str(&msg.content[cursor..]);
 
     let notices = std::mem::take(&mut batch.notices);
+    let created = std::mem::take(&mut batch.created);
     let (model, display) = batch.finish(body, display_body, &staging_dirs).await;
     msg.display_content = display;
     msg.content = model.plain();
-    EnrichedMessage { model, notices }
-}
-
-/// A marker naming a path under the staging root; [`crate::channels::persist_content`] then
-/// persists the enriched content. Purely syntactic and deliberately looser than
-/// [`crate::staging::is_staged`] — it only chooses which text is replaced, so it never reads,
-/// copies or deletes.
-#[must_use]
-pub(crate) fn has_inbound_temp_marker(content: &str) -> bool {
-    let root = crate::staging::root();
-    MEDIA_MARKER_RE.captures_iter(content).any(|caps| {
-        let (_, path) = parse_media_marker(&caps);
-        std::path::Path::new(path).starts_with(&root)
-    })
+    EnrichedMessage {
+        model,
+        notices,
+        created,
+    }
 }
 
 fn extract_urls(text: &str) -> Vec<String> {
@@ -1231,14 +1392,26 @@ mod tests {
         (tmp_root, ws_path, msg_dir, attachment)
     }
 
+    /// Discard the staged uploads as the accepted send path does.
+    async fn consume_staged(paths: &[&std::path::Path]) {
+        for path in paths {
+            crate::staging::remove_upload(path).await;
+        }
+    }
+
     #[tokio::test]
-    async fn enrich_image_valid_file_converts_to_data_uri_and_deletes_temp() {
+    async fn enrich_image_valid_file_converts_to_data_uri_and_consumes_temp() {
         let source_bytes = crate::util::test::noisy_png(2, 1);
         let (msg_dir, tmp) = inbound_attachment_fixture(7001, "photo.png", &source_bytes).await;
         let path_str = tmp.to_string_lossy().to_string();
 
         let mut msg = inbound_msg(7001, &format!("Image: [IMAGE:{path_str}]"));
         enrich_message(&mut msg, None).await;
+        assert!(
+            tmp.exists(),
+            "a failed send keeps the staged upload until the send consumes it"
+        );
+        consume_staged(&[&tmp]).await;
 
         assert!(
             msg.content.contains("[IMAGE:data:image/png;base64,"),
@@ -1251,7 +1424,7 @@ mod tests {
         );
         assert!(
             !tmp.exists(),
-            "Temp image file must be deleted after enrichment"
+            "Temp image file is deleted once the send consumes it"
         );
         assert!(!msg_dir.exists(), "Per-message directory must be deleted");
 
@@ -1260,6 +1433,7 @@ mod tests {
         let path_str = tmp.to_string_lossy().to_string();
         let mut msg = inbound_msg(7006, &format!("Art: [IMAGE:{path_str}]"));
         enrich_message(&mut msg, None).await;
+        consume_staged(&[&tmp]).await;
         let expected = format!(
             "[IMAGE:data:image/png;base64,{}]",
             STANDARD.encode(&source_bytes)
@@ -1271,7 +1445,7 @@ mod tests {
         );
         assert!(
             !tmp.exists(),
-            "Temp image file must be deleted after enrichment"
+            "Temp image file is deleted once the send consumes it"
         );
     }
 
@@ -1327,6 +1501,7 @@ mod tests {
 
         let mut msg = inbound_msg(7002, &format!("Image: [IMAGE:{img_path_str}]"));
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&tmp_img]).await;
 
         assert!(msg.content.contains("[IMAGE:data:image/png;base64,"));
         assert!(
@@ -1365,6 +1540,7 @@ mod tests {
 
         let mut msg = inbound_msg(7003, &format!("Edit this clip: [VIDEO:{video_path_str}]"));
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&tmp_video]).await;
 
         // The annotation points at the uploads copy, so the agent can feed it to the video tool.
         assert!(
@@ -1444,6 +1620,7 @@ mod tests {
         let path_str = tmp.to_string_lossy().to_string();
         let mut msg = inbound_msg(7007, &format!("Photo: [IMAGE:{path_str}]"));
         enrich_message(&mut msg, None).await;
+        consume_staged(&[&tmp]).await;
         assert!(
             msg.content.contains("[Invalid image reference: photo.png]"),
             "Non-raster in-scope file must degrade to an invalid reference, got: {}",
@@ -1469,6 +1646,7 @@ mod tests {
         let path_str = tmp.to_string_lossy().to_string();
         let mut msg = inbound_msg(7008, &format!("Photo: [IMAGE:{path_str}]"));
         enrich_message(&mut msg, None).await;
+        consume_staged(&[&tmp]).await;
         assert!(
             msg.content.contains("[Invalid image reference: photo.png]"),
             "Corrupt-but-magic-valid in-scope file must degrade to an invalid reference, got: {}",
@@ -1494,9 +1672,9 @@ mod tests {
         let path_str = tmp.to_string_lossy().to_string();
 
         let mut msg = inbound_msg(7010, &format!("Audio: [AUDIO:{path_str}]"));
-        let notices = enrich_message(&mut msg, Some(ws_path.as_path()))
-            .await
-            .notices;
+        let enriched = enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&tmp]).await;
+        let notices = enriched.notices;
 
         // The copy keeps the recording's real container and bytes.
         let uploads = ws_path.join("uploads");
@@ -1522,6 +1700,47 @@ mod tests {
         assert_eq!(msg.display_content, None);
         assert_eq!(notices, vec![TRANSCRIPTION_FAILED_SAVED.to_string()]);
 
+        let _ = tokio::fs::remove_dir_all(&tmp_root).await;
+    }
+
+    #[tokio::test]
+    async fn enrich_voice_saves_to_voice_messages_and_keeps_the_reference() {
+        let (tmp_root, ws_path) = workspace_fixture("test_enrich_voice_ws").await;
+        let bytes: &[u8] = b"fake voice content";
+        let (msg_dir, tmp) = inbound_attachment_fixture(7011, "voice.oga", bytes).await;
+        let path_str = tmp.to_string_lossy().to_string();
+        let mut msg = inbound_msg(7011, &format!("[VOICE:{path_str}]"));
+        let enriched = enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&tmp]).await;
+        let notices = enriched.notices;
+        let voice_dir = ws_path
+            .join("uploads")
+            .join(crate::users::VOICE_MESSAGES_DIR);
+        let saved: Vec<_> = std::fs::read_dir(&voice_dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(
+            saved.len(),
+            1,
+            "exactly one recording in voice-messages: {saved:?}"
+        );
+        assert_eq!(tokio::fs::read(&saved[0]).await.unwrap(), bytes);
+        assert!(!tmp.exists(), "the temp recording is deleted once saved");
+        assert!(!msg_dir.exists(), "the per-message directory is deleted");
+        let display = msg
+            .display_content
+            .as_deref()
+            .expect("the display keeps the voice reference");
+        assert!(
+            display.starts_with(&format!("[VOICE:{}]", saved[0].display())),
+            "{display}"
+        );
+        assert_eq!(
+            msg.content,
+            format!("[Saved audio: {}]", saved[0].display())
+        );
+        assert_eq!(notices, vec![TRANSCRIPTION_FAILED_SAVED.to_string()]);
         let _ = tokio::fs::remove_dir_all(&tmp_root).await;
     }
 
@@ -1560,9 +1779,9 @@ mod tests {
 
         let mut msg = inbound_msg(7027, &format!("Song: [AUDIO:{}]", tmp.display()));
         msg.attachment_limit = Some(oversized / 2);
-        let notices = enrich_message(&mut msg, Some(ws_path.as_path()))
-            .await
-            .notices;
+        let enriched = enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&tmp]).await;
+        let notices = enriched.notices;
 
         let uploads = ws_path.join("uploads");
         let saved: Vec<_> = std::fs::read_dir(&uploads)
@@ -1619,6 +1838,11 @@ mod tests {
         assert!(notice.is_none());
 
         let (transcript, notice) = AudioTranscription::Empty.resolve(true);
+        assert!(
+            transcript.is_none() && notice.is_none(),
+            "a silent recording is kept without a notice"
+        );
+        let (transcript, notice) = AudioTranscription::Empty.resolve(false);
         assert!(transcript.is_none() && notice.is_none());
 
         let (transcript, notice) = AudioTranscription::Failed.resolve(true);
@@ -1692,6 +1916,7 @@ mod tests {
 
         let mut msg = inbound_msg(7011, &marker);
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&attachment]).await;
 
         let copy = ws_path.join("uploads").join("notes.md");
         assert!(
@@ -1811,6 +2036,7 @@ mod tests {
 
         let mut msg = inbound_msg(7041, &marker);
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&attachment]).await;
 
         assert_eq!(
             msg.content.matches("[IMAGE:data:image/png;base64,").count(),
@@ -1942,6 +2168,7 @@ mod tests {
 
         let mut msg = inbound_album_msg(&[7017, 7018], &marker);
         enrich_message(&mut msg, Some(ws_path.as_path())).await;
+        consume_staged(&[&first, &second]).await;
 
         let uploads_dir = ws_path.join("uploads");
         for (name, bytes) in [

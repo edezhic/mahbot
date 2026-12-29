@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::pin::Pin;
 
 use super::request::Identity;
-use super::types::{ChatMessage, Ticket, VoiceAvailability};
+use super::types::{ActiveAgent, ChatMessage, Ticket, VoiceAvailability};
 
 /// The initial snapshot of a chat subscription.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -24,12 +24,19 @@ pub struct BoardSnapshot {
     pub tickets: Vec<Ticket>,
 }
 
+/// The initial snapshot of an active-agents subscription.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ActiveAgentsSnapshot {
+    pub agents: Vec<ActiveAgent>,
+}
+
 /// What a subscription starts with.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "snapshot", rename_all = "snake_case")]
 pub enum SurfaceSnapshot {
     Chat(ChatSnapshot),
     Board(BoardSnapshot),
+    ActiveAgents(ActiveAgentsSnapshot),
 }
 
 impl SurfaceSnapshot {
@@ -37,15 +44,23 @@ impl SurfaceSnapshot {
     pub fn into_chat(self) -> Result<ChatSnapshot, String> {
         match self {
             Self::Chat(snapshot) => Ok(snapshot),
-            Self::Board(_) => Err("the chat subscription returned a board snapshot".to_string()),
+            _ => Err("the chat subscription returned another snapshot".to_string()),
         }
     }
 
-    /// The board snapshot, or an error when a chat snapshot arrived instead.
+    /// The board snapshot, or an error when another snapshot arrived instead.
     pub fn into_board(self) -> Result<BoardSnapshot, String> {
         match self {
             Self::Board(snapshot) => Ok(snapshot),
-            Self::Chat(_) => Err("the board subscription returned a chat snapshot".to_string()),
+            _ => Err("the board subscription returned another snapshot".to_string()),
+        }
+    }
+
+    /// The active-agents snapshot, or an error when another snapshot arrived instead.
+    pub fn into_active_agents(self) -> Result<ActiveAgentsSnapshot, String> {
+        match self {
+            Self::ActiveAgents(snapshot) => Ok(snapshot),
+            _ => Err("the active-agents subscription returned another snapshot".to_string()),
         }
     }
 }
@@ -58,6 +73,8 @@ pub enum SubscriptionTopic {
     Chat,
     /// Every non-archived ticket.
     Board,
+    /// The active agents the requester may see, updated as the registry changes.
+    ActiveAgents,
 }
 
 /// One subscription request, carrying the caller's identity.
@@ -95,6 +112,10 @@ pub enum SurfaceEvent {
     },
     /// The ticket stream lagged: re-read the board snapshot.
     BoardResync,
+    /// The current active-agents list; the whole list is sent on each change.
+    ActiveAgents {
+        agents: Vec<ActiveAgent>,
+    },
 }
 
 /// A live event stream for one subscription.

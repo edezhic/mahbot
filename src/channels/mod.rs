@@ -2,8 +2,8 @@
 //! persistence layer and the GUI. [`contract`] is the interface, [`product`] the answer to it,
 //! [`lifecycle`] builds and retires the configured transport, [`composition`] names it, and
 //! [`registry`] holds what is live; the Bot API server is a product service because it outlives
-//! every listener. Inbound acceptance is [`accept_user_message`], the single write path into
-//! `messages`.
+//! every listener. Inbound acceptance is [`process_channel_message`], which hands the message to the
+//! surface's one chat send.
 
 pub(crate) mod chat_draft;
 pub mod composition;
@@ -17,13 +17,15 @@ pub(crate) mod reply;
 pub(crate) mod telegram;
 pub use contract::{
     Accounts, BurstRecord, Capabilities, Channel, ChannelCredential, ChannelMessage,
-    ChannelServices, CredentialOwner, DeliveryRef, ErrorsListing, IntakeJournal, IntakeLedger,
-    LocalRelay, MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp,
+    ChannelServices, CredentialOwner, DeliveryRef, IntakeJournal, IntakeLedger, LocalRelay,
+    MEDIA_MARKER_RE, MediaMarkerKind, MenuCommand, Operations, Outbound, OutboundHttp,
     RefusedMarker, RelayMode, ReplyReference, SendFailure, SendMessage, SendOutcome,
     SenderIdentity, Staging, WindDown, has_media_marker, image_marker_targets, parse_media_marker,
 };
-pub(crate) use enrichment::marked_transcript;
-pub use enrichment::{EnrichedMessage, LinkBudget, enrich_links, enrich_message};
+#[cfg(test)]
+pub(crate) use enrichment::TranscribingGuard;
+pub(crate) use enrichment::{LinkBudget, enrich_links, enrich_message};
+pub(crate) use enrichment::{is_transcribing, marked_transcript};
 pub use registry::{CHANNEL_REGISTRY, ChannelRegistry, channel_registry};
 pub use reply::reply_marker;
 
@@ -33,7 +35,6 @@ pub const GROUP_PART_SEPARATOR: &str = "\n\n--- next message ---\n\n";
 use crate::ChatDirection;
 use crate::util::{ModelText, UnwrapPoison};
 use async_trait::async_trait;
-use enrichment::has_inbound_temp_marker;
 use std::collections::HashSet;
 use std::sync::Arc;
 use tokio::sync::mpsc;
@@ -106,30 +107,86 @@ pub async fn dispatch_control_input(message: &ChannelMessage) -> bool {
     }
 }
 
-/// Settle the intake ledger entries a message stood for once the pipeline has durably accepted it.
-/// Empty inputs are no-ops.
-pub async fn settle_inbound(channel: &str, intake_account: Option<&str>, intake_ids: &[i64]) {
-    if !intake_ids.is_empty() {
-        match intake_account {
-            Some(account) => {
-                if !crate::intake_ledger::settle_events(account, intake_ids).await {
-                    tracing::warn!(
-                        channel,
-                        account,
-                        ?intake_ids,
-                        "intake ledger: could not settle accepted events"
-                    );
-                }
-            }
-            None => {
-                tracing::warn!(
-                    channel,
-                    ?intake_ids,
-                    "intake ledger: no account to settle accepted events"
-                );
-            }
+/// The transport bookkeeping one inbound message carries for the intake ledger.
+struct MessageIntake<'a> {
+    channel: &'a str,
+    account: Option<&'a str>,
+    claim: Option<&'a str>,
+    ids: &'a [i64],
+}
+
+/// What the intake ledger records for the entries a message stood for.
+#[derive(Clone, Copy)]
+enum IntakeDecision {
+    /// The message is final for its entries (accepted, duplicate or refused): settle them.
+    Settle,
+    /// A transient failure left the message unhandled: release the entries for a later poll.
+    Release,
+}
+
+impl IntakeDecision {
+    fn action(self) -> &'static str {
+        match self {
+            Self::Settle => "settle accepted events",
+            Self::Release => "release an event for retry",
         }
     }
+}
+
+impl MessageIntake<'_> {
+    /// Write the decision for these ledger entries. Empty inputs are no-ops.
+    async fn record(
+        &self,
+        store: &crate::intake_ledger::IntakeLedgerStore,
+        decision: IntakeDecision,
+    ) {
+        if self.ids.is_empty() {
+            return;
+        }
+        let action = decision.action();
+        let Some(account) = self.account else {
+            tracing::warn!(
+                channel = self.channel,
+                ids = ?self.ids,
+                "intake ledger: no account to {action}"
+            );
+            return;
+        };
+        let result = match decision {
+            IntakeDecision::Settle => store.settle_events(account, self.ids).await,
+            IntakeDecision::Release => {
+                if self.claim.is_none() {
+                    tracing::warn!(
+                        channel = self.channel,
+                        ids = ?self.ids,
+                        "intake ledger: no claim to release; releasing unclaimed events only"
+                    );
+                }
+                store.release_events(account, self.claim, self.ids).await
+            }
+        };
+        if let Err(err) = result {
+            tracing::warn!(
+                channel = self.channel,
+                account,
+                ids = ?self.ids,
+                %err,
+                "intake ledger: could not {action}"
+            );
+        }
+    }
+}
+
+/// Settle the intake ledger entries a control-input message stood for.
+pub async fn settle_inbound(channel: &str, intake_account: Option<&str>, intake_ids: &[i64]) {
+    MessageIntake {
+        channel,
+        account: intake_account,
+        claim: None,
+        ids: intake_ids,
+    }
+    .record(crate::intake_ledger::store(), IntakeDecision::Settle)
+    .await;
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -510,31 +567,15 @@ pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
 /// one unless it carries a [`ReplyReference`], which leads as a `↩ {author}: {snippet}` line; media
 /// markers are stripped. `<blockquote>` is the quote form the product's own surfaces render.
 pub async fn mirror_to_user_channels(message: &ChannelMessage) -> Vec<DeliveryRef> {
-    let mut refs = Vec::new();
     if !matches!(message.channel.as_str(), "gui" | "voice")
         && message.channel != crate::chat::CHANNEL_CHAT_API
     {
-        return refs;
+        return Vec::new();
     }
     let trimmed = message.content.trim();
     if trimmed.is_empty() {
-        return refs;
+        return Vec::new();
     }
-    let bindings = match crate::users::store()
-        .get_user_channels(&message.user_name)
-        .await
-    {
-        Ok(bindings) => bindings,
-        Err(error) => {
-            tracing::warn!(
-                user = %message.user_name,
-                %error,
-                "Failed to look up user channels for message mirror"
-            );
-            return refs;
-        }
-    };
-
     let content = MEDIA_MARKER_RE.replace_all(trimmed, "").trim().to_string();
     let quoted = match &message.reply_reference {
         Some(reply) => {
@@ -545,48 +586,93 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) -> Vec<DeliveryRe
                 format!("<blockquote>\n{header}\n{content}\n</blockquote>")
             }
         }
-        None if content.is_empty() => return refs,
+        None if content.is_empty() => return Vec::new(),
         None => format!("<blockquote>\n{content}\n</blockquote>"),
     };
-
-    for binding in bindings {
-        if binding.channel == message.channel {
-            continue;
-        }
-        // The same resolution a notice asks for: the channel and the address it produces.
-        let Address::Reachable(channel, recipient) = address_of(&message.user_name, &binding)
-        else {
-            continue;
-        };
-        // The quote is marker-free, so an empty root list cannot turn the user's text into a
-        // refusal.
-        let quote = SendMessage::new(quoted.clone(), recipient.clone());
-        match deliver(channel.as_ref(), &quote).await {
-            Ok(outcome) => refs.extend(outcome.deliveries),
-            Err(error) => {
-                tracing::error!(
-                    user = %message.user_name,
-                    recipient = %recipient,
-                    %error,
-                    "Failed to mirror local message to another channel"
-                );
-                refs.extend(error.deliveries);
-            }
-        }
-    }
+    let (_, _, refs) = deliver_to_bindings(
+        &message.user_name,
+        &quoted,
+        &[],
+        Some(message.channel.as_str()),
+    )
+    .await;
     refs
 }
 
-/// Broadcast a notice to CHAT_BROADCAST and persist it as a row to the user from `system` — the
-/// voice and enrichment notices. `parent` is the request row the notice belongs to, when there is
-/// one. Silent channels write the row without a broadcast.
-pub(crate) async fn broadcast_and_persist_agent_response(
+/// Deliver `text` to every reachable channel binding of `user`, optionally excluding one channel.
+/// Media markers resolve against the resolved folders of `workspaces` and the user's own personal
+/// workspace. Returns the media markers the transport refused — those of replies that arrived
+/// (`arrived`) and those of replies whose send failed before the body reached the owner (`lost`) —
+/// and the delivered message ids. The fan-out mechanism behind answers ([`deliver_row`]) and
+/// local-surface mirrors; notices persist through [`post_notice`] and reach the origin channel
+/// through the caller's own transport.
+pub(crate) async fn deliver_to_bindings(
+    user: &str,
+    text: &str,
+    workspaces: &[String],
+    exclude_channel: Option<&str>,
+) -> (Vec<RefusedMarker>, Vec<RefusedMarker>, Vec<DeliveryRef>) {
+    let mut arrived = Vec::new();
+    let mut lost = Vec::new();
+    let mut refs = Vec::new();
+    let Some(store) = crate::users::USER_STORE.get() else {
+        return (arrived, lost, refs);
+    };
+    let bindings = match store.get_user_channels(user).await {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            tracing::warn!(user, %error, "Failed to look up user channels for delivery");
+            return (arrived, lost, refs);
+        }
+    };
+    let file_roots = crate::users::delivery_file_roots(user, workspaces).await;
+    for binding in &bindings {
+        if exclude_channel == Some(binding.channel.as_str()) {
+            continue;
+        }
+        let Address::Reachable(channel, recipient) = address_of(user, binding) else {
+            continue;
+        };
+        match deliver(
+            channel.as_ref(),
+            &SendMessage::new(text, recipient).file_roots(file_roots.clone()),
+        )
+        .await
+        {
+            Ok(outcome) => {
+                arrived.extend(outcome.refused);
+                refs.extend(outcome.deliveries);
+            }
+            Err(failure) => {
+                let delivered = failure.delivered;
+                let refused = failure.refused.clone();
+                tracing::warn!(
+                    user,
+                    channel = %binding.channel,
+                    error = %failure,
+                    "Failed to deliver a message to a channel"
+                );
+                refs.extend(failure.deliveries);
+                if delivered {
+                    arrived.extend(refused);
+                } else {
+                    lost.extend(refused);
+                }
+            }
+        }
+    }
+    (arrived, lost, refs)
+}
+
+/// Persist a notice as a system row to `user` and broadcast it to chat subscribers. `parent` is
+/// the request row the notice belongs to, when there is one.
+pub(crate) async fn post_notice(
     user_name: &str,
     channel: &str,
     content: &str,
-    workspace: &str,
     parent: Option<i64>,
 ) {
+    let workspace = crate::users::personal_workspace_name(user_name);
     let message = crate::agent_messages::NewMessage::new(
         crate::agent_messages::user_sender(user_name),
         crate::agent_messages::SYSTEM,
@@ -594,7 +680,7 @@ pub(crate) async fn broadcast_and_persist_agent_response(
     )
     .parent(parent)
     .request(false)
-    .workspace(crate::users::personal_workspace_name(user_name))
+    .workspace(workspace.clone())
     .account(user_name)
     .channel(channel)
     .terminal();
@@ -609,55 +695,21 @@ pub(crate) async fn broadcast_and_persist_agent_response(
         tracing::warn!(user = %user_name, "Failed to persist a notice row");
         return;
     };
-    if crate::chat::is_silent_channel(channel) {
-        return;
+    if !crate::chat::is_silent_channel(channel) {
+        broadcast_chat_event(
+            row.id,
+            user_name,
+            content,
+            ChatDirection::System,
+            channel,
+            row.status.as_str(),
+            None,
+            &workspace,
+            None,
+            row.reply_to,
+            &row.created_at,
+        );
     }
-    broadcast_chat_event(
-        row.id,
-        user_name,
-        content,
-        ChatDirection::System,
-        channel,
-        row.status.as_str(),
-        None,
-        workspace,
-        None,
-        row.reply_to,
-        &row.created_at,
-    );
-}
-
-/// Tell the user in the chat `msg` came from what became of the message, and keep the notice as a
-/// row to the user from `system`, belonging to the request row `parent`. The row write completes
-/// first; delivery to the originating channel is spawned detached, and a failed send is logged,
-/// never fatal.
-pub async fn broadcast_and_persist_notice(
-    msg: &ChannelMessage,
-    content: &str,
-    parent: Option<i64>,
-) {
-    broadcast_and_persist_agent_response(
-        &msg.user_name,
-        &msg.channel,
-        content,
-        &msg.workspace,
-        parent,
-    )
-    .await;
-    // The transport send runs on its own so a slow channel cannot hold the message that produced
-    // the notice from reaching the Assistant.
-    let channel = msg.channel.clone();
-    let recipient = msg.reply_target.clone();
-    let content = content.to_string();
-    tokio::spawn(async move {
-        if let Err(e) = send_text(&channel, &recipient, content).await {
-            tracing::warn!(
-                channel = %channel,
-                error = %format!("{e:#}"),
-                "Failed to deliver a chat notice to the user"
-            );
-        }
-    });
 }
 
 /// Send a [`ChatEvent::Message`] to the broadcast channel — the single entry point for every
@@ -699,21 +751,50 @@ pub(crate) fn broadcast_chat_event(
     }
 }
 
-/// Normally the pre-enrichment `original`, but the stripped `enriched` content when the original
-/// carried an inbound-attachment marker naming a temp file the daemon deletes. A hand-typed audio
-/// marker is kept.
-#[must_use]
-pub fn persist_content(original: &str, enriched: &str) -> String {
-    if has_inbound_temp_marker(original) {
-        crate::util::strip_data_uris(enriched)
-    } else {
-        original.to_string()
+/// One settled row's delivery: broadcast it to chat subscribers and send it to the user's channel
+/// bindings — the one path for answers and system notes. A silent channel is neither broadcast nor
+/// delivered.
+pub(crate) struct RowDelivery<'a> {
+    pub message_id: i64,
+    pub user: &'a str,
+    pub text: &'a str,
+    pub channel: &'a str,
+    pub status: &'a str,
+    pub direction: ChatDirection,
+    pub role: Option<String>,
+    pub correlation: Option<String>,
+    pub reply_to: Option<i64>,
+    pub timestamp: &'a str,
+    pub workspaces: &'a [String],
+}
+
+/// Broadcast one settled row and deliver it to the user's channel bindings.
+pub(crate) async fn deliver_row(
+    delivery: RowDelivery<'_>,
+) -> (Vec<RefusedMarker>, Vec<RefusedMarker>, Vec<DeliveryRef>) {
+    if crate::chat::is_silent_channel(delivery.channel) {
+        return (Vec::new(), Vec::new(), Vec::new());
     }
+    let workspace = crate::users::personal_workspace_name(delivery.user);
+    broadcast_chat_event(
+        delivery.message_id,
+        delivery.user,
+        delivery.text,
+        delivery.direction,
+        delivery.channel,
+        delivery.status,
+        delivery.role,
+        &workspace,
+        delivery.correlation,
+        delivery.reply_to,
+        delivery.timestamp,
+    );
+    deliver_to_bindings(delivery.user, delivery.text, delivery.workspaces, None).await
 }
 
 /// One enriched incoming part, ready for the acceptance transaction.
 #[derive(Clone)]
-pub struct IncomingPart {
+pub(crate) struct IncomingPart {
     pub msg: ChannelMessage,
     /// The user's raw text for this part (the row's `text`).
     pub raw: String,
@@ -727,7 +808,7 @@ pub struct IncomingPart {
 /// Finish one enriched incoming part: its bubble display and its model-facing text (link summaries
 /// included, no reply marker). `display` is the bubble text — durable copies, no service wrapping;
 /// `model` is the enriched model text whose provenance segments are preserved.
-pub async fn prepare_part(
+pub(crate) async fn prepare_part(
     part: &mut ChannelMessage,
     raw: &str,
     display: String,
@@ -785,154 +866,219 @@ pub(crate) fn incoming_work(parts: &[IncomingPart]) -> Option<serde_json::Value>
     any.then(|| serde_json::json!({ "parts": entries }))
 }
 
-/// What [`accept_user_message`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum AcceptOutcome {
-    /// The row written for the message.
-    Accepted(i64),
-    /// The same `inbound_id` was already accepted; nothing was written.
-    Duplicate,
-    /// The sender has no account (the caller replies on the channel without a row).
-    UnknownAccount,
+/// The single channel reply for an unknown sender: no row is created, the ledger settles at once.
+const UNKNOWN_SENDER_REPLY: &str =
+    "This account is not registered with MahBot. Ask the owner to add you before sending messages.";
+
+/// The channel's idempotency key: its intake ids sorted, deduplicated and joined by `_`.
+fn inbound_key(intake_ids: &[i64]) -> Option<String> {
+    if intake_ids.is_empty() {
+        return None;
+    }
+    let mut ids = intake_ids.to_vec();
+    ids.sort_unstable();
+    ids.dedup();
+    Some(
+        ids.iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("_"),
+    )
 }
 
-/// Accept one user message into the Assistant's conversation: the single acceptance point.
-///
-/// In ONE transaction it inserts the `messages` row (the user's raw text, with `inbound_id` so a
-/// repeat is a silent "already accepted", the enrichment in `work` and the resolved `reply_to`)
-/// and settles the intake ledger. Broadcast and channel mirror happen after commit, one event per
-/// row.
-#[expect(clippy::too_many_lines)]
-pub async fn accept_user_message(
-    user_name: &str,
-    workspace: &str,
-    channel: &str,
-    inbound_id: Option<String>,
-    intake_account: Option<&str>,
-    intake: &[i64],
-    parts: Vec<IncomingPart>,
-) -> anyhow::Result<AcceptOutcome> {
-    if !crate::users::account_exists(user_name).await {
-        return Ok(AcceptOutcome::UnknownAccount);
+/// Turn one channel part's content into plain text and head media references: a local staged
+/// attachment marker becomes a media object and is removed from the text; anything else stays.
+async fn split_part_media(part: &ChannelMessage) -> (String, Vec<crate::surface::MediaRef>) {
+    use crate::channels::marker_scan::{self, ClassifiedMedia, MarkerReplacement, Resolved};
+    let mut media = Vec::new();
+    let mut removals: Vec<(std::ops::Range<usize>, Resolved<()>)> = Vec::new();
+    for edit in marker_scan::scan_markers(&part.content, &[]) {
+        let MarkerReplacement::Media(ClassifiedMedia::Local { path, kind, name }) =
+            edit.replacement
+        else {
+            continue;
+        };
+        if !path.is_file() || !crate::staging::is_staged(&path, &part.attachment_dirs).await {
+            continue;
+        }
+        let Ok(reference) = crate::surface::media::register_file(
+            &path,
+            crate::surface::MediaKind::from_marker(kind),
+            Some(&name),
+            None,
+        )
+        .await
+        else {
+            continue;
+        };
+        removals.push((edit.range, Resolved::Text(String::new())));
+        media.push(reference);
     }
+    let (text, _) = marker_scan::apply_edits(&part.content, removals);
+    (text.trim().to_string(), media)
+}
+
+/// The row a channel message replies to: a surface-supplied row id, else the row the channel
+/// reference resolves to. A supplied row that is not a visible row of this user's chat degrades
+/// to no reply link instead of failing the whole message.
+async fn reply_target_row(parts: &[ChannelMessage], user: &str, channel: &str) -> Option<i64> {
+    let first = parts.first();
     let conn = &crate::session::store().conn;
-    // A reply target a surface supplied must be a visible row of this user's chat; an unknown or
-    // foreign id is dropped rather than linked.
-    let reply_to_row = match parts.first().and_then(|part| part.msg.reply_to_row) {
-        Some(id) => match crate::chat::validate_reply_to(conn, user_name, Some(id)).await {
+    if let Some(row) = first.and_then(|part| part.reply_to_row) {
+        return match crate::chat::validate_reply_to(conn, user, Some(row)).await {
             Ok(valid) => valid,
             Err(error) => {
-                tracing::warn!(user = %user_name, id, %error, "Ignoring an invalid reply-to");
+                tracing::warn!(
+                    user = %user,
+                    reply_to_row = row,
+                    %error,
+                    "Ignoring an invalid channel reply target"
+                );
                 None
             }
-        },
-        None => None,
-    };
-    // The row's text is the user's raw parts joined by the burst separator.
-    let content = parts
-        .iter()
-        .map(|part| part.raw.as_str())
-        .collect::<Vec<_>>()
-        .join(GROUP_PART_SEPARATOR);
-    let user_name_tx = user_name.to_string();
-    let workspace_tx = workspace.to_string();
-    let channel_tx = channel.to_string();
-    let content_tx = content.clone();
-    let inbound_id_tx = inbound_id.clone();
-    let intake_account_tx = intake_account.map(str::to_string);
-    let intake_tx = intake.to_vec();
-    let parts_tx = parts.clone();
-    let accepted = crate::db::write_tx(conn, move |tx| {
-        let user_name = user_name_tx.clone();
-        let workspace = workspace_tx.clone();
-        let channel = channel_tx.clone();
-        let content = content_tx.clone();
-        let inbound_id = inbound_id_tx.clone();
-        let intake_account = intake_account_tx.clone();
-        let intake = intake_tx.clone();
-        let parts = parts_tx.clone();
-        Box::pin(async move {
-            let conversation =
-                crate::agent_messages::assistant_conversation_tx(tx, &user_name).await?;
-            let reply_to = match reply_to_row {
-                Some(row) => Some(row),
-                None => match parts.first() {
-                    Some(part) => match (part.msg.reply_to_message_id, part.msg.chat.as_deref()) {
-                        (Some(message_id), Some(chat)) => {
-                            crate::chat::row_for_channel_ref_tx(
-                                tx, &user_name, &channel, chat, message_id,
-                            )
-                            .await?
-                        }
-                        _ => None,
-                    },
-                    None => None,
-                },
-            };
-            let work = incoming_work(&parts);
-            let message = crate::agent_messages::NewMessage::new(
-                conversation.id.clone(),
-                crate::agent_messages::user_sender(&user_name),
-                content,
-            )
-            .request(true)
-            .workspace(workspace)
-            .account(user_name.clone())
-            .channel(channel)
-            .reply_to(reply_to)
-            .work(work)
-            .inbound_id(inbound_id.clone());
-            let Some(row_id) = crate::agent_messages::insert_tx(tx, &message).await? else {
-                // Already accepted: settle the ledger in the same transaction without duplicating
-                // anything.
-                settle_ledger_tx(tx, intake_account.as_deref(), &intake).await?;
-                return Ok(None);
-            };
-            settle_ledger_tx(tx, intake_account.as_deref(), &intake).await?;
-            Ok::<Option<(String, i64)>, anyhow::Error>(Some((conversation.id, row_id)))
+        };
+    }
+    let (chat, message_id) =
+        first.and_then(|part| part.chat.as_deref().zip(part.reply_to_message_id))?;
+    crate::chat::row_for_channel_ref(conn, user, channel, chat, message_id)
+        .await
+        .unwrap_or_else(|error| {
+            tracing::warn!(
+                user = %user,
+                %error,
+                "Failed to resolve a channel reply target"
+            );
+            None
         })
-    })
-    .await?;
-    let Some((conv_id, row_id)) = accepted else {
-        return Ok(AcceptOutcome::Duplicate);
-    };
-    let display = parts
-        .iter()
-        .map(|part| part.display.as_str())
-        .collect::<Vec<_>>()
-        .join(GROUP_PART_SEPARATOR);
-    // Mirror one message per row to the account's other channels, recording the deliveries.
-    let mut mirror_msg = parts.first().map_or_else(
-        || ChannelMessage::new(user_name, channel, content.clone()),
-        |part| part.msg.clone(),
-    );
-    mirror_msg.content.clone_from(&content);
-    mirror_msg.workspace = workspace.to_string();
-    crate::chat::finish_accepted(
-        conn,
-        row_id,
-        &conv_id,
-        user_name,
-        &display,
-        &mirror_msg,
-        None,
-    )
-    .await;
-    Ok(AcceptOutcome::Accepted(row_id))
 }
 
-/// Settle the intake ledger rows inside the caller's transaction.
-async fn settle_ledger_tx(
-    tx: &crate::db::TxGuard<'_>,
-    intake_account: Option<&str>,
-    intake: &[i64],
-) -> anyhow::Result<()> {
-    if let Some(account) = intake_account
-        && !intake.is_empty()
-    {
-        crate::intake_ledger::settle_events_tx(tx, account, intake).await?;
+/// Discard the head media objects a channel part registered for its staged attachments.
+async fn discard_channel_media(media_ids: &[String]) {
+    for media_id in media_ids {
+        crate::surface::media::discard_upload(media_id).await;
     }
-    Ok(())
+}
+
+/// Deliver one send's enrichment notices to the origin channel, best-effort.
+fn deliver_notices(channel: &str, target: &str, notices: Vec<String>) {
+    for notice in notices {
+        let channel = channel.to_string();
+        let target = target.to_string();
+        tokio::spawn(async move {
+            if let Err(e) = send_text(&channel, &target, notice).await {
+                tracing::warn!(
+                    channel = %channel,
+                    error = %format!("{e:#}"),
+                    "Failed to deliver a chat notice to the user"
+                );
+            }
+        });
+    }
+}
+
+/// The single channel inbound path: prepare the message's parts as media references, call the
+/// surface's chat send, and send any notices to the origin channel. A final outcome (accepted,
+/// duplicate, unknown account) settles the channel's intake ledger; a transient or unexpected
+/// failure leaves the event held and releases it for the next poll, so the channel re-stages any
+/// attachment from its own ledger payload. Staged media the send did not consume is discarded.
+pub async fn process_channel_message(msg: ChannelMessage) {
+    let user_name = msg.user_name.clone();
+    let channel = msg.channel.clone();
+    let reply_target = msg.reply_target.clone();
+    let intake = msg.intake.clone();
+    let intake_account = msg.intake_account.clone();
+    let intake_claim = msg.intake_claim.clone();
+    let ledger = crate::intake_ledger::store();
+    let intake_entry = MessageIntake {
+        channel: &channel,
+        account: intake_account.as_deref(),
+        claim: intake_claim.as_deref(),
+        ids: &intake,
+    };
+    let key = inbound_key(&intake);
+    let parts = if msg.parts.is_empty() {
+        vec![msg]
+    } else {
+        msg.parts
+    };
+    let reply_to = reply_target_row(&parts, &user_name, &channel).await;
+    let mut send_parts = Vec::with_capacity(parts.len());
+    let mut attachment_limit = None;
+    for part in &parts {
+        tracing::info!(
+            "💬 [{}] from {}: {}",
+            part.channel,
+            part.user_name,
+            crate::util::truncate(&part.content, 80)
+        );
+        if attachment_limit.is_none() {
+            attachment_limit = part.attachment_limit;
+        }
+        let (text, media) = split_part_media(part).await;
+        send_parts.push(crate::surface::ChatSendPart {
+            text,
+            media,
+            reply_reference: part.reply_reference.clone(),
+        });
+    }
+    if send_parts
+        .iter()
+        .all(|part| part.text.trim().is_empty() && part.media.is_empty())
+    {
+        intake_entry.record(ledger, IntakeDecision::Settle).await;
+        return;
+    }
+    let media_ids: Vec<String> = send_parts
+        .iter()
+        .flat_map(|part| part.media.iter().map(|media| media.id.clone()))
+        .collect();
+    let request = crate::surface::SurfaceRequest {
+        identity: crate::surface::Identity { account: user_name },
+        op: crate::surface::SurfaceOp::ChatSend(crate::surface::ChatSendRequest {
+            parts: send_parts,
+            reply_to,
+            idempotency_key: key,
+            idempotency_scope: crate::surface::ChatSendScope::Channel {
+                account: intake_account.clone(),
+            },
+            channel: Some(channel.clone()),
+            attachment_limit,
+            ..crate::surface::ChatSendRequest::default()
+        }),
+    };
+    let (final_outcome, discard) = match crate::surface::head::handle(request).await {
+        Ok(crate::surface::SurfaceResponse::ChatSend(
+            crate::surface::ChatSendOutcome::Accepted { notices, .. },
+        )) => {
+            deliver_notices(&channel, &reply_target, notices);
+            (true, false)
+        }
+        Ok(crate::surface::SurfaceResponse::ChatSend(
+            crate::surface::ChatSendOutcome::UnknownAccount,
+        )) => {
+            if let Err(e) = send_text(&channel, &reply_target, UNKNOWN_SENDER_REPLY).await {
+                tracing::warn!(channel = %channel, error = %e, "Failed to reply to an unknown sender");
+            }
+            (true, true)
+        }
+        Ok(_) => {
+            tracing::warn!(channel = %channel, "chat send returned an unexpected answer");
+            (false, true)
+        }
+        Err(e) => {
+            tracing::error!(channel = %channel, error = %e, "Failed to accept a user message");
+            (false, true)
+        }
+    };
+    if discard {
+        discard_channel_media(&media_ids).await;
+    }
+    let decision = if final_outcome {
+        IntakeDecision::Settle
+    } else {
+        IntakeDecision::Release
+    };
+    intake_entry.record(ledger, decision).await;
 }
 
 /// The live "assistant is working" cue for one Assistant turn: the desktop Home chat's typing
@@ -988,15 +1134,19 @@ async fn run_typing(user: &str, cancel: CancellationToken) {
     let Some(store) = crate::users::USER_STORE.get() else {
         return;
     };
-    let Ok(Some(record)) = store.find_by_name(user).await else {
-        return;
+    let bindings = match store.get_user_channels(user).await {
+        Ok(bindings) => bindings,
+        Err(error) => {
+            tracing::warn!(user, %error, "Failed to look up user channels for typing");
+            return;
+        }
     };
     let mut seen = HashSet::new();
-    for binding in &record.channels {
+    for binding in &bindings {
         let Some(reply_target) = binding.reply_target.as_deref() else {
             continue;
         };
-        let Address::Reachable(channel, recipient) = address_of(&record.name, binding) else {
+        let Address::Reachable(channel, recipient) = address_of(user, binding) else {
             continue;
         };
         if !channel.capabilities().typing
@@ -1038,7 +1188,7 @@ async fn refresh_typing(channel: Arc<dyn Channel>, recipient: String, cancel: Ca
 
 /// The GUI channel — always registered, even dashboard-only. The UI reaches the pipeline through
 /// the surface; `send()` is a no-op, since responses are broadcast and persisted centrally by
-/// [`broadcast_and_persist_agent_response`].
+/// [`deliver_row`] and [`post_notice`].
 pub struct GuiChannel;
 
 #[async_trait]
@@ -1504,5 +1654,334 @@ mod tests {
         assert_eq!(segments[0]["trust"], "untrusted");
         assert_eq!(segments[1]["text"], "[IMAGE:data:image/png;base64,AAA]");
         assert_eq!(segments[1]["trust"], "trusted");
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_accepts_settles_and_discards_a_duplicate() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
+        let user = format!("channel_inbound_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&user)
+            .await
+            .expect("add user");
+        let account = format!("bot-{}", crate::generate_id());
+        let store = crate::intake_ledger::store();
+        let run = crate::intake_ledger::Intake::new(
+            store.clone(),
+            "telegram",
+            Arc::from("test-claim"),
+            &account,
+        );
+        let settled = || {
+            let store = store.clone();
+            let account = account.clone();
+            async move {
+                crate::intake_ledger::Intake::new(store, "telegram", Arc::from("probe"), &account)
+                    .take_over()
+                    .await
+                    .expect("take over")
+                    .is_empty()
+            }
+        };
+
+        let update = serde_json::json!({ "update_id": 101, "message": { "text": "hi" } });
+        let ids = run.hold(&[&update]).await.expect("hold the event");
+        process_channel_message(ChannelMessage {
+            user_name: user.clone(),
+            channel: "telegram".to_string(),
+            content: "hello inbound".to_string(),
+            reply_target: "chat-1".to_string(),
+            intake: ids,
+            intake_account: Some(account.clone()),
+            ..ChannelMessage::default()
+        })
+        .await;
+        let conn = &crate::session::store().conn;
+        let rows = conn
+            .query(
+                "SELECT text, channel FROM messages WHERE sender = ?1",
+                crate::db::params![crate::agent_messages::user_sender(&user)],
+            )
+            .await
+            .expect("query");
+        assert_eq!(rows.len(), 1, "one accepted user row");
+        assert_eq!(rows[0].get::<String>(0).unwrap(), "hello inbound");
+        assert_eq!(rows[0].get::<String>(1).unwrap(), "telegram");
+        assert!(settled().await, "the accepted event is settled");
+
+        let empty = serde_json::json!({ "update_id": 102, "message": { "text": "" } });
+        let empty_ids = run.hold(&[&empty]).await.expect("hold the empty event");
+        process_channel_message(ChannelMessage {
+            user_name: user.clone(),
+            channel: "telegram".to_string(),
+            content: "   ".to_string(),
+            reply_target: "chat-1".to_string(),
+            intake: empty_ids,
+            intake_account: Some(account.clone()),
+            ..ChannelMessage::default()
+        })
+        .await;
+        let rows = conn
+            .query(
+                "SELECT id FROM messages WHERE sender = ?1",
+                crate::db::params![crate::agent_messages::user_sender(&user)],
+            )
+            .await
+            .expect("query");
+        assert_eq!(rows.len(), 1, "an empty message writes no row");
+        assert!(settled().await, "an empty event is still settled");
+
+        let (dir, dir_name) = crate::staging::create_dir("telegram")
+            .await
+            .expect("staging dir");
+        let file = dir.join("note.txt");
+        tokio::fs::write(&file, b"hello")
+            .await
+            .expect("write staged");
+        let media = crate::surface::media::register_file(
+            &file,
+            crate::surface::MediaKind::File,
+            Some("note.txt"),
+            None,
+        )
+        .await
+        .expect("register the staged media");
+        let duplicate = serde_json::json!({ "update_id": 103, "message": { "text": "dup" } });
+        let duplicate_ids = run.hold(&[&duplicate]).await.expect("hold the duplicate");
+        let key = inbound_key(&duplicate_ids).expect("duplicate key");
+        let inbound_id = crate::chat::channel_inbound_id("telegram", Some(&account), &key);
+        let assistant = crate::conversations::ensure_named(
+            &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
+                .account(&user),
+        )
+        .await
+        .expect("assistant conversation");
+        crate::agent_messages::send(
+            crate::agent_messages::NewMessage::new(
+                assistant.id.clone(),
+                crate::agent_messages::user_sender(&user),
+                "already accepted",
+            )
+            .request(true)
+            .workspace(crate::users::personal_workspace_name(&user))
+            .account(&user)
+            .channel("telegram")
+            .inbound_id(Some(inbound_id)),
+        )
+        .await
+        .expect("insert the accepted row")
+        .expect("row id");
+        process_channel_message(ChannelMessage {
+            user_name: user.clone(),
+            channel: "telegram".to_string(),
+            content: format!("[FILE:{}]", file.display()),
+            reply_target: "chat-1".to_string(),
+            attachment_dirs: vec![dir_name],
+            intake: duplicate_ids,
+            intake_account: Some(account.clone()),
+            ..ChannelMessage::default()
+        })
+        .await;
+        assert!(
+            crate::surface::media::resolve(&media.id).await.is_err(),
+            "a duplicate event discards the staged media it re-registered"
+        );
+        assert!(!file.exists(), "the staged file is removed with it");
+        assert!(settled().await, "the duplicate event is settled");
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_unknown_account_discards_staged_media() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
+        let account = format!("bot-{}", crate::generate_id());
+        let store = crate::intake_ledger::store();
+        let run = crate::intake_ledger::Intake::new(
+            store.clone(),
+            "telegram",
+            Arc::from("test-claim"),
+            &account,
+        );
+        let update = serde_json::json!({ "update_id": 201, "message": { "text": "x" } });
+        let ids = run.hold(&[&update]).await.expect("hold the event");
+        let (dir, dir_name) = crate::staging::create_dir("telegram")
+            .await
+            .expect("staging dir");
+        let name = format!("unknown-{}.txt", crate::generate_id());
+        let file = dir.join(&name);
+        tokio::fs::write(&file, b"hello")
+            .await
+            .expect("write staged");
+        let user = format!("missing_{}", crate::generate_id());
+        process_channel_message(ChannelMessage {
+            user_name: user,
+            channel: "telegram".to_string(),
+            content: format!("[FILE:{}]", file.display()),
+            reply_target: "chat-1".to_string(),
+            attachment_dirs: vec![dir_name],
+            intake: ids,
+            intake_account: Some(account),
+            ..ChannelMessage::default()
+        })
+        .await;
+        assert!(!file.exists(), "the staged file is discarded");
+        let rows = crate::session::store()
+            .conn
+            .query(
+                "SELECT id FROM media_objects WHERE name = ?1",
+                crate::db::params![name],
+            )
+            .await
+            .expect("query media rows");
+        assert!(rows.is_empty(), "no media row is left behind");
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_failure_discards_staged_media_and_keeps_the_event() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
+        let user = format!("channel_error_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&user)
+            .await
+            .expect("add user");
+        let account = format!("bot-{}", crate::generate_id());
+        let store = crate::intake_ledger::store();
+        let run = crate::intake_ledger::Intake::new(
+            store.clone(),
+            "telegram",
+            Arc::from("test-claim"),
+            &account,
+        );
+        let update = serde_json::json!({ "update_id": 301, "message": { "text": "x" } });
+        let ids = run.hold(&[&update]).await.expect("hold the event");
+        let (dir, dir_name) = crate::staging::create_dir("telegram")
+            .await
+            .expect("staging dir");
+        let name = format!("error-{}.txt", crate::generate_id());
+        let file = dir.join(&name);
+        tokio::fs::write(&file, b"hello")
+            .await
+            .expect("write staged");
+        crate::util::test::fail_next_store_ops("chat_send", 1);
+        process_channel_message(ChannelMessage {
+            user_name: user,
+            channel: "telegram".to_string(),
+            content: format!("[FILE:{}]", file.display()),
+            reply_target: "chat-1".to_string(),
+            attachment_dirs: vec![dir_name],
+            intake: ids,
+            intake_account: Some(account.clone()),
+            intake_claim: Some("test-claim".to_string()),
+            ..ChannelMessage::default()
+        })
+        .await;
+        assert!(!file.exists(), "the staged file is discarded on failure");
+        let rows = crate::session::store()
+            .conn
+            .query(
+                "SELECT id FROM media_objects WHERE name = ?1",
+                crate::db::params![name],
+            )
+            .await
+            .expect("query media rows");
+        assert!(rows.is_empty(), "no media row is left behind");
+        let held = run.take_over().await.expect("take over");
+        assert_eq!(
+            held.len(),
+            1,
+            "a failed event is released so the same listener retries it on the next poll"
+        );
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_degrades_an_invalid_channel_reply_row() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
+        let user = format!("channel_reply_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&user)
+            .await
+            .expect("add user");
+        let account = format!("bot-{}", crate::generate_id());
+        let store = crate::intake_ledger::store();
+        let run = crate::intake_ledger::Intake::new(
+            store.clone(),
+            "telegram",
+            Arc::from("test-claim"),
+            &account,
+        );
+        let update = serde_json::json!({ "update_id": 302, "message": { "text": "x" } });
+        let ids = run.hold(&[&update]).await.expect("hold the event");
+        process_channel_message(ChannelMessage {
+            user_name: user.clone(),
+            channel: "telegram".to_string(),
+            content: "hello with a stale reply".to_string(),
+            reply_target: "chat-1".to_string(),
+            reply_to_row: Some(9_999_999_999),
+            intake: ids,
+            intake_account: Some(account.clone()),
+            ..ChannelMessage::default()
+        })
+        .await;
+        let row = crate::session::store()
+            .conn
+            .query_optional(
+                "SELECT reply_to FROM messages WHERE sender = ?1",
+                crate::db::params![crate::agent_messages::user_sender(&user)],
+                |row| row.get::<Option<i64>>(0),
+            )
+            .await
+            .expect("query")
+            .expect("accepted row");
+        assert_eq!(row, None, "an invalid reply row degrades to no reply link");
+        let settled = crate::intake_ledger::Intake::new(
+            store.clone(),
+            "telegram",
+            Arc::from("probe"),
+            &account,
+        )
+        .take_over()
+        .await
+        .expect("take over")
+        .is_empty();
+        assert!(settled, "the message was accepted");
+    }
+
+    #[tokio::test]
+    async fn process_channel_message_without_account_keys_in_the_channel_space() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::channels::CHANNEL_REGISTRY.get_or_init(crate::channels::ChannelRegistry::default);
+        let user = format!("channel_scopeless_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&user)
+            .await
+            .expect("add user");
+        process_channel_message(ChannelMessage {
+            user_name: user.clone(),
+            channel: "telegram".to_string(),
+            content: "hello".to_string(),
+            reply_target: "chat-1".to_string(),
+            intake: vec![77],
+            intake_account: None,
+            ..ChannelMessage::default()
+        })
+        .await;
+        let row = crate::session::store()
+            .conn
+            .query_optional(
+                "SELECT inbound_id FROM messages WHERE sender = ?1",
+                crate::db::params![crate::agent_messages::user_sender(&user)],
+                |row| row.get::<Option<String>>(0),
+            )
+            .await
+            .expect("query")
+            .expect("row");
+        assert_eq!(
+            row.as_deref(),
+            Some("inbound:telegram::77"),
+            "an account-less channel keys in its own space"
+        );
     }
 }

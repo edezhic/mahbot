@@ -3,73 +3,48 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Weak};
 
 use anyhow::Result;
 
 use super::event::{
-    BoardSnapshot, ChatSnapshot, SubscriptionRequest, SubscriptionTopic, SurfaceEvent,
-    SurfaceEventStream, SurfaceSnapshot, SurfaceSubscription,
+    ActiveAgentsSnapshot, BoardSnapshot, ChatSnapshot, SubscriptionRequest, SubscriptionTopic,
+    SurfaceEvent, SurfaceEventStream, SurfaceSnapshot, SurfaceSubscription,
 };
 use super::media;
 use super::parts;
 use super::request::{Identity, SurfaceOp, SurfaceRequest, SurfaceResponse};
 use super::types::{
-    ActiveRow, BoardFilter, ChatHistoryQuery, ChatMessage, ChatSendOutcome, ChatSendRequest,
-    ChatState, CommitDiff, CommitDiffFile, CommitStats, FileStat, MediaKind, MediaRef, MessagePart,
-    TicketPhase, VoiceAvailability,
+    ActiveRow, BoardFilter, BoardListingEntry, ChatHistoryQuery, ChatMessage, ChatSendOutcome,
+    ChatSendRequest, ChatSendScope, ChatState, CommitDiff, CommitDiffFile, CommitStats, DiffStat,
+    FileStat, MediaRef, MessagePart, TicketPhase, UpdateOrigin, VoiceAvailability,
 };
-use crate::channels::marked_transcript;
 use crate::pipeline::board::{
-    add_ticket_comment, managed_board_ticket, managed_board_tickets, store as board_store,
+    add_ticket_comment, managed_board_ticket, managed_board_tickets, managed_workspace,
+    store as board_store,
 };
-
-/// A transcription currently running on the head, so voice availability reports it.
-static TRANSCRIBING: AtomicUsize = AtomicUsize::new(0);
 
 /// Locks serializing sends that share an idempotency key, so a repeated request waits for the first
 /// to consume its uploads and accept its row.
 static SEND_LOCKS: LazyLock<std::sync::Mutex<HashMap<String, Weak<tokio::sync::Mutex<()>>>>> =
     LazyLock::new(|| std::sync::Mutex::new(HashMap::new()));
 
-async fn lock_idempotency_key(
-    user: &str,
-    key: Option<&str>,
-) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+async fn lock_idempotency_key(key: Option<&str>) -> Option<tokio::sync::OwnedMutexGuard<()>> {
     let key = key?;
     let lock = {
         let mut locks = SEND_LOCKS
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         locks.retain(|_, weak| weak.strong_count() > 0);
-        let id = format!("{user}\0{key}");
-        if let Some(lock) = locks.get(&id).and_then(Weak::upgrade) {
+        if let Some(lock) = locks.get(key).and_then(Weak::upgrade) {
             lock
         } else {
             let fresh = Arc::new(tokio::sync::Mutex::new(()));
-            locks.insert(id, Arc::downgrade(&fresh));
+            locks.insert(key.to_string(), Arc::downgrade(&fresh));
             fresh
         }
     };
     Some(lock.lock_owned().await)
-}
-
-struct TranscribingGuard;
-
-impl TranscribingGuard {
-    fn begin() -> Self {
-        TRANSCRIBING.fetch_add(1, Ordering::AcqRel);
-        crate::runtime_events::publish_voice();
-        Self
-    }
-}
-
-impl Drop for TranscribingGuard {
-    fn drop(&mut self) {
-        TRANSCRIBING.fetch_sub(1, Ordering::AcqRel);
-        crate::runtime_events::publish_voice();
-    }
 }
 
 /// What the head can say about voice: the speech model's presence and load, and whether any
@@ -79,8 +54,7 @@ fn voice_availability() -> VoiceAvailability {
     VoiceAvailability {
         model_present: crate::speech::recognition_models_present(),
         model_loaded: crate::speech::is_transcriber_loaded(),
-        transcribing: TRANSCRIBING.load(Ordering::Acquire) > 0
-            || crate::audio::voice::is_transcribing(),
+        transcribing: crate::channels::is_transcribing() || crate::audio::voice::is_transcribing(),
     }
 }
 
@@ -128,10 +102,13 @@ async fn dispatch(identity: Identity, op: SurfaceOp) -> Result<SurfaceResponse> 
             board_store().set_archived(&ticket_id).await?;
             Ok(SurfaceResponse::TicketArchive)
         }
-        SurfaceOp::TicketArchiveAllCompleted => {
-            let count = board_store().archive_all_done_and_cancelled().await?;
-            Ok(SurfaceResponse::TicketArchiveAllCompleted { count })
+        SurfaceOp::TicketArchiveAllCompleted { workspace } => {
+            archive_all_completed(&identity, workspace).await
         }
+        SurfaceOp::ActiveAgents => active_agents(&identity).await,
+        SurfaceOp::BoardListing => board_listing(&identity).await,
+        SurfaceOp::LogErrors { limit } => log_errors(&identity, limit).await,
+        SurfaceOp::UpdateRequest { origin } => update_request(&identity, origin).await,
         SurfaceOp::TicketComment {
             ticket_id,
             content,
@@ -246,21 +223,49 @@ async fn chat_state(identity: &Identity) -> Result<SurfaceResponse> {
     }))
 }
 
+#[expect(clippy::too_many_lines)]
 async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<SurfaceResponse> {
     let user = identity.account.clone();
     let correlation = request.correlation.clone();
     let channel = request.channel.clone().unwrap_or_else(|| "gui".to_string());
-    let fallback_text = request.text.clone();
-    let fallback_media = request.media.clone();
+    if !crate::users::account_exists(&user).await {
+        return Ok(SurfaceResponse::ChatSend(ChatSendOutcome::UnknownAccount));
+    }
+    let fallback_text = request
+        .parts
+        .iter()
+        .map(|part| part.text.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(crate::channels::GROUP_PART_SEPARATOR);
+    let fallback_media: Vec<MediaRef> = request
+        .parts
+        .iter()
+        .flat_map(|part| part.media.clone())
+        .collect();
     let fallback_reply_to = request.reply_to;
+    let inbound_id =
+        request
+            .idempotency_key
+            .as_deref()
+            .map(|key| match &request.idempotency_scope {
+                ChatSendScope::Surface => crate::chat::surface_inbound_id(&user, key),
+                ChatSendScope::Channel { account } => {
+                    crate::chat::channel_inbound_id(&channel, account.as_deref(), key)
+                }
+            });
     // Serialize repeated requests under one idempotency key: the second waits for the first to
     // consume its uploads and accept its row instead of consuming the same staged files.
-    let _send_lock = lock_idempotency_key(&user, request.idempotency_key.as_deref()).await;
-    // A repeated idempotency key returns the accepted message without touching its media or
-    // transcribing its recording again (those were consumed by the first attempt).
-    if let Some(key) = request.idempotency_key.as_deref()
-        && let Some(row_id) = crate::chat::accepted_row_for_key(&user, key).await?
+    let _send_lock = lock_idempotency_key(inbound_id.as_deref()).await;
+    // A repeated idempotency key returns the accepted message without touching its media again
+    // (those were consumed by the first attempt).
+    if let Some(inbound_id) = inbound_id.as_deref()
+        && let Some(row_id) = crate::chat::accepted_row_for_inbound(inbound_id).await?
     {
+        // A repeat consumes no media: discard the uploads it arrived with.
+        for media_ref in request.parts.iter().flat_map(|part| &part.media) {
+            media::discard_upload(&media_ref.id).await;
+        }
         let (message, resync) = accepted_message(
             row_id,
             &user,
@@ -275,46 +280,57 @@ async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<Surf
             correlation,
             duplicate: true,
             resync,
+            notices: Vec::new(),
         }));
     }
-    let PreparedMedia {
-        voice,
-        attachments,
-        consumed_uploads,
-    } = prepare_media(&request.media).await?;
-    let has_content = !request.text.trim().is_empty() || !attachments.is_empty();
-    let (voice_transcript, early) = transcribe_voice(voice, has_content).await;
-    if let Some(outcome) = early {
-        // The composer restores its attachments for a retry, so their uploads stay staged.
-        return Ok(SurfaceResponse::ChatSend(outcome));
+    let mut consumed: Vec<(String, PathBuf)> = Vec::new();
+    let mut send_parts = Vec::with_capacity(request.parts.len());
+    for part in &request.parts {
+        let mut attachments = Vec::new();
+        for media_ref in &part.media {
+            if !media_ref.is_head() {
+                anyhow::bail!(
+                    "only uploaded media can be sent ('{}' is not a head media object)",
+                    media_ref.name
+                );
+            }
+            let (stored, path) = media::resolve(&media_ref.id).await?;
+            let staging_dir = staged_dir(&path, &stored.name).await?;
+            consumed.push((stored.id.clone(), path.clone()));
+            attachments.push(crate::chat::SendAttachment {
+                kind: stored.kind,
+                path,
+                staging_dir,
+            });
+        }
+        send_parts.push(crate::chat::SendPart {
+            text: part.text.clone(),
+            attachments,
+            reply_reference: part.reply_reference.clone(),
+        });
     }
-    let fallback_text = match &voice_transcript {
-        Some(transcript) if fallback_text.is_empty() => transcript.clone(),
-        Some(transcript) => format!("{transcript}\n\n{fallback_text}"),
-        None => fallback_text,
-    };
-    let outcome = match crate::chat::send_surface(&crate::chat::SurfaceSendArgs {
+    // A failed surface send keeps its uploads staged and its enrichment copies so the client can
+    // retry with the same references; a channel re-stages from its ledger payload.
+    let result = crate::chat::send_chat(&crate::chat::SendRequest {
         user: user.clone(),
         channel: channel.clone(),
-        text: request.text,
+        parts: send_parts,
         reply_to: request.reply_to,
-        idempotency_key: request.idempotency_key,
+        inbound_id,
         correlation: correlation.clone(),
-        attachments,
-        voice_transcript,
+        attachment_limit: request.attachment_limit,
+        retain_media_on_failure: matches!(
+            request.idempotency_scope,
+            crate::surface::ChatSendScope::Surface
+        ),
     })
-    .await
-    {
-        Ok(outcome) => outcome,
-        // A failed send keeps its uploads staged so the client can retry with the same references.
-        Err(error) => return Err(error),
-    };
-    let (row_id, duplicate) = match outcome {
+    .await?;
+    let (row_id, duplicate) = match result.outcome {
         crate::chat::SendOutcome::Accepted { row_id } => (row_id, false),
         crate::chat::SendOutcome::Duplicate { row_id } => (row_id, true),
     };
     // Acceptance consumed the uploads; clean them before the read-back so a failure cannot leak.
-    discard_uploads(consumed_uploads).await;
+    discard_uploads(consumed).await;
     let (message, resync) = accepted_message(
         row_id,
         &user,
@@ -329,6 +345,7 @@ async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<Surf
         correlation,
         duplicate,
         resync,
+        notices: result.notices,
     }))
 }
 
@@ -358,7 +375,7 @@ async fn accepted_message(
     }
 }
 
-/// The echo of an accepted send when its row cannot be read back: the request's text and only
+/// Echo an accepted message from the request when its row could not be read back: the text and
 /// those media references that still resolve (acceptance removes the uploads it consumed). When
 /// the row's metadata cannot be read either, the thread is unknown and the client is told to
 /// resync rather than given a guessed one.
@@ -407,87 +424,6 @@ async fn accepted_fallback(
     )
 }
 
-struct PreparedMedia {
-    voice: Option<(MediaRef, std::path::PathBuf)>,
-    attachments: Vec<crate::chat::SurfaceAttachment>,
-    consumed_uploads: Vec<(String, std::path::PathBuf)>,
-}
-
-/// Resolve the request's media references: the voice recording, the attachments, and the uploads
-/// to clean up once the message is accepted. A request refused partway keeps its uploads staged so
-/// the client can retry with the same references.
-async fn prepare_media(media: &[MediaRef]) -> Result<PreparedMedia> {
-    let mut prepared = PreparedMedia {
-        voice: None,
-        attachments: Vec::new(),
-        consumed_uploads: Vec::new(),
-    };
-    collect_media(media, &mut prepared).await?;
-    Ok(prepared)
-}
-
-async fn collect_media(media: &[MediaRef], prepared: &mut PreparedMedia) -> Result<()> {
-    for media_ref in media {
-        if !media_ref.is_head() {
-            anyhow::bail!(
-                "only uploaded media can be sent ('{}' is not a head media object)",
-                media_ref.name
-            );
-        }
-        let (stored, path) = media::resolve(&media_ref.id).await?;
-        let staging_dir = staged_dir(&path, &stored.name).await?;
-        if stored.kind == MediaKind::Voice {
-            anyhow::ensure!(
-                prepared.voice.is_none(),
-                "a message carries at most one voice recording"
-            );
-            prepared.voice = Some((stored, path));
-            continue;
-        }
-        prepared
-            .consumed_uploads
-            .push((stored.id.clone(), path.clone()));
-        prepared.attachments.push(crate::chat::SurfaceAttachment {
-            kind: stored.kind,
-            path,
-            staging_dir,
-        });
-    }
-    Ok(())
-}
-
-/// Transcribe a recording and remove it; `(transcript, early_outcome)` with an early outcome when
-/// the recording alone produced nothing (no speech or a failed transcription).
-async fn transcribe_voice(
-    voice: Option<(MediaRef, std::path::PathBuf)>,
-    has_other_content: bool,
-) -> (Option<String>, Option<ChatSendOutcome>) {
-    let Some((voice_ref, path)) = voice else {
-        return (None, None);
-    };
-    let guard = TranscribingGuard::begin();
-    let result =
-        crate::speech::transcribe_file_async(&path, crate::speech::INFERENCE_TIMEOUT).await;
-    drop(guard);
-    // A recording is never saved to the workspace: the transcript is the message.
-    crate::staging::remove_upload(&path).await;
-    media::remove_row(&voice_ref.id).await;
-    match result {
-        Ok(text) if !text.trim().is_empty() => (Some(marked_transcript(text.trim())), None),
-        Ok(_) if !has_other_content => {
-            crate::audio::voice::voice_notice(crate::audio::voice::NO_SPEECH_NOTICE).await;
-            (None, Some(ChatSendOutcome::NoSpeech))
-        }
-        Ok(_) => (None, None),
-        Err(error) => {
-            crate::speech::warn_transcription_failure("Voice transcription", &error);
-            crate::audio::voice::voice_notice(crate::audio::voice::TRANSCRIPTION_FAILED_NOTICE)
-                .await;
-            (None, Some(ChatSendOutcome::TranscriptionFailed))
-        }
-    }
-}
-
 async fn surface_message_for_row(row_id: i64, user: &str) -> Result<Option<ChatMessage>> {
     let roots = chat_media_roots(user).await?;
     let row = crate::chat::decorate(&crate::session::store().conn, &[row_id]).await?;
@@ -512,6 +448,97 @@ async fn staged_dir(path: &Path, name: &str) -> Result<String> {
         anyhow::bail!("media '{name}' is no longer available");
     }
     Ok(dir)
+}
+
+async fn archive_all_completed(
+    identity: &Identity,
+    workspace: Option<String>,
+) -> Result<SurfaceResponse> {
+    if !crate::users::is_admin(&identity.account).await {
+        return Ok(SurfaceResponse::NotAdmin);
+    }
+    let workspace = match workspace {
+        Some(name) => Some(managed_workspace(&name).await?.name),
+        None => None,
+    };
+    let count = board_store()
+        .archive_done_and_cancelled(workspace.as_deref())
+        .await?;
+    Ok(SurfaceResponse::TicketArchiveAllCompleted { count })
+}
+
+async fn active_agents(identity: &Identity) -> Result<SurfaceResponse> {
+    let viewer = crate::targets::resolve(&crate::targets::Target::Assistant {
+        account: identity.account.clone(),
+    })
+    .await?;
+    let agents = crate::active_agents::list(&viewer).await?;
+    Ok(SurfaceResponse::ActiveAgents { agents })
+}
+
+async fn board_listing(identity: &Identity) -> Result<SurfaceResponse> {
+    if !crate::users::is_admin(&identity.account).await {
+        return Ok(SurfaceResponse::NotAdmin);
+    }
+    let tickets = board_store().list_all_tickets(None, None).await?;
+    let ordered = crate::pipeline::board::BoardStore::board_display_order(&tickets);
+    let wip_stats = crate::pipeline::board::wip_workspace_stats(&ordered).await;
+    let entries = ordered
+        .into_iter()
+        .map(|ticket| {
+            let diff_stat = if ticket.phase == TicketPhase::Done {
+                match (
+                    ticket.commit_hash.as_ref(),
+                    ticket.lines_added,
+                    ticket.lines_removed,
+                ) {
+                    (Some(_), Some(added), Some(removed)) => Some(DiffStat { added, removed }),
+                    _ => None,
+                }
+            } else if ticket.phase.is_pipeline_occupied() {
+                wip_stats
+                    .get(&ticket.workspace_name)
+                    .map(|&(added, removed)| DiffStat { added, removed })
+            } else {
+                None
+            };
+            BoardListingEntry {
+                ticket: ticket.clone(),
+                diff_stat,
+            }
+        })
+        .collect();
+    Ok(SurfaceResponse::BoardListing { entries })
+}
+
+async fn log_errors(identity: &Identity, limit: usize) -> Result<SurfaceResponse> {
+    if !crate::users::is_admin(&identity.account).await {
+        return Ok(SurfaceResponse::NotAdmin);
+    }
+    let Some(store) = crate::telemetry::log_store() else {
+        anyhow::bail!("the logs store is not open");
+    };
+    let query = crate::logs::LogQuery {
+        level: Some(crate::logs::ISSUES_LEVEL_FILTER.to_string()),
+        limit: Some(limit),
+        ..crate::logs::LogQuery::default()
+    };
+    let (entries, _) = store.query(&query).await?;
+    Ok(SurfaceResponse::LogErrors { entries })
+}
+
+async fn update_request(
+    identity: &Identity,
+    origin: Option<UpdateOrigin>,
+) -> Result<SurfaceResponse> {
+    if !crate::users::is_admin(&identity.account).await {
+        return Ok(SurfaceResponse::NotAdmin);
+    }
+    let origin = origin
+        .as_ref()
+        .map(|origin| (origin.channel.as_str(), origin.reply_target.as_str()));
+    let outcome = crate::self_update::request_update(origin).await;
+    Ok(SurfaceResponse::UpdateRequest(outcome))
 }
 
 async fn board_list(filter: BoardFilter) -> Result<SurfaceResponse> {
@@ -732,6 +759,7 @@ pub(crate) async fn subscribe(request: SubscriptionRequest) -> Result<SurfaceSub
     match request.topic {
         SubscriptionTopic::Chat => subscribe_chat(request.identity).await,
         SubscriptionTopic::Board => subscribe_board().await,
+        SubscriptionTopic::ActiveAgents => subscribe_active_agents(request.identity).await,
     }
 }
 
@@ -886,6 +914,108 @@ async fn surface_chat_event(
     }
 }
 
+/// How long an active-agent burst is coalesced before the listing is recomputed; a wider window
+/// keeps heavy tool activity from re-reading the listing many times a second.
+const ACTIVE_AGENTS_COALESCE_WINDOW: std::time::Duration = std::time::Duration::from_millis(500);
+
+/// First wait before retrying a failed active-agent listing; it doubles up to
+/// [`ACTIVE_AGENTS_RETRY_CAP`] so a persistent store failure cannot hammer the store or flood the
+/// log, and the header still recovers once the store comes back.
+const ACTIVE_AGENTS_RETRY_FIRST: std::time::Duration = std::time::Duration::from_millis(500);
+const ACTIVE_AGENTS_RETRY_CAP: std::time::Duration = std::time::Duration::from_secs(60);
+
+async fn subscribe_active_agents(identity: Identity) -> Result<SurfaceSubscription, String> {
+    crate::runtime_events::init_runtime_event_tx();
+    let mut agents_rx = crate::runtime_events::ACTIVE_AGENTS_EVENTS
+        .get()
+        .expect("runtime events are initialised above")
+        .subscribe();
+    let viewer = crate::targets::resolve(&crate::targets::Target::Assistant {
+        account: identity.account.clone(),
+    })
+    .await
+    .map_err(|e| format!("{e:#}"))?;
+    let agents = crate::active_agents::list(&viewer)
+        .await
+        .map_err(|e| format!("{e:#}"))?;
+    let snapshot = SurfaceSnapshot::ActiveAgents(ActiveAgentsSnapshot {
+        agents: agents.clone(),
+    });
+    let (tx, rx) = tokio::sync::mpsc::channel::<SurfaceEvent>(64);
+    tokio::spawn(async move {
+        let mut last = agents;
+        loop {
+            tokio::select! {
+                () = tx.closed() => break,
+                event = agents_rx.recv() => match event {
+                    Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
+                },
+            }
+            // Coalesce a burst into one recomputation: a fixed window from the first event, so a
+            // sustained stream cannot starve the subscriber.
+            let deadline = tokio::time::Instant::now() + ACTIVE_AGENTS_COALESCE_WINDOW;
+            let mut closed = false;
+            loop {
+                tokio::select! {
+                    biased;
+                    () = tx.closed() => {
+                        closed = true;
+                        break;
+                    }
+                    () = tokio::time::sleep_until(deadline) => break,
+                    event = agents_rx.recv() => match event {
+                        Ok(()) | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                            closed = true;
+                            break;
+                        }
+                    },
+                }
+            }
+            if closed {
+                break;
+            }
+            let mut retry = ACTIVE_AGENTS_RETRY_FIRST;
+            let mut warned = false;
+            let current = loop {
+                match crate::active_agents::list(&viewer).await {
+                    Ok(current) => break Some(current),
+                    Err(error) => {
+                        if !warned {
+                            tracing::warn!(%error, "surface: could not list active agents");
+                            warned = true;
+                        }
+                        tokio::select! {
+                            biased;
+                            () = tx.closed() => break None,
+                            () = tokio::time::sleep(retry) => {}
+                        }
+                        retry = (retry * 2).min(ACTIVE_AGENTS_RETRY_CAP);
+                    }
+                }
+            };
+            let Some(current) = current else {
+                break;
+            };
+            if current != last {
+                last = current.clone();
+                if tx
+                    .send(SurfaceEvent::ActiveAgents { agents: current })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        }
+    });
+    Ok(SurfaceSubscription {
+        snapshot,
+        events: receiver_stream(rx),
+    })
+}
+
 async fn subscribe_board() -> Result<SurfaceSubscription, String> {
     let sender = crate::db::cdc::ticket_sender();
     let mut rx = sender.subscribe();
@@ -964,6 +1094,8 @@ fn receiver_stream(rx: tokio::sync::mpsc::Receiver<SurfaceEvent>) -> SurfaceEven
 mod tests {
     use super::*;
     use crate::surface::request::{Identity, SurfaceOp, SurfaceRequest};
+    use crate::surface::types::ChatSendPart;
+    use crate::surface::types::MediaKind;
     use crate::surface::types::MediaUpload;
 
     async fn call(op: SurfaceOp) -> Result<SurfaceResponse, String> {
@@ -972,6 +1104,28 @@ mod tests {
             op,
         })
         .await
+    }
+
+    async fn call_as(account: &str, op: SurfaceOp) -> Result<SurfaceResponse, String> {
+        handle(SurfaceRequest {
+            identity: Identity {
+                account: account.to_string(),
+            },
+            op,
+        })
+        .await
+    }
+
+    /// One text-and-media part with no reply context.
+    fn text_send(text: &str, media: Vec<MediaRef>) -> ChatSendRequest {
+        ChatSendRequest {
+            parts: vec![ChatSendPart {
+                text: text.to_string(),
+                media,
+                ..ChatSendPart::default()
+            }],
+            ..ChatSendRequest::default()
+        }
     }
 
     #[tokio::test]
@@ -1024,28 +1178,51 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn voice_failure_keeps_attachment_uploads_for_retry() {
+    async fn voice_failure_still_delivers_the_recording_and_notifies() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let voice = upload_ref(MediaKind::Voice, "voice.wav", b"not audio").await;
         let attachment = upload_ref(MediaKind::File, "note.txt", b"hello").await;
-        let outcome = call(SurfaceOp::ChatSend(ChatSendRequest {
-            text: "look".to_string(),
-            media: vec![voice.clone(), attachment.clone()],
-            ..ChatSendRequest::default()
-        }))
+        let outcome = call(SurfaceOp::ChatSend(text_send(
+            "look",
+            vec![voice.clone(), attachment.clone()],
+        )))
         .await
         .expect("send");
-        assert!(matches!(
-            outcome,
-            SurfaceResponse::ChatSend(ChatSendOutcome::TranscriptionFailed)
-        ));
+        let SurfaceResponse::ChatSend(ChatSendOutcome::Accepted {
+            message, notices, ..
+        }) = outcome
+        else {
+            panic!("the message still arrives with the recording");
+        };
+        assert!(!notices.is_empty(), "the failure notice is delivered");
+        let voice_ref = message
+            .parts
+            .iter()
+            .flat_map(|part| part.media.iter())
+            .find(|media| media.kind == MediaKind::Voice)
+            .unwrap_or_else(|| {
+                panic!(
+                    "the voice reference stays in the message: {}",
+                    message.plain_text()
+                )
+            });
+        let (_, saved_path) = media::resolve(&voice_ref.id)
+            .await
+            .expect("the saved recording");
         assert!(
-            media::resolve(&attachment.id).await.is_ok(),
-            "the attachment upload stays staged so the composer can retry"
+            saved_path
+                .components()
+                .any(|component| component.as_os_str() == crate::users::VOICE_MESSAGES_DIR),
+            "the recording is saved in voice-messages: {}",
+            saved_path.display()
+        );
+        assert!(
+            media::resolve(&attachment.id).await.is_err(),
+            "the attachment upload is consumed on acceptance"
         );
         assert!(
             media::resolve(&voice.id).await.is_err(),
-            "the recording is consumed and removed"
+            "the recording upload is consumed after saving"
         );
     }
 
@@ -1144,12 +1321,16 @@ mod tests {
         };
         let send = || {
             SurfaceOp::ChatSend(ChatSendRequest {
-                text: "here you go".to_string(),
-                media: vec![media.clone()],
+                parts: vec![ChatSendPart {
+                    text: "here you go".to_string(),
+                    media: vec![media.clone()],
+                    ..ChatSendPart::default()
+                }],
                 reply_to: None,
                 idempotency_key: Some("key-1".to_string()),
                 channel: Some("gui".to_string()),
                 correlation: Some("corr-1".to_string()),
+                ..ChatSendRequest::default()
             })
         };
         let SurfaceResponse::ChatSend(ChatSendOutcome::Accepted {
@@ -1157,6 +1338,7 @@ mod tests {
             correlation,
             duplicate,
             resync,
+            notices: _,
         }) = call(send()).await.expect("send")
         else {
             panic!("accepted");
@@ -1184,6 +1366,37 @@ mod tests {
         };
         assert!(duplicate);
         assert_eq!(again.id, message.id);
+        let SurfaceResponse::MediaUpload(fresh) = call(SurfaceOp::MediaUpload(MediaUpload {
+            kind: MediaKind::File,
+            name: "fresh.txt".to_string(),
+            mime: None,
+            bytes: b"fresh".to_vec(),
+        }))
+        .await
+        .expect("fresh upload") else {
+            panic!("upload");
+        };
+        let SurfaceResponse::ChatSend(ChatSendOutcome::Accepted { duplicate, .. }) =
+            call(SurfaceOp::ChatSend(ChatSendRequest {
+                parts: vec![ChatSendPart {
+                    text: "here you go".to_string(),
+                    media: vec![fresh.clone()],
+                    ..ChatSendPart::default()
+                }],
+                idempotency_key: Some("key-1".to_string()),
+                channel: Some("gui".to_string()),
+                ..ChatSendRequest::default()
+            }))
+            .await
+            .expect("duplicate with fresh media")
+        else {
+            panic!("accepted duplicate");
+        };
+        assert!(duplicate);
+        assert!(
+            media::resolve(&fresh.id).await.is_err(),
+            "a duplicate send discards the fresh upload it arrived with"
+        );
         let SurfaceResponse::ChatHistory { messages } = call(SurfaceOp::ChatHistory {
             query: ChatHistoryQuery::default(),
         })
@@ -1196,6 +1409,62 @@ mod tests {
             !message.plain_text().contains('/'),
             "plain text carries labels, not paths: {}",
             message.plain_text()
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_surface_send_keeps_upload_and_copy_for_retry() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = format!("retry-{}.txt", crate::generate_id());
+        let SurfaceResponse::MediaUpload(media) = call(SurfaceOp::MediaUpload(MediaUpload {
+            kind: MediaKind::File,
+            name: name.clone(),
+            mime: None,
+            bytes: b"hello".to_vec(),
+        }))
+        .await
+        .expect("upload") else {
+            panic!("upload");
+        };
+        let key = format!("retry-{}", crate::generate_id());
+        let send = || {
+            SurfaceOp::ChatSend(ChatSendRequest {
+                parts: vec![ChatSendPart {
+                    text: "retry me".to_string(),
+                    media: vec![media.clone()],
+                    ..ChatSendPart::default()
+                }],
+                idempotency_key: Some(key.clone()),
+                channel: Some("gui".to_string()),
+                ..ChatSendRequest::default()
+            })
+        };
+        crate::util::test::fail_next_store_ops("chat_send", 1);
+        assert!(call(send()).await.is_err(), "the first send fails");
+        let (_, path) = media::resolve(&media.id)
+            .await
+            .expect("the upload stays usable");
+        assert!(path.exists(), "the staged upload survives a failed send");
+        let uploads = crate::users::resolve_workspace_for_user_name(crate::users::ADMIN_USER_NAME)
+            .as_path()
+            .join(crate::users::UPLOADS_DIR);
+        let copy_prefix = name.trim_end_matches(".txt");
+        let copy_kept = std::fs::read_dir(&uploads).is_ok_and(|entries| {
+            entries
+                .filter_map(Result::ok)
+                .any(|entry| entry.file_name().to_string_lossy().starts_with(copy_prefix))
+        });
+        assert!(copy_kept, "the enrichment copy survives a failed send");
+
+        let SurfaceResponse::ChatSend(ChatSendOutcome::Accepted { duplicate, .. }) =
+            call(send()).await.expect("the retry is accepted")
+        else {
+            panic!("accepted");
+        };
+        assert!(!duplicate);
+        assert!(
+            media::resolve(&media.id).await.is_err(),
+            "acceptance consumes the upload"
         );
     }
 
@@ -1261,12 +1530,15 @@ mod tests {
         crate::runtime_events::init_runtime_event_tx();
         let SurfaceResponse::ChatSend(ChatSendOutcome::Accepted { message: sent, .. }) =
             call(SurfaceOp::ChatSend(ChatSendRequest {
-                text: "snapshot hello".to_string(),
-                media: Vec::new(),
+                parts: vec![ChatSendPart {
+                    text: "snapshot hello".to_string(),
+                    ..ChatSendPart::default()
+                }],
                 reply_to: None,
                 idempotency_key: None,
                 channel: Some("gui".to_string()),
                 correlation: None,
+                ..ChatSendRequest::default()
             }))
             .await
             .expect("send")
@@ -1331,7 +1603,7 @@ mod tests {
             SurfaceEvent::ChatTyping { typing: true }
         ));
 
-        let guard = TranscribingGuard::begin();
+        let guard = crate::channels::TranscribingGuard::begin();
         match next_event(&mut subscription.events).await {
             SurfaceEvent::VoiceStatus { availability } => assert!(availability.transcribing),
             other => panic!("expected a voice status event, got {other:?}"),
@@ -1385,12 +1657,9 @@ mod tests {
         })
         .await
         .expect("chat subscription");
-        let root = match call(SurfaceOp::ChatSend(ChatSendRequest {
-            text: "root".to_string(),
-            ..ChatSendRequest::default()
-        }))
-        .await
-        .expect("send root")
+        let root = match call(SurfaceOp::ChatSend(text_send("root", Vec::new())))
+            .await
+            .expect("send root")
         {
             SurfaceResponse::ChatSend(ChatSendOutcome::Accepted { message, .. }) => message,
             other => panic!("expected an accepted send, got {other:?}"),
@@ -1401,9 +1670,8 @@ mod tests {
         assert_eq!(message.finished_at, root.finished_at);
 
         let reply = match call(SurfaceOp::ChatSend(ChatSendRequest {
-            text: "reply".to_string(),
             reply_to: Some(root.id),
-            ..ChatSendRequest::default()
+            ..text_send("reply", Vec::new())
         }))
         .await
         .expect("send reply")
@@ -1420,15 +1688,7 @@ mod tests {
         );
 
         let user = Identity::admin().account;
-        let workspace = crate::users::personal_workspace_name(&user);
-        crate::channels::broadcast_and_persist_agent_response(
-            &user,
-            "gui",
-            "notice",
-            &workspace,
-            Some(root.id),
-        )
-        .await;
+        crate::channels::post_notice(&user, "gui", "notice", Some(root.id)).await;
         let message = next_chat_message(&mut subscription.events).await;
         assert!(
             message.finished_at.is_some(),
@@ -1451,20 +1711,16 @@ mod tests {
     async fn accepted_fallback_drops_consumed_media_and_uses_thread_root() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let _ = crate::CHAT_BROADCAST.get_or_init(|| tokio::sync::broadcast::channel(256).0);
-        let root = match call(SurfaceOp::ChatSend(ChatSendRequest {
-            text: "root".to_string(),
-            ..ChatSendRequest::default()
-        }))
-        .await
-        .expect("send root")
+        let root = match call(SurfaceOp::ChatSend(text_send("root", Vec::new())))
+            .await
+            .expect("send root")
         {
             SurfaceResponse::ChatSend(ChatSendOutcome::Accepted { message, .. }) => message,
             other => panic!("expected an accepted send, got {other:?}"),
         };
         let child = match call(SurfaceOp::ChatSend(ChatSendRequest {
-            text: "child".to_string(),
             reply_to: Some(root.id),
-            ..ChatSendRequest::default()
+            ..text_send("child", Vec::new())
         }))
         .await
         .expect("send child")
@@ -1579,6 +1835,58 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn active_agents_subscription_delivers_snapshot_and_live_changes() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        crate::runtime_events::init_runtime_event_tx();
+        let (_dir, ws) = crate::util::test::temp_workspace(&[]);
+        let subscription = subscribe(SubscriptionRequest {
+            identity: Identity::admin(),
+            topic: SubscriptionTopic::ActiveAgents,
+        })
+        .await
+        .expect("active-agents subscription");
+        let snapshot = subscription
+            .snapshot
+            .into_active_agents()
+            .expect("active-agents snapshot");
+        let branch = crate::targets::resolve(&crate::targets::Target::Branch {
+            branch: "live-refresh".to_string(),
+            workspace: ws.name.clone(),
+            account: crate::users::ADMIN_USER_NAME.to_string(),
+            generated: false,
+        })
+        .await
+        .expect("branch conversation");
+        assert!(
+            snapshot
+                .agents
+                .iter()
+                .all(|agent| agent.agent_id != branch.id),
+            "the agent is not in the snapshot before it starts"
+        );
+        let mut events = subscription.events;
+        let _run = crate::util::test::RunningAgent::register(
+            &branch.id,
+            crate::Role::Worker,
+            &ws,
+            crate::work_unit::WorkUnit::Branch {
+                id: branch.id.clone(),
+                label: branch.name.clone(),
+            },
+        );
+        let event = next_event(&mut events).await;
+        let SurfaceEvent::ActiveAgents { agents } = event else {
+            panic!("expected an active-agents event, got {event:?}");
+        };
+        let agent = agents
+            .iter()
+            .find(|agent| agent.agent_id == branch.id)
+            .unwrap_or_else(|| panic!("the started agent is listed: {agents:?}"));
+        assert_eq!(agent.role_token, "worker");
+        assert_eq!(agent.branch.as_deref(), Some("live-refresh"));
+    }
+
+    #[tokio::test]
     async fn ticket_transition_archive_and_commit_surfaces_succeed() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let (_dir, repo) = crate::util::test::init_temp_repo();
@@ -1686,7 +1994,7 @@ mod tests {
             crate::util::test::make_ticket(board, &ws, "cancelled ticket", TicketPhase::Cancelled)
                 .await;
         let SurfaceResponse::TicketArchiveAllCompleted { count } =
-            call(SurfaceOp::TicketArchiveAllCompleted)
+            call(SurfaceOp::TicketArchiveAllCompleted { workspace: None })
                 .await
                 .expect("archive all")
         else {
@@ -1788,11 +2096,10 @@ mod tests {
             modified: 0,
             source: crate::surface::MediaSource::Head,
         };
-        let error = call(SurfaceOp::ChatSend(ChatSendRequest {
-            text: "look".to_string(),
-            media: vec![attachment.clone(), missing],
-            ..ChatSendRequest::default()
-        }))
+        let error = call(SurfaceOp::ChatSend(text_send(
+            "look",
+            vec![attachment.clone(), missing],
+        )))
         .await
         .expect_err("the send is refused");
         assert!(error.contains("no media with id"), "{error}");
@@ -1824,5 +2131,101 @@ mod tests {
         .await
         .expect_err("an option-shaped hash is refused");
         assert!(error.contains("invalid commit hash"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn command_operations_enforce_admin_workspace_filter_and_log_store() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let guest = "surface_cmd_guest";
+        crate::users::store()
+            .add_user(guest)
+            .await
+            .expect("guest account");
+
+        for op in [
+            SurfaceOp::BoardListing,
+            SurfaceOp::TicketArchiveAllCompleted { workspace: None },
+            SurfaceOp::LogErrors { limit: 3 },
+            SurfaceOp::UpdateRequest { origin: None },
+        ] {
+            let response = call_as(guest, op).await.expect("typed refusal");
+            assert!(
+                matches!(response, SurfaceResponse::NotAdmin),
+                "a non-admin gets the typed refusal: {response:?}"
+            );
+        }
+
+        let path =
+            crate::util::test::test_root().join(format!("surface_cmd_ws_{}", crate::generate_id()));
+        let name = format!("surface_cmd_ws_{}", crate::generate_id());
+        let ws =
+            crate::util::test::create_test_workspace(path.to_string_lossy().as_ref(), &name).await;
+        let board = board_store();
+        let done = crate::util::test::make_ticket(board, &ws, "done", TicketPhase::Done).await;
+        let cancelled =
+            crate::util::test::make_ticket(board, &ws, "cancelled", TicketPhase::Cancelled).await;
+        let other_path = crate::util::test::test_root()
+            .join(format!("surface_cmd_other_{}", crate::generate_id()));
+        let other_name = format!("surface_cmd_other_{}", crate::generate_id());
+        let other_ws = crate::util::test::create_test_workspace(
+            other_path.to_string_lossy().as_ref(),
+            &other_name,
+        )
+        .await;
+        let other_done =
+            crate::util::test::make_ticket(board, &other_ws, "other done", TicketPhase::Done).await;
+
+        let SurfaceResponse::TicketArchiveAllCompleted { count } =
+            call(SurfaceOp::TicketArchiveAllCompleted {
+                workspace: Some(ws.name.clone()),
+            })
+            .await
+            .expect("archive workspace")
+        else {
+            panic!("archive workspace");
+        };
+        assert!(count >= 2);
+        assert!(board.get_ticket(&done).await.unwrap().unwrap().is_archived);
+        assert!(
+            board
+                .get_ticket(&cancelled)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_archived
+        );
+        assert!(
+            !board
+                .get_ticket(&other_done)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_archived,
+            "another workspace's ticket stays"
+        );
+        call(SurfaceOp::TicketArchiveAllCompleted {
+            workspace: Some("no_such_workspace".to_string()),
+        })
+        .await
+        .expect_err("an unknown workspace is refused");
+
+        let SurfaceResponse::BoardListing { entries } =
+            call(SurfaceOp::BoardListing).await.expect("board listing")
+        else {
+            panic!("board listing");
+        };
+        assert!(entries.iter().any(|entry| entry.ticket.id == other_done));
+
+        let error = call(SurfaceOp::LogErrors { limit: 3 })
+            .await
+            .expect_err("no log store open");
+        assert_eq!(error, "the logs store is not open");
+
+        let SurfaceResponse::ActiveAgents { agents } =
+            call(SurfaceOp::ActiveAgents).await.expect("active agents")
+        else {
+            panic!("active agents");
+        };
+        assert!(agents.is_empty());
     }
 }

@@ -8,6 +8,7 @@
 //! present, else `reply_to`) to a root.
 
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 
 use anyhow::{Context as _, Result};
 use serde_json::Value;
@@ -529,10 +530,27 @@ pub(crate) struct SendArgs {
     pub idempotency_key: Option<String>,
 }
 
-/// The inbound dedup key of a `chat_api` send: the direction is part of the key so the same key
-/// for `as` and `to` never collides.
-fn inbound_key(direction: &str, account: &str, key: &str) -> String {
-    format!("inbound:chat_api:{account}:{direction}:{key}")
+/// The inbound dedup key of a `chat send to`: direction `to` keeps it apart from the surface's
+/// `send as` keys.
+fn send_to_inbound_key(account: &str, key: &str) -> String {
+    format!("inbound:{CHANNEL_CHAT_API}:{account}:to:{key}")
+}
+
+/// The inbound identity of a local surface send (`gui`, `voice`, `chat_api`): direction `as` keeps
+/// it apart from `send to` and from every channel's own intake key.
+#[must_use]
+pub(crate) fn surface_inbound_id(account: &str, key: &str) -> String {
+    format!("inbound:{CHANNEL_CHAT_API}:{account}:as:{key}")
+}
+
+/// The inbound identity of one channel send: `inbound:<channel>:<intake_account>:<key>`, the
+/// channel's own composite intake key (an empty scope when the channel has no ledger account).
+#[must_use]
+pub(crate) fn channel_inbound_id(channel: &str, intake_account: Option<&str>, key: &str) -> String {
+    format!(
+        "inbound:{channel}:{}:{key}",
+        intake_account.unwrap_or_default()
+    )
 }
 
 /// Look up a row already accepted under `inbound_id`.
@@ -567,12 +585,6 @@ async fn insert_or_duplicate_tx(
     Ok(SendOutcome::Duplicate {
         row_id: row.get::<i64>(0)?,
     })
-}
-
-/// The row already accepted under the surface's idempotency key for `user`, if any.
-pub(crate) async fn accepted_row_for_key(user: &str, key: &str) -> Result<Option<i64>> {
-    let conn = &crate::session::store().conn;
-    row_by_inbound(conn, &inbound_key("as", user, key)).await
 }
 
 /// Refuse a `--reply-to` that is not a visible row of `user`'s chat.
@@ -719,57 +731,21 @@ pub(crate) async fn finish_accepted(
     agent_messages::wake(conv_id);
 }
 
-/// The shared preamble of `send as` / `send to`: the text and account checks, the inbound dedup
-/// lookup and the `--reply-to` check.
-enum SendPrep {
-    Ready {
-        inbound_id: Option<String>,
-        reply_to: Option<i64>,
-    },
-    /// The idempotency key was already accepted in this direction and account.
-    Duplicate(i64),
-}
-
-impl SendPrep {
-    /// The inbound id and the validated reply target, or the duplicate outcome for a repeated key.
-    fn into_parts(self) -> std::result::Result<(Option<String>, Option<i64>), SendOutcome> {
-        match self {
-            Self::Duplicate(row_id) => Err(SendOutcome::Duplicate { row_id }),
-            Self::Ready {
-                inbound_id,
-                reply_to,
-            } => Ok((inbound_id, reply_to)),
-        }
-    }
-}
-
-async fn prepare_send(args: &SendArgs, direction: &str) -> Result<SendPrep> {
+/// `mahbot chat send to`: a row to the user from `system` (`channel = chat_api`), terminal at once.
+pub(crate) async fn send_to(args: &SendArgs) -> Result<SendOutcome> {
+    anyhow::ensure!(!args.text.trim().is_empty(), "the message is empty");
     require_account(&args.user).await?;
     let conn = &crate::session::store().conn;
     let inbound_id = args
         .idempotency_key
         .as_deref()
-        .map(|key| inbound_key(direction, &args.user, key));
+        .map(|key| send_to_inbound_key(&args.user, key));
     if let Some(id) = inbound_id.as_deref()
         && let Some(row_id) = row_by_inbound(conn, id).await?
     {
-        return Ok(SendPrep::Duplicate(row_id));
+        return Ok(SendOutcome::Duplicate { row_id });
     }
     let reply_to = validate_reply_to(conn, &args.user, args.reply_to).await?;
-    Ok(SendPrep::Ready {
-        inbound_id,
-        reply_to,
-    })
-}
-
-/// `mahbot chat send to`: a row to the user from `system` (`channel = chat_api`), terminal at once.
-pub(crate) async fn send_to(args: &SendArgs) -> Result<SendOutcome> {
-    anyhow::ensure!(!args.text.trim().is_empty(), "the message is empty");
-    let (inbound_id, reply_to) = match prepare_send(args, "to").await?.into_parts() {
-        Ok(parts) => parts,
-        Err(outcome) => return Ok(outcome),
-    };
-    let conn = &crate::session::store().conn;
     let user = args.user.clone();
     let text = args.text.clone();
     let outcome = crate::db::write_tx(conn, move |tx| {
@@ -794,15 +770,21 @@ pub(crate) async fn send_to(args: &SendArgs) -> Result<SendOutcome> {
     };
     match agent_messages::get(conn, row_id).await {
         Ok(Some(row)) => {
-            broadcast_row(
-                &row,
-                &args.user,
-                &args.text,
-                crate::ChatDirection::System,
-                None,
-                None,
-            );
-            let (arrived, lost, refs) = deliver_to_user_channels(&args.user, &args.text, &[]).await;
+            let (arrived, lost, refs) =
+                crate::channels::deliver_row(crate::channels::RowDelivery {
+                    message_id: row_id,
+                    user: &args.user,
+                    text: &args.text,
+                    channel: CHANNEL_CHAT_API,
+                    status: row.status.as_str(),
+                    direction: crate::ChatDirection::System,
+                    role: None,
+                    correlation: None,
+                    reply_to: row.reply_to,
+                    timestamp: &row.created_at,
+                    workspaces: &[],
+                })
+                .await;
             append_channel_refs(row_id, refs).await;
             crate::agent::conversation_loop::announce_media_failures(&args.user, arrived, lost)
                 .await;
@@ -813,227 +795,235 @@ pub(crate) async fn send_to(args: &SendArgs) -> Result<SendOutcome> {
     Ok(SendOutcome::Accepted { row_id })
 }
 
-/// One staged attachment of a surface send: the uploaded head media object's staged file.
-pub(crate) struct SurfaceAttachment {
+/// One resolved attachment of a chat send: a head media object's staged file.
+pub(crate) struct SendAttachment {
     pub kind: crate::surface::MediaKind,
     pub path: std::path::PathBuf,
     /// The staging directory name the file sits in (`attachment_dirs`).
     pub staging_dir: String,
 }
 
-/// One surface chat send: the single path for both the GUI and the CLI.
-pub(crate) struct SurfaceSendArgs {
-    pub user: String,
-    /// The origin channel (`gui`, `chat_api`): decides the row's channel and mirroring.
-    pub channel: String,
+/// One part of a chat send: its text, its resolved attachments, and the channel's quoted reply
+/// reference.
+pub(crate) struct SendPart {
     pub text: String,
-    pub reply_to: Option<i64>,
-    pub idempotency_key: Option<String>,
-    /// Echoed in the live event so the subscriber reconciles its optimistic bubble.
-    pub correlation: Option<String>,
-    pub attachments: Vec<SurfaceAttachment>,
-    /// The dictated transcript, already marked, when the send carried a voice recording.
-    pub voice_transcript: Option<String>,
+    pub attachments: Vec<SendAttachment>,
+    pub reply_reference: Option<ReplyReference>,
 }
 
-/// The surface's single chat send: enrich the text, uploaded attachments and dictated transcript
-/// exactly as channel intake does, durably accept the row and broadcast/mirror it. Returns the
-/// durable row id (or the already-accepted row for a repeated idempotency key).
-#[expect(clippy::too_many_lines)]
-pub(crate) async fn send_surface(args: &SurfaceSendArgs) -> Result<SendOutcome> {
-    let attachments: Vec<&SurfaceAttachment> = args.attachments.iter().collect();
-    let markers = attachments
-        .iter()
-        .map(|attachment| {
-            let token = attachment
-                .kind
-                .marker()
-                .map_or("FILE", crate::channels::MediaMarkerKind::token);
-            format!("[{token}:{}]", attachment.path.display())
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let blocks: Vec<&str> = [
-        args.voice_transcript.as_deref(),
-        (!markers.is_empty()).then_some(markers.as_str()),
-        (!args.text.is_empty()).then_some(args.text.as_str()),
-    ]
-    .into_iter()
-    .flatten()
-    .filter(|block| !block.is_empty())
-    .collect();
-    anyhow::ensure!(!blocks.is_empty(), "the message is empty");
-    let raw_text = blocks.join("\n\n");
-    anyhow::ensure!(!raw_text.trim().is_empty(), "the message is empty");
+/// One unified chat send: the single write path for the GUI, the CLI, channels and wake-word.
+pub(crate) struct SendRequest {
+    pub user: String,
+    /// The origin channel (`gui`, `chat_api`, `voice`, a transport's name).
+    pub channel: String,
+    pub parts: Vec<SendPart>,
+    pub reply_to: Option<i64>,
+    /// The fully-qualified inbound id derived from the caller's idempotency key, if any.
+    pub inbound_id: Option<String>,
+    pub correlation: Option<String>,
+    pub attachment_limit: Option<u64>,
+    /// Whether a failed send leaves the media it consumed in place (a surface client retries with
+    /// the same references) rather than discarding the copies enrichment made (a channel re-stages
+    /// from its ledger payload).
+    pub retain_media_on_failure: bool,
+}
 
-    let (inbound_id, reply_to) = match prepare_send(
-        &SendArgs {
-            user: args.user.clone(),
-            text: args.text.clone(),
-            reply_to: args.reply_to,
-            idempotency_key: args.idempotency_key.clone(),
-        },
-        "as",
-    )
-    .await?
-    .into_parts()
-    {
-        Ok(parts) => parts,
-        Err(outcome) => return Ok(outcome),
-    };
+/// What one unified send produced.
+pub(crate) struct SendResult {
+    pub outcome: SendOutcome,
+    /// Enrichment notices for the sender, already persisted and broadcast head-side.
+    pub notices: Vec<String>,
+}
 
+/// The row already accepted under `inbound_id`, if any.
+pub(crate) async fn accepted_row_for_inbound(inbound_id: &str) -> Result<Option<i64>> {
     let conn = &crate::session::store().conn;
-    let workspace = crate::users::resolve_workspace_for_user_name(&args.user);
-    let mut msg = ChannelMessage::new(&args.user, &args.channel, raw_text.clone());
-    msg.workspace = workspace.name.clone();
-    msg.reply_to_row = reply_to;
-    let mut dirs: Vec<String> = Vec::new();
-    for attachment in &attachments {
-        if !dirs.contains(&attachment.staging_dir) {
-            dirs.push(attachment.staging_dir.clone());
+    row_by_inbound(conn, inbound_id).await
+}
+
+/// Remove the workspace copies enrichment saved when the send did not accept the message.
+async fn remove_created_copies(paths: &[PathBuf]) {
+    for path in paths {
+        if let Err(error) = tokio::fs::remove_file(path).await
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %path.display(),
+                %error,
+                "Failed to remove a send's saved copy"
+            );
         }
     }
-    msg.attachment_dirs = dirs;
-    let enriched = crate::channels::enrich_message(&mut msg, Some(workspace.as_path())).await;
-    let display_enriched = msg
-        .display_content
-        .clone()
-        .unwrap_or_else(|| msg.content.clone());
-    let bubble = if display_enriched == raw_text {
-        raw_text.clone()
-    } else {
-        crate::util::strip_data_uris(&display_enriched)
-    };
-    let mut links = crate::channels::LinkBudget::per_message();
-    let part = crate::channels::prepare_part(
-        &mut msg,
-        &raw_text,
-        bubble.clone(),
-        &mut links,
-        enriched.model,
-    )
-    .await;
-    let work = crate::channels::incoming_work(std::slice::from_ref(&part));
+}
 
+/// Remove the workspace copies enrichment made when a failed send leaves nothing for the sender to
+/// retry with.
+async fn discard_failed_copies(args: &SendRequest, created: &[PathBuf]) {
+    if !args.retain_media_on_failure {
+        remove_created_copies(created).await;
+    }
+}
+
+/// The unified chat send: enrich every part (attachments, media, audio, voice), durably accept the
+/// row, broadcast/mirror it and post the enrichment notices. The single write path for every
+/// sender.
+#[expect(clippy::too_many_lines)]
+pub(crate) async fn send_chat(args: &SendRequest) -> Result<SendResult> {
+    let workspace = crate::users::resolve_workspace_for_user_name(&args.user);
+    let personal = crate::users::personal_workspace_name(&args.user);
+    let conn = &crate::session::store().conn;
+    // A reply target must be a visible row of this user's chat; refuse before enrichment consumes
+    // or moves any staged media.
+    let reply_to_row = validate_reply_to(conn, &args.user, args.reply_to).await?;
+    let mut links = crate::channels::LinkBudget::per_message();
+    let mut incoming_parts = Vec::with_capacity(args.parts.len());
+    let mut pending_notices: Vec<String> = Vec::new();
+    let mut created_copies: Vec<PathBuf> = Vec::new();
+    let mut raw_parts = Vec::with_capacity(args.parts.len());
+    for part in &args.parts {
+        let markers = part
+            .attachments
+            .iter()
+            .map(|attachment| {
+                let token = attachment.kind.marker().token();
+                format!("[{token}:{}]", attachment.path.display())
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        let blocks: Vec<&str> = [
+            (!markers.is_empty()).then_some(markers.as_str()),
+            (!part.text.is_empty()).then_some(part.text.as_str()),
+        ]
+        .into_iter()
+        .flatten()
+        .filter(|block| !block.is_empty())
+        .collect();
+        let raw = blocks.join("\n\n");
+        if raw.trim().is_empty() {
+            continue;
+        }
+        raw_parts.push(raw.clone());
+        let mut msg = ChannelMessage::new(&args.user, &args.channel, raw.clone());
+        msg.workspace = workspace.name.clone();
+        msg.attachment_limit = args.attachment_limit;
+        msg.reply_reference = part.reply_reference.clone();
+        let mut dirs: Vec<String> = Vec::new();
+        for attachment in &part.attachments {
+            if !dirs.contains(&attachment.staging_dir) {
+                dirs.push(attachment.staging_dir.clone());
+            }
+        }
+        msg.attachment_dirs = dirs;
+        let enriched = crate::channels::enrich_message(&mut msg, Some(workspace.as_path())).await;
+        let display_enriched = msg
+            .display_content
+            .clone()
+            .unwrap_or_else(|| msg.content.clone());
+        let display = if display_enriched == raw {
+            raw.clone()
+        } else {
+            crate::util::strip_data_uris(&display_enriched)
+        };
+        pending_notices.extend(enriched.notices);
+        created_copies.extend(enriched.created);
+        incoming_parts.push(
+            crate::channels::prepare_part(&mut msg, &raw, display, &mut links, enriched.model)
+                .await,
+        );
+    }
+    anyhow::ensure!(!incoming_parts.is_empty(), "the message is empty");
+    let content = raw_parts
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(crate::channels::GROUP_PART_SEPARATOR);
+    let work = crate::channels::incoming_work(&incoming_parts);
+
+    #[cfg(test)]
+    if crate::util::test::take_store_failure("chat_send") {
+        discard_failed_copies(args, &created_copies).await;
+        anyhow::bail!("injected chat send failure");
+    }
+
+    let inbound_id = args.inbound_id.clone();
     let user = args.user.clone();
     let channel = args.channel.clone();
-    let inbound_id_for_tx = inbound_id.clone();
-    let raw_for_tx = raw_text.clone();
-    let (conv_id, outcome) = crate::db::write_tx(conn, move |tx| {
+    let personal_tx = personal.clone();
+    let content_tx = content.clone();
+    let inbound_id_tx = inbound_id.clone();
+    let work_tx = work;
+    let written = crate::db::write_tx(conn, move |tx| {
         let user = user.clone();
         let channel = channel.clone();
-        let inbound_id = inbound_id_for_tx.clone();
-        let raw = raw_for_tx.clone();
-        let work = work.clone();
+        let personal = personal_tx.clone();
+        let content = content_tx.clone();
+        let inbound_id = inbound_id_tx.clone();
+        let work = work_tx.clone();
         Box::pin(async move {
             let assistant = agent_messages::assistant_conversation_tx(tx, &user).await?;
             let message = NewMessage::new(
                 assistant.id.clone(),
                 agent_messages::user_sender(&user),
-                raw,
+                content,
             )
             .request(true)
-            .workspace(crate::users::personal_workspace_name(&user))
+            .workspace(personal)
             .account(user.as_str())
             .channel(channel)
             .work(work)
-            .reply_to(reply_to)
+            .reply_to(reply_to_row)
             .inbound_id(inbound_id.clone());
             let outcome = insert_or_duplicate_tx(tx, &message, inbound_id.as_deref()).await?;
             Ok::<(String, SendOutcome), anyhow::Error>((assistant.id, outcome))
         })
     })
-    .await?;
-    let SendOutcome::Accepted { row_id } = outcome else {
-        return Ok(outcome);
+    .await;
+    let (conv_id, outcome) = match written {
+        Ok(result) => result,
+        Err(error) => {
+            discard_failed_copies(args, &created_copies).await;
+            return Err(error);
+        }
     };
-    let mut mirror_msg = ChannelMessage::new(&args.user, &args.channel, raw_text);
-    mirror_msg.workspace = crate::users::personal_workspace_name(&args.user);
+    let row_id = match outcome {
+        SendOutcome::Duplicate { .. } => {
+            remove_created_copies(&created_copies).await;
+            return Ok(SendResult {
+                outcome,
+                notices: Vec::new(),
+            });
+        }
+        SendOutcome::Accepted { row_id } => row_id,
+    };
+    let display = incoming_parts
+        .iter()
+        .map(|part| part.display.as_str())
+        .collect::<Vec<_>>()
+        .join(crate::channels::GROUP_PART_SEPARATOR);
+    let mut mirror_msg = ChannelMessage::new(&args.user, &args.channel, display.clone());
+    mirror_msg.workspace = personal.clone();
+    mirror_msg.reply_reference = incoming_parts
+        .first()
+        .and_then(|part| part.msg.reply_reference.clone());
     finish_accepted(
         conn,
         row_id,
         &conv_id,
         &args.user,
-        &bubble,
+        &display,
         &mirror_msg,
         args.correlation.clone(),
     )
     .await;
-    for notice in enriched.notices {
-        crate::channels::broadcast_and_persist_agent_response(
-            &args.user,
-            &args.channel,
-            &notice,
-            &crate::users::personal_workspace_name(&args.user),
-            Some(row_id),
-        )
-        .await;
+    let mut notices = Vec::with_capacity(pending_notices.len());
+    for notice in pending_notices {
+        crate::channels::post_notice(&args.user, &args.channel, &notice, Some(row_id)).await;
+        notices.push(notice);
     }
-    Ok(outcome)
-}
-
-/// Send `text` to every channel binding of `user`, best-effort. Media markers resolve against the
-/// resolved folders of `workspaces` and the user's own personal workspace. Returns the media
-/// markers the transport refused — those of replies that arrived (`arrived`) and those of replies
-/// whose send failed before the body reached the owner (`lost`) — and the delivered message ids.
-pub(crate) async fn deliver_to_user_channels(
-    user: &str,
-    text: &str,
-    workspaces: &[String],
-) -> (
-    Vec<crate::channels::RefusedMarker>,
-    Vec<crate::channels::RefusedMarker>,
-    Vec<DeliveryRef>,
-) {
-    let mut arrived = Vec::new();
-    let mut lost = Vec::new();
-    let mut refs = Vec::new();
-    let Some(store) = crate::users::USER_STORE.get() else {
-        return (arrived, lost, refs);
-    };
-    let Ok(Some(record)) = store.find_by_name(user).await else {
-        return (arrived, lost, refs);
-    };
-    let file_roots = crate::users::delivery_file_roots(user, workspaces).await;
-    for binding in record.channels {
-        let Some(channel) = crate::channels::channel_registry().get(&binding.channel) else {
-            continue;
-        };
-        let Some(reply_target) = binding.reply_target.as_deref() else {
-            continue;
-        };
-        let Some(recipient) = channel.resolve_recipient(&record.name, reply_target) else {
-            continue;
-        };
-        match crate::channels::deliver(
-            channel.as_ref(),
-            &crate::channels::SendMessage::new(text, recipient).file_roots(file_roots.clone()),
-        )
-        .await
-        {
-            Ok(outcome) => {
-                arrived.extend(outcome.refused);
-                refs.extend(outcome.deliveries);
-            }
-            Err(failure) => {
-                let delivered = failure.delivered;
-                let refused = failure.refused.clone();
-                tracing::warn!(
-                    user = %record.name,
-                    channel = %binding.channel,
-                    error = %failure,
-                    "Failed to deliver a message to a channel"
-                );
-                refs.extend(failure.deliveries);
-                if delivered {
-                    arrived.extend(refused);
-                } else {
-                    lost.extend(refused);
-                }
-            }
-        }
-    }
-    (arrived, lost, refs)
+    Ok(SendResult {
+        outcome: SendOutcome::Accepted { row_id },
+        notices,
+    })
 }
 
 /// Append delivered message ids to a row's `channel_refs`, best-effort after commit.
@@ -1092,16 +1082,16 @@ fn channel_ref_matches(raw: &str, channel: &str, chat: &str, message_id: i64) ->
 }
 
 /// Find the user's row a channel reply answers, by `(channel, chat, message_id)` among the rows
-/// the user is a party to, inside the caller's transaction; `None` when no delivery matches.
-pub(crate) async fn row_for_channel_ref_tx(
-    tx: &crate::db::TxGuard<'_>,
+/// the user is a party to; `None` when no delivery matches.
+pub(crate) async fn row_for_channel_ref(
+    conn: &Connection,
     user: &str,
     channel: &str,
     chat: &str,
     message_id: i64,
 ) -> Result<Option<i64>> {
     let user_addr = agent_messages::user_sender(user);
-    let rows = tx
+    let rows = conn
         .query(
             "SELECT id, channel_refs FROM messages \
              WHERE channel_refs IS NOT NULL AND (sender = ?1 OR addressee = ?1) \
@@ -1411,9 +1401,23 @@ mod tests {
         let repeat = send_to(&args).await.expect("repeat send to");
         assert_eq!(repeat, SendOutcome::Duplicate { row_id });
         assert_ne!(
-            inbound_key("as", admin, "key-1"),
-            inbound_key("to", admin, "key-1"),
-            "the direction is in the key"
+            surface_inbound_id(admin, "key-1"),
+            send_to_inbound_key(admin, "key-1"),
+            "a send-to key never collides with a surface send-as key"
+        );
+        assert_eq!(
+            surface_inbound_id(admin, "key-1"),
+            format!("inbound:chat_api:{admin}:as:key-1")
+        );
+        assert_eq!(
+            channel_inbound_id("telegram", Some("bot-7"), "1_2"),
+            "inbound:telegram:bot-7:1_2",
+            "a channel's intake key keeps its pre-upgrade composite form"
+        );
+        assert_eq!(
+            channel_inbound_id("slack", None, "7"),
+            "inbound:slack::7",
+            "an account-less channel keeps its pre-upgrade key form"
         );
 
         let bad_reply = send_to(&SendArgs {
@@ -1423,6 +1427,69 @@ mod tests {
         })
         .await;
         assert!(bad_reply.is_err(), "an unknown reply-to is refused");
+    }
+
+    #[tokio::test]
+    async fn duplicate_send_after_enrichment_removes_its_saved_copies() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let user = format!("chat_dup_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&user)
+            .await
+            .expect("add user");
+        let assistant = assistant_for(&user).await;
+        let inbound_id = format!("inbound:telegram::{}", crate::generate_id());
+        insert(
+            NewMessage::new(
+                assistant.id.clone(),
+                agent_messages::user_sender(&user),
+                "already accepted",
+            )
+            .request(true)
+            .workspace(crate::users::personal_workspace_name(&user))
+            .account(&user)
+            .channel("telegram")
+            .inbound_id(Some(inbound_id.clone())),
+        )
+        .await;
+        let (dir, dir_name) = crate::staging::create_dir("telegram")
+            .await
+            .expect("staging dir");
+        let file = dir.join("note.txt");
+        tokio::fs::write(&file, b"hello")
+            .await
+            .expect("write staged");
+        let result = send_chat(&SendRequest {
+            user: user.clone(),
+            channel: "telegram".to_string(),
+            parts: vec![SendPart {
+                text: format!("[FILE:{}]", file.display()),
+                attachments: vec![SendAttachment {
+                    kind: crate::surface::MediaKind::File,
+                    path: file,
+                    staging_dir: dir_name,
+                }],
+                reply_reference: None,
+            }],
+            reply_to: None,
+            inbound_id: Some(inbound_id),
+            correlation: None,
+            attachment_limit: None,
+            retain_media_on_failure: false,
+        })
+        .await
+        .expect("send");
+        assert!(matches!(result.outcome, SendOutcome::Duplicate { .. }));
+        let uploads = crate::users::resolve_workspace_for_user_name(&user)
+            .as_path()
+            .join(crate::users::UPLOADS_DIR);
+        let remaining: Vec<_> = std::fs::read_dir(&uploads)
+            .map(|entries| entries.map(|entry| entry.unwrap().path()).collect())
+            .unwrap_or_default();
+        assert!(
+            remaining.is_empty(),
+            "a duplicate send removes the copy enrichment made: {remaining:?}"
+        );
     }
 
     #[tokio::test]
@@ -1621,14 +1688,9 @@ mod tests {
         let lookup = |message_id: i64| {
             let user = user.clone();
             async move {
-                crate::db::write_tx(conn, move |tx| {
-                    let user = user.clone();
-                    Box::pin(async move {
-                        row_for_channel_ref_tx(tx, &user, "telegram", "-1001", message_id).await
-                    })
-                })
-                .await
-                .expect("lookup")
+                row_for_channel_ref(conn, &user, "telegram", "-1001", message_id)
+                    .await
+                    .expect("lookup")
             }
         };
         assert_eq!(lookup(42).await, Some(id));

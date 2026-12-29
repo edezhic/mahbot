@@ -25,9 +25,10 @@ pub(crate) use event::{
 pub(crate) use link::link;
 pub(crate) use request::{Identity, SurfaceOp, SurfaceRequest, SurfaceResponse};
 pub(crate) use types::{
-    BoardFilter, ChatHistoryQuery, ChatMessage, ChatSendOutcome, ChatSendRequest, ChatState,
-    CommitDiffFile, CommitStats, MediaKind, MediaRef, MediaSource, MediaUpload, MessagePart,
-    Ticket, TicketPhase, VoiceAvailability,
+    ActiveAgent, BoardFilter, BoardListingEntry, ChatHistoryQuery, ChatMessage, ChatSendOutcome,
+    ChatSendPart, ChatSendRequest, ChatSendScope, ChatState, CommitDiffFile, CommitStats,
+    MediaKind, MediaRef, MediaSource, MediaUpload, MessagePart, Ticket, TicketPhase, UpdateOrigin,
+    UpdateOutcome, VoiceAvailability,
 };
 /// `Vec<u8>` as a base64 string on the wire: a media payload is a string, not a JSON number array.
 pub(crate) mod base64_bytes {
@@ -83,12 +84,16 @@ mod tests {
         let request = SurfaceRequest {
             identity: Identity::admin(),
             op: SurfaceOp::ChatSend(ChatSendRequest {
-                text: "hi".to_string(),
-                media: vec![media.clone()],
+                parts: vec![ChatSendPart {
+                    text: "hi".to_string(),
+                    media: vec![media.clone()],
+                    ..ChatSendPart::default()
+                }],
                 reply_to: None,
                 idempotency_key: Some("k".to_string()),
                 channel: Some("gui".to_string()),
                 correlation: Some("c".to_string()),
+                ..ChatSendRequest::default()
             }),
         };
         assert_eq!(round_trip(&request).identity, request.identity);
@@ -97,6 +102,7 @@ mod tests {
             correlation: Some("c".to_string()),
             duplicate: false,
             resync: false,
+            notices: Vec::new(),
         });
         let json = serde_json::to_value(&outcome).expect("response json");
         assert_eq!(json["response"], "chat_send");

@@ -4,8 +4,8 @@
 //! remove themselves through a RAII guard. Calls made inside an agent run never register: agents
 //! are tracked separately in [`AGENT_REGISTRY`], and such a call shows on the agent's card as an
 //! activity label ([`AgentRegistry::activity_started`]). Every mutation that changes the live view
-//! or a transcript snapshot calls [`publish`](crate::runtime_events::publish) so the GUI
-//! re-renders.
+//! or a transcript snapshot calls [`publish_active_agents`] so the GUI and active-agents
+//! subscribers re-render.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -13,7 +13,7 @@ use std::sync::LazyLock;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::runtime_events::publish;
+use crate::runtime_events::publish_active_agents;
 use crate::session::TranscriptSnapshot;
 use crate::util::UnwrapPoison;
 use crate::work_unit::WorkUnit;
@@ -169,7 +169,7 @@ impl AgentRegistry {
             );
             replaced_stop
         };
-        publish();
+        publish_active_agents();
         if let Some(stop) = replaced_stop {
             stop.fire(crate::stop::StopReason::Cancelled);
         }
@@ -187,7 +187,7 @@ impl AgentRegistry {
             .and_then(|entry| entry.live.as_mut())
         {
             act(run);
-            publish();
+            publish_active_agents();
         }
     }
 
@@ -250,7 +250,7 @@ impl AgentRegistry {
                 .collect()
         };
         if !stops.is_empty() {
-            publish();
+            publish_active_agents();
         }
         stops
     }
@@ -378,7 +378,7 @@ impl AgentRegistry {
         if entry.live.is_none() {
             map.remove(agent_id);
         }
-        publish();
+        publish_active_agents();
     }
 
     /// Cancel all running agents and clear the live roster; each entry keeps its transcript
@@ -398,7 +398,7 @@ impl AgentRegistry {
             .is_some_and(|entry| entry.generation == generation)
         {
             map.remove(agent_id);
-            publish();
+            publish_active_agents();
         }
     }
 }

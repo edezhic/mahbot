@@ -656,6 +656,47 @@ mod tests {
 
     #[tokio::test]
     #[serial_test::serial(media_sweep)]
+    async fn voice_messages_follow_the_upload_keep_rule() {
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("voice_keep_user_{suffix}");
+        let userspaces = media_fixture(&user).await;
+        let voice_dir = userspaces
+            .path()
+            .join(&user)
+            .join("uploads")
+            .join(crate::users::VOICE_MESSAGES_DIR);
+        tokio::fs::create_dir_all(&voice_dir)
+            .await
+            .expect("voice dir");
+        let mentioned = voice_dir.join("upload_1.ogg");
+        let orphan = voice_dir.join("upload_2.ogg");
+        for path in [&mentioned, &orphan] {
+            tokio::fs::write(path, "x").await.expect("write recording");
+            backdate(path);
+        }
+        let conv = assistant_conversation(&user).await;
+        insert_session_content(
+            &conv.id,
+            &format!("[VOICE:{}]", mentioned.canonicalize().unwrap().display()),
+        )
+        .await;
+        reset_media_cursors().await;
+        let deleted = sweep_media_at(userspaces.path()).await.expect("sweep");
+        assert_eq!(deleted, 1);
+        assert!(
+            mentioned.exists(),
+            "a mentioned voice recording is kept like any other upload"
+        );
+        assert!(
+            !orphan.exists(),
+            "an unmentioned old voice recording is swept like any other upload"
+        );
+        cleanup_conversations(std::slice::from_ref(&conv.id)).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(media_sweep)]
     async fn an_overflowed_keep_set_does_not_reset_on_an_unscanned_session() {
         let _guard = init_stores().await;
         let suffix = crate::generate_id();

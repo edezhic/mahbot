@@ -257,7 +257,10 @@ pub fn remote_marker(kind: MediaMarkerKind, target: &str) -> RemoteMarker {
     let reason = match kind {
         MediaMarkerKind::File => FILE_URL_REASON,
         MediaMarkerKind::Image if !is_valid_remote_url(target) => INVALID_ADDRESS_REASON,
-        MediaMarkerKind::Image | MediaMarkerKind::Audio | MediaMarkerKind::Video => {
+        MediaMarkerKind::Image
+        | MediaMarkerKind::Audio
+        | MediaMarkerKind::Video
+        | MediaMarkerKind::Voice => {
             return RemoteMarker::Deliverable;
         }
     };

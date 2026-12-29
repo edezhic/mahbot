@@ -1347,6 +1347,7 @@ impl HomeState {
                         correlation: returned_correlation,
                         duplicate: _,
                         resync,
+                        notices: _,
                     }) => {
                         self.pending_reply = None;
                         let key = returned_correlation.as_deref().unwrap_or(&correlation);
@@ -1369,14 +1370,15 @@ impl HomeState {
                             task
                         }
                     }
-                    Ok(ChatSendOutcome::NoSpeech) => {
+                    Ok(ChatSendOutcome::UnknownAccount) => {
                         self.sending = false;
-                        Task::none()
-                    }
-                    Ok(ChatSendOutcome::TranscriptionFailed) => {
-                        // The head posted the notice into chat; give the composer its content back
-                        // so the user can retry.
-                        self.restore_send(&text, attachments, optimistic_id, Some(&correlation))
+                        let restored = self.restore_send(
+                            &text,
+                            attachments,
+                            optimistic_id,
+                            Some(&correlation),
+                        );
+                        Task::batch([restored, Task::done(Self::send_refused_toast(has_voice))])
                     }
                     Err(error) => {
                         tracing::warn!(%error, "Home: failed to send message");
@@ -1695,7 +1697,8 @@ impl HomeState {
             }
             SurfaceEvent::TicketUpserted { .. }
             | SurfaceEvent::TicketDeleted { .. }
-            | SurfaceEvent::BoardResync => Task::none(),
+            | SurfaceEvent::BoardResync
+            | SurfaceEvent::ActiveAgents { .. } => Task::none(),
         }
     }
 
@@ -1752,12 +1755,16 @@ impl HomeState {
                 let mut media = vec![voice_ref];
                 media.extend(media_refs);
                 super::surface_client::request(SurfaceOp::ChatSend(ChatSendRequest {
-                    text: send_text,
-                    media,
+                    parts: vec![crate::surface::ChatSendPart {
+                        text: send_text,
+                        media,
+                        ..crate::surface::ChatSendPart::default()
+                    }],
                     reply_to,
                     idempotency_key: Some(send_correlation.clone()),
                     channel: Some("gui".to_string()),
                     correlation: Some(send_correlation),
+                    ..ChatSendRequest::default()
                 }))
                 .await?
                 .into_chat_send()
@@ -1872,12 +1879,16 @@ impl HomeState {
         let send = Task::perform(
             async move {
                 super::surface_client::request(SurfaceOp::ChatSend(ChatSendRequest {
-                    text: send_text,
-                    media: media_refs,
+                    parts: vec![crate::surface::ChatSendPart {
+                        text: send_text,
+                        media: media_refs,
+                        ..crate::surface::ChatSendPart::default()
+                    }],
                     reply_to: reply_to_row,
                     idempotency_key: Some(send_correlation.clone()),
                     channel: Some("gui".to_string()),
                     correlation: Some(send_correlation),
+                    ..ChatSendRequest::default()
                 }))
                 .await?
                 .into_chat_send()
@@ -2670,6 +2681,7 @@ mod tests {
             correlation: Some("corr-a".to_string()),
             duplicate: false,
             resync: false,
+            notices: Vec::new(),
         };
         let _ = state.update(HomeMessage::SendFinished {
             generation: 7,
@@ -2711,7 +2723,7 @@ mod tests {
     }
 
     #[test]
-    fn transcription_failed_restores_the_composer_and_no_speech_keeps_it_clear() {
+    fn unknown_account_restores_the_composer() {
         let mut state = make_home_state();
         state.sending = true;
         state.sending_gen = 3;
@@ -2722,25 +2734,10 @@ mod tests {
             attachments: Vec::new(),
             optimistic_id: None,
             has_voice: true,
-            result: Ok(ChatSendOutcome::TranscriptionFailed),
+            result: Ok(ChatSendOutcome::UnknownAccount),
         });
         assert!(!state.sending);
         assert_eq!(state.editor_content.text(), "typed");
-
-        state.editor_content = EditorBuffer::with_text("", Some(HighlightLanguage::Markdown));
-        state.sending = true;
-        state.sending_gen = 4;
-        let _ = state.update(HomeMessage::SendFinished {
-            generation: 4,
-            correlation: "corr-voice-2".to_string(),
-            text: String::new(),
-            attachments: Vec::new(),
-            optimistic_id: None,
-            has_voice: true,
-            result: Ok(ChatSendOutcome::NoSpeech),
-        });
-        assert!(!state.sending);
-        assert_eq!(state.editor_content.text(), "");
     }
 
     #[test]

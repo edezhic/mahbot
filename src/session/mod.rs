@@ -955,7 +955,7 @@ impl SessionStore {
 
 /// `/clear`: delete the session's rows and reset its transcript metadata and pinned provider; the
 /// conversation remains and its `activity_at` moves forward. `running` rows live in the new session.
-pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
+pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<()> {
     let store = store();
     let stored = store.get_provider(agent_id).await;
     let conversation = agent_id.to_string();
@@ -983,14 +983,11 @@ pub async fn clear_conversation(agent_id: &str) -> anyhow::Result<String> {
         crate::providers::selection::forget_outages(&stored.model);
     }
     crate::agent::conversation_loop::forget_media_failures(agent_id);
-    Ok(
-        "Session cleared — the conversation stays open and the next message starts a new session."
-            .to_string(),
-    )
+    Ok(())
 }
 
 /// The `/clear` entry point by user: resolves the account's Assistant conversation and clears it.
-pub async fn clear_session(user_name: &str) -> anyhow::Result<String> {
+pub async fn clear_session(user_name: &str) -> anyhow::Result<()> {
     let conv = crate::conversations::ensure_named(
         &crate::conversations::NewConversation::new(crate::conversations::Kind::Assistant)
             .account(user_name),
@@ -1491,10 +1488,9 @@ mod tests {
             .await
             .expect("backdate activity");
 
-        let reply = crate::session::clear_conversation(&agent_id)
+        crate::session::clear_conversation(&agent_id)
             .await
             .expect("clear");
-        assert!(reply.contains("cleared"), "{reply}");
         let after = crate::conversations::get(&store.conn, &agent_id)
             .await
             .expect("read conversation")

@@ -1702,18 +1702,19 @@ impl BoardStore {
         Ok(updated)
     }
 
-    /// Archive every non-archived done/cancelled ticket in the installation, including rows whose
-    /// workspace is gone.
-    pub async fn archive_all_done_and_cancelled(&self) -> Result<u64> {
+    /// Archive every non-archived done/cancelled ticket in the installation, or only one
+    /// workspace's when named; rows whose workspace is gone are included in the fleet-wide form.
+    pub async fn archive_done_and_cancelled(&self, workspace: Option<&str>) -> Result<u64> {
         let now = db::now();
         let sql = format!(
             "UPDATE tickets SET is_archived = 1, updated_at = ?1 \
-             WHERE phase IN ({}) AND is_archived = 0",
+             WHERE phase IN ({}) AND is_archived = 0 \
+             AND (?2 IS NULL OR workspace_name = ?2)",
             phase_list_sql_fragment(UNBLOCKING_PHASES),
         );
         let updated = self
             .conn
-            .execute(&sql, db::params![now])
+            .execute(&sql, db::params![now, workspace])
             .await
             .context("Failed to archive done/cancelled tickets")?;
         Ok(updated)
@@ -1868,49 +1869,6 @@ impl BoardStore {
             );
         }
         Ok(tickets)
-    }
-}
-
-/// The phase glyph on one `/board` line. Keyed by the phase with no fallback arm, so a new phase is
-/// a compile error.
-#[must_use]
-fn phase_emoji(phase: TicketPhase) -> &'static str {
-    match phase {
-        TicketPhase::Backlog => "📥",
-        TicketPhase::Analysis => "🔍",
-        TicketPhase::Planning => "🧭",
-        TicketPhase::Queued => "⏳",
-        TicketPhase::InDevelopment => "🔨",
-        TicketPhase::InSanitation => "🧹",
-        TicketPhase::Verification => "🎯",
-        TicketPhase::Done => "✅",
-        TicketPhase::Cancelled => "🚫",
-        TicketPhase::Failed => "❌",
-    }
-}
-
-/// The recorded commit stats of a Done ticket, or `None` when the ticket has no recorded commit or
-/// line counts.
-fn done_commit_stats(ticket: &Ticket) -> Option<(i64, i64)> {
-    match (
-        ticket.commit_hash.as_ref(),
-        ticket.lines_added,
-        ticket.lines_removed,
-    ) {
-        (Some(_), Some(added), Some(removed)) => Some((added, removed)),
-        _ => None,
-    }
-}
-
-/// The diff stat shown after a ticket's title: a Done ticket's recorded commit counts, or a WIP
-/// ticket's workspace working-tree counts. WIP means the phase occupies the pipeline.
-fn board_diff_stat(ticket: &Ticket, wip_stats: &HashMap<String, (i64, i64)>) -> Option<(i64, i64)> {
-    if ticket.phase == TicketPhase::Done {
-        done_commit_stats(ticket)
-    } else if ticket.phase.is_pipeline_occupied() {
-        wip_stats.get(&ticket.workspace_name).copied()
-    } else {
-        None
     }
 }
 
@@ -2069,67 +2027,6 @@ pub(crate) async fn wip_workspace_stats(tickets: &[&Ticket]) -> HashMap<String, 
     )
     .await;
     snapshots.into_iter().flatten().collect()
-}
-
-/// One `/board` line: the phase emoji, monospace ticket id, title, and an optional diff stat suffix
-/// ` (+added/-removed)`. No `•`/`*` bullet — a leading `*` would pair with one in a title and
-/// swallow the id into italics.
-#[must_use]
-pub(crate) fn format_board_line(
-    phase: TicketPhase,
-    id: &str,
-    title: &str,
-    diff_stat: Option<(i64, i64)>,
-) -> String {
-    let mut line = format!("{} `{}` {}", phase_emoji(phase), id, title);
-    if let Some((added, removed)) = diff_stat {
-        let _ = write!(line, " (+{added}/-{removed})");
-    }
-    line
-}
-
-/// The complete `/board` reply: an all-workspaces header, then one [`format_board_line`] per
-/// ticket. `wip_stats` maps each workspace name to its uncommitted working-tree diff stat.
-#[must_use]
-pub(crate) fn board_listing_text(
-    tickets: &[&Ticket],
-    wip_stats: &HashMap<String, (i64, i64)>,
-) -> String {
-    if tickets.is_empty() {
-        return "All workspaces — no tickets".to_string();
-    }
-    let listing = tickets
-        .iter()
-        .map(|t| format_board_line(t.phase, &t.id, &t.title, board_diff_stat(t, wip_stats)))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let noun = if tickets.len() == 1 {
-        "ticket"
-    } else {
-        "tickets"
-    };
-    format!("All workspaces — {} {noun}\n{listing}", tickets.len())
-}
-
-/// The refusal of `/archive` written with extra text: `command` is echoed as typed.
-#[must_use]
-pub(crate) fn archive_stray_refusal(command: &str) -> String {
-    format!(
-        "`{command}` takes no other text. \
-         It has no target — it archives done and cancelled tickets across all workspaces."
-    )
-}
-
-/// The reply to `/archive`: how many tickets were archived, or why it failed.
-#[must_use]
-pub(crate) fn archive_reply(result: Result<u64>) -> String {
-    match result {
-        Ok(n) => format!(
-            "Archived {n} ticket{} across all workspaces.",
-            if n == 1 { "" } else { "s" }
-        ),
-        Err(e) => format!("Failed to archive tickets: {e}"),
-    }
 }
 
 /// Whether a comment's author is the stage itself (anything other than a user, Manager,
@@ -2730,86 +2627,6 @@ fn pause_status_sentence(paused: bool) -> String {
 mod tests {
     use super::*;
     use crate::util::test::TicketFixture;
-
-    /// The `/board` line format is pinned: the channel's HTML conversion relies on it.
-    #[test]
-    fn board_line_is_pinned() {
-        assert_eq!(
-            format_board_line(TicketPhase::InDevelopment, "mahbot-123", "Title", None),
-            "🔨 `mahbot-123` Title"
-        );
-        assert_eq!(
-            format_board_line(
-                TicketPhase::InDevelopment,
-                "mahbot-123",
-                "Title",
-                Some((12, 3))
-            ),
-            "🔨 `mahbot-123` Title (+12/-3)"
-        );
-        assert_eq!(
-            format_board_line(TicketPhase::Done, "mahbot-1234", "Some title", Some((0, 0))),
-            "✅ `mahbot-1234` Some title (+0/-0)"
-        );
-    }
-
-    /// Done tickets show their recorded commit stats; WIP tickets show their workspace's
-    /// working-tree stats; every other ticket keeps its bare line.
-    #[test]
-    fn board_listing_appends_diff_stats_only_to_done_and_wip_tickets() {
-        let mut done = TicketFixture::new("mahbot-1", TicketPhase::Done)
-            .title("Done")
-            .build();
-        done.commit_hash = Some("abc123".into());
-        done.lines_added = Some(12);
-        done.lines_removed = Some(3);
-
-        let mut done_without_counts = TicketFixture::new("mahbot-2", TicketPhase::Done)
-            .title("No counts")
-            .build();
-        done_without_counts.commit_hash = Some("abc123".into());
-
-        let wip = TicketFixture::new("mahbot-3", TicketPhase::InDevelopment)
-            .title("Developing")
-            .workspace("wip_ws")
-            .build();
-        let clean = TicketFixture::new("mahbot-4", TicketPhase::InSanitation)
-            .title("Clean")
-            .workspace("clean_ws")
-            .build();
-        let unreadable = TicketFixture::new("mahbot-5", TicketPhase::Verification)
-            .title("Unreadable")
-            .workspace("gone_ws")
-            .build();
-        let queued = TicketFixture::new("mahbot-6", TicketPhase::Queued)
-            .title("Queued")
-            .workspace("wip_ws")
-            .build();
-
-        let tickets = [
-            &done,
-            &done_without_counts,
-            &wip,
-            &clean,
-            &unreadable,
-            &queued,
-        ];
-        let wip_stats = HashMap::from([
-            ("wip_ws".to_string(), (7, 2)),
-            ("clean_ws".to_string(), (0, 0)),
-        ]);
-
-        assert_eq!(
-            board_listing_text(&tickets, &wip_stats),
-            "All workspaces — 6 tickets\n\
-             ✅ `mahbot-1` Done (+12/-3)\n\
-             ✅ `mahbot-2` No counts\n\
-             🔨 `mahbot-3` Developing (+7/-2)\n\
-             🧹 `mahbot-4` Clean (+0/-0)\n\
-             🎯 `mahbot-5` Unreadable\n\
-             ⏳ `mahbot-6` Queued"
-        );
-    }
 
     /// WIP stats are read once from each workspace's working tree, including untracked files; a
     /// workspace that is not a readable repository simply has no entry.
