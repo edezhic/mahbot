@@ -364,7 +364,7 @@ impl<E: Send + 'static> Lazy<E> {
         *self.engine.lock().unwrap_poison() = Some(Arc::new(Mutex::new(engine)));
         self.touch();
         self.state.store(ModelState::Ready, Ordering::Release);
-        info!("{}: the engine is ready", self.title());
+        debug!("{}: the engine is ready", self.title());
         crate::runtime_events::publish_voice();
         Ok(())
     }
