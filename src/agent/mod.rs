@@ -529,8 +529,7 @@ pub(crate) enum TurnOutcome {
 
 impl Agent {
     /// Hand the tool stats to the telemetry queue, then persist the final assistant message. An
-    /// empty unpersisted tail is logged: INFO after a drain cut, DEBUG after the `sleep` tool, INFO
-    /// otherwise.
+    /// empty unpersisted tail is logged: INFO after a drain cut, DEBUG otherwise.
     pub async fn finalize_session(&mut self) -> anyhow::Result<()> {
         let stats = {
             let mut guard = self.tool_stats.lock().unwrap_poison();
@@ -575,9 +574,8 @@ impl Agent {
                          committed frames are durable; resumes at boot or on the next user message"
                     );
                 } else {
-                    // Genuine anomaly: no persisted output outside a drain. Keep the byte-identical
-                    // message so external correlation keeps working.
-                    tracing::info!(
+                    // No persisted output outside a drain. Keep the byte-identical message.
+                    tracing::debug!(
                         agent_id = %self.agent_id,
                         role = %self.role,
                         workspace = %self.workspace.name,

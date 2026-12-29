@@ -757,7 +757,7 @@ impl SessionStore {
         {
             return Some(stored);
         }
-        tracing::info!(
+        tracing::debug!(
             agent_id = %agent_id,
             model = %stored.model,
             provider = %stored.provider,
