@@ -683,14 +683,14 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "grant_tool",
-                "Give a user a tool: `agents`, `image_gen`, `video_gen`, or a script in \
-                 your `shared` folder",
-                &[USER_FLAG, GRANT_TOOL_FLAG],
+                "Grant a tool entry to a user or a custom role: `agents` with kinds, `image_gen`, \
+                 `video_gen`, `custom:<script>` or `mcp:<server>`",
+                &[GRANT_USER_FLAG, GRANT_ROLE_FLAG, GRANT_TOOL_FLAG],
             ),
             operation(
                 "revoke_tool",
-                "Take a granted tool back from a user",
-                &[USER_FLAG, GRANT_TOOL_FLAG],
+                "Take a granted tool entry back from a user or a custom role",
+                &[GRANT_USER_FLAG, GRANT_ROLE_FLAG, GRANT_TOOL_FLAG],
             ),
             operation(
                 "list_grants",
@@ -700,12 +700,12 @@ pub(crate) const FAMILIES: &[Family] = &[
             operation(
                 "grant_mcp",
                 "Grant an MCP connection to another account's assistant or to a custom role",
-                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
+                &[MCP_SERVER_FLAG, GRANT_USER_FLAG, GRANT_ROLE_FLAG],
             ),
             operation(
                 "revoke_mcp",
                 "Take a granted MCP connection back",
-                &[MCP_SERVER_FLAG, MCP_USER_FLAG, MCP_ROLE_FLAG],
+                &[MCP_SERVER_FLAG, GRANT_USER_FLAG, GRANT_ROLE_FLAG],
             ),
         ]),
     },
@@ -1390,16 +1390,17 @@ const MCP_QUERY_FLAG: Flag = flag(
     "The words to search the MCP registry for",
 );
 
-const MCP_USER_FLAG: Flag = flag(
+const GRANT_USER_FLAG: Flag = flag(
     "user",
     FlagKind::Value,
-    "The account whose assistant receives the connection",
+    "The account whose assistant receives or loses the grant (give exactly one of --user or \
+     --role)",
 );
 
-const MCP_ROLE_FLAG: Flag = flag(
+const GRANT_ROLE_FLAG: Flag = flag(
     "role",
     FlagKind::Value,
-    "The custom role that receives the connection",
+    "The custom role that receives or loses the grant (give exactly one of --user or --role)",
 );
 
 const READ_PATH_FLAG: Flag = flag(
@@ -1639,8 +1640,10 @@ const USER_FLAG: Flag = flag("user", FlagKind::Value, "The user's name");
 const GRANT_TOOL_FLAG: Flag = flag(
     "tool",
     FlagKind::Value,
-    "The tool's name — `agents`, `image_gen`, `video_gen`, or a script in the 'shared' \
-     folder of your personal workspace",
+    "A grant entry — `agents` or `agents:<kinds>` (list, research:quick, send:admin, send:own, \
+     send:role:<role-name>), `image_gen`, `video_gen`, `custom:<script>` or `mcp:<server>` for an \
+     account; a catalogue tool, `tool:kinds`, `custom:<script>` or `mcp:<server>` for a custom \
+     role",
 );
 
 /// The `name` argument of `users add_user`.
@@ -1694,9 +1697,10 @@ const CUSTOM_ROLE_PROMPT_FLAG: Flag = flag(
 const CUSTOM_ROLE_TOOLS_FLAG: Flag = flag(
     "tools",
     FlagKind::List,
-    "A tool name, optionally `name:kind1,kind2` for one with kinds, or `custom:<script>` \
-     for one of your `shared` folder's scripts; repeat once per tool (omit for none when \
-     creating, or to leave them as they are when updating)",
+    "A tool name, optionally `name:kind1,kind2` for one with kinds, `custom:<script>` for \
+     one of your `shared` folder's scripts, or `mcp:<server>` for an existing MCP connection; \
+     repeat once per tool (omit for none when creating, or to leave them as they are when \
+     updating)",
 );
 
 /// The `behavior` argument of the custom-role operations.

@@ -307,22 +307,68 @@ fn injected_images_message(
     )))
 }
 
+/// A custom role's record together with the accounts whose grants assigned it to them.
+pub(crate) struct CustomRoleContext {
+    pub role: crate::custom_role::CustomRole,
+    pub assigned_accounts: Vec<String>,
+}
+
+/// Read the context of a custom-role turn; a missing record leaves it absent, a read fault is
+/// reported rather than passed silently.
+async fn custom_role_context(name: &str) -> Option<CustomRoleContext> {
+    match crate::custom_role::get(name).await {
+        Ok(Some(role)) => {
+            let assigned_accounts = match crate::users::accounts_assigned_role(name).await {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    tracing::warn!(
+                        role = %name,
+                        error = %error,
+                        "Failed to read the custom role's assigned accounts"
+                    );
+                    Vec::new()
+                }
+            };
+            Some(CustomRoleContext {
+                role,
+                assigned_accounts,
+            })
+        }
+        Ok(None) => None,
+        Err(error) => {
+            tracing::warn!(
+                role = %name,
+                error = %error,
+                "Failed to read the custom role record"
+            );
+            None
+        }
+    }
+}
+
 /// One-pass derivation of a role's advertised tools and their specs — the single source for
 /// [`Agent::new`], so the frozen replay can never drift from the live tools
 /// (KV-cache byte identity). The caller owns the run-scoped chrome tracker, released at the run's
-/// end. `account` decides the gated built-ins a guest holds; `custom_tools` is a custom role's
-/// live tool subset, `None` for built-ins.
+/// end. `account` decides the gated built-ins a guest holds; `custom_role` is a custom role's
+/// live record and assigned accounts, `None` for built-ins.
 #[must_use]
 pub(crate) fn role_tools_and_specs(
     role: crate::Role,
     ws: &crate::Workspace,
     account: &AccountTools,
     chrome_sessions: std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
-    custom_tools: Option<&[String]>,
+    custom_role: Option<&CustomRoleContext>,
 ) -> (Vec<Box<dyn Tool>>, Vec<crate::ToolSpec>) {
     // A custom role's set is its record's chosen subset of the admin Assistant's tools.
     let tools: Vec<Box<dyn Tool>> = if role == crate::Role::Custom {
-        crate::Role::custom_role_tools(custom_tools.unwrap_or_default(), &chrome_sessions)
+        let (custom_tools, assigned_accounts): (&[String], &[String]) =
+            custom_role.map_or((&[], &[]), |context| {
+                (
+                    context.role.tools.as_slice(),
+                    context.assigned_accounts.as_slice(),
+                )
+            });
+        crate::Role::custom_role_tools(custom_tools, &chrome_sessions, assigned_accounts)
     } else {
         role.tools(ws, account, chrome_sessions)
     }
@@ -392,7 +438,7 @@ impl Agent {
         work: crate::work_unit::WorkUnit,
         channel: String,
         account: AccountTools,
-        custom_role: Option<crate::custom_role::CustomRole>,
+        custom_role: Option<CustomRoleContext>,
     ) -> Self {
         let agent_id = conversation.id.clone();
         let user_name = conversation.account.clone();
@@ -402,12 +448,14 @@ impl Agent {
             ws,
             &account,
             std::sync::Arc::clone(&chrome_sessions),
-            custom_role.as_ref().map(|r| r.tools.as_slice()),
+            custom_role.as_ref(),
         );
 
         let stop = Arc::new(crate::stop::Stop::default());
         let pause_wake = Arc::new(tokio::sync::Notify::new());
-        let role_name = custom_role.as_ref().map(|r| r.name.clone());
+        let role_name = custom_role
+            .as_ref()
+            .map(|context| context.role.name.clone());
         let (generation, transcript) = crate::agent::registry::AGENT_REGISTRY.register(
             agent_id.clone(),
             role.to_string(),
@@ -448,7 +496,7 @@ impl Agent {
             turn_recorded: false,
             settled_tool_results: false,
             conversation,
-            custom_role,
+            custom_role: custom_role.map(|context| context.role),
             running_rows: Vec::new(),
             background_sessions: std::sync::Arc::new(
                 crate::tools::shell::BackgroundSessions::default(),
@@ -2108,7 +2156,7 @@ pub(crate) async fn run_conversation_turn(
         AccountTools::default()
     };
     let custom_role = if role == crate::Role::Custom {
-        crate::custom_role::get(&conv.role).await.ok().flatten()
+        custom_role_context(&conv.role).await
     } else {
         None
     };

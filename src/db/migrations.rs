@@ -24,7 +24,7 @@
 //! pending on a database that has run a 0.10.x build. Confusing the two halves is how a column,
 //! table or default disappears from an installation that has not reached the newest release, so
 //! `24`/`26` always stay and of the upgrade half only `79`–`83`, `85` and `87`–`100`,
-//! `102`–`120`.
+//! `102`–`124`.
 //!
 //! # The id → release record, and the retired ids
 //!
@@ -44,7 +44,7 @@
 //!   weight: it is read through the product's read-only debug access (`mahbot debug` SQL) when
 //!   diagnosing LLM failures. **Never reuse this id**; entry `105` restores the table on a store
 //!   that applied it.
-//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`120` — no shipped build
+//! - `88`–`103` — recorded by 0.12.2 (`101` retired above); `104`–`124` — no shipped build
 //!   records them. `106` is the durable launch record (`launches`), the single home of launch
 //!   facts; `107` deletes the session-pin rows and their partial index; `108` replaces the
 //!   per-user and list-shaped media model settings with one global model each; `109` adds the
@@ -65,7 +65,8 @@
 //!   and `channel_refs`), moves the GUI `chat_history` bubbles into it and drops `chat_history`,
 //!   and renames the old `cli` channel to `agents_api`; `122` adds the structured failure details
 //!   (`failure_class`, `failure_attempts`, `failure_error`) to `messages`; `123` adds
-//!   `media_objects`, the head's id-addressed media registry. Next id: `124`.
+//!   `media_objects`, the head's id-addressed media registry; `124` rewrites a legacy bare account
+//!   script grant as `custom:<script>`. Next id: `125`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -666,9 +667,10 @@ const DROP_SESSION_PIN_ROWS: &str = "\
 DELETE FROM agents WHERE job_id IS NULL;
 DROP INDEX IF EXISTS idx_agents_anchor;";
 
-/// Entry `79` (existing installs): the `guest_reports` table — the one-day ledger behind a guest
-/// assistant's `report_gap` daily cap and duplicate check. It holds no report text, only the
-/// account, the local day and a digest of what was filed, pruned as it writes.
+/// Entry `79` (existing installs): the `guest_reports` table — the one-day ledger behind the
+/// retired `report_gap` tool's daily cap and duplicate check. Nothing writes it now; it stays in
+/// the append-only migration history. It holds no report text, only the account, the local day
+/// and a digest of what was filed, pruned as it writes.
 const GUEST_REPORTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS guest_reports (
     user_name TEXT NOT NULL,
     day       TEXT NOT NULL,
@@ -808,7 +810,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// The complete, strictly-linear catalog. **Order is application order.**
 ///
 /// The fresh-install half is `24` and `26`; the upgrade half is `79`–`83`, `85` and
-/// `87`–`100`, `102`–`119`, the entries that can still be pending on a store that has run a 0.10.x
+/// `87`–`100`, `102`–`124`, the entries that can still be pending on a store that has run a 0.10.x
 /// build. `69`, `84`, `86` and `101` are retired and never reused; `112` and `113` were cut before
 /// shipping and never recorded by a shipped build. Each entry's own doc says what it does.
 ///
@@ -863,6 +865,7 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 /// - `122` adds the structured failure details a failed message row carries (`failure_class`,
 ///   `failure_attempts`, `failure_error`).
 /// - `123` adds `media_objects`, the head's id-addressed media registry.
+/// - `124` rewrites a legacy bare account script grant as `custom:<script>`.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1073,6 +1076,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "123",
         target: TargetDb::Core,
         body: MigrationBody::Sql(MEDIA_OBJECTS_TABLE),
+    },
+    Migration {
+        id: "124",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(unify_account_grants),
     },
 ];
 
@@ -5460,6 +5468,102 @@ async fn migrate_session_launches(
     Ok(())
 }
 
+/// Entry `124`: account grants and custom-role grants share one shape — a bare legacy script name
+/// becomes its canonical `custom:<script>` entry.
+fn unify_account_grants(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_unify_account_grants(conn))
+}
+
+async fn run_unify_account_grants(conn: &Connection) -> anyhow::Result<()> {
+    let rows = conn
+        .query("SELECT name, granted_tools FROM users", ())
+        .await
+        .context("read users.granted_tools")?;
+    for row in rows {
+        let Ok(name) = row.get::<String>(0) else {
+            continue;
+        };
+        let Ok(Some(raw)) = row.get::<Option<String>>(1) else {
+            continue;
+        };
+        let Ok(entries) = serde_json::from_str::<Vec<String>>(&raw) else {
+            continue;
+        };
+        let mut migrated: Vec<String> = Vec::with_capacity(entries.len());
+        let mut changed = false;
+        for entry in entries {
+            let canonical = canonical_account_grant(&entry);
+            if canonical != entry {
+                changed = true;
+            }
+            if migrated.contains(&canonical) {
+                changed = true;
+            } else {
+                migrated.push(canonical);
+            }
+        }
+        if !changed {
+            continue;
+        }
+        let encoded = serde_json::to_string(&migrated).expect("a string list serializes");
+        conn.execute(
+            "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
+            crate::db::params![encoded.as_str(), name.as_str()],
+        )
+        .await
+        .with_context(|| format!("rewrite users.granted_tools for {name}"))?;
+    }
+    Ok(())
+}
+
+/// The built-in tool names when entry 124 was written. Pinned here so a later tool rename or
+/// removal never changes how an old store migrates.
+const ENTRY_124_BUILTIN_TOOLS: &[&str] = &[
+    "automations",
+    "agents",
+    "shell",
+    "edit",
+    "search",
+    "stray_processes",
+    "sleep",
+    "image_gen",
+    "video_gen",
+    "hyperframes",
+    "photocraft",
+    "files",
+    "custom",
+    "computer",
+    "show_tab",
+    "config",
+    "users",
+    "debug",
+    "workspace",
+    "say",
+    "search_archived_tickets",
+    "read",
+    "chrome",
+    "reference",
+    "web_search",
+    "create_ticket",
+    "update_ticket",
+    "list_tickets",
+    "get_ticket",
+    "add_comment",
+    "mcp",
+];
+
+/// A bare legacy script grant becomes `custom:<script>`; built-in tool names, entries with kinds,
+/// scripts and connections are already canonical and left as they are.
+fn canonical_account_grant(entry: &str) -> String {
+    let bare = !entry.contains(':');
+    let script_shape = !entry.is_empty() && !entry.starts_with('.') && !entry.contains(['/', '\\']);
+    if bare && script_shape && !ENTRY_124_BUILTIN_TOOLS.contains(&entry) {
+        crate::tools::grants::script_entry(entry)
+    } else {
+        entry.to_string()
+    }
+}
+
 /// Entry `97`: the tool surface was cut to one door per capability. Stored grants, custom-role tool
 /// lists and automation triggers are repointed to the surviving names, preserving each entry's
 /// reach. A `custom:<script>` entry is a script, never a tool, and is left alone — including one
@@ -5638,8 +5742,8 @@ fn migrate_entry(entry: &str, surface: GrantSurface) -> Vec<String> {
     // other tool was refused outright, and an account matched its grants whole, so such an entry
     // granted nothing on either surface: it is dropped rather than repointed into a reach it never
     // had. A script or a connection is not a kind.
-    let kind_taking =
-        matches!(base, "send" | "analyze") || crate::tools::grants::kinds_of(base).is_some();
+    let kind_taking = matches!(base, "send" | "analyze")
+        || crate::tools::grants::kinds_of(crate::tools::grants::Holder::Role, base).is_some();
     if kinds.is_some()
         && !kind_taking
         && crate::tools::grants::script_of(entry).is_none()
@@ -6282,8 +6386,9 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "122", "123", "24", "79", "80", "81", "82",
-                "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98", "99"
+                "117", "118", "119", "120", "121", "122", "123", "124", "24", "79", "80", "81",
+                "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98",
+                "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -8016,7 +8121,8 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "each old tool's entries merge into one; a bare `analyze` stays quick-only and its \
              cancel is the `stop` kind"
         );
-        crate::tools::grants::parse(&tools).expect("the grammar accepts the migrated list");
+        crate::tools::grants::parse(crate::tools::grants::Holder::Role, &tools)
+            .expect("the grammar accepts the migrated list");
 
         // A crash before the ledger recorded entry 97 runs its body again: a migrated list — the
         // kind-carrying `agents` and `automations` entries included — comes back unchanged.
@@ -10434,5 +10540,68 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             column_shapes(&fresh, "messages").await,
             "the upgraded messages shape equals a fresh store's"
         );
+    }
+
+    /// Entry `124`: a legacy bare account script grant becomes its canonical `custom:<script>`
+    /// entry, leaving built-ins, scripts and connections alone; a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_124_canonicalises_account_script_grants() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate124"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-124 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(124))
+            .await
+            .expect("seed the pre-124 catalog");
+        conn.execute(
+            "INSERT INTO users (name, granted_tools) VALUES ('guest', ?1)",
+            params![
+                serde_json::to_string(&[
+                    "agents",
+                    "weather",
+                    "read",
+                    "custom:known",
+                    "mcp:files",
+                    "agents:list,send:admin"
+                ])
+                .unwrap()
+            ],
+        )
+        .await
+        .expect("seed a pre-124 account");
+
+        run_catalog(&conn, TargetDb::Core, &catalog_before(125))
+            .await
+            .expect("apply entry 124");
+        async fn grants(conn: &Connection) -> Vec<String> {
+            let rows = conn
+                .query("SELECT granted_tools FROM users WHERE name = 'guest'", ())
+                .await
+                .unwrap();
+            serde_json::from_str::<Vec<String>>(&rows[0].get::<String>(0).unwrap()).unwrap()
+        }
+        let expected = vec![
+            "agents".to_string(),
+            "custom:weather".to_string(),
+            "read".to_string(),
+            "custom:known".to_string(),
+            "mcp:files".to_string(),
+            "agents:list,send:admin".to_string(),
+        ];
+        assert_eq!(grants(&conn).await, expected);
+
+        conn.execute("DELETE FROM schema_migrations WHERE id = '124'", ())
+            .await
+            .unwrap();
+        run_catalog(&conn, TargetDb::Core, &catalog_before(125))
+            .await
+            .expect("a re-run is a no-op");
+        assert_eq!(grants(&conn).await, expected);
     }
 }

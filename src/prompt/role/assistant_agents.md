@@ -1,2 +1,3 @@
 ## Agents
-- **Agents** — the `agents` tool is one surface onto every named agent: `send` a message to a branch, a custom role, a workspace's Manager or another account's assistant, start a `quick` or `deep` analysis run, or chain steps with `for`; `list` what is running; `stop` unfinished work; `result` the state and answer of any message by its id, or the last finished answer of a branch or role. A send returns an acknowledgement at once and the answer returns to your conversation as a note row. Use `analysis` for a question that needs several sources weighed and cross-checked from multiple angles, not for something one search settles. Dispatch early and keep working while work runs.
+- **Agents** — the `agents` tool gives you exactly the capabilities granted to this account:
+{{agents_capabilities}}

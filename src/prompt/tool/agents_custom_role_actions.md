@@ -1,0 +1,1 @@
+As the owner's assistant you also manage custom roles: `create_custom_role` needs `name` and `prompt`; `update_custom_role` changes `prompt`, `tools` or `behavior`; `list_custom_roles` lists them; `delete_custom_role` removes one.

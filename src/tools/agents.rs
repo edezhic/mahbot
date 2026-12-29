@@ -15,6 +15,7 @@ use crate::agent_messages::{self, AgentMessage, Status, is_admin_viewer};
 use crate::conversations::{self, Conversation, Kind};
 use crate::custom_role::CustomRoleBehavior;
 use crate::db::{Connection, params};
+use crate::prompt::{load_named_section, load_prompt, substitute};
 use crate::surface::ActiveAgent;
 use crate::tools::send::{self, Addressee, Analysis, SendPolicy};
 use crate::util::format_elapsed;
@@ -31,6 +32,191 @@ pub(crate) const NAME: &str = "agents";
 
 /// Where the accepted fields are listed: the shared `reference` tool's `agents` detail.
 const REFERENCE_HINT: &str = "call `reference` with `tool: \"agents\"` for every action and field";
+
+/// One prompt asset, trimmed, with `{{key}}` placeholders substituted.
+fn filled_asset(asset_key: &str, pairs: &[(&str, &str)]) -> String {
+    substitute(&load_prompt(asset_key), pairs)
+        .trim()
+        .to_string()
+}
+
+/// One labeled field (`field: text`) of a named assistant-reach section: the target and name
+/// clauses of one reach mode live in the same section, so their prose cannot drift apart.
+fn reach_field(section: &str, field: &str) -> String {
+    let text = load_named_section("tool/agents_assistant_reach.md", section);
+    text.lines()
+        .find_map(|line| {
+            line.strip_prefix(field)
+                .and_then(|rest| rest.strip_prefix(": "))
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "Prompt 'tool/agents_assistant_reach.md' section '@@{section}' has no `{field}` field"
+            )
+        })
+        .trim()
+        .to_string()
+}
+
+/// The schema semantics of the offered actions, in action order.
+fn actions_semantics(actions: &[AgentsAction], policy: &SendPolicy) -> String {
+    actions
+        .iter()
+        .filter_map(|action| action_clause(*action, policy))
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// One action's clause, named by the action and the send surface it is offered on.
+fn action_clause(action: AgentsAction, policy: &SendPolicy) -> Option<String> {
+    let clause = match action {
+        AgentsAction::Send => match (policy.addressees.is_empty(), policy.analyses.is_empty()) {
+            (false, false) => "send_addressee_analysis",
+            (false, true) => "send_addressee",
+            (true, _) => "send_analysis",
+        },
+        AgentsAction::List => "list",
+        AgentsAction::Stop => "stop",
+        AgentsAction::Result => "result",
+        _ => return None,
+    };
+    Some(load_named_section("tool/agents_action_clauses.md", clause))
+}
+
+/// The assistant targets the offered addressees reach, joined.
+fn assistant_targets(policy: &SendPolicy) -> String {
+    match policy.account.as_ref() {
+        Some(scope) => {
+            let mut targets = Vec::new();
+            if scope.admin_assistant {
+                targets.push(reach_field(
+                    "admin",
+                    if scope.own {
+                        "target_with_own"
+                    } else {
+                        "target"
+                    },
+                ));
+            }
+            if scope.own {
+                targets.push(reach_field("own", "target"));
+            }
+            targets.join(" or ")
+        }
+        None if policy.owner_surface => reach_field("account", "target"),
+        None => reach_field("assigned", "target"),
+    }
+}
+
+/// The addressee description for the offered addressees.
+fn addressee_description(policy: &SendPolicy) -> String {
+    let targets = assistant_targets(policy);
+    let clauses = policy
+        .addressees
+        .iter()
+        .map(|addressee| {
+            let part = load_named_section("tool/agents_addressee_parts.md", addressee.as_str());
+            if *addressee == Addressee::Assistant {
+                substitute(&part, &[("{{targets}}", &targets)])
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>();
+    filled_asset(
+        "tool/agents_addressee.md",
+        &[("{{addressees}}", &clauses.join("; "))],
+    )
+}
+
+/// The name description for the offered send addresses.
+fn name_description(policy: &SendPolicy) -> String {
+    let mut clauses = Vec::new();
+    if policy.addressees.contains(&Addressee::Assistant) {
+        match policy.account.as_ref() {
+            Some(scope) => {
+                if scope.admin_assistant {
+                    clauses.push(reach_field(
+                        "admin",
+                        if scope.own { "name_with_own" } else { "name" },
+                    ));
+                }
+                if scope.own {
+                    clauses.push(reach_field("own", "name"));
+                }
+            }
+            None if policy.owner_surface => clauses.push(reach_field("account", "name")),
+            None => clauses.push(reach_field("assigned", "name")),
+        }
+    }
+    if policy.addressees.contains(&Addressee::Role) {
+        clauses.push(match policy.account.as_ref() {
+            Some(scope) => substitute(
+                &load_named_section("tool/agents_name_parts.md", "assigned_role"),
+                &[("{{roles}}", &scope.roles.join(", "))],
+            ),
+            None => load_named_section("tool/agents_name_parts.md", "role"),
+        });
+    }
+    filled_asset("tool/agents_name.md", &[("{{parts}}", &clauses.join("; "))])
+}
+
+/// The analysis description for the offered analysis modes.
+fn analysis_description(policy: &SendPolicy) -> String {
+    let modes = policy
+        .analyses
+        .iter()
+        .map(|analysis| load_named_section("tool/agents_analysis.md", analysis.as_str()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let template = if policy.addressees.is_empty() {
+        "analysis_only"
+    } else {
+        "with_addressees"
+    };
+    substitute(
+        &load_named_section("tool/agents_analysis.md", template),
+        &[("{{modes}}", &modes)],
+    )
+    .trim()
+    .to_string()
+}
+
+/// The description of a field listing the offered branch/role addresses, with a named fallback
+/// clause when neither is offered.
+fn address_description(
+    asset_key: &str,
+    policy: &SendPolicy,
+    placeholder: &str,
+    fallback: Option<&str>,
+) -> String {
+    let mut clauses = [Addressee::Branch, Addressee::Role]
+        .into_iter()
+        .filter(|addressee| policy.addressees.contains(addressee))
+        .map(|addressee| load_named_section(asset_key, addressee.as_str()))
+        .collect::<Vec<_>>();
+    if clauses.is_empty()
+        && let Some(key) = fallback
+    {
+        clauses.push(load_named_section(asset_key, key));
+    }
+    substitute(
+        &load_named_section(asset_key, "template"),
+        &[(placeholder, &clauses.join(" or "))],
+    )
+    .trim()
+    .to_string()
+}
+
+/// The workspace description: a `deep` analysis refuses a named workspace.
+fn workspace_description(policy: &SendPolicy) -> String {
+    let clause = if policy.analyses.contains(&Analysis::Deep) {
+        "with_deep"
+    } else {
+        "without_deep"
+    };
+    load_named_section("tool/agents_workspace.md", clause)
+}
 
 /// One action of the tool.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -77,10 +263,10 @@ impl AgentsAction {
     }
 }
 
-/// One kind a custom role's grant may name: a send addressee, an analysis mode, or one of the watch
-/// actions. The grammar is the shared `tool:kind` one, and a kind may carry its own colon
-/// (`send:branch`), so one entry states exactly the reach the holder is granted.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One kind a holder's `agents` grant may name: a send addressee, an analysis mode, or one of the
+/// watch actions. The grammar is the shared `tool:kind` one, and a kind may carry its own colon
+/// (`send:branch`, `send:role:<name>`), so one entry states exactly the reach the holder is granted.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AgentsKind {
     Research,
     ResearchQuick,
@@ -88,19 +274,71 @@ pub(crate) enum AgentsKind {
     SendBranch,
     SendManager,
     SendRole,
+    /// Account only: write to the admin assistant alone.
+    SendAdmin,
+    /// Account only: write to the account's own agents, and stop/result their work.
+    SendOwn,
+    /// Account only: write to the named custom role assigned to the account.
+    SendRoleNamed(String),
     Stop,
     Result,
-    /// Legacy only: holding `agents` always includes `list`, so it is not grantable.
+    /// Legacy for a custom role (list is unconditional there), canonical for an account.
     List,
 }
 
+/// The prefix of the account kind assigning one custom role to the account.
+const ACCOUNT_ROLE_PREFIX: &str = "send:role:";
+
+/// The assigned-role spelling shown in account kind vocabularies.
+fn account_role_pattern() -> String {
+    format!("{ACCOUNT_ROLE_PREFIX}<name>")
+}
+
+/// The account grant entry assigning one custom role to an account: `agents:send:role:<name>`.
+pub(crate) fn account_role_entry(name: &str) -> String {
+    format!("{NAME}:{ACCOUNT_ROLE_PREFIX}{name}")
+}
+
+/// What a bare account `agents` grant stands for: the read-only listing.
+pub(crate) const ACCOUNT_BARE_KIND: &str = "list";
+
+/// The prompt asset describing the parameterized `send:role:<name>` kind.
+const ACCOUNT_ROLE_PROMPT: &str = "role/assistant_agents_send_role.md";
+
+/// The note appended to the capability prompt when the account holds any send or analysis kind.
+const ACCOUNT_SEND_NOTE_PROMPT: &str = "role/assistant_agents_send_note.md";
+
 impl AgentsKind {
-    /// Every canonical grantable kind with its spelling, in interface order — the first entry is
-    /// the narrowest (one quick research round), which is what a bare `agents` entry is built as
-    /// and displayed as: `grants::held_kinds` and [`AgentsTool::granted`] both read it, so display
-    /// and construction agree. The owner's own assistant (`send:assistant`) and the guest handover
-    /// are absent: neither is ever grantable. One table the parse, the offered vocabulary and the
-    /// accepted vocabulary all read.
+    /// The static account kinds, in interface order: spelling, kind, and the prompt asset that
+    /// describes it. `send:role:<name>` is additional and parameterized.
+    const ACCOUNT: &'static [(&'static str, Self, &'static str)] = &[
+        (
+            ACCOUNT_BARE_KIND,
+            Self::List,
+            "role/assistant_agents_list.md",
+        ),
+        (
+            "research:quick",
+            Self::ResearchQuick,
+            "role/assistant_agents_research_quick.md",
+        ),
+        (
+            "send:admin",
+            Self::SendAdmin,
+            "role/assistant_agents_send_admin.md",
+        ),
+        (
+            "send:own",
+            Self::SendOwn,
+            "role/assistant_agents_send_own.md",
+        ),
+    ];
+
+    /// Every canonical grantable kind of a role, in interface order — the first is the narrowest
+    /// (one quick research round), which is what a bare role `agents` grant stands for in
+    /// `grants::held_kinds` and the admin Assistant's [`Self::canonical_kinds`] holds. Parsing,
+    /// the offered vocabulary and the accepted vocabulary all read this table. The owner's own
+    /// assistant (`send:assistant`) and the guest handover are absent: neither is ever grantable.
     const CANONICAL: &[(&str, Self)] = &[
         ("research:quick", Self::ResearchQuick),
         ("research:deep", Self::ResearchDeep),
@@ -113,8 +351,8 @@ impl AgentsKind {
     ];
 
     /// The spellings a stored grant may still name although the tool no longer offers them: `list`
-    /// is unconditional for every holder, and the old `dispatch:*` / `message` spellings map to the
-    /// send kinds they granted.
+    /// is unconditional for every role holder, and the old `dispatch:*` / `message` spellings map to
+    /// the send kinds they granted.
     const LEGACY: &[(&str, Self)] = &[
         ("list", Self::List),
         ("dispatch:worker", Self::SendBranch),
@@ -126,16 +364,33 @@ impl AgentsKind {
 
     /// Every canonical grantable kind, in interface order — the admin Assistant's kinds.
     pub(crate) fn canonical_kinds() -> Vec<Self> {
-        Self::CANONICAL.iter().map(|(_, kind)| *kind).collect()
-    }
-
-    /// The canonical spellings, in interface order — the vocabulary a bare entry takes its first
-    /// kind from and the editor offers.
-    pub(crate) fn canonical_spellings() -> Vec<&'static str> {
         Self::CANONICAL
             .iter()
-            .map(|(spelling, _)| *spelling)
+            .map(|(_, kind)| kind.clone())
             .collect()
+    }
+
+    /// The static account vocabulary an editor offers.
+    pub(crate) fn account_spellings() -> Vec<&'static str> {
+        Self::ACCOUNT
+            .iter()
+            .map(|(spelling, _, _)| *spelling)
+            .collect()
+    }
+
+    /// Every spelling an account `agents` entry may name: the static vocabulary, then the
+    /// parameterized assigned-role pattern.
+    pub(crate) fn account_accepted_spellings() -> Vec<String> {
+        Self::account_spellings()
+            .into_iter()
+            .map(str::to_string)
+            .chain([account_role_pattern()])
+            .collect()
+    }
+
+    /// Whether `spelling` is the assigned-role placeholder pattern rather than a literal kind.
+    pub(crate) fn is_account_role_pattern(spelling: &str) -> bool {
+        spelling == account_role_pattern()
     }
 
     /// The legacy spellings only: accepted from a stored grant, no longer offered.
@@ -154,13 +409,112 @@ impl AgentsKind {
             .collect()
     }
 
+    /// A custom role's kind spelling; the legacy spellings map to the kind they granted.
     pub(crate) fn parse(value: &str) -> Option<Self> {
         Self::CANONICAL
             .iter()
             .chain(Self::LEGACY)
             .find(|(spelling, _)| *spelling == value)
-            .map(|(_, kind)| *kind)
+            .map(|(_, kind)| kind.clone())
     }
+
+    /// An account's kind spelling: one of [`Self::ACCOUNT`], or `send:role:<role-name>`.
+    pub(crate) fn parse_account(value: &str) -> Option<Self> {
+        if let Some((_, kind, _)) = Self::ACCOUNT
+            .iter()
+            .find(|(spelling, _, _)| *spelling == value)
+        {
+            return Some(kind.clone());
+        }
+        value
+            .strip_prefix(ACCOUNT_ROLE_PREFIX)
+            .filter(|name| crate::custom_role::validate_name(name).is_ok())
+            .map(|name| Self::SendRoleNamed(name.to_string()))
+    }
+
+    /// Interface order of the account kind: its static table position, or last for an assigned
+    /// role by name.
+    fn account_rank(&self) -> (usize, &str) {
+        match self {
+            Self::SendRoleNamed(name) => (Self::ACCOUNT.len(), name.as_str()),
+            other => (
+                Self::ACCOUNT
+                    .iter()
+                    .position(|(_, kind, _)| kind == other)
+                    .unwrap_or(usize::MAX),
+                "",
+            ),
+        }
+    }
+}
+
+/// Interface order of an account `agents` kind spelling: the static kinds in table order, then a
+/// parameterized `send:role:<name>` by name, then anything unknown.
+pub(crate) fn account_kind_order(kind: &str) -> (usize, String) {
+    AgentsKind::parse_account(kind).map_or_else(
+        || (usize::MAX, kind.to_string()),
+        |parsed| {
+            let (rank, name) = parsed.account_rank();
+            (rank, name.to_string())
+        },
+    )
+}
+
+/// Put account `agents` kinds in interface order: the static kinds, then the assigned roles by
+/// name.
+pub(crate) fn sort_account_kinds(kinds: &mut [AgentsKind]) {
+    kinds.sort_by(|a, b| a.account_rank().cmp(&b.account_rank()));
+}
+
+/// Every prompt asset the account capability prompt reads — checked by name in the prompt-key test.
+#[cfg(test)]
+pub(crate) fn account_prompt_assets() -> Vec<&'static str> {
+    AgentsKind::ACCOUNT
+        .iter()
+        .map(|(_, _, asset)| *asset)
+        .chain([ACCOUNT_ROLE_PROMPT, ACCOUNT_SEND_NOTE_PROMPT])
+        .collect()
+}
+
+/// The guest capability prompt's lines: exactly the kinds the account got, in interface order.
+/// The send note follows only when the account holds something to send or analyse with.
+#[must_use]
+pub(crate) fn account_capabilities_text(kinds: &[AgentsKind]) -> String {
+    let mut sorted = kinds.to_vec();
+    sort_account_kinds(&mut sorted);
+    let mut text = sorted
+        .iter()
+        .filter_map(|kind| {
+            let (asset_key, name) = match kind {
+                AgentsKind::SendRoleNamed(name) => (ACCOUNT_ROLE_PROMPT, Some(name.as_str())),
+                other => {
+                    let (_, _, asset_key) = AgentsKind::ACCOUNT
+                        .iter()
+                        .find(|(_, kind, _)| kind == other)?;
+                    (*asset_key, None)
+                }
+            };
+            Some(match name {
+                Some(name) => filled_asset(asset_key, &[("{{name}}", name)]),
+                None => filled_asset(asset_key, &[]),
+            })
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    if kinds.iter().any(|kind| !matches!(kind, AgentsKind::List)) {
+        text.push_str("\n\n");
+        text.push_str(&filled_asset(ACCOUNT_SEND_NOTE_PROMPT, &[]));
+    }
+    text
+}
+
+/// Which grant vocabulary and reach the holder has.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Surface {
+    /// A built-in role, a custom role, or the admin Assistant.
+    Role,
+    /// A guest account's Assistant.
+    Account,
 }
 
 /// The `agents` tool.
@@ -170,35 +524,64 @@ pub struct AgentsTool {
     kinds: Vec<AgentsKind>,
     /// The actions this holder may run, in interface order.
     actions: Vec<AgentsAction>,
+    /// Whose kind vocabulary and reach this holder uses.
+    surface: Surface,
+    /// The accounts a custom role is assigned to; an assignment grants it `assistant` reach.
+    assigned_accounts: Vec<String>,
 }
 
 impl AgentsTool {
-    fn from_kinds(kinds: &[AgentsKind]) -> Self {
+    fn from_kinds(surface: Surface, kinds: &[AgentsKind], assigned_accounts: Vec<String>) -> Self {
         let mut actions = Vec::new();
-        if kinds.iter().any(|kind| {
-            matches!(
-                kind,
-                AgentsKind::SendBranch
-                    | AgentsKind::SendManager
-                    | AgentsKind::SendRole
-                    | AgentsKind::Research
-                    | AgentsKind::ResearchQuick
-                    | AgentsKind::ResearchDeep
-            )
-        }) {
+        let assigned = surface == Surface::Role && !assigned_accounts.is_empty();
+        if assigned
+            || kinds.iter().any(|kind| {
+                matches!(
+                    kind,
+                    AgentsKind::SendBranch
+                        | AgentsKind::SendManager
+                        | AgentsKind::SendRole
+                        | AgentsKind::SendAdmin
+                        | AgentsKind::SendOwn
+                        | AgentsKind::SendRoleNamed(_)
+                        | AgentsKind::Research
+                        | AgentsKind::ResearchQuick
+                        | AgentsKind::ResearchDeep
+                )
+            })
+        {
             actions.push(AgentsAction::Send);
         }
-        // Every holder may list: it is read-only and filtered to the holder's own work.
-        actions.push(AgentsAction::List);
-        if kinds.contains(&AgentsKind::Stop) {
+        // A custom role and a built-in role always list; an account lists only when granted it.
+        let lists = match surface {
+            Surface::Role => true,
+            Surface::Account => kinds.contains(&AgentsKind::List),
+        };
+        if lists {
+            actions.push(AgentsAction::List);
+        }
+        let (stop, result) = match surface {
+            Surface::Role => (
+                kinds.contains(&AgentsKind::Stop),
+                kinds.contains(&AgentsKind::Result),
+            ),
+            // An account's stop and result over its own agents come with `send:own`.
+            Surface::Account => {
+                let own = kinds.contains(&AgentsKind::SendOwn);
+                (own, own)
+            }
+        };
+        if stop {
             actions.push(AgentsAction::Stop);
         }
-        if kinds.contains(&AgentsKind::Result) {
+        if result {
             actions.push(AgentsAction::Result);
         }
         Self {
             kinds: kinds.to_vec(),
             actions,
+            surface,
+            assigned_accounts,
         }
     }
 
@@ -213,7 +596,7 @@ impl AgentsTool {
     /// The owner's Assistant and its command-line twin: every action, every addressee.
     #[must_use]
     pub fn admin() -> Self {
-        let mut tool = Self::from_kinds(&AgentsKind::canonical_kinds());
+        let mut tool = Self::from_kinds(Surface::Role, &AgentsKind::canonical_kinds(), Vec::new());
         tool.actions.extend(Self::ADMIN_ACTIONS);
         tool
     }
@@ -221,42 +604,55 @@ impl AgentsTool {
     /// The Engineer: a worker branch, a research round and its result.
     #[must_use]
     pub fn engineer() -> Self {
-        Self::from_kinds(&[
-            AgentsKind::SendBranch,
-            AgentsKind::Research,
-            AgentsKind::Result,
-        ])
+        Self::from_kinds(
+            Surface::Role,
+            &[
+                AgentsKind::SendBranch,
+                AgentsKind::Research,
+                AgentsKind::Result,
+            ],
+            Vec::new(),
+        )
     }
 
     /// The Manager: every send address it may use, a research round, stop and result. A manager
     /// conversation does not address a manager, so `send:manager` is not offered.
     #[must_use]
     pub fn manager() -> Self {
-        Self::from_kinds(&[
-            AgentsKind::SendBranch,
-            AgentsKind::SendRole,
-            AgentsKind::Research,
-            AgentsKind::Stop,
-            AgentsKind::Result,
-        ])
+        Self::from_kinds(
+            Surface::Role,
+            &[
+                AgentsKind::SendBranch,
+                AgentsKind::SendRole,
+                AgentsKind::Research,
+                AgentsKind::Stop,
+                AgentsKind::Result,
+            ],
+            Vec::new(),
+        )
     }
 
     /// The Maintainer: a research round and the stop that ends one.
     #[must_use]
     pub fn maintainer() -> Self {
-        Self::from_kinds(&[AgentsKind::Research, AgentsKind::Stop])
+        Self::from_kinds(
+            Surface::Role,
+            &[AgentsKind::Research, AgentsKind::Stop],
+            Vec::new(),
+        )
     }
 
-    /// A guest's Assistant: `list` over its own account's work, and nothing else.
+    /// A guest account's Assistant: exactly the kinds granted to the account.
     #[must_use]
-    pub fn guest() -> Self {
-        Self::from_kinds(&[])
+    pub fn for_account(kinds: &[AgentsKind]) -> Self {
+        Self::from_kinds(Surface::Account, kinds, Vec::new())
     }
 
-    /// A custom role: the granted kinds, plus `list` that every holder has.
+    /// A custom role: the granted kinds, plus `list` that every role holder has; assigned to
+    /// `assigned_accounts`, which it may therefore address as assistants.
     #[must_use]
-    pub fn granted(kinds: &[AgentsKind]) -> Self {
-        Self::from_kinds(kinds)
+    pub fn granted(kinds: &[AgentsKind], assigned_accounts: &[String]) -> Self {
+        Self::from_kinds(Surface::Role, kinds, assigned_accounts.to_vec())
     }
 
     fn actions(&self) -> Vec<&'static str> {
@@ -271,56 +667,121 @@ impl AgentsTool {
     /// The send surface this holder's kinds give it.
     fn send_policy(&self) -> SendPolicy {
         let owner_surface = self.manages_custom_roles();
-        let addressees = if owner_surface {
-            Addressee::OFFERED.to_vec()
-        } else {
-            let mut addressees = Vec::new();
-            for kind in &self.kinds {
-                let addressee = match kind {
-                    AgentsKind::SendBranch => Some(Addressee::Branch),
-                    AgentsKind::SendManager => Some(Addressee::Manager),
-                    AgentsKind::SendRole => Some(Addressee::Role),
-                    _ => None,
-                };
-                if let Some(addressee) = addressee
-                    && !addressees.contains(&addressee)
-                {
-                    addressees.push(addressee);
-                }
-            }
-            addressees
-        };
-        let mut analyses = Vec::new();
-        for kind in &self.kinds {
-            match kind {
-                AgentsKind::Research => {
-                    for analysis in Analysis::ALL {
-                        if !analyses.contains(&analysis) {
-                            analyses.push(analysis);
-                        }
-                    }
-                }
-                AgentsKind::ResearchQuick => {
-                    if !analyses.contains(&Analysis::Quick) {
-                        analyses.push(Analysis::Quick);
-                    }
-                }
-                AgentsKind::ResearchDeep if !analyses.contains(&Analysis::Deep) => {
-                    analyses.push(Analysis::Deep);
-                }
-                _ => {}
-            }
+        if owner_surface {
+            return SendPolicy {
+                addressees: Addressee::OFFERED.to_vec(),
+                analyses: Analysis::ALL.to_vec(),
+                owner_surface: true,
+                account: None,
+            };
         }
-        analyses.sort_by_key(|analysis| {
-            Analysis::ALL
-                .iter()
-                .position(|held| held == analysis)
-                .unwrap_or(usize::MAX)
-        });
+        let (addressees, analyses, account) = match self.surface {
+            Surface::Account => {
+                let admin_assistant = self.kinds.contains(&AgentsKind::SendAdmin);
+                let own = self.kinds.contains(&AgentsKind::SendOwn);
+                let mut roles: Vec<String> = Vec::new();
+                for kind in &self.kinds {
+                    if let AgentsKind::SendRoleNamed(name) = kind
+                        && !roles.contains(name)
+                    {
+                        roles.push(name.clone());
+                    }
+                }
+                let mut addressees = Vec::new();
+                if admin_assistant || own {
+                    addressees.push(Addressee::Assistant);
+                }
+                if own {
+                    addressees.push(Addressee::Branch);
+                }
+                if !roles.is_empty() {
+                    addressees.push(Addressee::Role);
+                }
+                let analyses = if own || self.kinds.contains(&AgentsKind::ResearchQuick) {
+                    vec![Analysis::Quick]
+                } else {
+                    Vec::new()
+                };
+                (
+                    addressees,
+                    analyses,
+                    Some(crate::tools::send::AccountScope {
+                        admin_assistant,
+                        own,
+                        roles,
+                    }),
+                )
+            }
+            Surface::Role => {
+                let mut addressees = Vec::new();
+                if !self.assigned_accounts.is_empty() {
+                    addressees.push(Addressee::Assistant);
+                }
+                for kind in &self.kinds {
+                    let addressee = match kind {
+                        AgentsKind::SendBranch => Some(Addressee::Branch),
+                        AgentsKind::SendManager => Some(Addressee::Manager),
+                        AgentsKind::SendRole => Some(Addressee::Role),
+                        _ => None,
+                    };
+                    if let Some(addressee) = addressee
+                        && !addressees.contains(&addressee)
+                    {
+                        addressees.push(addressee);
+                    }
+                }
+                let mut analyses = Vec::new();
+                for kind in &self.kinds {
+                    match kind {
+                        AgentsKind::Research => {
+                            for analysis in Analysis::ALL {
+                                if !analyses.contains(&analysis) {
+                                    analyses.push(analysis);
+                                }
+                            }
+                        }
+                        AgentsKind::ResearchQuick => {
+                            if !analyses.contains(&Analysis::Quick) {
+                                analyses.push(Analysis::Quick);
+                            }
+                        }
+                        AgentsKind::ResearchDeep if !analyses.contains(&Analysis::Deep) => {
+                            analyses.push(Analysis::Deep);
+                        }
+                        _ => {}
+                    }
+                }
+                analyses.sort_by_key(|analysis| {
+                    Analysis::ALL
+                        .iter()
+                        .position(|held| held == analysis)
+                        .unwrap_or(usize::MAX)
+                });
+                (addressees, analyses, None)
+            }
+        };
         SendPolicy {
             addressees,
             analyses,
-            owner_surface,
+            owner_surface: false,
+            account,
+        }
+    }
+
+    /// The named reach `stop`/`result` resolve within, derived from the same kinds the schema is
+    /// built from.
+    fn named_reach(&self) -> NamedReach {
+        let SendPolicy {
+            addressees,
+            account,
+            ..
+        } = self.send_policy();
+        match account {
+            None => NamedReach::Full,
+            Some(scope) => NamedReach::Account {
+                branches: addressees.contains(&Addressee::Branch),
+                roles: scope.roles,
+            },
         }
     }
 
@@ -368,6 +829,7 @@ impl AgentsTool {
     /// `stop` — end unfinished work by row id or by branch/role name.
     async fn stop(&self, args: &Value) -> Result<String> {
         let viewer = self.viewer().await?;
+        let reach = self.named_reach();
         let job_id = job_id_argument(args)?;
         let name = name_argument(args)?;
         anyhow::ensure!(
@@ -385,12 +847,13 @@ impl AgentsTool {
         if let Some(raw) = job_id {
             return stop_row(&viewer, &raw).await;
         }
-        stop_named(&viewer, name.as_deref().unwrap_or_default()).await
+        stop_named(&viewer, name.as_deref().unwrap_or_default(), &reach).await
     }
 
     /// `result` — a message's state and answer, never waiting.
     async fn result(&self, args: &Value) -> Result<String> {
         let viewer = self.viewer().await?;
+        let reach = self.named_reach();
         let job_id = job_id_argument(args)?;
         let name = name_argument(args)?;
         anyhow::ensure!(
@@ -408,7 +871,7 @@ impl AgentsTool {
         if let Some(raw) = job_id {
             return result_row(&viewer, &raw).await;
         }
-        result_named(&viewer, name.as_deref().unwrap_or_default()).await
+        result_named(&viewer, name.as_deref().unwrap_or_default(), &reach).await
     }
 
     /// Create a custom role from a prompt.
@@ -536,7 +999,7 @@ fn read_behavior(args: &Value) -> Result<Option<CustomRoleBehavior>> {
 
 /// Render a role's tool subset for a human.
 fn format_tools(tools: &[String]) -> String {
-    let described = crate::tools::grants::describe_all(tools);
+    let described = crate::tools::grants::describe_all(crate::tools::grants::Holder::Role, tools);
     if described.is_empty() {
         "none".to_string()
     } else {
@@ -611,33 +1074,103 @@ async fn stop_permission(
     Ok(())
 }
 
-/// Find a branch, role-branch or custom role by its name (or a conversation by its id).
-async fn resolve_named_conversation(conn: &Connection, name: &str) -> Result<Option<Conversation>> {
+/// Which named conversations `stop`/`result` may resolve: a role-surface holder resolves branches
+/// and custom roles; an account only the addressees its kinds offer, and only its assigned roles.
+#[derive(Debug)]
+enum NamedReach {
+    Full,
+    Account { branches: bool, roles: Vec<String> },
+}
+
+impl NamedReach {
+    fn allows_branch(&self) -> bool {
+        matches!(self, Self::Full | Self::Account { branches: true, .. })
+    }
+
+    fn allows_role(&self, role: &str) -> bool {
+        match self {
+            Self::Full => true,
+            Self::Account { roles, .. } => roles.iter().any(|assigned| assigned == role),
+        }
+    }
+
+    fn allows_any_role(&self) -> bool {
+        matches!(self, Self::Full)
+            || matches!(self, Self::Account { roles, .. } if !roles.is_empty())
+    }
+
+    fn allows_conversation(&self, conversation: &Conversation) -> bool {
+        match conversation.kind {
+            Kind::Branch => self.allows_branch(),
+            Kind::Role | Kind::RoleBranch => self.allows_role(&conversation.role),
+            _ => true,
+        }
+    }
+}
+
+/// The `(id, account)` of conversations whose `column` equals `name` among `kinds`, scoped to
+/// `account` unless `None`, in id order.
+async fn named_conversation_rows(
+    conn: &Connection,
+    column: &str,
+    kinds: &str,
+    name: &str,
+    account: Option<&str>,
+) -> Result<Vec<(String, String)>> {
+    conn.query(
+        &format!(
+            "SELECT id, account FROM conversations WHERE {column} = ?1 AND kind IN ({kinds}) \
+             AND (?2 IS NULL OR account = ?2) ORDER BY id"
+        ),
+        params![name, account],
+    )
+    .await?
+    .iter()
+    .map(|row| Ok((row.get(0)?, row.get(1)?)))
+    .collect()
+}
+
+/// Find a branch, role-branch or custom role by its name (or a conversation by its id). A name
+/// resolves within the viewer's own account; the admin assistant resolves any account's, and an
+/// ambiguous custom role name is refused rather than guessed.
+async fn resolve_named_conversation(
+    conn: &Connection,
+    viewer: &Conversation,
+    name: &str,
+    reach: &NamedReach,
+) -> Result<Option<Conversation>> {
     if let Some(conv) = conversations::get(conn, name).await? {
-        return Ok(Some(conv));
+        let in_account = is_admin_viewer(viewer) || conv.account == viewer.account;
+        return Ok((in_account && reach.allows_conversation(&conv)).then_some(conv));
     }
-    let rows = conn
-        .query(
-            "SELECT id FROM conversations WHERE name = ?1 AND kind IN ('branch', 'role-branch') \
-             ORDER BY id LIMIT 1",
-            params![name],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let id: String = row.get(0)?;
-        return conversations::get(conn, &id).await;
+    let account = (!is_admin_viewer(viewer)).then_some(viewer.account.as_str());
+    if reach.allows_branch() || reach.allows_any_role() {
+        let branches =
+            named_conversation_rows(conn, "name", "'branch', 'role-branch'", name, account).await?;
+        for (id, _) in branches {
+            if let Some(conv) = conversations::get(conn, &id).await?
+                && reach.allows_conversation(&conv)
+            {
+                return Ok(Some(conv));
+            }
+        }
     }
-    let rows = conn
-        .query(
-            "SELECT id FROM conversations WHERE role = ?1 AND kind = 'role' ORDER BY id LIMIT 1",
-            params![name],
-        )
-        .await?;
-    if let Some(row) = rows.first() {
-        let id: String = row.get(0)?;
-        return conversations::get(conn, &id).await;
+    if !reach.allows_any_role() || !reach.allows_role(name) {
+        return Ok(None);
     }
-    Ok(None)
+    let roles = named_conversation_rows(conn, "role", "'role'", name, account).await?;
+    match roles.as_slice() {
+        [] => Ok(None),
+        [(id, _)] => conversations::get(conn, id).await,
+        _ => {
+            let accounts: Vec<&str> = roles.iter().map(|(_, account)| account.as_str()).collect();
+            anyhow::bail!(
+                "usage: custom role `{name}` has conversations for accounts {} — name the message \
+                 by its `job_id` instead",
+                accounts.join(", ")
+            )
+        }
+    }
 }
 
 /// What stopping one row by id produced.
@@ -723,10 +1256,12 @@ enum NamedStop {
     },
 }
 
-async fn stop_named(viewer: &Conversation, name: &str) -> Result<String> {
+async fn stop_named(viewer: &Conversation, name: &str, reach: &NamedReach) -> Result<String> {
     let conn = &crate::session::store().conn;
-    let Some(conversation) = resolve_named_conversation(conn, name).await? else {
-        if let Some(hint) = one_off_role_hint(name, "stop").await? {
+    let Some(conversation) = resolve_named_conversation(conn, viewer, name, reach).await? else {
+        if reach.allows_role(name)
+            && let Some(hint) = one_off_role_hint(name, "stop").await?
+        {
             return Ok(hint);
         }
         return Ok(format!(
@@ -838,10 +1373,12 @@ async fn result_row(viewer: &Conversation, raw_id: &str) -> Result<String> {
     Ok(describe_row(&row))
 }
 
-async fn result_named(viewer: &Conversation, name: &str) -> Result<String> {
+async fn result_named(viewer: &Conversation, name: &str, reach: &NamedReach) -> Result<String> {
     let conn = &crate::session::store().conn;
-    let Some(conversation) = resolve_named_conversation(conn, name).await? else {
-        if let Some(hint) = one_off_role_hint(name, "result").await? {
+    let Some(conversation) = resolve_named_conversation(conn, viewer, name, reach).await? else {
+        if reach.allows_role(name)
+            && let Some(hint) = one_off_role_hint(name, "result").await?
+        {
             return Ok(hint);
         }
         return Ok(format!(
@@ -1008,13 +1545,21 @@ impl Tool for AgentsTool {
         false
     }
 
-    /// The owner's Assistant is told about the custom-role actions it alone manages; every other
-    /// holder reads the shared description without them.
+    /// The owner's Assistant is told about the custom-role actions it alone manages; an account's
+    /// Assistant is told exactly the kinds granted to it; every other holder reads the shared
+    /// description without them.
     fn description(&self) -> String {
-        let mut body = crate::prompt::load_prompt("tool/agents.md");
+        if self.surface == Surface::Account {
+            let body = filled_asset(
+                "tool/agents_account.md",
+                &[("{{capabilities}}", &account_capabilities_text(&self.kinds))],
+            );
+            return crate::tools::tool_reference::standing(NAME, &body);
+        }
+        let mut body = filled_asset("tool/agents.md", &[]);
         if self.manages_custom_roles() {
             body.push_str("\n\n");
-            body.push_str(crate::prompt::load_prompt("tool/agents_custom_roles.md").trim_end());
+            body.push_str(&filled_asset("tool/agents_custom_roles.md", &[]));
         }
         crate::tools::tool_reference::standing(NAME, &body)
     }
@@ -1028,18 +1573,12 @@ impl Tool for AgentsTool {
             .iter()
             .any(|action| matches!(action, AgentsAction::Stop | AgentsAction::Result));
         let mut properties = serde_json::Map::new();
-        let mut description = String::from(
-            "`send` hands one message to an addressee (or starts an analysis run, or a chain); \
-             `list` shows the agents working right now, one line per live agent with how long it \
-             has been working; `stop` ends unfinished work; `result` reads a message's state and \
-             answer.",
-        );
+        let semantics = actions_semantics(&self.actions, &policy);
+        let mut description =
+            filled_asset("tool/agents_actions.md", &[("{{semantics}}", &semantics)]);
         if self.manages_custom_roles() {
-            description.push_str(
-                " As the owner's assistant you also manage custom roles: `create_custom_role` \
-                 needs `name` and `prompt`; `update_custom_role` changes `prompt`, `tools` or \
-                 `behavior`; `list_custom_roles` lists them; `delete_custom_role` removes one.",
-            );
+            description.push(' ');
+            description.push_str(&filled_asset("tool/agents_custom_role_actions.md", &[]));
         }
         properties.insert(
             "action".to_string(),
@@ -1052,10 +1591,7 @@ impl Tool for AgentsTool {
         if has_send {
             properties.insert(
                 send::MESSAGE_ARG.to_string(),
-                string_property(
-                    "The message: self-contained, because the addressee sees this text and \
-                     nothing of your conversation.",
-                ),
+                string_property(filled_asset("tool/agents_message.md", &[])),
             );
             if !policy.addressees.is_empty() {
                 properties.insert(
@@ -1063,11 +1599,7 @@ impl Tool for AgentsTool {
                     json!({
                         "type": "string",
                         "enum": policy.addressees.iter().map(|a| a.as_str()).collect::<Vec<_>>(),
-                        "description": "Who receives it: `assistant` (an account's own assistant, \
-                         `name` = the account), `branch` (a worker branch, named by `branch` or \
-                         generated), `manager` (a managed workspace's Manager, named by \
-                         `workspace`) or `role` (a custom role named by `name`, optionally its own \
-                         `branch`)."
+                        "description": addressee_description(&policy)
                     }),
                 );
             }
@@ -1077,10 +1609,7 @@ impl Tool for AgentsTool {
                     json!({
                         "type": "string",
                         "enum": policy.analyses.iter().map(|analysis| analysis.as_str()).collect::<Vec<_>>(),
-                        "description": "Start an analysis run instead of addressing a conversation: \
-                         `quick` answers the question directly in one round from two analysts' \
-                         findings consolidated by a synthesis pass, `deep` a multi-round \
-                         investigation."
+                        "description": analysis_description(&policy),
                     }),
                 );
             }
@@ -1091,10 +1620,12 @@ impl Tool for AgentsTool {
             {
                 properties.insert(
                     send::BRANCH_ARG.to_string(),
-                    string_property(
-                        "The branch of a `branch` address (omit for a generated name), or the \
-                         named branch of a `role`.",
-                    ),
+                    string_property(address_description(
+                        "tool/agents_branch.md",
+                        &policy,
+                        "{{parts}}",
+                        None,
+                    )),
                 );
             }
             if self.manages_custom_roles()
@@ -1105,26 +1636,19 @@ impl Tool for AgentsTool {
             {
                 properties.insert(
                     send::NAME_ARG.to_string(),
-                    string_property(
-                        "(send) The custom role of a `role` address, or the account of an \
-                         `assistant` address (omit for your own).",
-                    ),
+                    string_property(name_description(&policy)),
                 );
             }
-            if policy
-                .addressees
-                .iter()
-                .any(|a| matches!(a, Addressee::Branch | Addressee::Manager | Addressee::Role))
-                || policy.analyses.contains(&Analysis::Quick)
+            if policy.account.is_none()
+                && (policy
+                    .addressees
+                    .iter()
+                    .any(|a| matches!(a, Addressee::Branch | Addressee::Manager | Addressee::Role))
+                    || policy.analyses.contains(&Analysis::Quick))
             {
                 properties.insert(
                     send::WORKSPACE_ARG.to_string(),
-                    string_property(
-                        "The folder the work runs in: a managed workspace's name (for `manager` \
-                         required; for `branch`/`role` only from inside it), `personal:<user>`, or \
-                         an absolute directory path. Omit for your own workspace; a `deep` analysis \
-                         refuses it.",
-                    ),
+                    string_property(workspace_description(&policy)),
                 );
             }
             if policy.owner_surface {
@@ -1132,14 +1656,14 @@ impl Tool for AgentsTool {
                     send::FOR_ARG.to_string(),
                     json!({
                         "type": ["object", "string"],
-                        "description": crate::prompt::load_prompt("tool/agents_for_schema.md").trim(),
+                        "description": filled_asset("tool/agents_for_schema.md", &[]),
                     }),
                 );
                 properties.insert(
                     send::EXTRACT_ARG.to_string(),
                     json!({
                         "type": ["object", "string"],
-                        "description": crate::prompt::load_prompt("tool/agents_extract_schema.md").trim(),
+                        "description": filled_asset("tool/agents_extract_schema.md", &[]),
                     }),
                 );
             }
@@ -1148,7 +1672,7 @@ impl Tool for AgentsTool {
                     send::IS_REQUEST_ARG.to_string(),
                     json!({
                         "type": "boolean",
-                        "description": "Whether you await an answer (default true)."
+                        "description": filled_asset("tool/agents_is_request.md", &[]),
                     }),
                 );
             }
@@ -1156,36 +1680,35 @@ impl Tool for AgentsTool {
         if has_watch {
             properties.insert(
                 send::AGENT_ARG.to_string(),
-                string_property(
-                    "(stop / result) The branch name or the custom role name, as `list` shows it.",
-                ),
+                string_property(address_description(
+                    "tool/agents_agent.md",
+                    &policy,
+                    "{{kinds}}",
+                    Some("any"),
+                )),
             );
             properties.insert(
                 send::JOB_ID_ARG.to_string(),
-                string_property("(stop / result) The message id a send's acknowledgement printed."),
+                string_property(filled_asset("tool/agents_job_id.md", &[])),
             );
         }
         if self.manages_custom_roles() {
-            let custom_note = "(create_custom_role / update_custom_role / delete_custom_role) The \
-                               custom role's name.";
+            let custom_note = filled_asset("tool/agents_custom_role_name.md", &[]);
             let description = match properties.get("name").and_then(|p| p.get("description")) {
                 Some(Value::String(existing)) => format!("{existing} {custom_note}"),
-                _ => custom_note.to_string(),
+                _ => custom_note,
             };
             properties.insert("name".to_string(), string_property(description));
             properties.insert(
                 "prompt".to_string(),
-                string_property(
-                    "(create_custom_role / update_custom_role) The role's whole definition — \
-                     everything it is told besides the folder it works in.",
-                ),
+                string_property(filled_asset("tool/agents_custom_role_prompt.md", &[])),
             );
             properties.insert(
                 "tools".to_string(),
                 json!({
                     "type": "array",
                     "items": { "type": "string" },
-                    "description": "(create_custom_role / update_custom_role) The tools it may use: a catalogue tool name, optionally `name:kind`, or `custom:<script>` for one script in your `shared` folder (one entry per script). An empty array clears them."
+                    "description": filled_asset("tool/agents_custom_role_tools.md", &[]),
                 }),
             );
             properties.insert(
@@ -1193,7 +1716,7 @@ impl Tool for AgentsTool {
                 json!({
                     "type": "string",
                     "enum": ["continuous", "one_off"],
-                    "description": "(create_custom_role / update_custom_role) Its launch behaviour."
+                    "description": filled_asset("tool/agents_custom_role_behavior.md", &[]),
                 }),
             );
         }
@@ -1301,7 +1824,10 @@ mod tests {
                 "delete_custom_role",
             ]
         );
-        assert_eq!(actions(&AgentsTool::guest()), ["list"]);
+        assert_eq!(
+            actions(&AgentsTool::for_account(&[AgentsKind::List])),
+            ["list"]
+        );
         assert_eq!(actions(&AgentsTool::engineer()), ["send", "list", "result"]);
         assert_eq!(
             actions(&AgentsTool::manager()),
@@ -1309,14 +1835,14 @@ mod tests {
         );
         assert_eq!(actions(&AgentsTool::maintainer()), ["send", "list", "stop"]);
         assert_eq!(
-            actions(&AgentsTool::granted(&[AgentsKind::ResearchQuick])),
+            actions(&AgentsTool::granted(&[AgentsKind::ResearchQuick], &[])),
             ["send", "list"]
         );
         assert_eq!(
-            actions(&AgentsTool::granted(&[
-                AgentsKind::SendBranch,
-                AgentsKind::Stop
-            ])),
+            actions(&AgentsTool::granted(
+                &[AgentsKind::SendBranch, AgentsKind::Stop],
+                &[]
+            )),
             ["send", "list", "stop"]
         );
     }
@@ -1333,11 +1859,11 @@ mod tests {
             assert!(admin.iter().any(|action| action == custom));
         }
         for tool in [
-            AgentsTool::guest(),
+            AgentsTool::for_account(&[AgentsKind::List]),
             AgentsTool::engineer(),
             AgentsTool::manager(),
             AgentsTool::maintainer(),
-            AgentsTool::granted(&[AgentsKind::SendBranch, AgentsKind::Research]),
+            AgentsTool::granted(&[AgentsKind::SendBranch, AgentsKind::Research], &[]),
         ] {
             let held = actions(&tool);
             assert!(
@@ -1361,16 +1887,16 @@ mod tests {
         assert!(admin.get("extract").is_some());
         assert!(admin.get("deliver").is_none());
 
-        let deep = props(&AgentsTool::granted(&[AgentsKind::ResearchDeep]));
+        let deep = props(&AgentsTool::granted(&[AgentsKind::ResearchDeep], &[]));
         assert_eq!(deep["analysis"]["enum"], json!(["deep"]));
         assert!(deep.get("addressee").is_none());
         assert!(deep.get("for").is_none());
 
-        let branch = props(&AgentsTool::granted(&[AgentsKind::SendBranch]));
+        let branch = props(&AgentsTool::granted(&[AgentsKind::SendBranch], &[]));
         assert_eq!(branch["addressee"]["enum"], json!(["branch"]));
         assert!(branch.get("analysis").is_none());
 
-        let guest = props(&AgentsTool::guest());
+        let guest = props(&AgentsTool::for_account(&[AgentsKind::List]));
         assert!(guest.get("message").is_none());
         assert!(guest.get("addressee").is_none());
         assert!(guest.get("agent").is_none());
@@ -1695,7 +2221,7 @@ mod tests {
         let stranger = assistant("stop_stranger_probe").await;
         let hidden = run_as(
             &stranger,
-            AgentsTool::granted(&[AgentsKind::Stop]).execute(
+            AgentsTool::granted(&[AgentsKind::Stop], &[]).execute(
                 &ws,
                 json!({ "action": "stop", "agent": "stop-owned-probe" }),
             ),
@@ -1793,7 +2319,7 @@ mod tests {
             &ws.name,
         )
         .await;
-        let tool = AgentsTool::granted(&[AgentsKind::Stop]);
+        let tool = AgentsTool::granted(&[AgentsKind::Stop], &[]);
         let refused = run_as(
             &guest,
             tool.execute(
@@ -1852,7 +2378,7 @@ mod tests {
         .unwrap();
         let hidden = run_as(
             &holder,
-            AgentsTool::granted(&[AgentsKind::Stop])
+            AgentsTool::granted(&[AgentsKind::Stop], &[])
                 .execute(&ws, json!({ "action": "stop", "job_id": id.to_string() })),
         )
         .await
@@ -2100,6 +2626,16 @@ mod tests {
             .unwrap();
 
         let tool = AgentsTool::admin();
+        let guest = "delete_probe_guest";
+        crate::users::store().add_user(guest).await.unwrap();
+        crate::users::store()
+            .update_grant_entry(guest, "agents:send:role:probe_role_delete", true)
+            .await
+            .unwrap();
+        crate::users::store()
+            .update_grant_entry(guest, "agents:send:admin", true)
+            .await
+            .unwrap();
         let answer = run_as(
             &admin,
             tool.execute(
@@ -2114,6 +2650,11 @@ mod tests {
         assert!(
             answer.contains("Deleted custom role 'probe_role_delete'"),
             "{answer}"
+        );
+        assert_eq!(
+            crate::users::granted_tools_checked(guest).await.unwrap(),
+            vec!["agents:send:admin".to_string()],
+            "the deleted role's assignment is removed from account grants"
         );
 
         assert!(
@@ -2227,7 +2768,7 @@ mod tests {
         })
         .await
         .unwrap();
-        let tool = AgentsTool::granted(&[AgentsKind::SendBranch]);
+        let tool = AgentsTool::granted(&[AgentsKind::SendBranch], &[]);
         let err = run_as(&role, tool.execute(&ws, json!({
             "action": "send", "addressee": "branch", "message": "x", "for": { "addressee": "branch", "branch": "b" }
         }))).await.unwrap_err().to_string();
@@ -2263,7 +2804,7 @@ mod tests {
 
     #[test]
     fn all_spellings_are_unique_and_every_one_parses_to_its_kind() {
-        let canonical = AgentsKind::canonical_spellings();
+        let canonical: Vec<&str> = AgentsKind::CANONICAL.iter().map(|(s, _)| *s).collect();
         let legacy = AgentsKind::legacy_spellings();
         let accepted = AgentsKind::accepted_spellings();
         let mut seen = HashSet::new();
@@ -2275,7 +2816,11 @@ mod tests {
             assert!(!legacy.contains(spelling), "{spelling}");
         }
         for (spelling, kind) in AgentsKind::CANONICAL.iter().chain(AgentsKind::LEGACY) {
-            assert_eq!(AgentsKind::parse(spelling), Some(*kind), "{spelling}");
+            assert_eq!(
+                AgentsKind::parse(spelling),
+                Some(kind.clone()),
+                "{spelling}"
+            );
         }
     }
 
@@ -2369,12 +2914,873 @@ mod tests {
             )
             .await
             .unwrap();
-        let hidden = result_named(&viewer, &secret_name).await.unwrap();
+        let hidden = result_named(&viewer, &secret_name, &NamedReach::Full)
+            .await
+            .unwrap();
         assert_eq!(
             hidden,
             format!("Not found: no branch or custom role named `{secret_name}`.")
         );
-        let seen = result_named(&admin, &secret_name).await.unwrap();
+        let seen = result_named(&admin, &secret_name, &NamedReach::Full)
+            .await
+            .unwrap();
         assert!(seen.contains("secret answer"), "{seen}");
+    }
+
+    #[tokio::test]
+    async fn named_role_stop_and_result_are_scoped_to_the_viewer_account() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let suffix = crate::generate_id().replace('-', "_");
+        let role_name = format!("scope_role_{suffix}");
+        let a = format!("scope_a_{suffix}");
+        let b = format!("scope_b_{suffix}");
+        crate::custom_role::create(&role_name, "p", &[], CustomRoleBehavior::Continuous)
+            .await
+            .unwrap();
+        let role_a = targets::resolve(&Target::Role {
+            role: role_name.clone(),
+            branch: None,
+            workspace: format!("personal:{a}"),
+            account: a.clone(),
+        })
+        .await
+        .unwrap();
+        let role_b = targets::resolve(&Target::Role {
+            role: role_name.clone(),
+            branch: None,
+            workspace: format!("personal:{b}"),
+            account: b.clone(),
+        })
+        .await
+        .unwrap();
+        let ass_a = assistant(&a).await;
+        let ass_b = assistant(&b).await;
+        let conn = &crate::session::store().conn;
+        let row_a = seed_row(&role_a.id, &ass_a.id, "q", &format!("personal:{a}")).await;
+        conn.execute(
+            "UPDATE messages SET status = 'done', answer = 'answer A' WHERE id = ?1",
+            params![row_a],
+        )
+        .await
+        .unwrap();
+        let row_b = seed_row(&role_b.id, &ass_b.id, "q2", &format!("personal:{b}")).await;
+        conn.execute(
+            "UPDATE messages SET status = 'done', answer = 'answer B' WHERE id = ?1",
+            params![row_b],
+        )
+        .await
+        .unwrap();
+
+        let seen = result_named(&ass_b, &role_name, &NamedReach::Full)
+            .await
+            .unwrap();
+        assert!(
+            seen.contains("answer B") && !seen.contains("answer A"),
+            "{seen}"
+        );
+
+        let queued_a = seed_row(&role_a.id, &ass_a.id, "work", &format!("personal:{a}")).await;
+        let queued_b = seed_row(&role_b.id, &ass_b.id, "work", &format!("personal:{b}")).await;
+        // A conversation id from another account is not resolved by name or id.
+        let foreign_result = result_named(&ass_b, &role_a.id, &NamedReach::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign_result,
+            format!("Not found: no branch or custom role named `{}`.", role_a.id)
+        );
+        let foreign_stop = stop_named(&ass_b, &role_a.id, &NamedReach::Full)
+            .await
+            .unwrap();
+        assert_eq!(
+            foreign_stop,
+            format!("Not found: no branch or custom role named `{}`.", role_a.id)
+        );
+        let stopped = stop_named(&ass_b, &role_name, &NamedReach::Full)
+            .await
+            .unwrap();
+        assert!(stopped.contains("Stopped 1"), "{stopped}");
+        assert_eq!(
+            agent_messages::get(conn, queued_a)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        assert_eq!(
+            agent_messages::get(conn, queued_b)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Stopped
+        );
+
+        // The admin assistant resolves a role conversation created under a guest account.
+        let admin_role = format!("admin_scope_role_{suffix}");
+        crate::custom_role::create(&admin_role, "p", &[], CustomRoleBehavior::Continuous)
+            .await
+            .unwrap();
+        let admin_conv = targets::resolve(&Target::Role {
+            role: admin_role.clone(),
+            branch: None,
+            workspace: format!("personal:{a}"),
+            account: a.clone(),
+        })
+        .await
+        .unwrap();
+        let admin_row = seed_row(&admin_conv.id, &ass_a.id, "q3", &format!("personal:{a}")).await;
+        conn.execute(
+            "UPDATE messages SET status = 'done', answer = 'admin visible answer' WHERE id = ?1",
+            params![admin_row],
+        )
+        .await
+        .unwrap();
+        let admin = assistant(crate::users::ADMIN_USER_NAME).await;
+        let seen = result_named(&admin, &admin_role, &NamedReach::Full)
+            .await
+            .unwrap();
+        assert!(seen.contains("admin visible answer"), "{seen}");
+        let queued = seed_row(&admin_conv.id, &ass_a.id, "work", &format!("personal:{a}")).await;
+        let stopped = stop_named(&admin, &admin_role, &NamedReach::Full)
+            .await
+            .unwrap();
+        assert!(stopped.contains("Stopped 1"), "{stopped}");
+        assert_eq!(
+            agent_messages::get(conn, queued)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Stopped
+        );
+        // A role assigned to two accounts has two conversations: the admin must not guess one by
+        // role name and is pointed at the message id instead.
+        for outcome in [
+            result_named(&admin, &role_name, &NamedReach::Full)
+                .await
+                .unwrap_err()
+                .to_string(),
+            stop_named(&admin, &role_name, &NamedReach::Full)
+                .await
+                .unwrap_err()
+                .to_string(),
+        ] {
+            assert!(
+                outcome.contains("job_id") && outcome.contains(&a) && outcome.contains(&b),
+                "{outcome}"
+            );
+        }
+    }
+
+    #[test]
+    fn account_agents_tool_exposes_only_the_granted_kinds() {
+        let props = |tool: &AgentsTool| -> Value { tool.parameters_schema()["properties"].clone() };
+
+        let list = AgentsTool::for_account(&[AgentsKind::List]);
+        assert_eq!(actions(&list), ["list"]);
+        let list_schema = props(&list);
+        assert!(list_schema.get("message").is_none());
+        let list_actions = list_schema["action"]["description"]
+            .as_str()
+            .expect("the action description");
+        assert!(!list_actions.contains("`send`"), "{list_actions}");
+
+        let admin_tool = AgentsTool::for_account(&[AgentsKind::SendAdmin]);
+        assert_eq!(actions(&admin_tool), ["send"]);
+        let admin_schema = props(&admin_tool);
+        assert_eq!(admin_schema["addressee"]["enum"], json!(["assistant"]));
+        assert!(admin_schema["name"].is_object());
+        assert!(admin_schema.get("branch").is_none());
+        assert!(admin_schema.get("workspace").is_none());
+
+        let both = AgentsTool::for_account(&[AgentsKind::SendAdmin, AgentsKind::SendOwn]);
+        let both_name = both.parameters_schema()["properties"]["name"]["description"]
+            .as_str()
+            .expect("the schema describes `name`")
+            .to_string();
+        assert!(
+            both_name.contains("admin") && both_name.contains("own assistant"),
+            "{both_name}"
+        );
+
+        let own = AgentsTool::for_account(&[AgentsKind::SendOwn]);
+        assert_eq!(actions(&own), ["send", "stop", "result"]);
+        let own_schema = props(&own);
+        assert_eq!(
+            own_schema["addressee"]["enum"],
+            json!(["assistant", "branch"])
+        );
+        assert_eq!(
+            own_schema["action"]["enum"],
+            json!(["send", "stop", "result"])
+        );
+        assert_eq!(own_schema["analysis"]["enum"], json!(["quick"]));
+        assert!(own_schema.get("workspace").is_none());
+        assert!(own_schema.get("agent").is_some());
+
+        let research = AgentsTool::for_account(&[AgentsKind::ResearchQuick]);
+        assert_eq!(actions(&research), ["send"]);
+        let research_schema = props(&research);
+        assert_eq!(research_schema["analysis"]["enum"], json!(["quick"]));
+        assert!(research_schema.get("addressee").is_none());
+        assert!(research_schema.get("name").is_none());
+        let research_actions = research_schema["action"]["description"]
+            .as_str()
+            .expect("the action description");
+        assert!(
+            research_actions.contains("analysis run"),
+            "{research_actions}"
+        );
+        assert!(
+            !research_actions.contains("addressee"),
+            "{research_actions}"
+        );
+
+        let role = AgentsTool::for_account(&[AgentsKind::SendRoleNamed("helper".to_string())]);
+        assert_eq!(actions(&role), ["send"]);
+        let role_schema = props(&role);
+        assert_eq!(role_schema["addressee"]["enum"], json!(["role"]));
+        let role_name = role_schema["name"]["description"]
+            .as_str()
+            .expect("the schema describes `name`");
+        assert!(role_name.contains("helper"), "{role_name}");
+        assert!(role_schema.get("branch").is_some());
+
+        let role_only = AgentsTool::granted(&[], &["alice".to_string()]);
+        let role_only_schema = props(&role_only);
+        assert_eq!(role_only_schema["addressee"]["enum"], json!(["assistant"]));
+        assert!(role_only_schema.get("name").is_some());
+        assert!(role_only_schema.get("branch").is_none());
+    }
+
+    /// Every named schema clause exists under the key its field picks, including the dynamic
+    /// addressee, analysis and reach keys.
+    #[test]
+    fn schema_named_clauses_cover_their_keys() {
+        for (asset, expected) in [
+            (
+                "tool/agents_action_clauses.md",
+                &[
+                    "list",
+                    "result",
+                    "send_addressee",
+                    "send_addressee_analysis",
+                    "send_analysis",
+                    "stop",
+                ][..],
+            ),
+            (
+                "tool/agents_addressee_parts.md",
+                &["assistant", "branch", "manager", "role"][..],
+            ),
+            (
+                "tool/agents_assistant_reach.md",
+                &["account", "admin", "assigned", "own"][..],
+            ),
+            ("tool/agents_name_parts.md", &["assigned_role", "role"][..]),
+            (
+                "tool/agents_analysis.md",
+                &["analysis_only", "deep", "quick", "with_addressees"][..],
+            ),
+            ("tool/agents_branch.md", &["branch", "role", "template"][..]),
+            (
+                "tool/agents_agent.md",
+                &["any", "branch", "role", "template"][..],
+            ),
+            (
+                "tool/agents_workspace.md",
+                &["with_deep", "without_deep"][..],
+            ),
+        ] {
+            let names = crate::prompt::named_section_names(asset);
+            for key in expected {
+                assert!(
+                    names.iter().any(|name| name == key),
+                    "{asset} has no section '@@{key}' (has {names:?})"
+                );
+            }
+        }
+        for (section, fields) in [
+            (
+                "admin",
+                &["name", "name_with_own", "target", "target_with_own"][..],
+            ),
+            ("own", &["name", "target"][..]),
+            ("account", &["name", "target"][..]),
+            ("assigned", &["name", "target"][..]),
+        ] {
+            for field in fields {
+                assert!(!reach_field(section, field).is_empty(), "{section}.{field}");
+            }
+        }
+    }
+
+    /// The capability prompt lists the granted account kinds and no others.
+    #[test]
+    fn account_capability_prompt_lists_only_the_granted_kinds() {
+        let list_only = account_capabilities_text(&[AgentsKind::List]);
+        assert!(list_only.contains("`list`"), "{list_only}");
+        assert!(!list_only.contains("send"), "{list_only}");
+        let send = account_capabilities_text(&[AgentsKind::SendAdmin]);
+        assert_eq!(
+            send,
+            format!(
+                "{}\n\n{}",
+                filled_asset("role/assistant_agents_send_admin.md", &[]),
+                filled_asset("role/assistant_agents_send_note.md", &[]),
+            )
+        );
+        let text = account_capabilities_text(&[AgentsKind::SendAdmin, AgentsKind::List]);
+        assert!(text.contains("`list`"), "{text}");
+        assert!(text.contains("`send:admin`"), "{text}");
+        assert!(!text.contains("send:own"), "{text}");
+        let all = account_capabilities_text(&[
+            AgentsKind::ResearchQuick,
+            AgentsKind::SendOwn,
+            AgentsKind::SendRoleNamed("helper".to_string()),
+        ]);
+        assert!(all.contains("`research:quick`"), "{all}");
+        assert!(all.contains("`send:own`"), "{all}");
+        assert!(all.contains("`send:role:helper`"), "{all}");
+        assert!(!all.contains("`send:admin`"), "{all}");
+    }
+
+    #[tokio::test]
+    async fn an_account_assistant_addresses_only_what_its_kinds_allow() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (_dir, temp) = crate::util::test::temp_workspace_path(&[]);
+        let ws = crate::util::test::create_test_workspace(
+            &temp.to_string_lossy(),
+            "ws_account_reach_probe",
+        )
+        .await;
+        crate::workspace::store()
+            .set_paused(&ws.name, true)
+            .await
+            .unwrap();
+        let guest = assistant("account_reach_probe").await;
+        crate::users::store()
+            .add_user("account_reach_probe")
+            .await
+            .unwrap();
+        crate::custom_role::create(
+            "account_reach_helper",
+            "p",
+            &[],
+            CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+
+        // `send:admin` reaches the admin assistant alone, by `name` or by default.
+        let admin_only = AgentsTool::for_account(&[AgentsKind::SendAdmin]);
+        for name in [json!("admin"), Value::Null] {
+            let sent = run_as(
+                &guest,
+                admin_only.execute(
+                    &ws,
+                    json!({
+                        "action": "send",
+                        "addressee": "assistant",
+                        "name": name,
+                        "message": "I need a new tool"
+                    }),
+                ),
+            )
+            .await
+            .unwrap_or_else(|e| panic!("send:admin must reach the admin assistant: {e}"));
+            assert!(sent.contains("assistant of `admin`"), "{sent}");
+        }
+        let err = run_as(
+            &guest,
+            admin_only.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "assistant",
+                    "name": "other_account_probe",
+                    "message": "hi"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("may not address"), "{err}");
+        let err = run_as(
+            &guest,
+            admin_only.execute(
+                &ws,
+                json!({"action": "send", "addressee": "branch", "message": "hi"}),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("may not send"), "{err}");
+
+        // `send:own` reaches the account's own assistant and refuses the admin assistant.
+        let own = AgentsTool::for_account(&[AgentsKind::SendOwn]);
+        let sent = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({"action": "send", "addressee": "assistant", "message": "a note"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sent.contains("assistant of `account_reach_probe`"),
+            "{sent}"
+        );
+        let err = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "assistant",
+                    "name": "admin",
+                    "message": "hi"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("may not address"), "{err}");
+
+        // With both kinds, omitting `name` resolves to the account's own assistant, `admin` to the
+        // admin assistant.
+        let both = AgentsTool::for_account(&[AgentsKind::SendAdmin, AgentsKind::SendOwn]);
+        let sent = run_as(
+            &guest,
+            both.execute(
+                &ws,
+                json!({"action": "send", "addressee": "assistant", "message": "a note"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(
+            sent.contains("assistant of `account_reach_probe`"),
+            "{sent}"
+        );
+        let sent = run_as(
+            &guest,
+            both.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "assistant",
+                    "name": "admin",
+                    "message": "a note"
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(sent.contains("assistant of `admin`"), "{sent}");
+
+        // `send:own` reaches the account's own branch, and its stop/result are held.
+        let sent = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "branch",
+                    "branch": "account-reach-branch",
+                    "message": "work"
+                }),
+            ),
+        )
+        .await
+        .expect("send:own reaches the account's own branch");
+        assert!(sent.contains("branch `account-reach-branch`"), "{sent}");
+        let err = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "branch",
+                    "branch": "account-reach-branch",
+                    "workspace": "personal:admin",
+                    "message": "work"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(
+            err.contains("unknown field") || err.contains("workspace"),
+            "{err}"
+        );
+        targets::resolve(&Target::Branch {
+            branch: "account-reach-admin-branch".to_string(),
+            workspace: "personal:admin".to_string(),
+            account: "admin".to_string(),
+            generated: false,
+        })
+        .await
+        .unwrap();
+        let err = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "branch",
+                    "branch": "account-reach-admin-branch",
+                    "message": "work"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("another account"), "{err}");
+
+        // `send:role:<name>` reaches the assigned role alone.
+        let role_only =
+            AgentsTool::for_account(&[AgentsKind::SendRoleNamed("account_reach_helper".into())]);
+        let sent = run_as(
+            &guest,
+            role_only.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "role",
+                    "name": "account_reach_helper",
+                    "message": "check this"
+                }),
+            ),
+        )
+        .await
+        .expect("send:role reaches the assigned role");
+        assert!(
+            sent.contains("custom role `account_reach_helper`"),
+            "{sent}"
+        );
+        let err = run_as(
+            &guest,
+            role_only.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "role",
+                    "name": "probe_other_role",
+                    "message": "hi"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("may not address custom role"), "{err}");
+        targets::resolve(&Target::Role {
+            role: "account_reach_helper".to_string(),
+            branch: Some("admin-role-branch".to_string()),
+            workspace: ws.name.clone(),
+            account: "admin".to_string(),
+        })
+        .await
+        .unwrap();
+        let err = run_as(
+            &guest,
+            role_only.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "role",
+                    "name": "account_reach_helper",
+                    "branch": "admin-role-branch",
+                    "message": "join"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("name is taken"), "{err}");
+
+        // `send:own` stops and reads its own branch, and cannot reach another account's.
+        let stopped = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({"action": "stop", "agent": "account-reach-branch"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(stopped.contains("Stopped 1"), "{stopped}");
+        let result = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({"action": "result", "agent": "account-reach-branch"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(result.contains("was stopped"), "{result}");
+        for action in ["stop", "result"] {
+            let hidden = run_as(
+                &guest,
+                own.execute(
+                    &ws,
+                    json!({"action": action, "agent": "account-reach-admin-branch"}),
+                ),
+            )
+            .await
+            .unwrap();
+            assert!(hidden.contains("Not found"), "{action}: {hidden}");
+        }
+
+        // `send:own` resolves named branches alone, never a role conversation in its account.
+        let role_conv = targets::resolve(&Target::Role {
+            role: "account_reach_helper".to_string(),
+            branch: None,
+            workspace: ws.name.clone(),
+            account: "account_reach_probe".to_string(),
+        })
+        .await
+        .unwrap();
+        let role_row = seed_row(&role_conv.id, &guest.id, "role work", &ws.name).await;
+        let hidden = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({"action": "stop", "agent": "account_reach_helper"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(hidden.contains("Not found"), "{hidden}");
+        assert_eq!(
+            agent_messages::get(&crate::session::store().conn, role_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        let own_and_role = AgentsTool::for_account(&[
+            AgentsKind::SendOwn,
+            AgentsKind::SendRoleNamed("account_reach_helper".into()),
+        ]);
+        let stopped = run_as(
+            &guest,
+            own_and_role.execute(
+                &ws,
+                json!({"action": "stop", "agent": "account_reach_helper"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(stopped.contains("Stopped"), "{stopped}");
+        assert_eq!(
+            agent_messages::get(&crate::session::store().conn, role_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Stopped
+        );
+
+        // A role branch follows its role's reach: `send:own` alone cannot resolve it, while
+        // `send:role:<name>` can.
+        let role_branch_conv = targets::resolve(&Target::Role {
+            role: "account_reach_helper".to_string(),
+            branch: Some("account-reach-role-branch".to_string()),
+            workspace: ws.name.clone(),
+            account: "account_reach_probe".to_string(),
+        })
+        .await
+        .unwrap();
+        assert_eq!(role_branch_conv.kind, Kind::RoleBranch);
+        let branch_row = seed_row(
+            &role_branch_conv.id,
+            &guest.id,
+            "role branch work",
+            &ws.name,
+        )
+        .await;
+        let hidden = run_as(
+            &guest,
+            own.execute(
+                &ws,
+                json!({"action": "stop", "agent": "account-reach-role-branch"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(hidden.contains("Not found"), "{hidden}");
+        assert_eq!(
+            agent_messages::get(&crate::session::store().conn, branch_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Queued
+        );
+        let stopped = run_as(
+            &guest,
+            own_and_role.execute(
+                &ws,
+                json!({"action": "stop", "agent": "account-reach-role-branch"}),
+            ),
+        )
+        .await
+        .unwrap();
+        assert!(stopped.contains("Stopped"), "{stopped}");
+        assert_eq!(
+            agent_messages::get(&crate::session::store().conn, branch_row)
+                .await
+                .unwrap()
+                .unwrap()
+                .status,
+            Status::Stopped
+        );
+
+        // `research:quick` holds the quick analysis and refuses the deep one.
+        let research = AgentsTool::for_account(&[AgentsKind::ResearchQuick]);
+        let sent = run_as(
+            &guest,
+            research.execute(
+                &ws,
+                json!({"action": "send", "analysis": "quick", "message": "q"}),
+            ),
+        )
+        .await
+        .expect("research:quick runs a quick analysis");
+        assert!(sent.contains("quick analysis run"), "{sent}");
+        let err = run_as(
+            &guest,
+            research.execute(
+                &ws,
+                json!({"action": "send", "analysis": "deep", "message": "q"}),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("analysis"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn an_assigned_custom_role_and_the_account_assistant_reach_each_other() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let (_dir, ws) = temp_workspace(&[]);
+        let guest_name = "assigned_role_guest";
+        crate::users::store().add_user(guest_name).await.unwrap();
+        let guest = assistant(guest_name).await;
+        let role_name = "assigned_helper_role";
+        crate::custom_role::create(
+            role_name,
+            "p",
+            &["agents:send:branch".to_string()],
+            CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+        crate::users::store()
+            .update_grant_entry(guest_name, &format!("agents:send:role:{role_name}"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            crate::users::accounts_assigned_role(role_name)
+                .await
+                .unwrap(),
+            vec![guest_name.to_string()]
+        );
+
+        // The account's assistant writes to the assigned role.
+        let account = crate::tools::custom::AccountTools::of(guest_name).await;
+        assert!(
+            account
+                .agents_kinds()
+                .contains(&crate::tools::agents::AgentsKind::SendRoleNamed(
+                    role_name.to_string()
+                )),
+            "the grant assigns the role to the account"
+        );
+        let account_tool = AgentsTool::for_account(&account.agents_kinds());
+        let sent = run_as(
+            &guest,
+            account_tool.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "role",
+                    "name": role_name,
+                    "message": "review this"
+                }),
+            ),
+        )
+        .await
+        .expect("the account assistant reaches its assigned role");
+        assert!(
+            sent.contains(&format!("custom role `{role_name}`")),
+            "{sent}"
+        );
+
+        // The role writes back to that account's assistant alone.
+        let role_conv = targets::resolve(&Target::Role {
+            role: role_name.to_string(),
+            branch: None,
+            workspace: format!("personal:{guest_name}"),
+            account: guest_name.to_string(),
+        })
+        .await
+        .unwrap();
+        let assigned = crate::users::accounts_assigned_role(role_name)
+            .await
+            .unwrap();
+        let role_tool = AgentsTool::granted(&[AgentsKind::SendBranch], &assigned);
+        assert_eq!(
+            role_tool.parameters_schema()["properties"]["addressee"]["enum"],
+            json!(["assistant", "branch"])
+        );
+        let sent = run_as(
+            &role_conv,
+            role_tool.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "assistant",
+                    "message": "the answer"
+                }),
+            ),
+        )
+        .await
+        .expect("the assigned role reaches the account's assistant");
+        assert!(
+            sent.contains(&format!("assistant of `{guest_name}`")),
+            "{sent}"
+        );
+
+        let err = run_as(
+            &role_conv,
+            role_tool.execute(
+                &ws,
+                json!({
+                    "action": "send",
+                    "addressee": "assistant",
+                    "name": "some_other_account",
+                    "message": "hi"
+                }),
+            ),
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("assigned"), "{err}");
     }
 }

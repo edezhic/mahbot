@@ -1,0 +1,1 @@
+- `research:quick` — start a quick analysis run (`analysis: "quick"`) when a question needs several sources weighed and cross-checked.

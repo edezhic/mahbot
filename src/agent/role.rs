@@ -186,8 +186,17 @@ impl Role {
         let mut description = self.role_description();
         for (tool, asset) in ASSISTANT_CAPABILITY_ASSETS {
             if account.holds(tool) {
+                let mut text = crate::prompt::load_prompt(asset);
+                if tool == GATED_AGENTS {
+                    let capabilities =
+                        crate::tools::agents::account_capabilities_text(&account.agents_kinds());
+                    text = crate::prompt::substitute(
+                        &text,
+                        &[("{{agents_capabilities}}", &capabilities)],
+                    );
+                }
                 description.push_str("\n\n");
-                description.push_str(crate::prompt::load_prompt(asset).trim_end());
+                description.push_str(text.trim_end());
             }
         }
         description
@@ -311,8 +320,8 @@ impl Role {
     }
 
     /// The Assistant's static core set: the admin's own minus `web_search` ([`Role::tools`] appends
-    /// it), plus the guest-only `files` and `report_gap`; the admin flag widens it with the
-    /// admin-only tools and drops those two.
+    /// it), plus the guest-only `files`; the admin flag widens it with the admin-only tools and
+    /// drops that one.
     ///
     /// The order is the prompt-cache prefix: gated entries are built in their old positions.
     fn assistant_core_tools(
@@ -332,7 +341,7 @@ impl Role {
             t.push(if is_admin {
                 Self::from_registry(GATED_AGENTS, ToolGrant::Agents(Role::Assistant))
             } else {
-                Box::new(AgentsTool::guest())
+                Box::new(AgentsTool::for_account(&account.agents_kinds()))
             });
         }
         t.extend([
@@ -356,9 +365,6 @@ impl Role {
         // A guest's Assistant has no shell, so arranging its own files needs a tool of its own.
         if !is_admin {
             t.push(Self::from_registry("files", ToolGrant::Default));
-            // A guest has no mail, calendar or shell, so that gap needs a route to the owner; the
-            // report grants nothing.
-            t.push(Self::from_registry("report_gap", ToolGrant::Default));
         }
         // The grant-gated forwarding tool: the grant decides what a call may reach.
         t.push(Self::from_registry("custom", ToolGrant::Default));
@@ -416,7 +422,7 @@ impl Role {
         // tools drop or by the orphan sweep.
         let sessions = crate::tools::chrome::ChromeRunSessions::ephemeral();
         let tools = if let Some(entries) = launch {
-            Self::custom_role_tools(entries, &sessions)
+            Self::custom_role_tools(entries, &sessions, &[])
         } else {
             let mut tools = Self::assistant_core_tools(account, &sessions);
             Self::add_web_search_tool(&mut tools);
@@ -448,7 +454,7 @@ impl Role {
     /// Build the tool set for this role. Ticket tools are bound to `ws` at construction: every
     /// operation is confined to it, except that archive search spans the installation and
     /// `get_ticket` opens a prefixed ID from any workspace. The admin flag widens the Assistant's
-    /// set and drops the guest-only `files` and `report_gap`; every other role's set is
+    /// set and drops the guest-only `files`; every other role's set is
     /// byte-identical. A guest's grants decide `agents`, `image_gen` and `video_gen`;
     /// [`Tool::is_advertised`] drops what this machine cannot serve.
     #[must_use]
@@ -556,7 +562,9 @@ impl Role {
     /// configured `web_search`, the granted dispatch tools with their kinds, the `custom`
     /// dispatcher holding the record's scripts, and the shared `reference`. An entry is `"tool"`
     /// (its narrowest kind), `"tool:kind1,kind2"` or `"custom:<script>"`; `agents` is rebuilt from
-    /// the grants, and an unparsable entry drops itself alone.
+    /// the grants, and an unparsable entry drops itself alone. `assigned_accounts` are the accounts
+    /// whose grants assigned this role to them, so its `agents` tool may address their assistants —
+    /// and exists for that reach alone when the record grants no `agents` entry.
     ///
     /// The dispatcher follows the record, not the folder: a deleted script still leaves `custom`
     /// held. The result is unfiltered — the caller applies `is_advertised()`.
@@ -564,16 +572,20 @@ impl Role {
     pub(crate) fn custom_role_tools(
         entries: &[String],
         sessions: &std::sync::Arc<crate::tools::chrome::ChromeRunSessions>,
+        assigned_accounts: &[String],
     ) -> Vec<Box<dyn Tool>> {
         // One unparsable stored entry drops itself alone, never the record's whole tool set.
-        let grants = crate::tools::grants::parse_lossy(entries);
+        let grants = crate::tools::grants::parse_lossy(crate::tools::grants::Holder::Role, entries);
         let granted: Vec<&str> = grants
             .iter()
             .filter_map(crate::tools::grants::Grant::tool)
             .collect();
         let mut tools: Vec<Box<dyn Tool>> = Self::custom_role_base_tools(sessions)
             .into_iter()
-            .filter(|tool| crate::tools::grants::kinds_of(tool.name()).is_none())
+            .filter(|tool| {
+                crate::tools::grants::kinds_of(crate::tools::grants::Holder::Role, tool.name())
+                    .is_none()
+            })
             .filter(|tool| granted.contains(&tool.name()))
             .collect();
         if granted.contains(&"web_search") {
@@ -595,24 +607,32 @@ impl Role {
         if !connections.is_empty() {
             tools.push(Box::new(McpTool::granted(connections)));
         }
+        let mut granted_agents = false;
         for grant in &grants {
             let crate::tools::grants::Grant::Tool { tool, kinds } = grant else {
                 continue;
             };
             match tool.as_str() {
                 crate::tools::agents::NAME => {
-                    let held = crate::tools::grants::held_kinds(grant);
+                    granted_agents = true;
+                    let held =
+                        crate::tools::grants::held_kinds(crate::tools::grants::Holder::Role, grant);
                     let kinds: Vec<AgentsKind> = held
                         .iter()
                         .filter_map(|kind| AgentsKind::parse(kind))
                         .collect();
-                    tools.push(Box::new(AgentsTool::granted(&kinds)));
+                    tools.push(Box::new(AgentsTool::granted(&kinds, assigned_accounts)));
                 }
                 "automations" => {
                     tools.push(Box::new(crate::tools::AutomationsTool::granted(kinds)));
                 }
                 _ => {}
             }
+        }
+        // An account's assignment of this role reaches its assistant back, even when the record
+        // itself grants no `agents` kinds.
+        if !granted_agents && !assigned_accounts.is_empty() {
+            tools.push(Box::new(AgentsTool::granted(&[], assigned_accounts)));
         }
         // The shared reference is not a grant: every set has it, and it is added once the whole set
         // is assembled, so it serves exactly what this record granted.
@@ -771,7 +791,7 @@ mod tests {
                 "an ungranted guest's prompt must not name `{name}`"
             );
             let granted = Role::Assistant
-                .role_description_for(&AccountTools::new(false, vec![name.to_string()]));
+                .role_description_for(&AccountTools::new(false, &[name.to_string()]));
             assert!(
                 granted.contains(&backticked),
                 "a guest granted `{name}` must be told about it"
@@ -814,11 +834,7 @@ mod tests {
         let ws = crate::workspace::test_ws("gated");
         let names = |grants: &[String]| -> Vec<&'static str> {
             Role::Assistant
-                .tools(
-                    &ws,
-                    &AccountTools::new(false, grants.to_vec()),
-                    test_sessions(),
-                )
+                .tools(&ws, &AccountTools::new(false, grants), test_sessions())
                 .iter()
                 .map(|tool| tool.name())
                 .collect()
@@ -836,7 +852,6 @@ mod tests {
             "edit",
             "search",
             "files",
-            "report_gap",
             "custom",
             "sleep",
             "automations",
@@ -901,7 +916,7 @@ mod tests {
              dispatcher, plus web_search"
         );
         let all_names: Vec<String> = catalog.iter().map(ToString::to_string).collect();
-        let built: Vec<&str> = Role::custom_role_tools(&all_names, &sessions)
+        let built: Vec<&str> = Role::custom_role_tools(&all_names, &sessions, &[])
             .iter()
             .map(|tool| tool.name())
             .collect();
@@ -929,11 +944,12 @@ mod tests {
                 "rasterize".to_string(),
             ],
             &sessions,
+            &[],
         );
         let mut chosen_names: Vec<&str> = chosen.iter().map(|tool| tool.name()).collect();
         chosen_names.sort_unstable();
         assert_eq!(chosen_names, vec!["read", "reference", "sleep"]);
-        let empty: Vec<&str> = Role::custom_role_tools(&[], &sessions)
+        let empty: Vec<&str> = Role::custom_role_tools(&[], &sessions, &[])
             .iter()
             .map(|tool| tool.name())
             .collect();
@@ -951,7 +967,7 @@ mod tests {
         );
         let granted = |entries: &[&str]| -> Vec<String> {
             let entries: Vec<String> = entries.iter().map(|s| (*s).to_string()).collect();
-            Role::custom_role_tools(&entries, &sessions)
+            Role::custom_role_tools(&entries, &sessions, &[])
                 .iter()
                 .map(|tool| tool.name().to_string())
                 .filter(|name| name != "reference")
@@ -996,7 +1012,7 @@ mod tests {
         let sessions = test_sessions();
         let granted = |entries: &[&str]| {
             let entries: Vec<String> = entries.iter().map(|s| (*s).to_string()).collect();
-            Role::custom_role_tools(&entries, &sessions)
+            Role::custom_role_tools(&entries, &sessions, &[])
         };
         let props =
             |tools: &[Box<dyn Tool>], name: &str| -> serde_json::Map<String, serde_json::Value> {
@@ -1081,6 +1097,29 @@ mod tests {
         );
     }
 
+    /// A custom role assigned to an account reaches that account's assistant even when its own
+    /// record grants no `agents` kinds.
+    #[test]
+    fn an_assigned_custom_role_builds_agents_to_reach_the_assistant_back() {
+        let sessions = test_sessions();
+        let assigned = vec!["guest".to_string()];
+        let tools = Role::custom_role_tools(&[], &sessions, &assigned);
+        let agents = tools
+            .iter()
+            .find(|tool| tool.name() == "agents")
+            .expect("an assigned custom role holds `agents` for its reply reach");
+        let schema = agents.parameters_schema();
+        let properties = &schema["properties"];
+        assert_eq!(
+            properties["action"]["enum"],
+            serde_json::json!(["send", "list"])
+        );
+        assert_eq!(
+            properties["addressee"]["enum"],
+            serde_json::json!(["assistant"])
+        );
+    }
+
     #[test]
     fn assistant_toolset_gates_admin_tools() {
         // The Assistant toolset must differ by whether the triggering account is the admin: a
@@ -1090,7 +1129,7 @@ mod tests {
         // variants.
         let guest = crate::Role::Assistant.tools(
             &ws,
-            &AccountTools::new(false, vec!["agents".to_string()]),
+            &AccountTools::new(false, &["agents".to_string()]),
             test_sessions(),
         );
         let admin = crate::Role::Assistant.tools(&ws, &AccountTools::admin(), test_sessions());
@@ -1109,7 +1148,7 @@ mod tests {
         // `agents` is the one dispatch surface: both Assistants hold it when granted.
         assert!(
             guest.iter().any(|t| t.name() == "agents"),
-            "a guest granted `agents` holds the research and watch actions"
+            "a guest granted bare `agents` holds the tool (list-only)"
         );
         // `files` is the guest's alone: the admin's Assistant moves files with its shell.
         assert!(
@@ -1174,7 +1213,6 @@ mod tests {
             // Assistant and no pipeline role.
             ("photocraft", any_assistant),
             ("files", guest_assistant),
-            ("report_gap", guest_assistant),
             ("sleep", assistant_or_manager),
             ("say", admin_assistant),
             ("show_tab", admin_assistant),
@@ -1183,11 +1221,7 @@ mod tests {
             for role in Role::iter() {
                 for is_admin in [false, true] {
                     let has = role
-                        .tools(
-                            &ws,
-                            &AccountTools::new(is_admin, Vec::new()),
-                            test_sessions(),
-                        )
+                        .tools(&ws, &AccountTools::new(is_admin, &[]), test_sessions())
                         .iter()
                         .any(|t| t.name() == name);
                     assert_eq!(
@@ -1224,11 +1258,7 @@ mod tests {
         for role in Role::iter() {
             for is_admin in [false, true] {
                 let holds = role
-                    .tools(
-                        &ws,
-                        &AccountTools::new(is_admin, Vec::new()),
-                        test_sessions(),
-                    )
+                    .tools(&ws, &AccountTools::new(is_admin, &[]), test_sessions())
                     .iter()
                     .any(|t| t.name() == "edit");
                 assert_eq!(

@@ -28,13 +28,20 @@ grant change notifies the affected live session.
   the Assistant agent only.
 - `unbind_telegram` (`user`) — remove an account's Telegram binding; idempotent, so an account with
   no binding answers that nothing was removed. The account must exist.
-- `grant_tool` / `revoke_tool` (`user`, `tool`) — grant or revoke one tool for one account;
-  idempotent, so a re-grant changes nothing and a revoke that touched nothing says so. `tool` is
-  `agents`, `image_gen`, `video_gen`, or a script in the owner's `shared` folder; any other built-in
-  tool's name is refused and a kind (`agents:research`) is not accepted for the three. An MCP
-  connection is granted and revoked with `grant_mcp` / `revoke_mcp`. `grant_tool` requires an
-  existing account; `revoke_tool` on a missing account answers that nothing was revoked. The answer
-  lists the account's tools now.
+- `grant_tool` / `revoke_tool` (`tool`, and `user` or `role`) — grant or revoke one entry in the
+  shared grant grammar on exactly one of an account (`user`, which must exist) or a custom role
+  (`role`, which must exist); idempotent, so a re-grant changes nothing and a revoke that touched
+  nothing says so. An entry is `tool` or `tool:kind1,kind2` for a tool with kinds,
+  `custom:<script>` for one script in the owner's `shared` folder, or `mcp:<server>` for an
+  existing connection; a named script and a named connection must exist. For an account the
+  grantable tools are `agents`, `image_gen` and `video_gen`; the account `agents` kinds are `list`,
+  `research:quick`, `send:admin`, `send:own` and `send:role:<role-name>` (a bare `agents` entry
+  means `list` alone, and the named role must exist). Any other built-in is refused. For a custom
+  role the tools are its catalogue — a catalogue tool, `tool:kind1,kind2` for `agents` or
+  `automations`, `custom:<script>`, or `mcp:<server>`; `config`, `users` and other withheld
+  built-ins are refused. Granting a kind adds it to the tool's existing entry; revoking a kind
+  removes just that kind, and revoking the bare tool removes the whole entry. For an account the
+  answer lists the account's grants now; for a custom role it reports that one change.
 - `list_grants` (`user`) — the recorded grants: `user` for one account, omitted for every account
   with any. A list includes both tool grants and MCP connection grants (`mcp:<server>`). An account
   with no grants answers so, and a named account that does not exist answers that there is no such

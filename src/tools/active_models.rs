@@ -288,7 +288,7 @@ mod tests {
         );
 
         let image_only =
-            ModelSnapshot::for_account(&AccountTools::new(false, vec!["image_gen".to_string()]));
+            ModelSnapshot::for_account(&AccountTools::new(false, &["image_gen".to_string()]));
         assert_eq!(
             image_only.image.as_deref(),
             Some("image-a"),
@@ -300,7 +300,7 @@ mod tests {
         );
 
         let video_only =
-            ModelSnapshot::for_account(&AccountTools::new(false, vec!["video_gen".to_string()]));
+            ModelSnapshot::for_account(&AccountTools::new(false, &["video_gen".to_string()]));
         assert!(
             video_only.image.is_none(),
             "the ungranted image side stays out: {video_only:?}"

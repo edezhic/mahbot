@@ -19,9 +19,9 @@ use super::path::PathAccess;
 use super::shell::ShellMode;
 use super::{
     AgentsTool, AutomationsTool, ComputerTool, ConfigTool, CustomTool, DebugTool, EditTool,
-    FilesTool, HyperframesTool, ImageGenTool, PhotocraftTool, ReportGapTool, SayTool,
-    SearchArchivedTicketsTool, SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool,
-    UsersTool, VideoGenTool, WorkspaceTool,
+    FilesTool, HyperframesTool, ImageGenTool, PhotocraftTool, SayTool, SearchArchivedTicketsTool,
+    SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool, UsersTool, VideoGenTool,
+    WorkspaceTool,
 };
 
 /// One tool the product can offer: the name the model calls and the factory that builds it.
@@ -84,7 +84,6 @@ pub fn init_global() {
         add("hyperframes", build_hyperframes);
         add("photocraft", |_| Box::new(PhotocraftTool));
         add("files", |_| Box::new(FilesTool));
-        add("report_gap", |_| Box::new(ReportGapTool));
         add("custom", |_| Box::new(CustomTool::for_account()));
         add("computer", |_| Box::new(ComputerTool));
         add("show_tab", |_| Box::new(ShowTabTool));

@@ -1,6 +1,7 @@
 //! The product's accounts surface — the admin Assistant's one way to manage users, their Telegram
-//! bindings and every grant: tool grants to accounts, and MCP connections granted to accounts or
-//! custom roles. Settings and setup stay in `config`; custom-role definitions live in `agents`.
+//! bindings and every grant: tool grants and MCP connections granted to accounts or custom roles
+//! through the shared grant grammar. Settings and setup stay in `config`; custom-role definitions
+//! live in `agents`.
 //!
 //! The whole text is the shared `reference/users.md`, served by the `reference` tool; this tool has
 //! no `reference` action of its own.
@@ -78,22 +79,82 @@ fn build_schema() -> serde_json::Value {
             "user": string_property(
                 "(delete_user / unbind_telegram / grant_tool / revoke_tool / grant_mcp / revoke_mcp) \
                  The account. `bind_telegram` defaults to the owner and `list_grants` to every \
-                 account; `grant_mcp` and `revoke_mcp` take `user` or `role`."
+                 account; `grant_tool`, `revoke_tool`, `grant_mcp` and `revoke_mcp` take exactly \
+                 one of `user` or `role`."
             ),
-            "tool": string_property(
-                "(grant_tool / revoke_tool) The tool's name — `agents`, `image_gen`, `video_gen`, \
-                 or a script in the 'shared' folder of your personal workspace."
-            ),
+            "tool": string_property(crate::prompt::load_prompt("tool/users_grant_entry.md").trim_end()),
             "server": string_property(
                 "(grant_mcp / revoke_mcp) The MCP connection's name, as the MCP catalogue lists it."
             ),
             "role": string_property(
-                "(grant_mcp / revoke_mcp) The custom role that receives the connection; give \
-                 exactly one of `user` or `role`."
+                "(grant_tool / revoke_tool / grant_mcp / revoke_mcp) The custom role that receives \
+                 the grant; give exactly one of `user` or `role`."
             ),
         }),
         &["action"],
     )
+}
+
+/// The single target — an account or a custom role — of a grant operation.
+enum GrantTarget {
+    User(String),
+    Role(String),
+}
+
+/// Read the one target (`user` or `role`) a grant operation works on.
+fn grant_target(args: &serde_json::Value) -> anyhow::Result<GrantTarget> {
+    match (
+        super::get_opt_named_str(args, "user")?,
+        super::get_opt_named_str(args, "role")?,
+    ) {
+        (Some(user), None) => Ok(GrantTarget::User(user.to_string())),
+        (None, Some(role)) => Ok(GrantTarget::Role(role.to_string())),
+        _ => Err(err("usage: give exactly one of `user` or `role`")),
+    }
+}
+
+/// What applying one grant entry did to an account or custom role.
+enum GrantOutcome {
+    /// The account does not exist; a revoke is a no-op, a grant reports it missing.
+    NoTarget,
+    Unchanged,
+    Changed,
+}
+
+/// Apply one entry to an account or custom role, notifying a live session on a change.
+async fn apply_grant(
+    target: &GrantTarget,
+    entry: &str,
+    granted: bool,
+) -> anyhow::Result<GrantOutcome> {
+    match target {
+        GrantTarget::User(user) => match crate::users::store()
+            .update_grant_entry(user, entry, granted)
+            .await?
+        {
+            GrantChange::NoUser => Ok(GrantOutcome::NoTarget),
+            GrantChange::Unchanged => Ok(GrantOutcome::Unchanged),
+            GrantChange::Changed => {
+                crate::tools::custom::notify_grant_change(user, entry, granted).await;
+                Ok(GrantOutcome::Changed)
+            }
+        },
+        GrantTarget::Role(role) => {
+            let changed = crate::tools::grants::set_role_grant(role, entry, granted).await?;
+            Ok(if changed {
+                GrantOutcome::Changed
+            } else {
+                GrantOutcome::Unchanged
+            })
+        }
+    }
+}
+
+/// The one missing-account refusal a grant reports, with its remedy.
+fn missing_user_for_grant(user: &str) -> anyhow::Error {
+    err(format!(
+        "not-found: no user '{user}' — hint: grants need an existing user; create them first"
+    ))
 }
 
 pub(crate) struct UsersTool;
@@ -289,61 +350,62 @@ impl UsersTool {
     }
 
     async fn exec_grant_tool(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let user = super::get_str(&args, "user")?;
         let tool = super::get_str(&args, "tool")?;
-        // A grant names a grantable built-in or a script in the shared folder; a name that could
-        // never resolve is a typo.
-        if let Some(refusal) = crate::tools::custom::grant_refusal(tool) {
-            return Err(err(format!("usage: {refusal}")));
-        }
-
-        let store = crate::users::store();
-        match store.add_grant(user, tool).await? {
-            GrantChange::NoUser => {
-                return Err(err(format!(
-                    "not-found: no user '{user}' — hint: grants need an existing user; create \
-                     them first"
-                )));
+        let target = grant_target(&args)?;
+        // Validation is the store's: an account grant checks the account first, then the entry's
+        // grammar and its named targets; a custom role's entries are checked by `set_role_grant`.
+        let outcome = apply_grant(&target, tool, true).await?;
+        match target {
+            GrantTarget::User(user) => {
+                if matches!(outcome, GrantOutcome::NoTarget) {
+                    return Err(missing_user_for_grant(&user));
+                }
+                let grants = crate::users::store().get_grants(&user).await?;
+                Ok(format!(
+                    "Granted tool '{tool}' to '{user}'. Their tools are now: {}.",
+                    crate::users::render_grants(&grants)
+                ))
             }
-            // An idempotent re-grant changes nothing to announce.
-            GrantChange::Unchanged => {}
-            GrantChange::Changed => {
-                crate::tools::custom::notify_grant_change(user, tool, true).await;
-            }
+            GrantTarget::Role(role) => Ok(if matches!(outcome, GrantOutcome::Changed) {
+                format!("Granted tool '{tool}' to custom role '{role}'.")
+            } else {
+                format!("'{tool}' is already granted to custom role '{role}' — nothing changed.")
+            }),
         }
-        let grants = store.get_grants(user).await?;
-        Ok(format!(
-            "Granted tool '{tool}' to '{user}'. Their tools are now: {}.",
-            crate::users::render_grants(&grants)
-        ))
     }
 
     async fn exec_revoke_tool(&self, args: serde_json::Value) -> anyhow::Result<String> {
-        let user = super::get_str(&args, "user")?;
         let tool = super::get_str(&args, "tool")?;
-
-        let store = crate::users::store();
-        match store.remove_grant(user, tool).await? {
-            // A missing user is not an error, but a revoke that touched nothing is a false
-            // confirmation.
-            GrantChange::NoUser => {
-                return Ok(format!("No user '{user}' — nothing was revoked."));
+        let target = grant_target(&args)?;
+        let outcome = apply_grant(&target, tool, false).await?;
+        match target {
+            GrantTarget::User(user) => {
+                match outcome {
+                    // A missing user is not an error, but a revoke that touched nothing is a false
+                    // confirmation.
+                    GrantOutcome::NoTarget => {
+                        return Ok(format!("No user '{user}' — nothing was revoked."));
+                    }
+                    // Likewise a name that was not granted: the answer says nothing was revoked.
+                    GrantOutcome::Unchanged => {
+                        return Ok(format!(
+                            "'{tool}' is not granted to '{user}' — nothing was revoked."
+                        ));
+                    }
+                    GrantOutcome::Changed => {}
+                }
+                let grants = crate::users::store().get_grants(&user).await?;
+                Ok(format!(
+                    "Revoked tool '{tool}' from '{user}'. Their tools are now: {}.",
+                    crate::users::render_grants(&grants)
+                ))
             }
-            // Likewise a name that was not granted: the answer says nothing was revoked.
-            GrantChange::Unchanged => {
-                return Ok(format!(
-                    "'{tool}' is not granted to '{user}' — nothing was revoked."
-                ));
-            }
-            GrantChange::Changed => {
-                crate::tools::custom::notify_grant_change(user, tool, false).await;
-            }
+            GrantTarget::Role(role) => Ok(if matches!(outcome, GrantOutcome::Changed) {
+                format!("Revoked tool '{tool}' from custom role '{role}'.")
+            } else {
+                format!("'{tool}' is not granted to custom role '{role}' — nothing was revoked.")
+            }),
         }
-        let grants = store.get_grants(user).await?;
-        Ok(format!(
-            "Revoked tool '{tool}' from '{user}'. Their tools are now: {}.",
-            crate::users::render_grants(&grants)
-        ))
     }
 
     async fn exec_list_grants(&self, args: serde_json::Value) -> anyhow::Result<String> {
@@ -375,55 +437,24 @@ impl UsersTool {
     /// Grant or revoke one MCP connection on an account or a custom role; exactly one target.
     async fn exec_grant_mcp(&self, args: serde_json::Value, grant: bool) -> anyhow::Result<String> {
         let server = super::get_str(&args, "server")?;
-        crate::mcp::store::store().require(server).await?;
+        let target = grant_target(&args)?;
         let grant_entry = crate::tools::grants::connection_entry(server);
-        match (
-            super::get_opt_named_str(&args, "user")?,
-            super::get_opt_named_str(&args, "role")?,
-        ) {
-            (Some(user), None) => {
-                let outcome = if grant {
-                    crate::users::store().add_grant(user, &grant_entry).await?
-                } else {
-                    crate::users::store()
-                        .remove_grant(user, &grant_entry)
-                        .await?
-                };
-                match outcome {
-                    GrantChange::NoUser if grant => {
-                        return Err(err(format!(
-                            "not-found: no user '{user}' — hint: grants need an existing user; \
-                             create them first"
-                        )));
-                    }
-                    GrantChange::NoUser => {
-                        return Ok(format!("No user '{user}' — nothing was revoked."));
-                    }
-                    GrantChange::Unchanged if grant => {
-                        return Ok(format!(
-                            "'{server}' is already granted to {user} — nothing changed."
-                        ));
-                    }
-                    GrantChange::Unchanged => {
-                        return Ok(format!(
-                            "'{server}' is not granted to '{user}' — nothing was revoked."
-                        ));
-                    }
-                    GrantChange::Changed => {
-                        // The notice every grant path sends, so a live session is told at once.
-                        crate::tools::custom::notify_grant_change(user, &grant_entry, grant).await;
-                    }
-                }
-                Ok(if grant {
-                    format!("'{server}' is granted to {user}.")
-                } else {
-                    format!("'{server}' is revoked from {user}.")
-                })
-            }
-            (None, Some(role)) => {
-                let changed =
-                    crate::tools::grants::set_role_grant(role, &grant_entry, grant).await?;
-                Ok(match (grant, changed) {
+        let outcome = apply_grant(&target, &grant_entry, grant).await?;
+        match target {
+            GrantTarget::User(user) => match outcome {
+                GrantOutcome::NoTarget if grant => Err(missing_user_for_grant(&user)),
+                GrantOutcome::NoTarget => Ok(format!("No user '{user}' — nothing was revoked.")),
+                GrantOutcome::Unchanged if grant => Ok(format!(
+                    "'{server}' is already granted to {user} — nothing changed."
+                )),
+                GrantOutcome::Unchanged => Ok(format!(
+                    "'{server}' is not granted to '{user}' — nothing was revoked."
+                )),
+                GrantOutcome::Changed if grant => Ok(format!("'{server}' is granted to {user}.")),
+                GrantOutcome::Changed => Ok(format!("'{server}' is revoked from {user}.")),
+            },
+            GrantTarget::Role(role) => {
+                Ok(match (grant, matches!(outcome, GrantOutcome::Changed)) {
                     (true, true) => format!("'{server}' is granted to custom role '{role}'."),
                     (true, false) => format!(
                         "'{server}' is already granted to custom role '{role}' — nothing changed."
@@ -434,7 +465,6 @@ impl UsersTool {
                     ),
                 })
             }
-            _ => Err(err("usage: give exactly one of `user` or `role`")),
         }
     }
 }
@@ -512,7 +542,7 @@ mod tests {
             .expect("create the guest account");
 
         // A name the list can never hold and one never granted: neither is a revocation.
-        for name in ["web_search", "agents:research:quick", "never_granted"] {
+        for name in ["web_search", "agents:send:branch", "never_granted"] {
             let answer = tool
                 .execute(
                     &ws,
@@ -526,9 +556,17 @@ mod tests {
             );
         }
 
-        // A stored entry the list does not act on still shows, flagged.
+        // A stored entry the list does not act on still shows, flagged. Seeding it directly bypasses the
+        // current grammar, as a store written by an older build can hold it.
         crate::users::store()
-            .add_grant(guest, "agents:research:quick")
+            .conn
+            .execute(
+                "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
+                crate::db::params!(
+                    serde_json::to_string(&["agents:send:branch"]).unwrap(),
+                    guest
+                ),
+            )
             .await
             .expect("seed the entry the list does not act on");
         let answer = tool
@@ -536,8 +574,29 @@ mod tests {
             .await
             .expect("the list is answered");
         assert!(
-            answer.contains("agents:research:quick") && answer.contains("granted nothing"),
+            answer.contains("agents:send:branch") && answer.contains("granted nothing"),
             "the inert entry must be listed and flagged, got: {answer}"
+        );
+
+        // The flagged entry can be revoked by its exact spelling.
+        let revoked = tool
+            .execute(
+                &ws,
+                json!({ "action": "revoke_tool", "user": guest, "tool": "agents:send:branch" }),
+            )
+            .await
+            .expect("an inert stored entry is cleanable");
+        assert!(
+            revoked.contains("Revoked tool 'agents:send:branch'"),
+            "the inert entry must be revoked, got: {revoked}"
+        );
+        let listed = tool
+            .execute(&ws, json!({ "action": "list_grants", "user": guest }))
+            .await
+            .expect("the list is answered");
+        assert!(
+            listed.contains("No tools are granted to"),
+            "the cleaned-up account holds nothing, got: {listed}"
         );
     }
 
@@ -774,5 +833,237 @@ mod tests {
             .await
             .expect("a missing account is answered, not refused");
         assert!(answer.contains("nothing was revoked"), "{answer}");
+    }
+
+    /// Account grants carry `agents` kinds; a kind is added or removed without rewriting the rest,
+    /// and `send:role:<name>` assigns an existing custom role.
+    #[tokio::test]
+    async fn granular_agents_kinds_are_granted_and_revoked_by_kind() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let tool = UsersTool;
+        let ws = test_ws("/tmp/test_ws");
+        let guest = "granular_agents_guest";
+        crate::users::store().add_user(guest).await.unwrap();
+        crate::custom_role::create(
+            "granular_probe_role",
+            "p",
+            &[],
+            crate::custom_role::CustomRoleBehavior::Continuous,
+        )
+        .await
+        .unwrap();
+
+        tool.execute(
+            &ws,
+            json!({ "action": "grant_tool", "user": guest, "tool": "agents:list,send:admin" }),
+        )
+        .await
+        .expect("the entry is recorded");
+        assert_eq!(
+            crate::users::store().get_grants(guest).await.unwrap(),
+            vec!["agents:list,send:admin".to_string()]
+        );
+
+        tool.execute(
+            &ws,
+            json!({
+                "action": "grant_tool",
+                "user": guest,
+                "tool": "agents:send:role:granular_probe_role"
+            }),
+        )
+        .await
+        .expect("the role assignment is recorded");
+        let account = AccountTools::of(guest).await;
+        assert!(
+            account
+                .agents_kinds()
+                .contains(&crate::tools::agents::AgentsKind::SendRoleNamed(
+                    "granular_probe_role".to_string()
+                ))
+        );
+        assert!(
+            account
+                .agents_kinds()
+                .contains(&crate::tools::agents::AgentsKind::SendAdmin),
+            "the earlier kind stays"
+        );
+
+        tool.execute(
+            &ws,
+            json!({ "action": "revoke_tool", "user": guest, "tool": "agents:send:admin" }),
+        )
+        .await
+        .expect("one kind is removed");
+        assert_eq!(
+            crate::users::store().get_grants(guest).await.unwrap(),
+            vec!["agents:list,send:role:granular_probe_role".to_string()]
+        );
+
+        // A role is granted through the same action.
+        tool.execute(
+            &ws,
+            json!({
+                "action": "grant_tool",
+                "role": "granular_probe_role",
+                "tool": "agents:send:branch"
+            }),
+        )
+        .await
+        .expect("a custom role entry is recorded");
+        let role = crate::custom_role::get("granular_probe_role")
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            role.tools.iter().any(|entry| entry == "agents:send:branch"),
+            "{:?}",
+            role.tools
+        );
+
+        // An `mcp:<server>` entry names an existing connection, as `grant_mcp` requires.
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "grant_tool",
+                    "user": guest,
+                    "tool": "mcp:no_such_connection"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no MCP server named"), "{err}");
+        // A custom role's connection entry names an existing connection too.
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "grant_tool",
+                    "role": "granular_probe_role",
+                    "tool": "mcp:no_such_connection"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no MCP server named"), "{err}");
+        // The single target is validated before the connection or the entry is looked at.
+        for call in [
+            json!({ "action": "grant_tool", "tool": "mcp:no_such_connection" }),
+            json!({
+                "action": "grant_tool",
+                "user": guest,
+                "role": "granular_probe_role",
+                "tool": "mcp:no_such_connection"
+            }),
+        ] {
+            let err = tool.execute(&ws, call).await.unwrap_err().to_string();
+            assert!(err.contains("exactly one"), "{err}");
+        }
+        assert!(
+            crate::users::store()
+                .get_grants(guest)
+                .await
+                .unwrap()
+                .iter()
+                .all(|entry| !entry.contains("no_such_connection")),
+            "the refused entry is not recorded"
+        );
+
+        // A missing account is reported before an assigned role it names is looked up.
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "grant_tool",
+                    "user": "granular_missing_user",
+                    "tool": "agents:send:role:no_such_role"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("no user 'granular_missing_user'"), "{err}");
+        // The same holds for a missing connection, through either grant action.
+        for call in [
+            json!({
+                "action": "grant_mcp",
+                "server": "no_such_connection",
+                "user": "granular_missing_user"
+            }),
+            json!({
+                "action": "grant_tool",
+                "user": "granular_missing_user",
+                "tool": "mcp:no_such_connection"
+            }),
+        ] {
+            let err = tool.execute(&ws, call).await.unwrap_err().to_string();
+            assert!(err.contains("no user 'granular_missing_user'"), "{err}");
+        }
+        let answer = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "revoke_mcp",
+                    "server": "no_such_connection",
+                    "user": "granular_missing_user"
+                }),
+            )
+            .await
+            .expect("a missing account is answered, not refused");
+        assert!(answer.contains("nothing was revoked"), "{answer}");
+
+        // A `custom:<script>` grant needs the script the shared folder serves, for either holder.
+        let shared = crate::tools::custom::shared_dir();
+        std::fs::create_dir_all(&shared).unwrap();
+        let script = "granular_probe_script";
+        let probe = shared.join(format!("{script}.ts"));
+        std::fs::write(&probe, "// @description Granular probe.\n").unwrap();
+        tool.execute(
+            &ws,
+            json!({ "action": "grant_tool", "user": guest, "tool": format!("custom:{script}") }),
+        )
+        .await
+        .expect("an existing script is granted");
+        assert!(
+            crate::users::store()
+                .get_grants(guest)
+                .await
+                .unwrap()
+                .iter()
+                .any(|entry| entry == &format!("custom:{script}")),
+            "the script entry is recorded"
+        );
+        let err = tool
+            .execute(
+                &ws,
+                json!({ "action": "grant_tool", "user": guest, "tool": "custom:no_such_script" }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("custom tool 'no_such_script' is not available"),
+            "{err}"
+        );
+        let err = tool
+            .execute(
+                &ws,
+                json!({
+                    "action": "grant_tool",
+                    "role": "granular_probe_role",
+                    "tool": "custom:no_such_script"
+                }),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("custom tool 'no_such_script' is not available to a custom role"),
+            "{err}"
+        );
+        std::fs::remove_file(&probe).unwrap();
     }
 }

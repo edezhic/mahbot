@@ -81,6 +81,44 @@ fn split_sections(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// The `\n---\n` sections of one asset addressed by the `@@ <name>` line that opens each; the
+/// marker is stripped. Panics on an unnamed or repeated name, so a schema clause is picked by name
+/// and reordering or adding a section can never swap what a field says.
+pub(crate) fn load_named_sections(asset_key: &str) -> HashMap<String, String> {
+    let mut sections = HashMap::new();
+    for raw in load_prompt_sections(asset_key) {
+        let (header, body) = raw.split_once('\n').unwrap_or((raw.as_str(), ""));
+        let name = header.strip_prefix("@@ ").unwrap_or_else(|| {
+            panic!("Prompt '{asset_key}' has an unnamed section: {header:?}");
+        });
+        let name = name.trim();
+        if sections
+            .insert(name.to_string(), body.trim().to_string())
+            .is_some()
+        {
+            panic!("Prompt '{asset_key}' repeats section '@@{name}'");
+        }
+    }
+    sections
+}
+
+/// The section names of a named asset, for the prompt-key tripwire and tests.
+#[cfg(test)]
+#[must_use]
+pub(crate) fn named_section_names(asset_key: &str) -> Vec<String> {
+    let mut names: Vec<String> = load_named_sections(asset_key).into_keys().collect();
+    names.sort();
+    names
+}
+
+/// One named section of an asset, panicking when it is absent.
+#[must_use]
+pub(crate) fn load_named_section(asset_key: &str, name: &str) -> String {
+    load_named_sections(asset_key)
+        .remove(name)
+        .unwrap_or_else(|| panic!("Prompt '{asset_key}' has no section '@@{name}'"))
+}
+
 fn append_file_section(out: &mut String, name: &str, content: &str, limit: usize) {
     let trimmed = content.trim();
     if trimmed.is_empty() {
@@ -325,8 +363,12 @@ mod tests {
     #[test]
     fn every_named_prompt_key_is_embedded() {
         let manifest_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
-        let key = Regex::new(r#"(?:load_prompt(?:_sections)?|filled_prompt)\(\s*"([^"]+)"\s*[,)]"#)
-            .expect("the prompt-key pattern compiles");
+        let key = Regex::new(
+            r#"(?:load_prompt(?:_sections)?|load_named_section|filled_prompt|filled_asset|address_description)\(\s*"([^"]+)"\s*[,)]"#,
+        )
+        .expect("the prompt-key pattern compiles");
+        let named = Regex::new(r#"load_named_section\(\s*"([^"]+)"\s*,\s*"([^"]+)"\s*\)"#)
+            .expect("the named-section pattern compiles");
         let mut missing = Vec::new();
         for file in crate::util::test::rs_files_under(&manifest_dir.join("src")) {
             let source = std::fs::read_to_string(&file).expect("read a source file");
@@ -346,11 +388,29 @@ mod tests {
                     ));
                 }
             }
+            for capture in named.captures_iter(&code) {
+                let (asset, section) = (&capture[1], &capture[2]);
+                if prompt_asset(asset).is_some()
+                    && !named_section_names(asset)
+                        .iter()
+                        .any(|name| name == section)
+                {
+                    missing.push(format!(
+                        "{}: {asset} has no section '@@{section}'",
+                        crate::util::test::rel_source_path(manifest_dir, &file)
+                    ));
+                }
+            }
         }
         // A table of asset paths is not a literal `load_prompt` call, so it is checked by name.
         for (_, asset) in crate::agent::role::ASSISTANT_CAPABILITY_ASSETS {
             if prompt_asset(asset).is_none() {
                 missing.push(format!("ASSISTANT_CAPABILITY_ASSETS: {asset}"));
+            }
+        }
+        for asset in crate::tools::agents::account_prompt_assets() {
+            if prompt_asset(asset).is_none() {
+                missing.push(format!("AGENTS_ACCOUNT_ASSETS: {asset}"));
             }
         }
         assert!(

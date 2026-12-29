@@ -203,8 +203,8 @@ fn parse_header(source: &str) -> Option<(String, Vec<Param>)> {
 }
 
 /// The gated built-in tools, by the name a grant list uses.
-/// The `agents` built-in a guest account may be granted: research, list, result and stop over
-/// that guest's own work.
+/// The `agents` built-in takes account kinds (`list`, `research:quick`, `send:admin`, `send:own`,
+/// `send:role:<name>`); `image_gen` and `video_gen` are whole-tool grants.
 pub(crate) const GATED_AGENTS: &str = "agents";
 pub(crate) const GATED_IMAGE_GEN: &str = "image_gen";
 pub(crate) const GATED_VIDEO_GEN: &str = "video_gen";
@@ -214,21 +214,16 @@ pub(crate) const GRANTED_BUILTINS: [&str; 3] = [GATED_AGENTS, GATED_IMAGE_GEN, G
 
 /// Whether `name` is one of [`GRANTED_BUILTINS`], never a script of the same name.
 #[must_use]
-fn is_granted_builtin(name: &str) -> bool {
+pub(crate) fn is_granted_builtin(name: &str) -> bool {
     GRANTED_BUILTINS.contains(&name)
 }
 
-/// Whether a grant list holds the built-in `name`.
-#[must_use]
-fn holds(grants: &[String], name: &str) -> bool {
-    grants.iter().any(|grant| grant == name)
-}
-
-/// What an account's tool set is built from: its admin flag and its grant list, as one value.
+/// What an account's tool set is built from: its admin flag and its grant list, decoded once with
+/// the shared grammar as one value.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct AccountTools {
     is_admin: bool,
-    granted: Vec<String>,
+    grants: Vec<crate::tools::grants::Grant>,
 }
 
 impl AccountTools {
@@ -237,7 +232,7 @@ impl AccountTools {
     pub(crate) const fn admin() -> Self {
         Self {
             is_admin: true,
-            granted: Vec::new(),
+            grants: Vec::new(),
         }
     }
 
@@ -257,13 +252,19 @@ impl AccountTools {
             return Ok(Self::admin());
         }
         let granted = crate::users::granted_tools_checked(user_name).await?;
-        Ok(Self::new(false, granted))
+        Ok(Self::new(false, &granted))
     }
 
     /// Facts already read together: an admin flag and its grant list.
     #[must_use]
-    pub(crate) fn new(is_admin: bool, granted: Vec<String>) -> Self {
-        Self { is_admin, granted }
+    pub(crate) fn new(is_admin: bool, granted: &[String]) -> Self {
+        Self {
+            is_admin,
+            grants: crate::tools::grants::parse_lossy(
+                crate::tools::grants::Holder::Account,
+                granted,
+            ),
+        }
     }
 
     #[must_use]
@@ -271,20 +272,28 @@ impl AccountTools {
         self.is_admin
     }
 
-    fn granted(&self) -> &[String] {
-        &self.granted
-    }
-
     /// Whether the account holds the built-in `name`.
     #[must_use]
     pub(crate) fn holds(&self, name: &str) -> bool {
-        self.is_admin || holds(&self.granted, name)
+        self.is_admin || self.grants.iter().any(|grant| grant.tool() == Some(name))
+    }
+
+    /// The account's `agents` kinds, in interface order; a bare `agents` grant is `list` alone.
+    /// The admin Assistant's `agents` tool is a role-surface tool built elsewhere, not from here.
+    #[must_use]
+    pub(crate) fn agents_kinds(&self) -> Vec<crate::tools::agents::AgentsKind> {
+        let mut kinds = account_agent_kinds(&self.grants);
+        crate::tools::agents::sort_account_kinds(&mut kinds);
+        kinds
     }
 
     /// The MCP connections granted to the account; the owner holds none here.
     #[must_use]
     pub(crate) fn mcp_connections(&self) -> Vec<String> {
-        crate::tools::grants::connections_of(&self.granted)
+        self.grants
+            .iter()
+            .filter_map(|grant| grant.connection().map(str::to_string))
+            .collect()
     }
 
     /// Whether the account holds the MCP dispatcher.
@@ -293,25 +302,75 @@ impl AccountTools {
         self.is_admin || !self.mcp_connections().is_empty()
     }
 
-    /// Whether the account reaches that script: the admin every one, a guest the granted ones —
-    /// except that a [`GRANTED_BUILTINS`] name, or a kind of one, means the built-in, never a
-    /// script.
+    /// Whether the account reaches that script: the admin every one, a guest the ones it names
+    /// through `custom:<script>`.
     #[must_use]
     pub(crate) fn reaches_script(&self, name: &str) -> bool {
-        self.is_admin
-            || (!is_granted_builtin(crate::tools::grants::tool_name(name))
-                && holds(&self.granted, name))
+        self.is_admin || self.grants.iter().any(|grant| grant.script() == Some(name))
+    }
+
+    /// Whether any grant names a script (the admin's catalogue is always read).
+    fn has_script(&self) -> bool {
+        self.is_admin || self.grants.iter().any(|grant| grant.script().is_some())
     }
 }
 
-/// Whether a stored grant can never act: an impossible name, or a built-in's kind.
-#[must_use]
-pub(crate) fn grants_nothing(grant: &str) -> bool {
-    let base = crate::tools::grants::tool_name(grant);
-    !is_tool_name(grant) || (base != grant && is_granted_builtin(base))
+/// The unique `agents` kinds an account's parsed grants hold, in stored order.
+fn account_agent_kinds(
+    grants: &[crate::tools::grants::Grant],
+) -> Vec<crate::tools::agents::AgentsKind> {
+    let mut kinds = Vec::new();
+    for grant in grants
+        .iter()
+        .filter(|grant| grant.tool() == Some(GATED_AGENTS))
+    {
+        for spelling in
+            crate::tools::grants::held_kinds(crate::tools::grants::Holder::Account, grant)
+        {
+            if let Some(kind) = crate::tools::agents::AgentsKind::parse_account(&spelling)
+                && !kinds.contains(&kind)
+            {
+                kinds.push(kind);
+            }
+        }
+    }
+    kinds
 }
 
-/// Why `name` cannot be recorded as a grant: a kind, or any built-in the list does not act on.
+/// The custom roles assigned to an account by its parsed grants (`agents:send:role:<name>`), in
+/// interface order.
+#[must_use]
+pub(crate) fn assigned_roles_of(grants: &[crate::tools::grants::Grant]) -> Vec<String> {
+    let mut roles: Vec<String> = account_agent_kinds(grants)
+        .into_iter()
+        .filter_map(|kind| match kind {
+            crate::tools::agents::AgentsKind::SendRoleNamed(name) => Some(name),
+            _ => None,
+        })
+        .collect();
+    roles.sort();
+    roles
+}
+
+/// Whether a stored grant can never act: an entry the account grammar refuses, or a tool entry
+/// the account cannot hold (only the gated built-ins are grantable as tools).
+#[must_use]
+pub(crate) fn grants_nothing(grant: &str) -> bool {
+    let Ok(parsed) =
+        crate::tools::grants::parse(crate::tools::grants::Holder::Account, &[grant.to_string()])
+    else {
+        return true;
+    };
+    // `parse` answers one grant per entry, so an accepted single entry is always `parsed[0]`.
+    match &parsed[0] {
+        crate::tools::grants::Grant::Tool { tool, .. } => !is_granted_builtin(tool),
+        crate::tools::grants::Grant::Script { .. }
+        | crate::tools::grants::Grant::Connection { .. } => false,
+    }
+}
+
+/// Why `name` cannot be recorded as an account grant: an entry outside the shared grant grammar,
+/// or a built-in the list does not act on.
 pub(crate) fn grant_refusal(name: &str) -> Option<String> {
     if let Some(server) = crate::tools::grants::connection_of(name) {
         return crate::tools::mcp::validate_name(server)
@@ -324,40 +383,45 @@ pub(crate) fn grant_refusal(name: &str) -> Option<String> {
                 .to_string(),
         );
     }
-    if !is_tool_name(name) {
-        return Some(format!(
-            "'{name}' cannot be a tool name — hint: a tool's name is a file name without the \
-             extension, with no path separators or leading dot"
-        ));
-    }
-    let base = crate::tools::grants::tool_name(name);
-    if is_granted_builtin(base) {
-        return (base != name).then(|| {
+    if let Some(script) = crate::tools::grants::script_of(name) {
+        return (!is_tool_name(script)).then(|| {
             format!(
-                "'{name}' names a kind — hint: grant '{base}' itself; a guest's variant is fixed"
+                "'{name}' cannot be a script name — hint: a script's name is its file name without \
+                 the extension"
             )
         });
     }
-    let builtin = crate::agent::role::builtin_tool_names();
-    if base != name {
-        // A kind names a tool of another sort; no script has kinds, so one sentence fits both.
-        return Some(if base == CustomTool::NAME || !builtin.contains(&base) {
-            format!("'{name}' names a kind — hint: grant the script by its own name")
-        } else {
-            format!(
-                "'{name}' names a kind of '{base}', a built-in this list cannot grant — hint: \
-                 grant one of {} or a script in your 'shared' folder",
-                GRANTED_BUILTINS.join(", ")
-            )
-        });
+    if name == CustomTool::NAME {
+        return Some(
+            "'custom' is the dispatcher itself — hint: grant a script as 'custom:<script>'"
+                .to_string(),
+        );
     }
-    builtin.contains(&name).then(|| {
-        format!(
-            "'{name}' is a built-in tool this list cannot grant — hint: grant one of {} or a \
-             script in your 'shared' folder",
-            GRANTED_BUILTINS.join(", ")
-        )
-    })
+    match crate::tools::grants::parse(crate::tools::grants::Holder::Account, &[name.to_string()]) {
+        Ok(grants) => {
+            let tool = grants
+                .first()
+                .and_then(crate::tools::grants::Grant::tool)
+                .unwrap_or_default();
+            if is_granted_builtin(tool) {
+                return None;
+            }
+            let builtin = crate::agent::role::builtin_tool_names();
+            Some(if builtin.contains(&tool) {
+                format!(
+                    "'{name}' is a built-in tool this list cannot grant — hint: grant one of {}, \
+                     a script as 'custom:<script>', or an MCP connection as 'mcp:<server>'",
+                    GRANTED_BUILTINS.join(", ")
+                )
+            } else {
+                format!(
+                    "'{name}' does not name a grantable tool — hint: grant a script as \
+                     'custom:<script>' or an MCP connection as 'mcp:<server>'"
+                )
+            })
+        }
+        Err(error) => Some(error.to_string()),
+    }
 }
 
 /// Whether `name` is a usable tool name: a plain file name, never a path or a dot-file.
@@ -531,12 +595,7 @@ fn render_lines(tools: &[&CustomToolEntry]) -> String {
 /// The `<custom-tools>` block for an Assistant session, emitted even with nothing to list.
 pub(crate) async fn context_block(account: &AccountTools) -> String {
     // A caller whose grants can name no script gets the no-grants form; the folder is not read.
-    let catalogue = if account.is_admin()
-        || account
-            .granted()
-            .iter()
-            .any(|grant| account.reaches_script(grant))
-    {
+    let catalogue = if account.has_script() {
         catalogue().await
     } else {
         Vec::new()
@@ -623,15 +682,14 @@ pub(crate) async fn notify_grant_change(user_name: &str, tool: &str, granted: bo
     }
     let content = if granted {
         // The catalogue's tool of that exact name, never the account's stale grants.
-        let entry = if is_granted_builtin(tool) {
-            String::new()
-        } else {
-            catalogue()
+        let entry = match crate::tools::grants::script_of(tool) {
+            Some(script) => catalogue()
                 .await
                 .iter()
-                .find(|t| t.name == tool)
+                .find(|t| t.name == script)
                 .map(|t| format!("\n{}", render_line(t)))
-                .unwrap_or_default()
+                .unwrap_or_default(),
+            None => String::new(),
         };
         substitute(
             &load_prompt("tools_granted.md"),
@@ -937,7 +995,7 @@ fn ignored_arguments(tool: &CustomToolEntry, supplied: &Map<String, Value>) -> V
 #[derive(Debug, Clone)]
 pub(crate) enum ScriptGrant {
     /// An account's rule with the facts already read: the admin any script, a guest the granted
-    /// ones — except that a [`GRANTED_BUILTINS`] name is the built-in and never a script.
+    /// ones.
     Account(AccountTools),
     /// A custom role's own record: exactly the scripts it names.
     Role(Vec<String>),
@@ -962,7 +1020,8 @@ impl ScriptGrant {
         strict: bool,
     ) -> Result<ResolvedCall, CallRefusal> {
         check_name(name)?;
-        // A guest's name for a gated built-in means the built-in, never a same-named script.
+        // A guest's bare gated built-in grant means the built-in, never a same-named script; an
+        // explicit `custom:<script>` grant still reaches that script.
         if is_granted_builtin(name)
             && let Self::Account(account) = self
             && account.holds(name)
@@ -1199,7 +1258,7 @@ mod tests {
 
         let granted = block_for(
             &catalogue,
-            &AccountTools::new(false, vec!["beta".to_string()]),
+            &AccountTools::new(false, &["custom:beta".to_string()]),
         );
         assert!(
             granted.contains("beta") && !granted.contains("alpha"),
@@ -1209,7 +1268,7 @@ mod tests {
         // A grant whose file is gone contributes nothing.
         let ungranted = block_for(
             &catalogue,
-            &AccountTools::new(false, vec!["gone".to_string()]),
+            &AccountTools::new(false, &["custom:gone".to_string()]),
         );
         assert!(
             !ungranted.contains("alpha") && !ungranted.contains("beta"),
@@ -1217,8 +1276,42 @@ mod tests {
         );
     }
 
-    /// A shared-folder script named like a gated built-in is never reachable under that name by a
-    /// guest: the name means the built-in, so the dispatcher neither lists nor resolves it.
+    /// A stored grant acts only when it names a gateway tool or a script/connection; a malformed
+    /// name or a non-gateway tool is reported as inert by the owner-facing grant list.
+    #[test]
+    fn only_actable_grants_are_not_inert() {
+        for good in [
+            "agents",
+            "agents:send:admin",
+            "custom:weather",
+            "mcp:filesystem",
+        ] {
+            assert!(!grants_nothing(good), "{good} must act");
+        }
+        for bad in ["a/b", "../x", "read", "agents:send:branch", "custom:a/b"] {
+            assert!(grants_nothing(bad), "{bad} must be flagged as inert");
+        }
+    }
+
+    /// A script granted through the unified `custom:<script>` grammar is listed by the assistant's
+    /// context block, not reported as no grants.
+    #[tokio::test]
+    async fn context_block_lists_a_script_granted_with_the_canonical_prefix() {
+        crate::util::test::init_test_stores().await;
+        let dir = shared_dir();
+        std::fs::create_dir_all(&dir).expect("create the shared folder");
+        let probe = ProbeFile(dir.join("canonical_context_probe.ts"));
+        std::fs::write(&probe.0, "// @description Canonical probe.\n").expect("write the probe");
+        let account = AccountTools::new(false, &["custom:canonical_context_probe".to_string()]);
+        let block = context_block(&account).await;
+        assert!(
+            block.contains("canonical_context_probe: Canonical probe."),
+            "the granted script must be discoverable: {block}"
+        );
+    }
+
+    /// A shared-folder script named like a gated built-in is never reachable through a bare
+    /// built-in grant, but an explicit `custom:<script>` grant still reaches it.
     #[test]
     fn a_reserved_builtin_name_never_reaches_a_same_named_script() {
         let script = CustomToolEntry {
@@ -1231,7 +1324,7 @@ mod tests {
         let empty = Map::new();
         let granted = ["image_gen".to_string()];
 
-        let guest = ScriptGrant::Account(AccountTools::new(false, granted.to_vec()));
+        let guest = ScriptGrant::Account(AccountTools::new(false, &granted));
         assert!(!guest.reaches("image_gen"), "the name means the built-in");
         let message = guest
             .resolve_in(&listings, "image_gen", &empty, true)
@@ -1246,10 +1339,28 @@ mod tests {
         assert!(
             !block_for(
                 std::slice::from_ref(&script),
-                &AccountTools::new(false, granted.to_vec())
+                &AccountTools::new(false, &granted)
             )
             .contains("image_gen"),
             "the block must not list the script either"
+        );
+
+        let explicit =
+            ScriptGrant::Account(AccountTools::new(false, &["custom:image_gen".to_string()]));
+        assert!(explicit.reaches("image_gen"));
+        assert!(
+            explicit
+                .resolve_in(&listings, "image_gen", &empty, true)
+                .is_ok(),
+            "an explicit custom:<script> grant reaches a built-in-named script"
+        );
+        assert!(
+            block_for(
+                std::slice::from_ref(&script),
+                &AccountTools::new(false, &["custom:image_gen".to_string()])
+            )
+            .contains("image_gen"),
+            "the block must list the explicitly granted script"
         );
 
         // A guest that does not hold the built-in is not told to call it directly — it cannot.
@@ -1482,6 +1593,9 @@ mod tests {
         for name in ["config", "users"] {
             let refusal = grant_refusal(name).expect("an admin-only tool is not a grant");
             assert!(refusal.contains("built-in"), "{name}: {refusal}");
+            assert!(refusal.contains("mcp:<server>"), "{name}: {refusal}");
         }
+        let refusal = grant_refusal("not_a_tool").expect("an unknown tool is not a grant");
+        assert!(refusal.contains("mcp:<server>"), "{refusal}");
     }
 }

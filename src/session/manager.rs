@@ -543,13 +543,15 @@ impl Session {
                 custom_role.map_or("", |role| role.prompt.as_str()),
             ));
             msgs.extend(rule_blocks(*role, is_admin));
-            let scripts = crate::tools::grants::scripts_of(tools);
+            let scripts =
+                crate::tools::grants::scripts_of(crate::tools::grants::Holder::Role, tools);
             if !scripts.is_empty() {
                 msgs.push(ChatMessage::system(
                     crate::tools::custom::role_context_block(&scripts).await,
                 ));
             }
-            let connections = crate::tools::grants::connections_of(tools);
+            let connections =
+                crate::tools::grants::connections_of(crate::tools::grants::Holder::Role, tools);
             if !connections.is_empty() {
                 let scope = crate::mcp::McpScope::Granted(connections);
                 let block = crate::mcp::catalogue::context_block(&scope).await;
@@ -1072,7 +1074,8 @@ fn render_custom_role_lines(roles: &[CustomRole]) -> Option<String> {
         let tools = if role.tools.is_empty() {
             "none".to_string()
         } else {
-            crate::tools::grants::describe_all(&role.tools).join(", ")
+            crate::tools::grants::describe_all(crate::tools::grants::Holder::Role, &role.tools)
+                .join(", ")
         };
         let _ = writeln!(
             out,

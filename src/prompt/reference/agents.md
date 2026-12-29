@@ -2,10 +2,10 @@
 
 ## Arguments
 
-- `message` — the work of a `send`, self-contained: the addressee sees this text and nothing of your conversation.
+- `message` — the work of a `send`, self-contained: the recipient sees this text and nothing of your conversation.
 - `addressee` — required for a `send` that addresses a conversation, from the ones your schema offers: `assistant`, `branch`, `manager` or `role`.
 - `branch` — (`branch`, `role`) the branch to start or continue, ASCII letters, digits, `_` and `-`, at most 32 characters. On a `branch` send it is generated as `branch-<id>` when omitted; on a `role` send it names that role's own branch.
-- `name` — (`role`, `assistant`) the custom role of a `role` send (it must exist), or the account of an `assistant` send (omit for your own account).
+- `name` — (`role`, `assistant`) the custom role of a `role` send (it must exist), or the account of an `assistant` send: omit it for your own account where `agents:send:own` is granted (with only `agents:send:admin`, omission addresses the admin assistant); a custom role's `assistant` send may omit it for its own account, or when the role is assigned to exactly one account.
 - `workspace` — the folder the work runs in. A managed workspace is entered from outside its pipeline only through its Manager: a `manager` send requires it, while a `branch` or `role` send may name one only from a conversation already working inside it. A `quick` analysis accepts it; a `deep` analysis refuses it. Omit to use your own workspace.
 - `analysis` — start an analysis run instead of addressing a conversation: `quick` (one round) or `deep` (multi-round). It refuses `addressee`, `branch` and `name`.
 - `for` — (`send`, admin Assistant and command line only, not for `assistant`) the steps after this call: name the agent that continues the work and this step's answer goes straight on to it, so one call runs a whole chain and only the final answer comes back.
@@ -18,7 +18,7 @@ The command line and the tool both refuse an argument the chosen address does no
 
 ## What each addressee does
 
-- `assistant` — an account's own assistant runs the message as that account, in its personal workspace. `name` names the account; omit for your own. `for` and `extract` are refused for it.
+- `assistant` — an account's own assistant runs the message as that account, in its personal workspace. `name` names the account; omit it for your own account where that reach is granted (with only `agents:send:admin`, omission addresses the admin assistant). An account's assistant may address only what its grant allows: the admin assistant with `agents:send:admin` (`name: "admin"`), its own account with `agents:send:own`, and the custom roles assigned to it with `agents:send:role:<name>`. A custom role assigned to an account may address that account's assistant back. `for` and `extract` are refused for it.
 - `branch` — a worker branch, named by `branch` or generated: one sub-agent with full read/search/edit/shell reach. The branch is kept, so it can be continued, noted and read by the name the acknowledgement reports.
 - `manager` — a managed workspace's Manager, named by `workspace`. The Manager sees the message in its own conversation; users never see it.
 - `role` — a custom role, named by `name`, optionally continued on its own `branch`.

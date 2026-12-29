@@ -1,0 +1,1 @@
+- `send:admin` — send a message to the admin assistant (the owner's assistant) with `agents send` (`addressee: "assistant"`, `name: "admin"`). Use it to ask for a new tool or feature, to report a bug, or for anything the owner decides on; it grants nothing by itself, and the answer returns to your conversation.

@@ -1,0 +1,1 @@
+- `send:own` — send to your own agents: a worker `branch`, a `quick` analysis, or your own assistant, and `stop`/`result` their work.

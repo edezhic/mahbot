@@ -413,29 +413,41 @@ impl UserStore {
         parse_grants(self.user_column("granted_tools", user_name).await?)
     }
 
-    /// Grant `tool` to `user_name`: idempotent, and never inserts a users row (a ghost user would
-    /// show in the GUI).
-    pub(crate) async fn add_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
-        let tool = tool.to_string();
+    /// Record one grant entry on `user_name` through the shared grammar: adding a kind unions it
+    /// into that tool's existing entry, revoking a kind takes just that kind out, and a bare tool
+    /// or a script/connection entry adds or removes the whole entry. A grant's named targets must
+    /// exist (a script in the shared folder, an MCP connection, an assigned custom role), and a
+    /// missing account is reported before anything the entry refuses.
+    pub(crate) async fn update_grant_entry(
+        &self,
+        user_name: &str,
+        entry: &str,
+        granted: bool,
+    ) -> Result<GrantChange> {
+        let entry = entry.to_string();
+        // Validate the entry against what exists now, but report a refusal only once the account
+        // row is found: a missing account always comes first.
+        let refusal = if granted {
+            crate::tools::grants::account_entry_problem(&entry).await
+        } else {
+            crate::tools::grants::connection_revoke_refusal(&entry).await
+        };
         self.update_grants(user_name, move |grants| {
-            if grants.iter().any(|g| g == &tool) {
-                return false;
+            if let Some(refusal) = &refusal {
+                anyhow::bail!("{refusal}");
             }
-            grants.push(tool.clone());
-            true
-        })
-        .await
-    }
-
-    /// Revoke `tool` from `user_name`: idempotent, and the result tells the caller which of the
-    /// three cases it hit, so a missing user is reported instead of a false confirmation — a revoke
-    /// never inserts a row either.
-    pub(crate) async fn remove_grant(&self, user_name: &str, tool: &str) -> Result<GrantChange> {
-        let tool = tool.to_string();
-        self.update_grants(user_name, move |grants| {
-            let before = grants.len();
-            grants.retain(|g| g != &tool);
-            grants.len() != before
+            let next = crate::tools::grants::apply_entry(
+                crate::tools::grants::Holder::Account,
+                grants,
+                &entry,
+                granted,
+            )?;
+            Ok(if *grants == next {
+                false
+            } else {
+                *grants = next;
+                true
+            })
         })
         .await
     }
@@ -463,11 +475,12 @@ impl UserStore {
     }
 
     /// Read-modify-write the `users.granted_tools` set in one transaction; `false` skips the write.
-    /// A missing row is left untouched, reported from the returned [`GrantChange`].
+    /// A missing row is left untouched, reported from the returned [`GrantChange`]. `mutate`'s own
+    /// error aborts the transaction, so a refused entry is reported rather than silently ignored.
     async fn update_grants(
         &self,
         user_name: &str,
-        mutate: impl FnMut(&mut Vec<String>) -> bool + Send + 'static,
+        mutate: impl FnMut(&mut Vec<String>) -> Result<bool> + Send + 'static,
     ) -> Result<GrantChange> {
         let conn = &self.conn;
         let user_name = user_name.to_string();
@@ -488,18 +501,12 @@ impl UserStore {
                 let mut grants = parse_grants(row.get::<Option<String>>(0)?)?;
                 let changed = {
                     let mut guard = mutate.lock().unwrap_poison();
-                    (*guard)(&mut grants)
+                    (*guard)(&mut grants)?
                 };
                 if !changed {
                     return Ok(GrantChange::Unchanged);
                 }
-                // A push is the one thing that can break the parsed set's sorted order.
-                grants.sort();
-                tx.execute(
-                    "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
-                    db::params![serde_json::to_string(&grants)?, user_name.as_str()],
-                )
-                .await?;
+                write_grants_tx(tx, &user_name, &mut grants).await?;
                 Ok(GrantChange::Changed)
             })
         })
@@ -602,6 +609,57 @@ pub(crate) async fn set_memory_inventory_day_in_tx(
     day: &str,
 ) -> Result<()> {
     upsert_user_column(tx, name, "memory_inventory_day", Some(day)).await
+}
+
+/// Persist one account's grants inside the caller's transaction, keeping the stored list sorted.
+async fn write_grants_tx(
+    tx: &TxGuard<'_>,
+    user_name: &str,
+    grants: &mut Vec<String>,
+) -> Result<()> {
+    // A push is the one thing that can break the parsed set's sorted order.
+    grants.sort();
+    tx.execute(
+        "UPDATE users SET granted_tools = ?1 WHERE name = ?2",
+        db::params![serde_json::to_string(grants)?, user_name],
+    )
+    .await?;
+    Ok(())
+}
+
+/// Remove the `agents:send:role:<role>` kind from every account's grants inside the caller's
+/// transaction, returning the accounts whose grants changed.
+pub(crate) async fn revoke_role_assignment_in_tx(
+    tx: &TxGuard<'_>,
+    role: &str,
+) -> Result<Vec<String>> {
+    let entry = crate::tools::agents::account_role_entry(role);
+    let rows = tx
+        .query("SELECT name, granted_tools FROM users", ())
+        .await?;
+    let mut changed = Vec::new();
+    for row in &rows {
+        let name: String = row.get(0)?;
+        let grants = match parse_grants(row.get::<Option<String>>(1)?) {
+            Ok(grants) => grants,
+            Err(error) => {
+                warn!(error = %error, user = %name, "Skipped malformed grants while removing a role assignment");
+                continue;
+            }
+        };
+        let mut next = crate::tools::grants::apply_entry(
+            crate::tools::grants::Holder::Account,
+            &grants,
+            &entry,
+            false,
+        )?;
+        if next == grants {
+            continue;
+        }
+        write_grants_tx(tx, &name, &mut next).await?;
+        changed.push(name);
+    }
+    Ok(changed)
 }
 
 #[derive(Debug, Clone)]
@@ -1036,6 +1094,29 @@ pub(crate) async fn granted_tools_checked(user_name: &str) -> Result<Vec<String>
     store.get_grants(user_name).await
 }
 
+/// The guest accounts whose grants assign `role` to them (`agents:send:role:<role>`). The owner's
+/// own account is not assignable.
+pub(crate) async fn accounts_assigned_role(role: &str) -> Result<Vec<String>> {
+    let Some(store) = USER_STORE.get() else {
+        return Ok(Vec::new());
+    };
+    let mut accounts = Vec::new();
+    for (user, grants) in store.list_grants().await? {
+        if is_admin_name(&user) {
+            continue;
+        }
+        let parsed =
+            crate::tools::grants::parse_lossy(crate::tools::grants::Holder::Account, &grants);
+        if crate::tools::custom::assigned_roles_of(&parsed)
+            .iter()
+            .any(|assigned| assigned == role)
+        {
+            accounts.push(user);
+        }
+    }
+    Ok(accounts)
+}
+
 #[must_use]
 fn format_grants(grants: &[String]) -> String {
     if grants.is_empty() {
@@ -1336,8 +1417,14 @@ mod tests {
         );
 
         // Out-of-order grants land byte-sorted in the row's JSON column.
-        store.add_grant(user, "zeta").await.unwrap();
-        store.add_grant(user, "alpha").await.unwrap();
+        store
+            .update_grant_entry(user, "video_gen", true)
+            .await
+            .unwrap();
+        store
+            .update_grant_entry(user, "image_gen", true)
+            .await
+            .unwrap();
         let stored: Option<String> = store
             .conn
             .query_row(
@@ -1347,16 +1434,19 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(stored.as_deref(), Some(r#"["alpha","zeta"]"#));
+        assert_eq!(stored.as_deref(), Some(r#"["image_gen","video_gen"]"#));
 
         assert_eq!(
-            store.add_grant(user, "alpha").await.unwrap(),
+            store
+                .update_grant_entry(user, "image_gen", true)
+                .await
+                .unwrap(),
             GrantChange::Unchanged,
             "re-granting a tool the user already holds changes nothing"
         );
         assert_eq!(
             store.get_grants(user).await.unwrap(),
-            vec!["alpha".to_string(), "zeta".to_string()]
+            vec!["image_gen".to_string(), "video_gen".to_string()]
         );
         assert_eq!(
             store
@@ -1365,18 +1455,33 @@ mod tests {
                 .unwrap()
                 .unwrap()
                 .granted_tools,
-            vec!["alpha".to_string(), "zeta".to_string()]
+            vec!["image_gen".to_string(), "video_gen".to_string()]
+        );
+
+        // An entry the account grammar refuses is an error, never a silent no-op.
+        let refused = store
+            .update_grant_entry(user, "agents:send:branch", true)
+            .await
+            .expect_err("an account cannot hold a custom role send kind");
+        assert!(refused.to_string().contains("unknown kind"), "{refused}");
+        assert_eq!(
+            store.get_grants(user).await.unwrap(),
+            vec!["image_gen".to_string(), "video_gen".to_string()],
+            "a refused entry leaves the grants untouched"
         );
 
         // Revoking an absent grant — or revoking from a user without a row — is a silent no-op.
         assert_eq!(
-            store.remove_grant(user, "absent").await.unwrap(),
+            store
+                .update_grant_entry(user, "agents:list", false)
+                .await
+                .unwrap(),
             GrantChange::Unchanged,
             "revoking a grant the user does not hold changes nothing"
         );
         assert_eq!(
             store
-                .remove_grant("grant_no_such_user", "alpha")
+                .update_grant_entry("grant_no_such_user", "image_gen", false)
                 .await
                 .unwrap(),
             GrantChange::NoUser,
@@ -1384,12 +1489,15 @@ mod tests {
         );
         assert_eq!(
             store.get_grants(user).await.unwrap(),
-            vec!["alpha".to_string(), "zeta".to_string()]
+            vec!["image_gen".to_string(), "video_gen".to_string()]
         );
 
         // Granting to a user without a row reports the missing row instead of creating one.
         assert_eq!(
-            store.add_grant("grant_ghost_user", "alpha").await.unwrap(),
+            store
+                .update_grant_entry("grant_ghost_user", "image_gen", true)
+                .await
+                .unwrap(),
             GrantChange::NoUser,
             "granting to an unknown user must report that no row exists"
         );
@@ -1407,7 +1515,7 @@ mod tests {
         assert!(
             listed.contains(&(
                 user.to_string(),
-                vec!["alpha".to_string(), "zeta".to_string()]
+                vec!["image_gen".to_string(), "video_gen".to_string()]
             )),
             "got: {listed:?}"
         );

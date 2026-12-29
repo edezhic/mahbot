@@ -100,7 +100,12 @@ pub(crate) async fn resolve_tx(tx: &TxGuard<'_>, target: &Target) -> Result<Conv
             }
             if !generated && let Some(existing) = branch_by_name(tx, branch).await? {
                 if existing.kind == Kind::Branch {
-                    return Ok(existing);
+                    if owns_branch(&existing, account, workspace) {
+                        return Ok(existing);
+                    }
+                    return Err(
+                        NameTaken(branch_conflict(&existing, branch, account, workspace)).into(),
+                    );
                 }
                 return Err(NameTaken(format!("'{branch}' is a custom role's branch")).into());
             }
@@ -123,7 +128,13 @@ pub(crate) async fn resolve_tx(tx: &TxGuard<'_>, target: &Target) -> Result<Conv
                         && let Some(existing) = branch_by_name(tx, branch).await?
                         && existing.kind == Kind::Branch
                     {
-                        return Ok(existing);
+                        if owns_branch(&existing, account, workspace) {
+                            return Ok(existing);
+                        }
+                        return Err(NameTaken(branch_conflict(
+                            &existing, branch, account, workspace,
+                        ))
+                        .into());
                     }
                     Err(NameTaken(format!("'{branch}' is another conversation's branch")).into())
                 }
@@ -169,7 +180,7 @@ pub(crate) async fn resolve_tx(tx: &TxGuard<'_>, target: &Target) -> Result<Conv
                         bail!("usage: a named role branch needs a non-empty `branch` name");
                     }
                     if let Some(existing) = branch_by_name(tx, branch).await? {
-                        if existing.kind == Kind::RoleBranch && existing.role == *role {
+                        if reuses_role_branch(&existing, role, account, workspace) {
                             return Ok(existing);
                         }
                         return Err(NameTaken(format!(
@@ -191,8 +202,7 @@ pub(crate) async fn resolve_tx(tx: &TxGuard<'_>, target: &Target) -> Result<Conv
                         Ok(conv) => Ok(conv),
                         Err(err) if conversations::is_unique_violation(&err) => {
                             if let Some(existing) = branch_by_name(tx, branch).await?
-                                && existing.kind == Kind::RoleBranch
-                                && existing.role == *role
+                                && reuses_role_branch(&existing, role, account, workspace)
                             {
                                 return Ok(existing);
                             }
@@ -207,6 +217,37 @@ pub(crate) async fn resolve_tx(tx: &TxGuard<'_>, target: &Target) -> Result<Conv
             }
         }
     }
+}
+
+/// Whether `existing` belongs to `account` in `workspace`, or the caller is the admin Assistant or
+/// the command line, which may continue any branch.
+fn owns_branch(existing: &Conversation, account: &str, workspace: &str) -> bool {
+    account == crate::users::ADMIN_USER_NAME
+        || (existing.account == account && existing.workspace == workspace)
+}
+
+/// The refusal for a branch name another holder's conversation already holds.
+fn branch_conflict(
+    existing: &Conversation,
+    branch: &str,
+    account: &str,
+    workspace: &str,
+) -> String {
+    if existing.account != account {
+        format!("'{branch}' belongs to another account")
+    } else if existing.workspace != workspace {
+        format!("'{branch}' belongs to another workspace")
+    } else {
+        format!("'{branch}' is another conversation's branch")
+    }
+}
+
+/// Whether `existing` is a role branch `role` may reuse: its own account and workspace, or any
+/// role branch for the admin Assistant and the command line, as explicit branch names already do.
+fn reuses_role_branch(existing: &Conversation, role: &str, account: &str, workspace: &str) -> bool {
+    existing.kind == Kind::RoleBranch
+        && existing.role == role
+        && owns_branch(existing, account, workspace)
 }
 
 /// The branch (`branch` or `role-branch`) holding `name`: the shared branch namespace is one name
@@ -479,6 +520,33 @@ mod tests {
         .expect("role branch reuses");
         assert_eq!(same_role_branch.id, role_branch.id);
         let err = resolve(&Target::Role {
+            role: writer.clone(),
+            branch: Some(role_branch_name.clone()),
+            workspace: workspace.clone(),
+            account: format!("other_account_{suffix}"),
+        })
+        .await
+        .expect_err("another account may not join the role branch");
+        assert!(err.to_string().contains("name is taken"));
+        let err = resolve(&Target::Role {
+            role: writer.clone(),
+            branch: Some(role_branch_name.clone()),
+            workspace: format!("other_ws_{suffix}"),
+            account: account.clone(),
+        })
+        .await
+        .expect_err("another workspace may not join the role branch");
+        assert!(err.to_string().contains("name is taken"));
+        let admin_reuse = resolve(&Target::Role {
+            role: writer.clone(),
+            branch: Some(role_branch_name.clone()),
+            workspace: format!("admin_ws_{suffix}"),
+            account: crate::users::ADMIN_USER_NAME.to_string(),
+        })
+        .await
+        .expect("the admin may continue a role branch created under a guest account");
+        assert_eq!(admin_reuse.id, role_branch.id);
+        let err = resolve(&Target::Role {
             role: other,
             branch: Some(role_branch_name),
             workspace: workspace.clone(),
@@ -487,6 +555,34 @@ mod tests {
         .await
         .expect_err("another role may not claim the branch");
         assert!(err.to_string().contains("name is taken"));
+        let err = resolve(&Target::Branch {
+            branch: branch_name.clone(),
+            workspace: workspace.clone(),
+            account: format!("other_account_{suffix}"),
+            generated: false,
+        })
+        .await
+        .expect_err("another account may not join the branch");
+        assert!(err.to_string().contains("another account"), "{err}");
+        let err = resolve(&Target::Branch {
+            branch: branch_name.clone(),
+            workspace: format!("other_ws_{suffix}"),
+            account: account.clone(),
+            generated: false,
+        })
+        .await
+        .expect_err("another workspace may not join the branch");
+        assert!(err.to_string().contains("another workspace"), "{err}");
+        let admin_branch = resolve(&Target::Branch {
+            branch: branch_name.clone(),
+            workspace: format!("admin_ws_{suffix}"),
+            account: crate::users::ADMIN_USER_NAME.to_string(),
+            generated: false,
+        })
+        .await
+        .expect("the admin may continue a branch created under a guest account");
+        assert_eq!(admin_branch.id, branch.id);
+
         let err = resolve(&Target::Role {
             role: format!("missing_{suffix}"),
             branch: None,

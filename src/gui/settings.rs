@@ -2051,14 +2051,13 @@ impl SettingsState {
                 label.clone()
             };
             match (!is_unavailable)
-                .then(|| crate::tools::grants::kinds_of(&label))
+                .then(|| crate::tools::grants::kinds_of(crate::tools::grants::Holder::Role, &label))
                 .flatten()
             {
                 Some(vocab) => {
                     let held = editor.held_kinds(&label);
                     tool_rows = tool_rows.push(widgets::secondary_text(shown, theme::TEXT_12));
                     for kind in vocab {
-                        let kind = (*kind).to_string();
                         let on = held.iter().any(|k| k == &kind);
                         tool_rows = tool_rows.push(
                             checkbox(on)

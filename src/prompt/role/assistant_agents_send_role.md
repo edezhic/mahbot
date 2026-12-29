@@ -1,0 +1,1 @@
+- `send:role:{{name}}` — send to the custom role `{{name}}` assigned to this account (`addressee: "role"`, `name: "{{name}}"`).

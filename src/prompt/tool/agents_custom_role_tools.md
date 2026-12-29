@@ -1,0 +1,1 @@
+(create_custom_role / update_custom_role) The tools it may use: a catalogue tool name, optionally `name:kind`, `custom:<script>` for one script in your `shared` folder (one entry per script), or `mcp:<server>` for an existing MCP connection. An empty array clears them; a role assigned to an account still holds `agents` to answer that account's assistant.

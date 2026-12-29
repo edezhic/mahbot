@@ -37,7 +37,6 @@ pub(crate) mod render_html;
 pub(crate) mod stray_processes;
 // The name-keyed table of every tool a grant can build.
 pub mod registry;
-pub(crate) mod report_gap;
 pub(crate) mod say;
 pub(crate) mod search;
 pub(crate) mod search_archived_tickets;
@@ -193,7 +192,6 @@ pub(crate) use image_gen::ImageGenTool;
 pub(crate) use mcp::McpTool;
 pub(crate) use photocraft::PhotocraftTool;
 pub(crate) use read::ReadTool;
-pub(crate) use report_gap::ReportGapTool;
 pub(crate) use say::SayTool;
 pub(crate) use search::SearchTool;
 pub(crate) use search_archived_tickets::SearchArchivedTicketsTool;

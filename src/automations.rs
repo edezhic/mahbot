@@ -1049,7 +1049,10 @@ impl Entitlement {
     /// folder is read, so a refusal cannot reveal what the folder holds.
     pub(crate) fn scripts(&self) -> ScriptGrant {
         if let Some(held) = &self.role_tools {
-            return ScriptGrant::Role(crate::tools::grants::scripts_of(held));
+            return ScriptGrant::Role(crate::tools::grants::scripts_of(
+                crate::tools::grants::Holder::Role,
+                held,
+            ));
         }
         ScriptGrant::Account(self.account.clone())
     }

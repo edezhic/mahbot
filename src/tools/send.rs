@@ -130,6 +130,74 @@ pub(crate) struct SendPolicy {
     pub analyses: Vec<Analysis>,
     /// The owner's Assistant and its command-line twin: `for`, `extract` and `assistant` are theirs.
     pub owner_surface: bool,
+    /// Account-level reach restrictions, `None` for the admin, built-in roles and custom roles.
+    pub account: Option<AccountScope>,
+}
+
+/// An account Assistant's granted send reach, enforced at execution against the same kinds the
+/// schema was built from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct AccountScope {
+    /// `send:admin` — the admin assistant alone.
+    pub admin_assistant: bool,
+    /// `send:own` — the account's own assistant, branches, analyses, and stop/result over them.
+    pub own: bool,
+    /// `send:role:<name>` — the custom roles assigned to this account.
+    pub roles: Vec<String>,
+}
+
+impl AccountScope {
+    /// A `role` send reaches only the custom roles assigned to this account.
+    fn ensure_role(&self, role: &str) -> Result<()> {
+        anyhow::ensure!(
+            self.roles.iter().any(|assigned| assigned == role),
+            "usage: this account may not address custom role `{role}` — its assigned roles are {}",
+            if self.roles.is_empty() {
+                "none".to_string()
+            } else {
+                self.roles.join(", ")
+            }
+        );
+        Ok(())
+    }
+
+    /// Resolve an `assistant` send: the admin assistant with `send:admin`, the account's own with
+    /// `send:own`, and nothing else.
+    async fn assistant_target(&self, requested: Option<&str>, caller: &Caller) -> Result<String> {
+        let target = match requested {
+            Some(name) if name == crate::users::ADMIN_USER_NAME && self.admin_assistant => {
+                name.to_string()
+            }
+            Some(name) if name == caller.account && self.own => name.to_string(),
+            None if self.own => caller.account.clone(),
+            None if self.admin_assistant => crate::users::ADMIN_USER_NAME.to_string(),
+            Some(name) => anyhow::bail!(
+                "usage: this account's assistant may not address the assistant of `{name}` — it \
+                 reaches {}",
+                self.assistant_reach()
+            ),
+            None => anyhow::bail!(
+                "usage: this account's assistant may not address an assistant — it holds no \
+                 assistant reach"
+            ),
+        };
+        verified_account(&target).await
+    }
+
+    fn assistant_reach(&self) -> String {
+        let mut allowed = Vec::new();
+        if self.admin_assistant {
+            allowed.push("the admin assistant (`admin`)".to_string());
+        }
+        if self.own {
+            allowed.push("its own account".to_string());
+        }
+        if allowed.is_empty() {
+            "no assistant".to_string()
+        } else {
+            allowed.join(", ")
+        }
+    }
 }
 
 /// One parsed `agents send` call.
@@ -527,7 +595,7 @@ pub(crate) async fn execute(
                 .join(", ")
         }
     );
-    execute_addressed(req, addressee, &caller, ws).await
+    execute_addressed(req, addressee, &caller, ws, policy).await
 }
 
 async fn execute_analysis(
@@ -602,67 +670,10 @@ async fn execute_addressed(
     addressee: Addressee,
     caller: &Caller,
     ws: &Workspace,
+    policy: &SendPolicy,
 ) -> Result<String> {
     let channel = crate::agent::tool_channel();
-    let mut generated_branch = false;
-    let target = match addressee {
-        Addressee::Assistant => {
-            let account = match req.name.as_deref() {
-                Some(name) => {
-                    anyhow::ensure!(
-                        crate::users::store().user_exists(name).await?,
-                        "usage: no account named `{name}`"
-                    );
-                    name.to_string()
-                }
-                None => caller.account.clone(),
-            };
-            Target::Assistant {
-                account: account.clone(),
-            }
-        }
-        Addressee::Branch => {
-            generated_branch = req.branch.is_none();
-            let branch = req
-                .branch
-                .clone()
-                .unwrap_or_else(targets::generated_branch_name);
-            let resolved = branch_workspace(req.workspace.as_deref(), ws).await?;
-            let workspace = workspace_address(&resolved);
-            Target::Branch {
-                branch: branch.clone(),
-                workspace: workspace.clone(),
-                account: caller.account.clone(),
-                generated: generated_branch,
-            }
-        }
-        Addressee::Manager => {
-            ensure_manager_addressee(caller).await?;
-            let resolved = manager_workspace(req.workspace.as_deref(), ws).await?;
-            let workspace = workspace_address(&resolved);
-            Target::Manager {
-                workspace: workspace.clone(),
-            }
-        }
-        Addressee::Role => {
-            let role = req
-                .name
-                .clone()
-                .ok_or_else(|| anyhow::anyhow!("usage: a `role` address needs `{NAME_ARG}`"))?;
-            anyhow::ensure!(
-                crate::custom_role::get(&role).await?.is_some(),
-                "usage: no custom role named `{role}`"
-            );
-            let resolved = branch_workspace(req.workspace.as_deref(), ws).await?;
-            let workspace = workspace_address(&resolved);
-            Target::Role {
-                role: role.clone(),
-                branch: req.branch.clone(),
-                workspace: workspace.clone(),
-                account: caller.account.clone(),
-            }
-        }
-    };
+    let (target, generated_branch) = resolve_target(req, addressee, caller, ws, policy).await?;
     // A chain replaces the per-addressee acknowledgement.
     if !req.chain.is_empty() {
         return start_chain(req, &target, caller, ws, &channel).await;
@@ -687,6 +698,159 @@ async fn execute_addressed(
         (place_row(target, msg).await?, description)
     };
     Ok(format!("Sent to {description} — message id {id}."))
+}
+
+async fn resolve_target(
+    req: &SendRequest,
+    addressee: Addressee,
+    caller: &Caller,
+    ws: &Workspace,
+    policy: &SendPolicy,
+) -> Result<(Target, bool)> {
+    match addressee {
+        Addressee::Assistant => Ok((
+            Target::Assistant {
+                account: resolve_assistant_account(req, caller, policy).await?,
+            },
+            false,
+        )),
+        Addressee::Branch => resolve_branch(req, caller, ws).await,
+        Addressee::Manager => Ok((resolve_manager(req, caller, ws).await?, false)),
+        Addressee::Role => Ok((resolve_role(req, caller, ws, policy).await?, false)),
+    }
+}
+
+async fn resolve_branch(
+    req: &SendRequest,
+    caller: &Caller,
+    ws: &Workspace,
+) -> Result<(Target, bool)> {
+    let generated = req.branch.is_none();
+    let branch = req
+        .branch
+        .clone()
+        .unwrap_or_else(targets::generated_branch_name);
+    let resolved = branch_workspace(req.workspace.as_deref(), ws).await?;
+    Ok((
+        Target::Branch {
+            branch,
+            workspace: workspace_address(&resolved),
+            account: caller.account.clone(),
+            generated,
+        },
+        generated,
+    ))
+}
+
+async fn resolve_manager(req: &SendRequest, caller: &Caller, ws: &Workspace) -> Result<Target> {
+    ensure_manager_addressee(caller).await?;
+    let resolved = manager_workspace(req.workspace.as_deref(), ws).await?;
+    Ok(Target::Manager {
+        workspace: workspace_address(&resolved),
+    })
+}
+
+async fn resolve_role(
+    req: &SendRequest,
+    caller: &Caller,
+    ws: &Workspace,
+    policy: &SendPolicy,
+) -> Result<Target> {
+    let role = req
+        .name
+        .clone()
+        .ok_or_else(|| anyhow::anyhow!("usage: a `role` address needs `{NAME_ARG}`"))?;
+    if let Some(scope) = &policy.account {
+        scope.ensure_role(&role)?;
+    }
+    anyhow::ensure!(
+        crate::custom_role::get(&role).await?.is_some(),
+        "usage: no custom role named `{role}`"
+    );
+    let resolved = branch_workspace(req.workspace.as_deref(), ws).await?;
+    Ok(Target::Role {
+        role,
+        branch: req.branch.clone(),
+        workspace: workspace_address(&resolved),
+        account: caller.account.clone(),
+    })
+}
+
+/// Resolve the account whose assistant an `assistant` send addresses, enforcing each holder's
+/// reach: an account Assistant only the admin assistant (with `send:admin`) or its own account
+/// (with `send:own`); a custom role only accounts it is assigned to; the admin any account.
+async fn resolve_assistant_account(
+    req: &SendRequest,
+    caller: &Caller,
+    policy: &SendPolicy,
+) -> Result<String> {
+    let requested = req
+        .name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    if let Some(scope) = &policy.account {
+        return scope.assistant_target(requested, caller).await;
+    }
+    if policy.owner_surface {
+        return owner_assistant_target(requested, caller).await;
+    }
+    role_assistant_target(caller, requested).await
+}
+
+async fn owner_assistant_target(requested: Option<&str>, caller: &Caller) -> Result<String> {
+    match requested {
+        Some(name) => verified_account(name).await,
+        None => Ok(caller.account.clone()),
+    }
+}
+
+async fn role_assistant_target(caller: &Caller, requested: Option<&str>) -> Result<String> {
+    let role = caller
+        .conversation
+        .as_ref()
+        .filter(|conv| {
+            matches!(
+                conv.kind,
+                Kind::Role | Kind::RoleBranch | Kind::RoleRun | Kind::StageSlot
+            ) && !conv.role.is_empty()
+        })
+        .map(|conv| conv.role.clone())
+        .ok_or_else(|| anyhow::anyhow!("usage: this holder may not address an assistant"))?;
+    let assigned = crate::users::accounts_assigned_role(&role).await?;
+    let target = match requested {
+        Some(name) => name.to_string(),
+        None if assigned.contains(&caller.account) => caller.account.clone(),
+        None if assigned.len() == 1 => assigned[0].clone(),
+        None => anyhow::bail!(
+            "usage: custom role `{role}` is assigned to {} — name the account of the assistant to \
+             address with `{NAME_ARG}`",
+            if assigned.is_empty() {
+                "no account".to_string()
+            } else {
+                assigned.join(", ")
+            }
+        ),
+    };
+    anyhow::ensure!(
+        assigned.contains(&target),
+        "usage: custom role `{role}` may address only the assistant of an account it is assigned \
+         to — `{target}` is not one"
+    );
+    verified_account(&target).await
+}
+
+/// The one validation every assistant target shares: a non-empty existing account name.
+async fn verified_account(target: &str) -> Result<String> {
+    anyhow::ensure!(
+        !target.is_empty(),
+        "usage: this turn has no account identity to address"
+    );
+    anyhow::ensure!(
+        crate::users::store().user_exists(target).await?,
+        "usage: no account named `{target}`"
+    );
+    Ok(target.to_string())
 }
 
 /// The workspace a resolved target runs in.
@@ -960,15 +1124,20 @@ async fn ensure_role_holds_manager_grant(role: &str) -> Result<()> {
 #[must_use]
 pub(crate) fn role_holds_manager_grant(role: &crate::custom_role::CustomRole) -> bool {
     role.tools.iter().any(|entry| {
-        crate::tools::grants::parse_lossy(std::slice::from_ref(entry))
-            .iter()
-            .any(|grant| {
-                grant.tool() == Some(crate::tools::agents::NAME)
-                    && crate::tools::grants::held_kinds(grant).iter().any(|kind| {
+        crate::tools::grants::parse_lossy(
+            crate::tools::grants::Holder::Role,
+            std::slice::from_ref(entry),
+        )
+        .iter()
+        .any(|grant| {
+            grant.tool() == Some(crate::tools::agents::NAME)
+                && crate::tools::grants::held_kinds(crate::tools::grants::Holder::Role, grant)
+                    .iter()
+                    .any(|kind| {
                         crate::tools::agents::AgentsKind::parse(kind)
                             == Some(crate::tools::agents::AgentsKind::SendManager)
                     })
-            })
+        })
     })
 }
 

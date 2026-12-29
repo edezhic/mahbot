@@ -166,7 +166,7 @@ pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
     anyhow::ensure!(get(name).await?.is_some(), "no custom role named '{name}'");
     let conn = &crate::session::store().conn;
     let role_name = name.to_string();
-    let (removed, deleted_ids, stopped) = crate::db::write_tx(conn, move |tx| {
+    let (removed, deleted_ids, stopped, changed_accounts) = crate::db::write_tx(conn, move |tx| {
         let role_name = role_name.clone();
         Box::pin(async move {
             let deleted = tx
@@ -198,7 +198,14 @@ pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
                     db::params![role_name.as_str()],
                 )
                 .await?;
-            Ok::<(u64, Vec<String>, Vec<String>), anyhow::Error>((removed, ids, stopped))
+            let changed_accounts =
+                crate::users::revoke_role_assignment_in_tx(tx, &role_name).await?;
+            Ok::<(u64, Vec<String>, Vec<String>, Vec<String>), anyhow::Error>((
+                removed,
+                ids,
+                stopped,
+                changed_accounts,
+            ))
         })
     })
     .await?;
@@ -207,6 +214,10 @@ pub(crate) async fn delete(name: &str, stage_notice: &str) -> Result<()> {
     }
     crate::agent_messages::signal_stopped(&stopped);
     crate::agent_messages::settle_cleanups().await;
+    let entry = crate::tools::agents::account_role_entry(name);
+    for account in &changed_accounts {
+        crate::tools::custom::notify_grant_change(account, &entry, false).await;
+    }
     let content = crate::prompt::substitute(
         &crate::prompt::load_prompt("custom_role_deleted.md"),
         &[("{{role}}", name), ("{{stages}}", stage_notice)],
@@ -309,11 +320,11 @@ fn validate_segment(value: &str, max_chars: usize, what: &str) -> Result<()> {
 /// now; an empty subset is allowed, and names the record ALREADY holds are exempt, so editing
 /// another field never drops a tool this installation cannot serve.
 async fn validate_tools(tools: &[String], held: &[String]) -> Result<()> {
-    let held = crate::tools::grants::parse_lossy(held);
+    let held = crate::tools::grants::parse_lossy(crate::tools::grants::Holder::Role, held);
     // The folder is read only when the new list names a script the record does not hold — a
     // prompt-only edit must not need it — and before the strict parse so a folder failure keeps
     // beating a grammar error.
-    let scripts = if crate::tools::grants::parse_lossy(tools)
+    let scripts = if crate::tools::grants::parse_lossy(crate::tools::grants::Holder::Role, tools)
         .iter()
         .any(|grant| {
             grant.script().is_some() && !held.iter().any(|entry| entry.names_the_same(grant))
@@ -325,25 +336,23 @@ async fn validate_tools(tools: &[String], held: &[String]) -> Result<()> {
     let catalog = crate::Role::custom_role_tool_catalog();
     // `parse()` validates the grammar: unknown or repeated kinds, a kind on a kindless tool, a bad
     // script name.
-    let grants = crate::tools::grants::parse(tools)?;
+    let grants = crate::tools::grants::parse(crate::tools::grants::Holder::Role, tools)?;
     for grant in &grants {
         if held.iter().any(|entry| entry.names_the_same(grant)) {
             continue;
         }
-        match grant {
-            crate::tools::grants::Grant::Tool { tool, .. } => anyhow::ensure!(
+        if let crate::tools::grants::Grant::Tool { tool, .. } = grant {
+            anyhow::ensure!(
                 catalog.contains(&tool.as_str()),
                 "tool '{tool}' is not available to a custom role"
-            ),
-            crate::tools::grants::Grant::Script { name } => anyhow::ensure!(
-                scripts.iter().any(|script| script == name),
-                "custom tool '{name}' is not available to a custom role"
-            ),
-            // A connection is validated by shape only: a role may name one that does not exist yet.
-            crate::tools::grants::Grant::Connection { server } => {
-                crate::tools::mcp::validate_name(server)?;
-            }
+            );
         }
+        crate::tools::grants::ensure_targets_exist(
+            crate::tools::grants::Holder::Role,
+            grant,
+            Some(&scripts),
+        )
+        .await?;
     }
     Ok(())
 }
@@ -443,6 +452,22 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("no custom role named"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn create_refuses_a_missing_mcp_connection() {
+        let _lock = crate::util::test::lock_and_init_test_stores().await;
+        let name = format!("crole_mcp_{}", crate::generate_id().replace('-', "_"));
+        let err = create(
+            &name,
+            "do things",
+            &["mcp:no_such_connection".to_string()],
+            CustomRoleBehavior::OneOff,
+        )
+        .await
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no MCP server named"), "{err}");
     }
 
     #[tokio::test]

@@ -86,16 +86,23 @@ impl RoleEditor {
     /// The kinds of `tool` the record holds, in interface order; a bare entry holds the narrowest.
     /// Read leniently, as the launch path does, so one unparsable entry drops itself alone.
     pub(crate) fn held_kinds(&self, tool: &str) -> Vec<String> {
-        crate::tools::grants::parse_lossy(&self.tools)
+        crate::tools::grants::parse_lossy(crate::tools::grants::Holder::Role, &self.tools)
             .into_iter()
             .find(|g| g.tool() == Some(tool))
-            .map(|grant| crate::tools::grants::held_kinds(&grant))
+            .map(|grant| {
+                crate::tools::grants::held_kinds(crate::tools::grants::Holder::Role, &grant)
+            })
             .unwrap_or_default()
     }
 
     /// Toggle one kind through [`crate::tools::grants::toggle`], which owns the grammar and order.
     fn toggle_kind(&mut self, tool: &str, kind: &str) {
-        self.tools = crate::tools::grants::toggle(&self.tools, tool, kind);
+        self.tools = crate::tools::grants::toggle(
+            crate::tools::grants::Holder::Role,
+            &self.tools,
+            tool,
+            kind,
+        );
     }
 
     /// Toggle one script: each is its own `custom:<script>` entry.

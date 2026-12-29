@@ -166,8 +166,6 @@ pub mod services;
 pub mod config;
 // The low-disk notice, raised when free space on the temp volume falls below 5%.
 pub mod disk_notice;
-// A guest assistant's report of a capability its user needed and the guest toolset lacks.
-pub(crate) mod guest_report;
 // The nightly memory inventory: an assistant whose memory or notes pass the tidy trigger is asked
 // to review and organise them.
 pub mod memory_inventory;
