@@ -2,7 +2,7 @@
 //! using the one global image model and returning the file paths the reply can embed.
 
 use super::string_property;
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker};
+use crate::channels::MEDIA_MARKER_RE;
 use crate::retry::RETRY_AFTER_MAX_MS;
 use crate::tools::media_catalog::image::{ImageModelInfo, resolve_image_model};
 use crate::util::error::retry_after_header;
@@ -413,7 +413,7 @@ fn line_chars(lines: usize, fixed: usize) -> usize {
 /// A provider's own words with media markers broken, so none becomes a file this tool never
 /// produced.
 fn provider_words(text: &str) -> String {
-    if !has_media_marker(text, MediaMarkerKind::Image) {
+    if !MEDIA_MARKER_RE.is_match(text) {
         return text.to_string();
     }
     MEDIA_MARKER_RE
@@ -1400,6 +1400,20 @@ mod tests {
 
     fn served(b64: &str) -> serde_json::Value {
         json!({"data": [{"b64_json": b64}]})
+    }
+
+    #[test]
+    fn provider_words_breaks_every_media_marker_kind() {
+        assert_eq!(provider_words("[FILE:/tmp/x]"), "[FILE]");
+        assert_eq!(provider_words("[AUDIO:/tmp/a]"), "[AUDIO]");
+        assert_eq!(
+            provider_words("bad [VOICE:/tmp/v] and [IMAGE:/tmp/i]"),
+            "bad [VOICE] and [IMAGE]"
+        );
+        assert_eq!(
+            provider_words("rate limited, try later"),
+            "rate limited, try later"
+        );
     }
 
     #[test]
