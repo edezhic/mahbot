@@ -837,15 +837,25 @@ impl SessionStore {
         .await
     }
 
-    /// Read the personal-changes baseline; `Some(None)` when the row exists with no baseline.
+    /// Read the personal-changes baseline: `None` when the conversation has no `session_metadata`
+    /// row, `Some(None)` when that row exists without a baseline, `Some(Some)` for the stored one.
     pub(crate) async fn personal_changes_baseline(&self, agent_id: &str) -> Option<Option<String>> {
         let rows = self
             .conn
             .query(
-                "SELECT baseline FROM session_personal_changes WHERE agent_id = ?1",
+                "SELECT spc.baseline FROM session_metadata sm \
+                 LEFT JOIN session_personal_changes spc ON spc.agent_id = sm.agent_id \
+                 WHERE sm.agent_id = ?1",
                 params![agent_id],
             )
             .await
+            .map_err(|e| {
+                tracing::warn!(
+                    agent_id = %agent_id,
+                    error = %e,
+                    "Failed to read personal-changes baseline"
+                );
+            })
             .ok()?;
         let row = rows.first()?;
         Some(row.get::<Option<String>>(0).ok().flatten())
@@ -1786,5 +1796,35 @@ mod tests {
             )
             .await
             .expect("cleanup orphan");
+    }
+
+    #[tokio::test]
+    async fn personal_changes_baseline_tells_absent_session_from_absent_baseline() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+
+        let absent = format!("session_absent_{}", crate::generate_id());
+        assert_eq!(store.personal_changes_baseline(&absent).await, None);
+
+        let session = seed_conversation().await;
+        store
+            .batch_append(&session, &[ChatMessage::user("hi")])
+            .await
+            .expect("seed session");
+        assert_eq!(
+            store.personal_changes_baseline(&session).await,
+            Some(None),
+            "session row exists without a baseline"
+        );
+
+        store
+            .update_personal_changes(&session, "{}")
+            .await
+            .expect("record baseline");
+        assert_eq!(
+            store.personal_changes_baseline(&session).await,
+            Some(Some("{}".to_string()))
+        );
+        store.delete(&session).await.expect("cleanup session");
     }
 }

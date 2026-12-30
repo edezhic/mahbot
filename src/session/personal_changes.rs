@@ -815,21 +815,37 @@ async fn refresh(agent_id: &str, root: PathBuf, kind: FolderKind) {
     if request_another_walk(agent_id) {
         return;
     }
-    // `None` is no session row at all: the baseline could never be recorded.
-    let Some(stored) = crate::session::store()
+    match refresh_plan(agent_id).await {
+        RefreshPlan::Skip => {}
+        RefreshPlan::Establish => establish(agent_id.to_string(), root, kind),
+        RefreshPlan::Observe(stored) => {
+            match observe(root.clone(), Some(stored), Scan::Refresh, kind).await {
+                Observation::Fresh(json) => store_baseline(agent_id, &json).await,
+                Observation::Settled => {}
+                Observation::Unusable => establish(agent_id.to_string(), root, kind),
+            }
+        }
+    }
+}
+
+/// What one refresh pass does from the baseline stored under `agent_id`.
+enum RefreshPlan {
+    /// No `session_metadata` row: the baseline could never be recorded.
+    Skip,
+    /// The session has no baseline yet: fingerprint the folder from scratch.
+    Establish,
+    /// Walk incrementally against the stored baseline.
+    Observe(String),
+}
+
+async fn refresh_plan(agent_id: &str) -> RefreshPlan {
+    match crate::session::store()
         .personal_changes_baseline(agent_id)
         .await
-    else {
-        return;
-    };
-    if stored.is_none() {
-        establish(agent_id.to_string(), root, kind);
-        return;
-    }
-    match observe(root.clone(), stored, Scan::Refresh, kind).await {
-        Observation::Fresh(json) => store_baseline(agent_id, &json).await,
-        Observation::Settled => {}
-        Observation::Unusable => establish(agent_id.to_string(), root, kind),
+    {
+        None => RefreshPlan::Skip,
+        Some(None) => RefreshPlan::Establish,
+        Some(Some(stored)) => RefreshPlan::Observe(stored),
     }
 }
 
@@ -1003,5 +1019,58 @@ async fn store_baseline(agent_id: &str, json: &str) {
             error = %e,
             "Failed to persist personal-changes baseline"
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn refresh_starts_a_first_observation_for_a_session_without_a_baseline() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+
+        let absent = format!("personal_changes_absent_{}", crate::generate_id());
+        assert!(matches!(refresh_plan(&absent).await, RefreshPlan::Skip));
+
+        let fresh = format!("personal_changes_fresh_{}", crate::generate_id());
+        let stored = format!("personal_changes_stored_{}", crate::generate_id());
+        for id in [&fresh, &stored] {
+            store
+                .conn
+                .execute(
+                    "INSERT INTO session_metadata (agent_id, last_activity, message_count) \
+                     VALUES (?1, ?2, 0)",
+                    crate::db::params![id.as_str(), crate::db::now()],
+                )
+                .await
+                .expect("seed session metadata");
+        }
+        store
+            .conn
+            .execute(
+                "INSERT INTO session_personal_changes (agent_id, baseline) VALUES (?1, ?2)",
+                crate::db::params![stored.as_str(), "{}"],
+            )
+            .await
+            .expect("seed baseline");
+
+        assert!(matches!(refresh_plan(&fresh).await, RefreshPlan::Establish));
+        assert!(matches!(
+            refresh_plan(&stored).await,
+            RefreshPlan::Observe(baseline) if baseline == "{}"
+        ));
+
+        for id in [&fresh, &stored] {
+            store
+                .conn
+                .execute(
+                    "DELETE FROM session_metadata WHERE agent_id = ?1",
+                    crate::db::params![id.as_str()],
+                )
+                .await
+                .expect("cleanup session metadata");
+        }
     }
 }
