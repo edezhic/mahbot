@@ -31,12 +31,12 @@
 //! [`CHECKPOINT_FAILURE_MIN_ROUNDS`] rounds AND [`CHECKPOINT_FAILURE_WINDOW`] of elapsed time —
 //! decides the stop, and then once.
 //!
-//! A round reports itself once: per-attempt lines for genuine failures and completions are DEBUG,
-//! while blocked attempts, partial folds and rounds ending without a completion log at INFO, and
-//! the round keeps one warning carrying its first failure as the cause. The only cure is a
-//! completed checkpoint; a
-//! round ending without a genuine failure closes the window too, since counting a blocked or
-//! partially folded round as failing would let non-consecutive failures stop the service.
+//! A round reports itself once: per-attempt lines for genuine failures, completions and partial
+//! folds are DEBUG, while blocked attempts and rounds ending without a completion log at INFO,
+//! and the round keeps one warning carrying its first failure as the cause. The only cure is a
+//! completed checkpoint; a round ending without a genuine failure closes the window too, since
+//! counting a blocked or partially folded round as failing would let non-consecutive failures
+//! stop the service.
 //!
 //! # Reclaiming checkpoints are gated before they run
 //!
@@ -547,10 +547,10 @@ async fn periodic_checkpoint_inner<'a, Fut>(
                 return;
             }
             // Not a completion but a partially folded journal: normal — a reader capped the fold.
-            // No record, just an INFO line; with no genuine failure pending it ends the round,
+            // No record, just a DEBUG line; with no genuine failure pending it ends the round,
             // closing any window, otherwise it retries after the pause.
             Attempted::Ran(Ok(o)) => {
-                info!(
+                debug!(
                     db = %name,
                     log = o.log_frames,
                     checkpointed = o.checkpointed_frames,

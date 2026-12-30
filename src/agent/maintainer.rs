@@ -4,7 +4,7 @@
 use chrono::{DateTime, Utc};
 use std::fmt::Write;
 use std::time::Duration;
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
 use crate::Workspace;
 use crate::WorkspaceStatus;
@@ -177,7 +177,7 @@ async fn maintain_workspace(ws: Workspace, prompt: String) {
     .await;
     match conv_id {
         Ok(Some(conv_id)) => {
-            info!(workspace = %ws.name, conversation = %conv_id, "Maintainer: placing a maintenance trigger");
+            debug!(workspace = %ws.name, conversation = %conv_id, "Maintainer: placing a maintenance trigger");
             crate::agent_messages::wake(&conv_id);
         }
         Ok(None) => {}
