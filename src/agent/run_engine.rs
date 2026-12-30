@@ -20,7 +20,7 @@ use crate::agent_messages::{
 use crate::conversations::{self, Conversation, Kind, NewConversation};
 use crate::db::params;
 use crate::retry::FailureClass;
-use crate::util::json::{parse_fenced_json, try_repair_json};
+use crate::util::json::parse_fenced_json;
 
 /// How many analyst slots a quick analyze round places.
 const QUICK_SLOTS: usize = 2;
@@ -56,7 +56,10 @@ pub(crate) enum SlotOutcome {
         answer: String,
         conversation: String,
     },
-    Failed,
+    Failed {
+        reason: String,
+        schema_failed: bool,
+    },
     Stopped,
 }
 
@@ -339,7 +342,7 @@ async fn run_quick_analysts(
                 state.analysts[i].conversation = Some(conversation);
                 changed = true;
             }
-            SlotOutcome::Failed => {
+            SlotOutcome::Failed { .. } => {
                 state.analysts[i].failure = Some(format!(
                     "analyst slot {} failed after {MAX_SLOT_ROWS} attempts",
                     i + 1
@@ -925,7 +928,7 @@ async fn run_quick_verify(
                 let (verdict, evidence) = verification_outcome(&answer);
                 results.push((verifier.claim.clone(), verdict, evidence));
             }
-            SlotOutcome::Failed => results.push((
+            SlotOutcome::Failed { .. } => results.push((
                 verifier.claim.clone(),
                 "unresolved".to_string(),
                 "verifier failed to produce a response".to_string(),
@@ -1068,8 +1071,8 @@ pub(crate) async fn join_slot(
         Status::Stopped => Ok(SlotOutcome::Stopped),
         Status::Queued | Status::Running => Ok(SlotOutcome::Pending),
         Status::Failed => {
-            // A provider-class failure (the verdict extraction call could not be served): the same
-            // row is retried instead of burning a slot row, counted in its `retry_count`.
+            // A provider-class failure (the schema extraction call could not be served): the
+            // same row is retried instead of burning a slot row, counted in its `retry_count`.
             if agent_messages::row_transient(last)
                 && agent_messages::requeue_failed_row(last.id)
                     .await
@@ -1079,7 +1082,10 @@ pub(crate) async fn join_slot(
                 return Ok(SlotOutcome::Pending);
             }
             if rows.len() >= MAX_SLOT_ROWS {
-                Ok(SlotOutcome::Failed)
+                Ok(SlotOutcome::Failed {
+                    reason: last.reason.clone().unwrap_or_default(),
+                    schema_failed: agent_messages::row_schema_failed(last),
+                })
             } else {
                 place_slot(row, run_conv, slot, Some(last)).await?;
                 Ok(SlotOutcome::Pending)
@@ -1177,19 +1183,6 @@ fn default_confidence() -> String {
     "medium".to_string()
 }
 
-/// Parse a findings answer as the structured findings JSON, tolerating prose around it.
-pub(crate) fn parse_findings(answer: &str) -> Option<FindingsDoc> {
-    if let Ok(doc) = parse_fenced_json::<FindingsDoc>(answer) {
-        return Some(doc);
-    }
-    let start = answer.find('{')?;
-    let end = answer.rfind('}')?;
-    let slice = answer.get(start..=end)?;
-    serde_json::from_str(slice)
-        .ok()
-        .or_else(|| try_repair_json(slice))
-}
-
 fn verify_task_for(claim: &str, sources: &str, contradictions: &str) -> String {
     let sources = if sources.trim().is_empty() {
         "none".to_string()
@@ -1240,27 +1233,6 @@ mod tests {
         assert_eq!(deep["exec_dir"], "/tmp/run");
 
         assert!(run_work("deep", None).get("exec_dir").is_none());
-    }
-
-    #[test]
-    fn parse_findings_reads_claims_and_unanswered_from_fenced_and_prose_answers() {
-        let fenced = "Here are the findings:\n```json\n{\
-            \"claims\": [{\"claim\": \"X holds\", \"source\": \"doc\", \"contradictions\": [\"Y\"]}],\
-            \"unanswered\": [\"Z?\"]\
-        }\n```";
-        let doc = parse_findings(fenced).unwrap();
-        assert_eq!(doc.claims.len(), 1);
-        assert_eq!(doc.claims[0].claim, "X holds");
-        assert_eq!(doc.claims[0].source, "doc");
-        assert_eq!(doc.claims[0].contradictions, vec!["Y"]);
-        assert_eq!(doc.unanswered, vec!["Z?"]);
-
-        let prose = "prose before {\"unanswered\": [\"Q?\"]} prose after";
-        let doc = parse_findings(prose).unwrap();
-        assert!(doc.claims.is_empty());
-        assert_eq!(doc.unanswered, vec!["Q?"]);
-
-        assert!(parse_findings("no json at all").is_none());
     }
 
     #[tokio::test]

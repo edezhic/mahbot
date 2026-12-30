@@ -1122,7 +1122,7 @@ pub(crate) const DEFAULT_MAX_TOKENS: u32 = 32_000;
 /// need on the wire. Requests without it are neither logged nor given an identity.
 #[derive(Debug, Clone)]
 pub(crate) struct ChatRequestMeta {
-    /// Purpose tag: "agent", "extraction", "summarize", "consolidate", "research_wrap_up", or the
+    /// Purpose tag: "agent", "extraction", "summarize", "consolidate", "research_follow_up", or the
     /// "*-continuation" tag of a reasoning-only-stop recovery.
     pub purpose: &'static str,
     /// The conversation's own stored identifier — the `session_metadata` key, so it resumes under

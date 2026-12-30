@@ -33,7 +33,7 @@ A chain step without a spelled `branch` gets a generated name, and a repeat of t
 
 `analysis: "quick"` is one round of two decorrelated analysts answering the question from different angles; their findings are consolidated by a synthesis pass into one answer with a summary, semantic grouping of restated facts, caveats, and independent verification of disputed groups. A focused question one batch can answer directly.
 
-`analysis: "deep"` is a long multi-round investigation that can take hours: it decomposes the question into sub-questions, runs rounds of fresh analysts over the remaining gaps, and delivers a compact, source-cited answer with the unresolved questions named. Because it can take hours, clarify the scope with the user and confirm it explicitly before dispatching.
+`analysis: "deep"` is a long multi-round investigation that can take hours: a planner splits the question into research sub-questions, analysts research them round by round while an orchestrator asks what else needs researching, and a synthesis pass delivers a source-cited answer with the unresolved questions listed. Because it can take hours, clarify the scope with the user and confirm it explicitly before dispatching.
 
 `workspace` runs a `quick` round in another folder: an exact, case-sensitive managed workspace name, a `personal:<user>` key or an absolute path to a directory. A managed workspace, or anything inside one, is refused from outside its pipeline — its work goes through its board and Manager — so only a conversation working inside one may use it. The filesystem root and the product's data directory are refused. Omit it to run in your own workspace.
 

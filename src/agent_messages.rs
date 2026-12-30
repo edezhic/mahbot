@@ -779,6 +779,20 @@ pub(crate) async fn running_for(conn: &Connection, addressee: &str) -> Result<Ve
     .await
 }
 
+/// The step a fresh run must start after: one past the highest step any earlier child row used,
+/// so a new run never joins stale slot rows of a previous shape.
+pub(crate) async fn next_child_step(conn: &Connection, parent: i64) -> Result<i64> {
+    let max = conn
+        .query_optional(
+            "SELECT COALESCE(MAX(step), -1) FROM messages WHERE parent = ?1",
+            params![parent],
+            |row| row.get::<i64>(0),
+        )
+        .await?
+        .unwrap_or(-1);
+    Ok(max + 1)
+}
+
 /// The children of `parent` for one slot (`step`), newest first — the slot's latest row is its
 /// outcome.
 pub(crate) async fn slot_rows(
@@ -1643,6 +1657,8 @@ struct SettledRow {
     /// The failure was provider-class (a later attempt may clear it): recorded in the row's `work`
     /// so a code body can tell it from a genuine failure.
     transient: bool,
+    /// A schema row failed because its answer could not be transformed.
+    schema_failed: bool,
     /// Structured failure details a failed row carries, when known.
     failure: FailureDetails,
 }
@@ -1714,6 +1730,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                 answer: None,
                 reason: Some(reason),
                 transient: result.transient,
+                schema_failed: false,
                 failure: result.details.clone(),
             });
             continue;
@@ -1728,6 +1745,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         answer: None,
                         reason: Some("no_response".to_string()),
                         transient: false,
+                        schema_failed: true,
                         failure: FailureDetails::default(),
                     });
                 } else {
@@ -1737,6 +1755,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         answer: Some(answer),
                         reason: None,
                         transient: false,
+                        schema_failed: false,
                         failure: FailureDetails::default(),
                     });
                 }
@@ -1749,6 +1768,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         answer: Some(result.raw_answer.clone()),
                         reason: Some(failure.reason),
                         transient: true,
+                        schema_failed: false,
                         failure: failure.details,
                     });
                 } else {
@@ -1763,6 +1783,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         answer: Some(result.raw_answer.clone()),
                         reason: None,
                         transient: false,
+                        schema_failed: false,
                         failure: failure.details,
                     });
                 }
@@ -1776,6 +1797,7 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                     answer,
                     reason: Some(failure.reason),
                     transient: failure.transient,
+                    schema_failed: true,
                     failure: failure.details,
                 });
             }
@@ -1798,7 +1820,12 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
             let mut applied: HashSet<i64> = HashSet::new();
             for settled_row in settled_ref {
                 let row = &settled_row.row;
-                let work = settled_work_json(row, settled_row.status, settled_row.transient);
+                let work = settled_work_json(
+                    row,
+                    settled_row.status,
+                    settled_row.transient,
+                    settled_row.schema_failed,
+                );
                 let failure_class = settled_row
                     .failure
                     .class
@@ -2081,33 +2108,55 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
     Ok(commit.deliveries)
 }
 
+/// The failure marks a failed row's `work` can carry; a later attempt clears them.
+const TRANSIENT_MARK: &str = "transient";
+const SCHEMA_FAILED_MARK: &str = "schema_failed";
+const FAILURE_MARKS: [&str; 2] = [TRANSIENT_MARK, SCHEMA_FAILED_MARK];
+
 /// The `work` JSON a settled row carries: a failed row records whether its failure was
-/// provider-class, so a code body (a discovery pass, a slot) can tell a retryable failure from a
-/// genuine one; every other row keeps its work unchanged.
-fn settled_work_json(row: &AgentMessage, status: Status, transient: bool) -> Option<String> {
+/// provider-class and whether a schema transformation failed, so a code body (a discovery pass, a
+/// slot) can tell a retryable or schema failure from a genuine one; every other row keeps its work
+/// unchanged.
+fn settled_work_json(
+    row: &AgentMessage,
+    status: Status,
+    transient: bool,
+    schema_failed: bool,
+) -> Option<String> {
     if status != Status::Failed {
         return row.work.as_ref().map(Value::to_string);
     }
-    if !transient {
-        return work_without_transient(row.work.clone());
-    }
     let mut work = row.work.clone().unwrap_or_else(|| serde_json::json!({}));
     if let Some(object) = work.as_object_mut() {
-        object.insert("transient".to_string(), Value::Bool(true));
-    }
-    Some(work.to_string())
-}
-
-/// Serialize a row's `work` without its `transient` mark; an empty object becomes `None`.
-fn work_without_transient(work: Option<Value>) -> Option<String> {
-    let mut work = work?;
-    if let Some(object) = work.as_object_mut() {
-        object.remove("transient");
+        clear_failure_marks(object);
+        for (mark, failed) in FAILURE_MARKS.iter().zip([transient, schema_failed]) {
+            if failed {
+                object.insert((*mark).to_string(), Value::Bool(true));
+            }
+        }
     }
     if work.as_object().is_some_and(serde_json::Map::is_empty) {
         return None;
     }
     Some(work.to_string())
+}
+
+/// Serialize a row's `work` without its failure marks; an empty object becomes `None`.
+fn work_without_failure_marks(work: Option<Value>) -> Option<String> {
+    let mut work = work?;
+    if let Some(object) = work.as_object_mut() {
+        clear_failure_marks(object);
+    }
+    if work.as_object().is_some_and(serde_json::Map::is_empty) {
+        return None;
+    }
+    Some(work.to_string())
+}
+
+fn clear_failure_marks(object: &mut serde_json::Map<String, Value>) {
+    for mark in FAILURE_MARKS {
+        object.remove(mark);
+    }
 }
 
 /// Whether a row's answer is transformed by its own extraction schema.
@@ -2878,15 +2927,27 @@ async fn set_failed_tx(tx: &TxGuard<'_>, id: i64, reason: &str, from: &str) -> R
     Ok(changed > 0)
 }
 
+/// Whether a failed row carries the `work` mark `mark` (see [`FAILURE_MARKS`]).
+fn row_failure_mark(row: &AgentMessage, mark: &str) -> bool {
+    row.work
+        .as_ref()
+        .and_then(|work| work.get(mark))
+        .and_then(Value::as_bool)
+        == Some(true)
+}
+
 /// Whether a failed row's failure was provider-class (a later attempt may clear it), as recorded in
 /// its `work` when the turn settled it.
 #[must_use]
 pub(crate) fn row_transient(row: &AgentMessage) -> bool {
-    row.work
-        .as_ref()
-        .and_then(|work| work.get("transient"))
-        .and_then(Value::as_bool)
-        == Some(true)
+    row_failure_mark(row, TRANSIENT_MARK)
+}
+
+/// Whether a failed row's schema transformation could not be extracted, as recorded in its `work`
+/// when the turn settled it.
+#[must_use]
+pub(crate) fn row_schema_failed(row: &AgentMessage) -> bool {
+    row_failure_mark(row, SCHEMA_FAILED_MARK)
 }
 
 /// Whether a row keeps its raw answer when its schema extraction cannot produce one.
@@ -2900,9 +2961,9 @@ fn row_fail_open(row: &AgentMessage) -> bool {
 
 /// Return a failed child row to `queued` for another attempt (its code saw a provider-class
 /// failure), counting it in `retry_count`: a row already at [`MAX_ROW_RETRIES`] stays `failed` and
-/// returns `false`. The stale completion state (`finished_at`, `answer`, `reason`) and the
-/// transient mark are cleared so the next attempt starts fresh. The caller wakes the row's
-/// conversation after the transaction.
+/// returns `false`. The stale completion state (`finished_at`, `answer`, `reason`) and the failure
+/// marks are cleared so the next attempt starts fresh. The caller wakes the row's conversation
+/// after the transaction.
 pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
     let conn = &crate::session::store().conn;
     crate::db::write_tx(conn, move |tx| {
@@ -2921,7 +2982,7 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
             let work = row
                 .get::<Option<String>>(0)?
                 .and_then(|raw| serde_json::from_str::<Value>(&raw).ok());
-            let work = work_without_transient(work);
+            let work = work_without_failure_marks(work);
             let now = db::now();
             let changed = tx
                 .execute(
@@ -4543,8 +4604,12 @@ mod tests {
             params![
                 row_id,
                 db::now().as_str(),
-                serde_json::json!({ "schema": { "type": "object" }, "transient": true })
-                    .to_string()
+                serde_json::json!({
+                    "schema": { "type": "object" },
+                    "transient": true,
+                    "schema_failed": true
+                })
+                .to_string()
             ],
         )
         .await
@@ -4567,6 +4632,10 @@ mod tests {
             "stale failure details are cleared"
         );
         assert!(!row_transient(&row), "the transient mark is cleared");
+        assert!(
+            !row_schema_failed(&row),
+            "the schema-failed mark is cleared"
+        );
         assert!(row.work.is_some(), "the row's own work is kept");
         conn.execute(
             "UPDATE messages SET status = 'failed' WHERE id = ?1",
@@ -5137,25 +5206,39 @@ mod tests {
             failure_attempts: None,
             failure_error: None,
         };
-        let work = settled_work_json(&row, Status::Failed, true)
+        let work = settled_work_json(&row, Status::Failed, true, false)
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .expect("work json");
         assert_eq!(work["transient"], Value::Bool(true));
+        assert!(work.get("schema_failed").is_none());
         assert!(work.get("schema").is_some(), "sibling keys are kept");
         let mut transient_row = row.clone();
         transient_row.work = Some(work);
         assert!(row_transient(&transient_row));
+        assert!(!row_schema_failed(&transient_row));
         assert!(
             !row_transient(&row),
             "a genuine failure carries no transient mark"
         );
-        let genuine = settled_work_json(&transient_row, Status::Failed, false)
+        let schema_failed = settled_work_json(&row, Status::Failed, false, true)
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .expect("work json");
+        assert_eq!(schema_failed["schema_failed"], Value::Bool(true));
+        assert!(schema_failed.get("transient").is_none());
+        let mut schema_row = row.clone();
+        schema_row.work = Some(schema_failed);
+        assert!(row_schema_failed(&schema_row));
+        let genuine = settled_work_json(&schema_row, Status::Failed, false, false)
             .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
             .expect("work json");
         assert!(
             genuine.get("transient").is_none(),
             "a genuine failure clears an earlier transient mark"
         );
-        assert!(settled_work_json(&row, Status::Done, true).is_some());
+        assert!(
+            genuine.get("schema_failed").is_none(),
+            "a genuine failure clears an earlier schema-failed mark"
+        );
+        assert!(settled_work_json(&row, Status::Done, true, true).is_some());
     }
 }
