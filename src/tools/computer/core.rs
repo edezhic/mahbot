@@ -1735,6 +1735,46 @@ pub(crate) fn surface_to_normalized(
     Ok((nx, ny))
 }
 
+/// Why a window-relative element frame has no normalized centre.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    expect(dead_code)
+)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CenterError {
+    Frame,
+    Surface,
+}
+
+/// A window-relative element frame's centre in normalized 0-1000 surface coordinates.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", test)),
+    expect(dead_code)
+)]
+pub(crate) fn normalized_center(
+    frame: (f64, f64, f64, f64),
+    surface: &SurfaceGeometry,
+) -> Result<(f64, f64), CenterError> {
+    let (x, y, w, h) = frame;
+    if !x.is_finite() || !y.is_finite() || !w.is_finite() || !h.is_finite() {
+        return Err(CenterError::Frame);
+    }
+    if !surface.width.is_finite()
+        || !surface.height.is_finite()
+        || surface.width <= 0.0
+        || surface.height <= 0.0
+    {
+        return Err(CenterError::Surface);
+    }
+    let local = SurfaceGeometry {
+        x: 0.0,
+        y: 0.0,
+        width: surface.width,
+        height: surface.height,
+    };
+    surface_to_normalized(x + w / 2.0, y + h / 2.0, &local).map_err(|_| CenterError::Frame)
+}
+
 #[must_use]
 pub(crate) fn contains_point(geo: &SurfaceGeometry, ax: f64, ay: f64) -> bool {
     ax >= geo.x && ax < geo.x + geo.width && ay >= geo.y && ay < geo.y + geo.height
@@ -5001,5 +5041,52 @@ mod tests {
         assert!(text.chars().count() <= budget);
         assert!(!text.contains("[e"), "{text}");
         assert!(text.contains("No refs"), "{text}");
+    }
+
+    #[test]
+    fn an_element_centre_is_normalized_against_the_window_surface() {
+        let surface = SurfaceGeometry {
+            x: 100.0,
+            y: 50.0,
+            width: 800.0,
+            height: 600.0,
+        };
+        // Window-relative frame: centre (400, 300) on an 800x600 surface is the middle.
+        assert_eq!(
+            normalized_center((200.0, 150.0, 400.0, 300.0), &surface).unwrap(),
+            (500.0, 500.0)
+        );
+        assert_eq!(
+            normalized_center((f64::NAN, 0.0, 1.0, 1.0), &surface),
+            Err(CenterError::Frame)
+        );
+        assert_eq!(
+            normalized_center((0.0, 0.0, f64::INFINITY, 1.0), &surface),
+            Err(CenterError::Frame)
+        );
+        assert_eq!(
+            normalized_center(
+                (0.0, 0.0, 1.0, 1.0),
+                &SurfaceGeometry {
+                    x: 0.0,
+                    y: 0.0,
+                    width: 0.0,
+                    height: 10.0,
+                }
+            ),
+            Err(CenterError::Surface)
+        );
+        assert_eq!(
+            normalized_center(
+                (0.0, 0.0, 1.0, 1.0),
+                &SurfaceGeometry {
+                    x: 0.0,
+                    y: 0.0,
+                    width: f64::NAN,
+                    height: 10.0,
+                }
+            ),
+            Err(CenterError::Surface)
+        );
     }
 }

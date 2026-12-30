@@ -3506,21 +3506,20 @@ impl Backend for LinuxBackend {
                 budget.target()
             )));
         };
-        if window.surface.width <= 0.0 || window.surface.height <= 0.0 {
-            return Err(core::degraded(format!(
-                "{} has no measurable surface area, so its element positions could not be read",
-                budget.target()
-            )));
-        }
-        let (x, y, width, height) = frame;
-        let center_x = x + width / 2.0;
-        let center_y = y + height / 2.0;
-        Ok((
-            (center_x / window.surface.width * core::NORMALIZED_MAX)
-                .clamp(0.0, core::NORMALIZED_MAX),
-            (center_y / window.surface.height * core::NORMALIZED_MAX)
-                .clamp(0.0, core::NORMALIZED_MAX),
-        ))
+        core::normalized_center(frame, &window.surface).map_err(|err| {
+            core::degraded(match err {
+                core::CenterError::Frame => format!(
+                    "the matched element on {} has a non-finite frame, so its centre could not \
+                     be read — run observe again",
+                    budget.target()
+                ),
+                core::CenterError::Surface => format!(
+                    "{} has no measurable surface area, so its element positions could not be \
+                     read",
+                    budget.target()
+                ),
+            })
+        })
     }
 
     async fn window_manage(

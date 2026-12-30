@@ -2784,27 +2784,6 @@ fn map_action_err(err: AXError, ctx: &str) -> Result<Impact, anyhow::Error> {
     }
 }
 
-/// A window-relative element frame's centre in normalized 0-1000 surface coordinates.
-fn normalized_center(
-    frame: (f64, f64, f64, f64),
-    surface: &SurfaceGeometry,
-) -> Result<(f64, f64), anyhow::Error> {
-    let (x, y, w, h) = frame;
-    if !x.is_finite()
-        || !y.is_finite()
-        || !w.is_finite()
-        || !h.is_finite()
-        || surface.width <= 0.0
-        || surface.height <= 0.0
-    {
-        anyhow::bail!("element frame or surface geometry is invalid");
-    }
-    Ok((
-        ((x + w / 2.0) / surface.width * core::NORMALIZED_MAX).clamp(0.0, core::NORMALIZED_MAX),
-        ((y + h / 2.0) / surface.height * core::NORMALIZED_MAX).clamp(0.0, core::NORMALIZED_MAX),
-    ))
-}
-
 fn element_center_blocking(
     target: &TargetSpec,
     locator: &Locator,
@@ -2827,7 +2806,8 @@ fn element_center_blocking(
             "the element reports no frame — act on it another way",
         )
     })?;
-    normalized_center(frame, &surface)
+    core::normalized_center(frame, &surface)
+        .map_err(|_| anyhow!("element frame or surface geometry is invalid"))
 }
 
 fn attribute_settable(el: &AXUIElement, attr: &CFString) -> bool {
@@ -4071,32 +4051,5 @@ mod tests {
             "{text}"
         );
         assert!(!text.contains("terminal"), "{text}");
-    }
-
-    #[test]
-    fn an_element_centre_is_normalized_against_the_window_surface() {
-        let surface = SurfaceGeometry {
-            x: 100.0,
-            y: 50.0,
-            width: 800.0,
-            height: 600.0,
-        };
-        // Window-relative frame: centre (400, 300) on an 800x600 surface is the middle.
-        assert_eq!(
-            normalized_center((200.0, 150.0, 400.0, 300.0), &surface).unwrap(),
-            (500.0, 500.0)
-        );
-        assert!(
-            normalized_center(
-                (0.0, 0.0, 1.0, 1.0),
-                &SurfaceGeometry {
-                    x: 0.0,
-                    y: 0.0,
-                    width: 0.0,
-                    height: 10.0,
-                }
-            )
-            .is_err()
-        );
     }
 }
