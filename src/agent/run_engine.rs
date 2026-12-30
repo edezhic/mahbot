@@ -14,9 +14,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::VerificationVerdict;
-use crate::agent_messages::{self, AgentMessage, MAX_SLOT_ROWS, NewMessage, Status};
+use crate::agent_messages::{
+    self, AgentMessage, FailureDetails, MAX_ROW_RETRIES, MAX_SLOT_ROWS, NewMessage, Status,
+};
 use crate::conversations::{self, Conversation, Kind, NewConversation};
 use crate::db::params;
+use crate::retry::FailureClass;
 use crate::util::json::{parse_fenced_json, try_repair_json};
 
 /// How many analyst slots a quick analyze round places.
@@ -154,6 +157,9 @@ struct QuickAnalyst {
     extracted: bool,
     #[serde(default)]
     findings: Option<FindingsDoc>,
+    /// Extraction retries spent on a transient failure.
+    #[serde(default)]
+    extract_retries: u32,
 }
 
 impl QuickAnalyst {
@@ -198,6 +204,7 @@ impl QuickState {
                 failure: None,
                 extracted: false,
                 findings: None,
+                extract_retries: 0,
             })
             .collect();
         let next_step = i64::try_from(analysts.len()).unwrap_or(0);
@@ -380,8 +387,9 @@ struct QuickVerificationTarget {
     task: String,
 }
 
-/// Extract one analyst's claims fail-open (the raw answer stays when extraction fails), then
-/// consolidate the findings through the shared grouping core.
+/// Extract every answered analyst's claims (retrying a transient extraction failure up to
+/// [`MAX_ROW_RETRIES`] times, falling back to the raw answer when it persists or is not
+/// transient), then consolidate the findings through the shared grouping core.
 async fn run_quick_consolidate(
     conv: &Conversation,
     row: &AgentMessage,
@@ -392,17 +400,12 @@ async fn run_quick_consolidate(
     } else {
         conv.workspace.clone()
     };
-    let mut extracted_now = false;
-    for analyst in &mut state.analysts {
-        if analyst.extracted || analyst.answered().is_none() {
-            continue;
-        }
-        analyst.findings = extract_quick_findings(&ws_name, analyst).await;
-        analyst.extracted = true;
-        extracted_now = true;
-    }
-    if extracted_now {
+    let tick = extract_quick_analysts(&ws_name, state).await;
+    if tick.changed {
         save_checkpoint(row.id, row.work.as_ref(), QUICK_WORK_KEY, state).await?;
+    }
+    if tick.retrying {
+        return Ok(Outcome::Pending);
     }
     let outcome = match crate::users::resolve_workspace(&ws_name)
         .await
@@ -451,10 +454,28 @@ async fn run_quick_consolidate(
     }
 }
 
-/// Extract findings from one analyst's raw answer; fail-open `None` when the extraction fails.
-async fn extract_quick_findings(ws_name: &str, analyst: &QuickAnalyst) -> Option<FindingsDoc> {
-    let answer = analyst.answered()?;
-    let schema = crate::extract::Extract::from_arg(&findings_schema()).ok()?;
+/// What one analyst's findings extraction produced.
+enum FindingsExtraction {
+    Extracted(FindingsDoc),
+    Failed { transient: bool, cause: String },
+}
+
+/// Extract findings from one analyst's raw answer; a failure reports whether it is transient and
+/// its warning wording.
+async fn extract_quick_findings(
+    ws_name: &str,
+    analyst: &QuickAnalyst,
+    answer: &str,
+) -> FindingsExtraction {
+    let schema = match crate::extract::Extract::from_arg(&findings_schema()) {
+        Ok(schema) => schema,
+        Err(e) => {
+            return FindingsExtraction::Failed {
+                transient: false,
+                cause: format!("parse failure: {e}"),
+            };
+        }
+    };
     let guidance = crate::prompt::load_prompt("extraction/findings.md");
     let step = crate::extract::StepContext {
         role: crate::Role::Analyst,
@@ -464,16 +485,71 @@ async fn extract_quick_findings(ws_name: &str, analyst: &QuickAnalyst) -> Option
         conversation: analyst.conversation.as_deref(),
     };
     match crate::extract::transform(&schema, &step, Some(&guidance), answer).await {
-        Ok(json) => parse_quick_findings(&json),
+        Ok(json) => match parse_quick_findings(&json) {
+            Some(findings) => FindingsExtraction::Extracted(findings),
+            None => FindingsExtraction::Failed {
+                transient: false,
+                cause: "parse failure: the extracted findings are unreadable".to_string(),
+            },
+        },
         Err(e) => {
-            tracing::warn!(
-                workspace = ws_name,
-                error = %e,
-                "Quick analysis findings extraction failed — keeping the raw answer"
-            );
-            None
+            let details = FailureDetails::from_error(&e, "extraction failure");
+            FindingsExtraction::Failed {
+                transient: details.class.is_some_and(FailureClass::is_transient),
+                cause: details.cause(),
+            }
         }
     }
+}
+
+/// What one extraction pass changed in the checkpoint.
+struct ExtractionTick {
+    /// Whether the checkpoint changed and must be saved.
+    changed: bool,
+    /// Whether a transient extraction failure is still waiting for another attempt.
+    retrying: bool,
+}
+
+/// Extract the findings of every answered analyst not yet extracted, retrying a transient failure
+/// up to [`MAX_ROW_RETRIES`] times before failing open to the raw answer.
+async fn extract_quick_analysts(ws_name: &str, state: &mut QuickState) -> ExtractionTick {
+    let mut tick = ExtractionTick {
+        changed: false,
+        retrying: false,
+    };
+    for analyst in &mut state.analysts {
+        if analyst.extracted {
+            continue;
+        }
+        let Some(answer) = analyst.answered() else {
+            continue;
+        };
+        match extract_quick_findings(ws_name, analyst, answer).await {
+            FindingsExtraction::Extracted(findings) => {
+                analyst.findings = Some(findings);
+                analyst.extracted = true;
+                tick.changed = true;
+            }
+            FindingsExtraction::Failed {
+                transient: true, ..
+            } if analyst.extract_retries < MAX_ROW_RETRIES => {
+                analyst.extract_retries += 1;
+                tick.changed = true;
+                tick.retrying = true;
+            }
+            FindingsExtraction::Failed { cause, .. } => {
+                analyst.findings = None;
+                analyst.extracted = true;
+                tick.changed = true;
+                tracing::warn!(
+                    workspace = ws_name,
+                    reason = %cause,
+                    "Quick analysis findings extraction failed — keeping the raw answer"
+                );
+            }
+        }
+    }
+    tick
 }
 
 /// Parse the extraction JSON and drop empty claim texts so claim indices match the rendered items.
@@ -1254,6 +1330,7 @@ mod tests {
                     .collect(),
                 unanswered: Vec::new(),
             }),
+            extract_retries: 0,
         }
     }
 
@@ -1366,6 +1443,7 @@ mod tests {
                 failure: Some("analyst slot 2 failed after 3 attempts".to_string()),
                 extracted: true,
                 findings: None,
+                extract_retries: 0,
             },
         ]);
 
@@ -1430,6 +1508,7 @@ mod tests {
                 failure: None,
                 extracted: false,
                 findings: None,
+                extract_retries: 0,
             },
             QuickAnalyst {
                 slot: ResearchSlot {
@@ -1444,6 +1523,7 @@ mod tests {
                 failure: Some("analyst slot 2 failed after 3 attempts".to_string()),
                 extracted: false,
                 findings: None,
+                extract_retries: 0,
             },
         ]);
 
@@ -1472,6 +1552,7 @@ mod tests {
                 failure: None,
                 extracted: true,
                 findings: None,
+                extract_retries: 0,
             },
         ]);
         let items = vec![vec!["4".to_string()], Vec::new()];
@@ -1532,6 +1613,7 @@ mod tests {
                 failure: None,
                 extracted: true,
                 findings: None,
+                extract_retries: 0,
             },
         ]);
 
@@ -1612,6 +1694,142 @@ mod tests {
         );
         assert!(text.contains("Четыре."), "{text}");
         assert!(text.contains("Four."), "{text}");
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn extract_quick_analysts_retries_transient_failures_before_failing_open() {
+        const WARNING: &str = "Quick analysis findings extraction failed — keeping the raw answer";
+        crate::util::test::init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let mut scripted = crate::util::test::FakeProvider::new();
+        for _ in 0..9 {
+            scripted = scripted.err(crate::retry::FailureClass::Transport, "rate limited");
+        }
+        let fake = std::sync::Arc::new(scripted);
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let capture = crate::util::test::EventCapture::default();
+        let _capture_guard = capture.install();
+        let mut state = quick_state(vec![QuickAnalyst {
+            slot: ResearchSlot {
+                step: 0,
+                role: "analyst".to_string(),
+                task: "answer".to_string(),
+                work: None,
+                workspace: None,
+            },
+            answer: Some("the raw answer".to_string()),
+            conversation: None,
+            failure: None,
+            extracted: false,
+            findings: None,
+            extract_retries: 0,
+        }]);
+
+        let tick = extract_quick_analysts("ws", &mut state).await;
+        assert!(tick.changed && tick.retrying);
+        assert_eq!(state.analysts[0].extract_retries, 1);
+        assert!(!state.analysts[0].extracted);
+        assert!(state.analysts[0].findings.is_none());
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 3);
+        assert!(
+            capture
+                .events()
+                .iter()
+                .all(|event| event.message != WARNING),
+            "no fallback warning before the retries are spent: {:?}",
+            capture.events()
+        );
+
+        let tick = extract_quick_analysts("ws", &mut state).await;
+        assert!(tick.changed && tick.retrying);
+        assert_eq!(state.analysts[0].extract_retries, 2);
+        assert!(!state.analysts[0].extracted);
+        assert!(state.analysts[0].findings.is_none());
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 6);
+        assert!(
+            capture
+                .events()
+                .iter()
+                .all(|event| event.message != WARNING),
+            "no fallback warning before the retries are spent: {:?}",
+            capture.events()
+        );
+
+        let tick = extract_quick_analysts("ws", &mut state).await;
+        assert!(tick.changed && !tick.retrying);
+        assert_eq!(state.analysts[0].extract_retries, 2);
+        assert!(state.analysts[0].extracted);
+        assert!(state.analysts[0].findings.is_none());
+        assert_eq!(state.analysts[0].answer.as_deref(), Some("the raw answer"));
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 9);
+        let warnings: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN && event.message == WARNING)
+            .collect();
+        assert_eq!(warnings.len(), 1, "one fallback warning: {warnings:?}");
+        assert!(
+            warnings[0]
+                .fields
+                .contains("reason=provider unavailable after 3 attempt(s)"),
+            "{:?}",
+            warnings[0]
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn extract_quick_analysts_fails_open_immediately_on_a_parse_failure() {
+        const WARNING: &str = "Quick analysis findings extraction failed — keeping the raw answer";
+        crate::util::test::init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let mut scripted = crate::util::test::FakeProvider::new();
+        for _ in 0..3 {
+            scripted = scripted.ok("not json");
+        }
+        let fake = std::sync::Arc::new(scripted);
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let capture = crate::util::test::EventCapture::default();
+        let _capture_guard = capture.install();
+        let mut state = quick_state(vec![QuickAnalyst {
+            slot: ResearchSlot {
+                step: 0,
+                role: "analyst".to_string(),
+                task: "answer".to_string(),
+                work: None,
+                workspace: None,
+            },
+            answer: Some("the raw answer".to_string()),
+            conversation: None,
+            failure: None,
+            extracted: false,
+            findings: None,
+            extract_retries: 0,
+        }]);
+
+        let tick = extract_quick_analysts("ws", &mut state).await;
+        assert!(tick.changed && !tick.retrying);
+        assert_eq!(state.analysts[0].extract_retries, 0);
+        assert!(state.analysts[0].extracted);
+        assert!(state.analysts[0].findings.is_none());
+        assert_eq!(state.analysts[0].answer.as_deref(), Some("the raw answer"));
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 3);
+        let warnings: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN && event.message == WARNING)
+            .collect();
+        assert_eq!(warnings.len(), 1, "one fallback warning: {warnings:?}");
+        assert!(
+            warnings[0]
+                .fields
+                .contains("parse failure after 3 attempt(s)"),
+            "{:?}",
+            warnings[0]
+        );
     }
 
     #[test]

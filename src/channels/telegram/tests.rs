@@ -1038,70 +1038,6 @@ async fn an_unrecognised_content_kind_is_told_and_recorded_for_the_next_turn() {
     );
 }
 
-#[derive(Debug, Clone)]
-struct CapturedEvent {
-    level: tracing::Level,
-    message: String,
-    fields: String,
-}
-
-#[derive(Clone, Default)]
-struct EventRecorder {
-    events: std::sync::Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
-}
-
-impl EventRecorder {
-    fn events(&self) -> Vec<CapturedEvent> {
-        self.events.lock().unwrap_poison().clone()
-    }
-}
-
-impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventRecorder {
-    fn on_event(
-        &self,
-        event: &tracing::Event<'_>,
-        _ctx: tracing_subscriber::layer::Context<'_, S>,
-    ) {
-        let mut visitor = FieldVisitor::default();
-        event.record(&mut visitor);
-        self.events.lock().unwrap_poison().push(CapturedEvent {
-            level: *event.metadata().level(),
-            message: visitor.message,
-            fields: visitor.fields.join(" "),
-        });
-    }
-}
-
-#[derive(Default)]
-struct FieldVisitor {
-    message: String,
-    fields: Vec<String>,
-}
-
-impl FieldVisitor {
-    fn push(&mut self, field: &tracing::field::Field, value: String) {
-        if field.name() == "message" {
-            self.message = value;
-        } else {
-            self.fields.push(format!("{}={value}", field.name()));
-        }
-    }
-}
-
-impl tracing::field::Visit for FieldVisitor {
-    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
-        self.push(field, value.to_string());
-    }
-
-    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
-        self.push(field, value.to_string());
-    }
-
-    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
-        self.push(field, format!("{value:?}"));
-    }
-}
-
 /// The record of an update that closed without a message names its parts — the update number, the
 /// chat, the sender and the message's own fields — and never what the sender wrote.
 #[tokio::test(flavor = "current_thread")]
@@ -1120,16 +1056,14 @@ async fn an_unreadable_update_leaves_one_warning_naming_its_parts() {
         }),
     )]);
 
-    let recorder = EventRecorder::default();
+    let capture = crate::util::test::EventCapture::default();
     {
-        use tracing_subscriber::layer::SubscriberExt as _;
-        let _capture =
-            tracing::subscriber::set_default(tracing_subscriber::registry().with(recorder.clone()));
+        let _guard = capture.install();
         assert!(take_one(&ch, &store, &update).await.is_none());
     }
 
-    let events = recorder.events();
-    let warnings: Vec<&CapturedEvent> = events
+    let events = capture.events();
+    let warnings: Vec<_> = events
         .iter()
         .filter(|event| {
             event.level == tracing::Level::WARN

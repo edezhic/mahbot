@@ -40,6 +40,81 @@ impl Drop for ProbeFile {
     }
 }
 
+/// One tracing event captured by [`EventCapture`].
+#[derive(Debug, Clone)]
+pub(crate) struct CapturedEvent {
+    pub level: tracing::Level,
+    pub message: String,
+    pub fields: String,
+}
+
+/// A thread-local tracing subscriber capturing events emitted while its guard is held.
+#[derive(Clone, Default)]
+pub(crate) struct EventCapture {
+    events: Arc<std::sync::Mutex<Vec<CapturedEvent>>>,
+}
+
+impl EventCapture {
+    /// Install this capture as the current thread's default subscriber until the guard drops.
+    #[must_use]
+    pub(crate) fn install(&self) -> tracing::subscriber::DefaultGuard {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        tracing::subscriber::set_default(tracing_subscriber::registry().with(self.clone()))
+    }
+
+    /// The events captured so far.
+    #[must_use]
+    pub(crate) fn events(&self) -> Vec<CapturedEvent> {
+        self.events.lock().unwrap_poison().clone()
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for EventCapture {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut visitor = CapturedFieldVisitor::default();
+        event.record(&mut visitor);
+        self.events.lock().unwrap_poison().push(CapturedEvent {
+            level: *event.metadata().level(),
+            message: visitor.message,
+            fields: visitor.fields.join(" "),
+        });
+    }
+}
+
+#[derive(Default)]
+struct CapturedFieldVisitor {
+    message: String,
+    fields: Vec<String>,
+}
+
+impl CapturedFieldVisitor {
+    fn push(&mut self, field: &tracing::field::Field, value: String) {
+        if field.name() == "message" {
+            self.message = value;
+        } else {
+            self.fields.push(format!("{}={value}", field.name()));
+        }
+    }
+}
+
+impl tracing::field::Visit for CapturedFieldVisitor {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+        self.push(field, value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        self.push(field, format!("{value:?}"));
+    }
+}
+
 /// Owns one test's scratch areas, reclaiming the artifacts a tool registers under the calling agent
 /// — otherwise they land in the shared diagnostics bucket, which the pipeline may drain mid-test.
 pub(crate) struct SpillOwner(String);

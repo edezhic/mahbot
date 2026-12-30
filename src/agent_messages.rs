@@ -34,6 +34,8 @@ const QUEUED_EXPIRY_DAYS: i64 = 30;
 const HANDOVER_CAP_SECS: u64 = 60;
 /// At most this many rows per slot (each up to three executions).
 pub(crate) const MAX_SLOT_ROWS: usize = 3;
+/// The retries a failed row gets before it stays failed (two retries, three attempts in all).
+pub(crate) const MAX_ROW_RETRIES: u32 = 2;
 
 /// The five statuses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
@@ -178,7 +180,8 @@ pub(crate) fn from_row(row: &Row) -> Result<AgentMessage> {
     })
 }
 
-/// The structured failure details a failed row carries, when they are known.
+/// The structured failure details a failed row carries, when they are known. A `done` row carries
+/// them only when it settled a fail-open extraction with its raw answer.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct FailureDetails {
     pub class: Option<crate::retry::FailureClass>,
@@ -187,17 +190,41 @@ pub(crate) struct FailureDetails {
 }
 
 impl FailureDetails {
-    /// Details from an error chain carrying a provider-classified failure; an unclassified
-    /// failure leaves every field empty.
+    /// Details from an error chain: a provider-classified failure records its class and attempt
+    /// count, and every failure records its error text; an unclassified failure leaves class and
+    /// attempts empty.
     #[must_use]
     pub(crate) fn from_error(error: &anyhow::Error, label: &str) -> Self {
-        let Some(class) = crate::agent::failure_class_from_error(error) else {
-            return Self::default();
-        };
         Self {
-            class: Some(class),
+            class: crate::agent::failure_class_from_error(error),
             attempts: crate::agent::failure_attempts_from_error(error).filter(|n| *n > 0),
             error: Some(crate::util::failure_detail(&format!("{error:#}"), label)),
+        }
+    }
+
+    /// The failure's wording for a fail-open warning, naming the telemetry failure class rather
+    /// than the generic outer context.
+    #[must_use]
+    pub(crate) fn cause(&self) -> String {
+        let Some(class) = self.class else {
+            return self.error.as_deref().map_or_else(
+                || "extraction failed".to_string(),
+                |error| format!("parse failure: {error}"),
+            );
+        };
+        let phrase = if class.provider_unavailable() {
+            "provider unavailable"
+        } else if matches!(
+            class,
+            crate::retry::FailureClass::Parse | crate::retry::FailureClass::SchemaMismatch
+        ) {
+            "parse failure"
+        } else {
+            class.label()
+        };
+        match self.attempts {
+            Some(attempts) => format!("{phrase} after {attempts} attempt(s)"),
+            None => phrase.to_string(),
         }
     }
 }
@@ -1535,6 +1562,7 @@ impl TurnResult {
 
 /// Why one row's answer could not be transformed by its schema.
 struct TransformFailure {
+    /// The reason recorded on the row when the extraction fails.
     reason: String,
     /// The extraction call itself could not be served (provider-class): a later attempt may clear
     /// it, as opposed to an answer that did not match the schema.
@@ -1546,8 +1574,7 @@ struct TransformFailure {
 /// Transform a raw answer by the row's `schema` when it carries one, before the completion
 /// transaction. Returns the transformed answer, or why it could not be produced. The row's
 /// `guidance` is what its answer means (the verdict's grades and rules) and goes to the extraction
-/// call ahead of the schema; a row marked `fail_open` keeps its raw answer when the transform
-/// fails.
+/// call ahead of the schema. The caller (`complete_turn`) decides a fail-open row's fallback.
 async fn transform_row(
     conv: &Conversation,
     row: &AgentMessage,
@@ -1560,22 +1587,7 @@ async fn transform_row(
     let guidance = work
         .and_then(|w| w.get("guidance"))
         .and_then(serde_json::Value::as_str);
-    let fail_open = work
-        .and_then(|w| w.get("fail_open"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    match transform_answer(conv, row, schema_value, guidance, raw).await {
-        Ok(answer) => Ok(answer),
-        Err(failure) if fail_open => {
-            tracing::warn!(
-                row = row.id,
-                reason = %failure.reason,
-                "Schema transform failed on a fail-open row — the raw answer is kept"
-            );
-            Ok(raw.to_string())
-        }
-        Err(failure) => Err(failure),
-    }
+    transform_answer(conv, row, schema_value, guidance, raw).await
 }
 
 /// The transform itself: the row's answer turned into its schema's JSON document.
@@ -1596,10 +1608,11 @@ async fn transform_answer(
     let extract = match crate::extract::Extract::from_arg(schema_value) {
         Ok(extract) => extract,
         Err(e) => {
+            let details = FailureDetails::from_error(&e, "extraction failure");
             return Err(TransformFailure {
                 reason: format!("parse_failed: {e}"),
                 transient: false,
-                details: FailureDetails::default(),
+                details,
             });
         }
     };
@@ -1725,6 +1738,32 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
                         reason: None,
                         transient: false,
                         failure: FailureDetails::default(),
+                    });
+                }
+            }
+            Err(failure) if row_fail_open(&row) && !result.raw_answer.trim().is_empty() => {
+                if failure.transient && row.retry_count < i64::from(MAX_ROW_RETRIES) {
+                    settled.push(SettledRow {
+                        row,
+                        status: Status::Failed,
+                        answer: Some(result.raw_answer.clone()),
+                        reason: Some(failure.reason),
+                        transient: true,
+                        failure: failure.details,
+                    });
+                } else {
+                    tracing::warn!(
+                        row = row.id,
+                        reason = %failure.details.cause(),
+                        "Schema transform failed on a fail-open row — the raw answer is kept"
+                    );
+                    settled.push(SettledRow {
+                        row,
+                        status: Status::Done,
+                        answer: Some(result.raw_answer.clone()),
+                        reason: None,
+                        transient: false,
+                        failure: failure.details,
                     });
                 }
             }
@@ -2285,7 +2324,7 @@ pub(crate) async fn sweep() -> Result<()> {
         if cached_paused(conn, &mut paused_cache, &workspace).await? {
             continue;
         }
-        if row.retry_count >= 2 {
+        if row.retry_count >= i64::from(MAX_ROW_RETRIES) {
             to_fail.push(row.clone());
         } else {
             to_requeue.push((row.id, row.addressee.clone()));
@@ -2850,20 +2889,30 @@ pub(crate) fn row_transient(row: &AgentMessage) -> bool {
         == Some(true)
 }
 
+/// Whether a row keeps its raw answer when its schema extraction cannot produce one.
+fn row_fail_open(row: &AgentMessage) -> bool {
+    row.work
+        .as_ref()
+        .and_then(|work| work.get("fail_open"))
+        .and_then(Value::as_bool)
+        .unwrap_or(false)
+}
+
 /// Return a failed child row to `queued` for another attempt (its code saw a provider-class
-/// failure), counting it in `retry_count`: a row already at two stays `failed` and returns `false`.
-/// The stale completion state (`finished_at`, `answer`, `reason`) and the transient mark are
-/// cleared so the next attempt starts fresh. The caller wakes the row's conversation after the
-/// transaction.
+/// failure), counting it in `retry_count`: a row already at [`MAX_ROW_RETRIES`] stays `failed` and
+/// returns `false`. The stale completion state (`finished_at`, `answer`, `reason`) and the
+/// transient mark are cleared so the next attempt starts fresh. The caller wakes the row's
+/// conversation after the transaction.
 pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
     let conn = &crate::session::store().conn;
     crate::db::write_tx(conn, move |tx| {
         Box::pin(async move {
+            let max_retries = i64::from(MAX_ROW_RETRIES);
             let rows = tx
                 .query(
                     "SELECT work FROM messages \
-                     WHERE id = ?1 AND status = 'failed' AND retry_count < 2",
-                    params![row_id],
+                     WHERE id = ?1 AND status = 'failed' AND retry_count < ?2",
+                    params![row_id, max_retries],
                 )
                 .await?;
             let Some(row) = rows.first() else {
@@ -2880,8 +2929,8 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
                      SET status = 'queued', resumed = 1, retry_count = retry_count + 1, updated_at = ?1, \
                          finished_at = NULL, answer = NULL, reason = NULL, work = ?2, \
                          failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
-                     WHERE id = ?3 AND status = 'failed' AND retry_count < 2",
-                    params![now.as_str(), work.as_deref(), row_id],
+                     WHERE id = ?3 AND status = 'failed' AND retry_count < ?4",
+                    params![now.as_str(), work.as_deref(), row_id, max_retries],
                 )
                 .await?;
             if changed > 0 {
@@ -4714,6 +4763,257 @@ mod tests {
             row.failure_error
         );
         remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn fail_open_schema_extraction_retries_transient_failures_then_keeps_the_raw_answer() {
+        const WARNING: &str = "Schema transform failed on a fail-open row — the raw answer is kept";
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let mut scripted = crate::util::test::FakeProvider::new();
+        for _ in 0..9 {
+            scripted = scripted.err(crate::retry::FailureClass::Transport, "rate limited");
+        }
+        let fake = std::sync::Arc::new(scripted);
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let capture = crate::util::test::EventCapture::default();
+        let _capture_guard = capture.install();
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("fail_open_transient_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "extract")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone())
+                .work(Some(serde_json::json!({
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } },
+                        "required": ["a"],
+                        "additionalProperties": false,
+                    },
+                    "fail_open": true,
+                }))),
+        )
+        .await;
+        let conn = &crate::session::store().conn;
+        for attempt in 0..3 {
+            drain(&conv.id).await.expect("drain");
+            complete_turn(&conv.id, TurnResult::answered("the raw answer"))
+                .await
+                .expect("complete the turn");
+            let row = get(conn, row_id).await.unwrap().unwrap();
+            if attempt < 2 {
+                assert_eq!(row.status, Status::Failed);
+                assert_eq!(row.answer.as_deref(), Some("the raw answer"));
+                assert!(
+                    row_transient(&row),
+                    "the extraction failure is marked transient"
+                );
+                assert_eq!(row.failure_class.as_deref(), Some("transport"));
+                assert_eq!(row.failure_attempts, Some(3));
+                assert!(
+                    row.failure_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("rate limited")),
+                    "the extraction error is recorded: {:?}",
+                    row.failure_error
+                );
+                assert!(
+                    row.reason
+                        .as_deref()
+                        .is_some_and(|reason| reason.starts_with("parse_failed: ")),
+                    "the consumer-visible reason keeps its shape: {:?}",
+                    row.reason
+                );
+                assert!(requeue_failed_row(row_id).await.expect("requeue"));
+                let requeued = get(conn, row_id).await.unwrap().unwrap();
+                assert_eq!(requeued.status, Status::Queued);
+                assert_eq!(requeued.retry_count, i64::from(attempt + 1));
+                assert!(!row_transient(&requeued));
+                assert_eq!(requeued.failure_class, None);
+                assert_eq!(requeued.failure_attempts, None);
+                assert_eq!(requeued.failure_error, None);
+            } else {
+                assert_eq!(row.status, Status::Done);
+                assert_eq!(row.answer.as_deref(), Some("the raw answer"));
+                assert_eq!(row.reason, None);
+                assert_eq!(row.failure_class.as_deref(), Some("transport"));
+                assert_eq!(row.failure_attempts, Some(3));
+                assert!(
+                    row.failure_error
+                        .as_deref()
+                        .is_some_and(|error| error.contains("rate limited")),
+                    "the extraction error is recorded: {:?}",
+                    row.failure_error
+                );
+                assert!(!row_transient(&row));
+            }
+        }
+        let warnings: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN && event.message == WARNING)
+            .collect();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "one fallback warning across the cycle: {warnings:?}"
+        );
+        assert!(
+            warnings[0]
+                .fields
+                .contains("reason=provider unavailable after 3 attempt(s)"),
+            "{:?}",
+            warnings[0]
+        );
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 9);
+        remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn fail_open_schema_parse_failure_keeps_the_raw_answer_at_once() {
+        const WARNING: &str = "Schema transform failed on a fail-open row — the raw answer is kept";
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let mut scripted = crate::util::test::FakeProvider::new();
+        for _ in 0..3 {
+            scripted = scripted.ok("not json");
+        }
+        let fake = std::sync::Arc::new(scripted);
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let capture = crate::util::test::EventCapture::default();
+        let _capture_guard = capture.install();
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("fail_open_parse_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "extract")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone())
+                .work(Some(serde_json::json!({
+                    "schema": {
+                        "type": "object",
+                        "properties": { "a": { "type": "string" } },
+                        "required": ["a"],
+                        "additionalProperties": false,
+                    },
+                    "fail_open": true,
+                }))),
+        )
+        .await;
+        let conn = &crate::session::store().conn;
+        drain(&conv.id).await.expect("drain");
+        complete_turn(&conv.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete the turn");
+        let row = get(conn, row_id).await.unwrap().unwrap();
+        assert_eq!(row.status, Status::Done);
+        assert_eq!(row.answer.as_deref(), Some("the raw answer"));
+        assert_eq!(row.reason, None);
+        assert_eq!(row.failure_class.as_deref(), Some("schema_mismatch"));
+        assert_eq!(row.failure_attempts, Some(3));
+        assert!(
+            row.failure_error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty())
+        );
+        let warnings: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN && event.message == WARNING)
+            .collect();
+        assert_eq!(warnings.len(), 1, "one fallback warning: {warnings:?}");
+        assert!(
+            warnings[0]
+                .fields
+                .contains("parse failure after 3 attempt(s)"),
+            "{:?}",
+            warnings[0]
+        );
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 3);
+        remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn fail_open_invalid_stored_schema_keeps_the_raw_answer_without_calling_the_provider() {
+        const WARNING: &str = "Schema transform failed on a fail-open row — the raw answer is kept";
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let fake = std::sync::Arc::new(crate::util::test::FakeProvider::new());
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let capture = crate::util::test::EventCapture::default();
+        let _capture_guard = capture.install();
+        let conv = create_conversation(
+            Kind::Branch,
+            &format!("fail_open_schema_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "extract")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone())
+                .work(Some(serde_json::json!({
+                    "schema": { "type": "object", "bogus": 1 },
+                    "fail_open": true,
+                }))),
+        )
+        .await;
+        let conn = &crate::session::store().conn;
+        drain(&conv.id).await.expect("drain");
+        complete_turn(&conv.id, TurnResult::answered("the raw answer"))
+            .await
+            .expect("complete the turn");
+        let row = get(conn, row_id).await.unwrap().unwrap();
+        assert_eq!(row.status, Status::Done);
+        assert_eq!(row.answer.as_deref(), Some("the raw answer"));
+        assert_eq!(row.reason, None);
+        assert_eq!(row.failure_class, None);
+        assert_eq!(row.failure_attempts, None);
+        assert!(
+            row.failure_error
+                .as_deref()
+                .is_some_and(|error| !error.is_empty())
+        );
+        let warnings: Vec<_> = capture
+            .events()
+            .into_iter()
+            .filter(|event| event.level == tracing::Level::WARN && event.message == WARNING)
+            .collect();
+        assert_eq!(warnings.len(), 1, "one fallback warning: {warnings:?}");
+        assert!(
+            warnings[0].fields.contains("reason=parse failure"),
+            "{:?}",
+            warnings[0]
+        );
+        assert_eq!(fake.request_messages.lock().unwrap().len(), 0);
+        remove_conversation(&conv.id).await;
+    }
+
+    #[test]
+    fn failure_details_from_error_records_an_unclassified_errors_text() {
+        let error = anyhow::anyhow!("the schema could not be read");
+        let details = FailureDetails::from_error(&error, "extraction failure");
+        assert_eq!(details.class, None);
+        assert_eq!(details.attempts, None);
+        assert_eq!(
+            details.error.as_deref(),
+            Some("the schema could not be read")
+        );
     }
 
     #[tokio::test]
