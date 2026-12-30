@@ -208,7 +208,7 @@ const SUMMARIZE_ATTEMPTS: u32 = 3;
 /// Boxed future returned by [`Agent::complete_pending_tool_calls`]: naming the box keeps the async
 /// future `Send` for the agent's spawned caller.
 type CompletePendingToolCallsFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>;
 
 /// Count DISTINCT data-URI image markers in the session's user messages — the second compaction
 /// trigger. The `data:image/` pre-gate keeps the scan cheap and is a deliberate superset.
@@ -767,14 +767,18 @@ impl Agent {
 
         // Universal resume-completion: settle the last tool-call frame's result-less calls BEFORE
         // any LLM call, ungated — drain mid-call, hard crash and stage re-drive all converge here.
-        if !crate::shutdown::aborting() {
-            self.complete_pending_tool_calls().await?;
-        }
+        // Settled results guard the turn-start compaction: the pre-crash trail must survive.
+        let settled_tool_results = if crate::shutdown::aborting() {
+            false
+        } else {
+            self.complete_pending_tool_calls().await?
+        };
 
-        let added = self.append_running_rows().await?;
+        let appended = self.append_running_rows().await?;
+        let mut absorbed_new_message = false;
         // A crash-resumed turn whose frames are all already in the session and whose last frame is
         // the final assistant answer completes from the session without another model call.
-        if !added
+        if !appended.appended
             && !self.running_rows.is_empty()
             && let Some(answer) = self.session.last_final_answer()
         {
@@ -786,8 +790,11 @@ impl Agent {
                 .await
                 .unwrap_or(true)
             {
-                if let Some(answer) = self.wait_for_ordered(answer).await? {
-                    return Ok(answer);
+                match self.wait_for_ordered(answer).await? {
+                    BoundaryOutcome::Answer(answer) => return Ok(answer),
+                    BoundaryOutcome::Continue { new_message } => {
+                        absorbed_new_message = new_message;
+                    }
                 }
             } else {
                 return Ok(answer);
@@ -803,10 +810,17 @@ impl Agent {
             anyhow::bail!("Agent cancelled");
         }
 
-        let midrun_cooldown = match self.boundary_compact().await {
-            CompactionOutcome::Failed => MIDRUN_COMPACTION_COOLDOWN_ROUNDS,
-            CompactionOutcome::Applied | CompactionOutcome::Noop => 0,
-        };
+        // Pre-turn compaction fires only for a genuinely new incoming message about to be
+        // processed — never for a resumed turn without one, and never right after settlement.
+        let midrun_cooldown =
+            if (appended.new_message && !settled_tool_results) || absorbed_new_message {
+                match self.boundary_compact().await {
+                    CompactionOutcome::Failed => MIDRUN_COMPACTION_COOLDOWN_ROUNDS,
+                    CompactionOutcome::Applied | CompactionOutcome::Noop => 0,
+                }
+            } else {
+                0
+            };
 
         let shutdown = crate::shutdown::shutdown_token();
         let response_result = tokio::select! {
@@ -826,9 +840,8 @@ impl Agent {
     }
 
     /// Append the turn's `running` rows into the session as framed user frames, dedup by row id:
-    /// a row already in the session (a crash-resumed turn) is not added twice. Returns whether any
-    /// fresh frame was added.
-    async fn append_running_rows(&mut self) -> anyhow::Result<bool> {
+    /// a row already in the session (a crash-resumed turn) is not added twice.
+    async fn append_running_rows(&mut self) -> anyhow::Result<AppendedRows> {
         let existing: std::collections::HashSet<i64> = self
             .session
             .history()
@@ -842,8 +855,12 @@ impl Agent {
             }
         }
         if fresh.is_empty() {
-            return Ok(false);
+            return Ok(AppendedRows {
+                appended: false,
+                new_message: false,
+            });
         }
+        let new_message = fresh.iter().any(|row| !row.resumed);
         let pending = if self.role == crate::Role::Manager {
             crate::pipeline::board::drain_manager_updates(&self.workspace.name).await
         } else {
@@ -871,7 +888,10 @@ impl Agent {
             )
             .await?;
         self.turn_recorded = true;
-        Ok(true)
+        Ok(AppendedRows {
+            appended: true,
+            new_message,
+        })
     }
 
     /// A deliberate stop marks rows `stopped` (terminal); the live turn obeys it at the round
@@ -894,9 +914,9 @@ impl Agent {
     }
 
     /// The round boundary: drain everything `queued` for this conversation, mark it running, and
-    /// append the new frames to the session. Returns whether any frame was appended; dedup by
-    /// session message id makes the append idempotent.
-    async fn drain_boundary(&mut self) -> anyhow::Result<bool> {
+    /// append the new frames to the session. Dedup by session message id makes the append
+    /// idempotent.
+    async fn drain_boundary(&mut self) -> anyhow::Result<AppendedRows> {
         self.check_row_stops().await?;
         let rows = crate::agent_messages::drain(&self.agent_id).await?;
         self.running_rows.extend(rows);
@@ -907,7 +927,7 @@ impl Agent {
     /// stage-slot is the one conversation that waits for work it ordered. A pause landing here
     /// parks the turn before its answer is delivered; a failed ordered-work read also keeps it
     /// waiting rather than resolving to "no work".
-    async fn finish_boundary(&mut self, display_text: String) -> anyhow::Result<Option<String>> {
+    async fn finish_boundary(&mut self, display_text: String) -> anyhow::Result<BoundaryOutcome> {
         self.check_row_stops().await?;
         if self.is_cancelled() {
             anyhow::bail!("Agent cancelled");
@@ -916,8 +936,11 @@ impl Agent {
             self.stop.obey_pause();
             return Err(anyhow::Error::new(WorkspacePaused));
         }
-        if self.drain_boundary().await? {
-            return Ok(None);
+        let appended = self.drain_boundary().await?;
+        if appended.appended {
+            return Ok(BoundaryOutcome::Continue {
+                new_message: appended.new_message,
+            });
         }
         if self.conversation.kind == crate::conversations::Kind::StageSlot
             && crate::agent_messages::has_unfinished_ordered(
@@ -929,7 +952,26 @@ impl Agent {
         {
             return self.wait_for_ordered(display_text).await;
         }
-        Ok(Some(display_text))
+        Ok(BoundaryOutcome::Answer(display_text))
+    }
+
+    /// Absorb work at the turn end: return the final answer, or, for a genuinely new incoming
+    /// message, run the pre-turn compaction and keep the turn going.
+    async fn finish_or_continue(
+        &mut self,
+        display_text: String,
+        tool_rounds: &mut usize,
+        cooldown: &mut usize,
+    ) -> anyhow::Result<Option<String>> {
+        match self.finish_boundary(display_text).await? {
+            BoundaryOutcome::Answer(answer) => Ok(Some(answer)),
+            BoundaryOutcome::Continue { new_message } => {
+                if new_message {
+                    self.pre_turn_compact(tool_rounds, cooldown).await;
+                }
+                Ok(None)
+            }
+        }
     }
 
     /// One wait tick of [`Self::wait_for_ordered`]: the 1-second poll, woken early by a workspace
@@ -945,7 +987,7 @@ impl Agent {
     /// arrive as note rows and continue the same turn, and once nothing it ordered is unfinished
     /// the turn's answer settles its rows. A store failure on any read or write keeps waiting for
     /// the next tick instead of resolving to an outcome.
-    async fn wait_for_ordered(&mut self, display_text: String) -> anyhow::Result<Option<String>> {
+    async fn wait_for_ordered(&mut self, display_text: String) -> anyhow::Result<BoundaryOutcome> {
         let _waiting = self.activity_guard("waiting for its ordered work");
         loop {
             self.check_row_stops().await?;
@@ -975,8 +1017,12 @@ impl Agent {
                 }
             }
             match self.drain_boundary().await {
-                Ok(true) => return Ok(None),
-                Ok(false) => {}
+                Ok(appended) if appended.appended => {
+                    return Ok(BoundaryOutcome::Continue {
+                        new_message: appended.new_message,
+                    });
+                }
+                Ok(_) => {}
                 Err(e) => {
                     tracing::debug!(
                         agent_id = %self.agent_id,
@@ -990,7 +1036,7 @@ impl Agent {
                 }
             }
             match crate::agent_messages::has_unfinished_ordered(conn, &self.agent_id).await {
-                Ok(false) => return Ok(Some(display_text)),
+                Ok(false) => return Ok(BoundaryOutcome::Answer(display_text)),
                 Ok(true) => {}
                 Err(e) => {
                     tracing::debug!(
@@ -1016,11 +1062,12 @@ impl Agent {
     /// idempotently.
     ///
     /// Intentionally ungated: drain mid-call, hard crash and stage re-drive all converge here.
-    /// Completed calls are never re-run.
+    /// Completed calls are never re-run. Returns `true` when anything settled — the turn-start
+    /// pre-turn compaction skips such a resumed turn.
     fn complete_pending_tool_calls(&mut self) -> CompletePendingToolCallsFuture<'_> {
         Box::pin(async move {
             let Some(frame) = self.session.pending_tool_frame() else {
-                return Ok(());
+                return Ok(false);
             };
             let calls = frame.calls;
             tracing::info!(
@@ -1079,7 +1126,7 @@ impl Agent {
                         .await;
                     if outcome.suspended {
                         Self::log_drain_cut(&call.name);
-                        return Ok(());
+                        return Ok(false);
                     }
                     let (formatted, fresh_payloads) = tool_result_content(
                         &self.tools,
@@ -1123,7 +1170,7 @@ impl Agent {
                     .mirror_settled(settled)
                     .context("mirror settled results")?;
             }
-            Ok(())
+            Ok(!pairs.is_empty() || !follow_up.is_empty())
         })
     }
 
@@ -1148,9 +1195,10 @@ impl Agent {
             // current group completes and no new LLM call starts.
             Self::bail_on_shutdown()?;
 
-            // The round boundary: everything queued for this conversation is absorbed here. A new
-            // message runs the pre-turn compaction check before the round's model call.
-            if self.drain_boundary().await? {
+            // The round boundary: everything queued for this conversation is absorbed here. A
+            // genuinely new message runs the pre-turn compaction check before the round's model
+            // call; a row lifted back to `queued` after an interruption is not a new message.
+            if self.drain_boundary().await?.new_message {
                 self.pre_turn_compact(&mut tool_rounds, &mut midrun_compaction_cooldown)
                     .await;
             }
@@ -1207,11 +1255,16 @@ impl Agent {
                 self.session.push_assistant(history_content);
                 self.round_finished();
                 round_active = false;
-                if let Some(answer) = self.finish_boundary(display_text).await? {
+                if let Some(answer) = self
+                    .finish_or_continue(
+                        display_text,
+                        &mut tool_rounds,
+                        &mut midrun_compaction_cooldown,
+                    )
+                    .await?
+                {
                     return Ok(answer);
                 }
-                self.pre_turn_compact(&mut tool_rounds, &mut midrun_compaction_cooldown)
-                    .await;
                 continue;
             }
 
@@ -1244,11 +1297,16 @@ impl Agent {
             // applies (queued messages are absorbed, a stage slot waits for its ordered work), and
             // an empty answer settles the rows `done`.
             if sleep_ended {
-                if let Some(answer) = self.finish_boundary(String::new()).await? {
+                if let Some(answer) = self
+                    .finish_or_continue(
+                        String::new(),
+                        &mut tool_rounds,
+                        &mut midrun_compaction_cooldown,
+                    )
+                    .await?
+                {
                     return Ok(answer);
                 }
-                self.pre_turn_compact(&mut tool_rounds, &mut midrun_compaction_cooldown)
-                    .await;
                 continue;
             }
 
@@ -2020,6 +2078,26 @@ impl Agent {
     }
 }
 
+/// What [`Agent::append_running_rows`] landed: whether any fresh frame was appended, and whether
+/// those frames carry a genuinely new incoming message.
+struct AppendedRows {
+    /// A fresh frame was appended to the session.
+    appended: bool,
+    /// At least one fresh frame is a row that has not been resumed (`resumed` stays false until
+    /// the row is returned to `queued` after its work started).
+    new_message: bool,
+}
+
+/// What a boundary check resolved to: absorbed work continues the turn, or the turn ends with its
+/// answer.
+#[derive(Debug)]
+enum BoundaryOutcome {
+    /// Absorbed work continues the turn; `new_message` marks a genuinely new incoming message.
+    Continue { new_message: bool },
+    /// The turn's final answer.
+    Answer(String),
+}
+
 /// Outcome of a compaction check: nothing to drop, compacted and persisted, or failed open.
 enum CompactionOutcome {
     Noop,
@@ -2681,7 +2759,9 @@ mod tests {
             None,
         );
         agent.running_rows = rows;
-        assert!(agent.append_running_rows().await.unwrap());
+        let appended = agent.append_running_rows().await.unwrap();
+        assert!(appended.appended);
+        assert!(appended.new_message);
         let content = agent
             .session
             .history()
@@ -2705,7 +2785,7 @@ mod tests {
         crate::util::test::fail_next_store_ops("running_for", 1);
         agent.pause_wake.notify_one();
         let out = agent.wait_for_ordered("answer".to_string()).await.unwrap();
-        assert_eq!(out, Some("answer".to_string()));
+        assert!(matches!(out, BoundaryOutcome::Answer(answer) if answer == "answer"));
     }
 
     #[tokio::test]
@@ -2716,7 +2796,7 @@ mod tests {
         crate::util::test::fail_next_store_ops("drain", 1);
         agent.pause_wake.notify_one();
         let out = agent.wait_for_ordered("answer".to_string()).await.unwrap();
-        assert_eq!(out, Some("answer".to_string()));
+        assert!(matches!(out, BoundaryOutcome::Answer(answer) if answer == "answer"));
     }
 
     #[tokio::test]
@@ -2727,7 +2807,7 @@ mod tests {
         crate::util::test::fail_next_store_ops("has_unfinished_ordered", 1);
         agent.pause_wake.notify_one();
         let out = agent.wait_for_ordered("answer".to_string()).await.unwrap();
-        assert_eq!(out, Some("answer".to_string()));
+        assert!(matches!(out, BoundaryOutcome::Answer(answer) if answer == "answer"));
     }
 
     #[tokio::test]
@@ -2746,17 +2826,45 @@ mod tests {
     }
 
     fn compaction_tool_frame(id: &str) -> ChatMessage {
+        compaction_tool_frame_named(id, "shell")
+    }
+
+    fn compaction_tool_frame_named(id: &str, name: &str) -> ChatMessage {
         ChatMessage::assistant(
             serde_json::json!({
                 "content": null,
                 "tool_calls": [{
                     "id": id,
-                    "name": "shell",
+                    "name": name,
                     "arguments": {},
                 }],
             })
             .to_string(),
         )
+    }
+
+    /// Insert a queued message for the conversation and drain it as the turn's incoming batch.
+    async fn fresh_message_batch(
+        ws: &crate::Workspace,
+        conv: &crate::conversations::Conversation,
+        text: &str,
+    ) -> Vec<crate::agent_messages::AgentMessage> {
+        use crate::agent_messages::{NewMessage, SYSTEM, insert_tx};
+        let conn = &crate::session::store().conn;
+        let tx = conn.begin_tx().await.unwrap();
+        insert_tx(
+            &tx,
+            &NewMessage::new(conv.id.clone(), SYSTEM, text)
+                .request(true)
+                .workspace(ws.name.clone())
+                .account(conv.account.clone())
+                .channel("gui"),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        tx.commit().await.unwrap();
+        crate::agent_messages::drain(&conv.id).await.unwrap()
     }
 
     async fn seed_session_history(
@@ -2867,7 +2975,7 @@ mod tests {
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(FakeProvider::new().ok("the summary").ok("final answer"));
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let (_ws, conv, mut agent) = compaction_agent(
+        let (ws, conv, mut agent) = compaction_agent(
             "compaction_pre_turn_stage",
             crate::conversations::Kind::StageSlot,
             crate::Role::Analyst,
@@ -2876,8 +2984,9 @@ mod tests {
         .await;
         let seeded = compactable_history();
         seed_session_history(&conv.id, &seeded, Some(250_000)).await;
+        let batch = fresh_message_batch(&ws, &conv, "new question").await;
 
-        let answer = agent.run_turn(Vec::new()).await.expect("turn");
+        let answer = agent.run_turn(batch).await.expect("turn");
         assert_eq!(answer, "final answer");
         assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
         assert!(
@@ -2920,10 +3029,11 @@ mod tests {
                 > 1,
             "fresh context blocks are regenerated alongside the summary"
         );
+        let contents = non_system_contents(history);
+        assert_eq!(contents.len(), 11);
         assert_eq!(
-            non_system_contents(history),
+            &contents[..9],
             [
-                "a2",
                 "u3",
                 "a3",
                 "u4",
@@ -2932,11 +3042,12 @@ mod tests {
                 "a5",
                 "u6",
                 "a6",
-                "last question",
-                "final answer"
+                "last question"
             ],
             "only the last ten conversational messages survive the compaction"
         );
+        assert!(contents[9].contains("new question"));
+        assert_eq!(contents[10], "final answer");
         assert!(
             !history
                 .iter()
@@ -2959,7 +3070,7 @@ mod tests {
             crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
         let fake = Arc::new(FakeProvider::new().ok("image summary").ok("final answer"));
         let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
-        let (_ws, conv, mut agent) = compaction_agent(
+        let (ws, conv, mut agent) = compaction_agent(
             "compaction_pre_turn_images",
             crate::conversations::Kind::StageSlot,
             crate::Role::Analyst,
@@ -2977,8 +3088,9 @@ mod tests {
             )));
         }
         seed_session_history(&conv.id, &history, None).await;
+        let batch = fresh_message_batch(&ws, &conv, "new question").await;
 
-        let answer = agent.run_turn(Vec::new()).await.expect("turn");
+        let answer = agent.run_turn(batch).await.expect("turn");
         assert_eq!(answer, "final answer");
         assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
         let history = agent.session.history();
@@ -3034,6 +3146,203 @@ mod tests {
         assert_eq!(agent.session.history(), seeded.as_slice());
         assert_eq!(agent.session.token_length(), Some(250_000));
         assert_eq!(crate::session::store().load(&conv.id).await, seeded);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            Some(250_000)
+        );
+    }
+
+    /// Seed a history whose last user frame already carries `message_id`, the state of a turn
+    /// resumed after an interruption appended its message before stopping.
+    fn resumed_history(mut history: Vec<ChatMessage>, message_id: i64) -> Vec<ChatMessage> {
+        let mut frame = crate::session::user_msg_with_ts("already in flight", None);
+        frame.message_id = Some(message_id);
+        history.push(frame);
+        history
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_resumed_turn_without_a_new_message_does_not_compact_over_the_token_threshold() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("final answer").ok("summary"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (ws, conv, mut agent) = compaction_agent(
+            "compaction_resume_tokens",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let batch = fresh_message_batch(&ws, &conv, "already in flight").await;
+        let history = resumed_history(compactable_history(), batch[0].id);
+        seed_session_history(&conv.id, &history, Some(250_000)).await;
+
+        let answer = agent.run_turn(batch).await.expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            1,
+            "the resumed turn makes its model call without a summary request"
+        );
+        assert!(
+            !fake.request_fingerprints.lock().unwrap()[0].contains("summarize"),
+            "the first call is the model call, not a summary"
+        );
+        let history = agent.session.history();
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("summary")),
+            "no summary system message is inserted"
+        );
+        assert!(non_system_contents(history).contains(&"last question"));
+        assert_eq!(agent.session.token_length(), Some(250_000));
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            Some(250_000),
+            "the stored token length is untouched"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_resumed_turn_without_a_new_message_does_not_compact_on_images() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("final answer").ok("summary"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (ws, conv, mut agent) = compaction_agent(
+            "compaction_resume_images",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let batch = fresh_message_batch(&ws, &conv, "already in flight").await;
+        let mut history = vec![
+            ChatMessage::system("stale context"),
+            ChatMessage::user("old user"),
+            ChatMessage::assistant("old answer"),
+        ];
+        for i in 0..crate::session::COMPACTION_IMAGE_COUNT {
+            history.push(ChatMessage::user(format!(
+                "[IMAGE:data:image/png;base64,IMG{i}]"
+            )));
+        }
+        let history = resumed_history(history, batch[0].id);
+        seed_session_history(&conv.id, &history, None).await;
+
+        let answer = agent.run_turn(batch).await.expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 1);
+        let history = agent.session.history();
+        assert!(
+            !history.iter().any(|message| {
+                message.role == crate::ChatRole::System && message.content.contains("summary")
+            }),
+            "the image trigger does not fire on a resumed turn"
+        );
+        let contents = non_system_contents(history);
+        assert!(contents.contains(&"old user"));
+        assert!(contents.iter().any(|content| content.contains("IMG0]")));
+        assert!(contents.iter().any(|content| content.contains("IMG19]")));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_resumed_turn_after_settling_dangling_tool_results_is_not_compacted() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("final answer").ok("summary"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (ws, conv, mut agent) = compaction_agent(
+            "compaction_resume_settled",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let mut history = compactable_history();
+        history.push(compaction_tool_frame_named("call_edit", "edit"));
+        seed_session_history(&conv.id, &history, Some(250_000)).await;
+        let batch = fresh_message_batch(&ws, &conv, "new question after crash").await;
+
+        let answer = agent.run_turn(batch).await.expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            1,
+            "settling dangling results suppresses the turn-start compaction even with a new message"
+        );
+        let history = agent.session.history();
+        assert!(
+            !history.iter().any(|message| {
+                message.role == crate::ChatRole::System && message.content.contains("summary")
+            }),
+            "no summary system message is inserted"
+        );
+        assert!(
+            history
+                .iter()
+                .any(|message| message.role == crate::ChatRole::Tool),
+            "the dangling call was settled into a tool result"
+        );
+        assert!(
+            non_system_contents(history)
+                .iter()
+                .any(|content| content.contains("new question after crash")),
+            "the new message still lands in the session"
+        );
+        assert_eq!(agent.session.token_length(), Some(250_000));
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            Some(250_000)
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_row_requeued_before_the_first_append_does_not_compact() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("final answer").ok("summary"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (ws, conv, mut agent) = compaction_agent(
+            "compaction_resume_before_append",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(&conv.id, &compactable_history(), Some(250_000)).await;
+        // A row drained for a turn interrupted before its frame landed, then returned to `queued`
+        // by a pause or handover without spending an attempt.
+        let first = fresh_message_batch(&ws, &conv, "interrupted in flight").await;
+        assert!(!first[0].resumed);
+        crate::agent_messages::requeue_running(&conv.id)
+            .await
+            .expect("requeue");
+        let batch = crate::agent_messages::drain(&conv.id).await.expect("drain");
+        assert!(batch[0].resumed);
+        assert_eq!(
+            batch[0].retry_count, 0,
+            "a planned requeue spends no attempt"
+        );
+
+        let answer = agent.run_turn(batch).await.expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            1,
+            "a requeued row is not a new incoming message"
+        );
+        assert_eq!(agent.session.token_length(), Some(250_000));
         assert_eq!(
             crate::session::store().get_token_length(&conv.id).await,
             Some(250_000)
@@ -3474,6 +3783,99 @@ mod tests {
             "old tool traffic and stale context are gone"
         );
         assert_eq!(agent.session.token_length(), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_resumed_row_absorbed_at_the_finish_boundary_does_not_compact() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_finish_boundary_resumed",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(&conv.id, &compactable_history(), None).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let usage = crate::ProviderUsage {
+            input_tokens: Some(crate::session::COMPACTION_THRESHOLD + 1),
+            output_tokens: Some(1),
+            ..crate::ProviderUsage::default()
+        };
+        let fake = Arc::new(
+            FakeProvider::new()
+                .hold_call(1, Arc::clone(&gate))
+                .response(crate::ChatResponse {
+                    text: Some("first answer".to_string()),
+                    usage: Some(usage),
+                    ..crate::ChatResponse::default()
+                })
+                .ok("final answer"),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        agent.session.init(&conv.id).await;
+
+        // A row interrupted before its frame landed is requeued while the answer call is in flight,
+        // so it is absorbed at the finish boundary as a resumed row.
+        let fake_for_inserter = Arc::clone(&fake);
+        let conv_id = conv.id.clone();
+        let ws_name = agent.workspace.name.clone();
+        let inserter = tokio::spawn(async move {
+            while fake_for_inserter
+                .request_fingerprints
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+            let conn = &crate::session::store().conn;
+            let tx = conn.begin_tx().await.unwrap();
+            let message = crate::agent_messages::NewMessage::new(
+                conv_id.clone(),
+                crate::agent_messages::SYSTEM,
+                "absorbed resumed".to_string(),
+            )
+            .workspace(ws_name)
+            .account(crate::users::ADMIN_USER_NAME)
+            .channel("gui");
+            crate::agent_messages::insert_tx(&tx, &message)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            crate::agent_messages::drain(&conv_id).await.unwrap();
+            crate::agent_messages::requeue_running(&conv_id)
+                .await
+                .unwrap();
+            gate.notify_one();
+        });
+
+        let answer = agent.llm_loop(0).await.expect("llm loop");
+        inserter.await.expect("inserter task");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
+        assert!(
+            !fake
+                .request_fingerprints
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|fingerprint| fingerprint.contains("summarize")),
+            "a resumed row absorbed at the finish boundary runs no summary request"
+        );
+        let history = agent.session.history();
+        assert!(
+            history
+                .iter()
+                .any(|message| message.content.contains("stale context")),
+            "the history stays uncompacted"
+        );
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::User && message.content.contains("absorbed resumed")
+        }));
     }
 
     #[tokio::test]

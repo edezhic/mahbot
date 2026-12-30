@@ -2843,6 +2843,7 @@ mod tests {
             answer: answer.map(str::to_string),
             reason: reason.map(str::to_string),
             retry_count: 0,
+            resumed: false,
             created_at: "2026-01-01T00:00:00Z".into(),
             updated_at: "2026-01-01T00:00:01Z".into(),
             finished_at: Some("2026-01-01T00:00:01Z".into()),

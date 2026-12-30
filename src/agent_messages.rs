@@ -98,6 +98,8 @@ pub(crate) struct AgentMessage {
     pub answer: Option<String>,
     pub reason: Option<String>,
     pub retry_count: i64,
+    /// Returned to `queued` after its work had already started — a resumed row, not a new message.
+    pub resumed: bool,
     pub created_at: String,
     pub updated_at: String,
     pub finished_at: Option<String>,
@@ -126,6 +128,7 @@ crate::columns! {
         ANSWER       => "answer",
         REASON       => "reason",
         RETRY_COUNT  => "retry_count",
+        RESUMED      => "resumed",
         CREATED_AT   => "created_at",
         UPDATED_AT   => "updated_at",
         FINISHED_AT  => "finished_at",
@@ -162,6 +165,7 @@ pub(crate) fn from_row(row: &Row) -> Result<AgentMessage> {
         answer: row.get(COL_AM_ANSWER)?,
         reason: row.get(COL_AM_REASON)?,
         retry_count: row.get(COL_AM_RETRY_COUNT)?,
+        resumed: row.get::<i64>(COL_AM_RESUMED)? != 0,
         created_at: row.get(COL_AM_CREATED_AT)?,
         updated_at: row.get(COL_AM_UPDATED_AT)?,
         finished_at: row.get(COL_AM_FINISHED_AT)?,
@@ -832,7 +836,8 @@ pub(crate) async fn drain(addressee: &str) -> Result<Vec<AgentMessage>> {
 }
 
 /// Return the `running` rows addressed to `addressee` to `queued` without growing `retry_count`
-/// (planned handover, pause, a turn ending without settling). Returns the ids moved.
+/// (planned handover, pause, a turn ending without settling), marking them `resumed`. Returns the
+/// ids moved.
 pub(crate) async fn requeue_running(addressee: &str) -> Result<Vec<i64>> {
     requeue_running_where(addressee, None).await
 }
@@ -853,7 +858,7 @@ async fn requeue_running_where(addressee: &str, workspace: Option<&str>) -> Resu
         Box::pin(async move {
             let rows = tx
                 .query(
-                    "UPDATE messages SET status = 'queued', updated_at = ?1, \
+                    "UPDATE messages SET status = 'queued', resumed = 1, updated_at = ?1, \
                          failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
                      WHERE addressee = ?2 AND status = 'running' \
                        AND (?3 IS NULL OR workspace = ?3 OR (workspace = '' AND EXISTS ( \
@@ -2336,7 +2341,8 @@ pub(crate) async fn sweep() -> Result<()> {
                     let changed = tx
                         .execute(
                             "UPDATE messages \
-                             SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1, \
+                             SET status = 'queued', resumed = 1, retry_count = retry_count + 1, \
+                                 updated_at = ?1, \
                                  failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
                              WHERE id = ?2 AND status = 'running'",
                             params![now.as_str(), id],
@@ -2871,7 +2877,7 @@ pub(crate) async fn requeue_failed_row(row_id: i64) -> Result<bool> {
             let changed = tx
                 .execute(
                     "UPDATE messages \
-                     SET status = 'queued', retry_count = retry_count + 1, updated_at = ?1, \
+                     SET status = 'queued', resumed = 1, retry_count = retry_count + 1, updated_at = ?1, \
                          finished_at = NULL, answer = NULL, reason = NULL, work = ?2, \
                          failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
                      WHERE id = ?3 AND status = 'failed' AND retry_count < 2",
@@ -3144,6 +3150,7 @@ mod tests {
             answer: None,
             reason: None,
             retry_count: 0,
+            resumed: false,
             created_at: String::new(),
             updated_at: String::new(),
             finished_at: None,
@@ -3335,7 +3342,12 @@ mod tests {
             .await
             .expect("read unfinished rows");
         assert_eq!(unfinished.len(), 2);
-        assert!(unfinished.iter().all(|row| row.status == Status::Queued));
+        assert!(
+            unfinished
+                .iter()
+                .all(|row| row.status == Status::Queued && row.resumed && row.retry_count == 0),
+            "a planned requeue marks the rows resumed without spending an attempt"
+        );
 
         remove_conversation(&conv.id).await;
     }
@@ -3385,6 +3397,44 @@ mod tests {
         );
 
         remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    async fn sweep_requeues_a_dead_running_row_as_resumed_and_counts_a_death() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conv = create_conversation(
+            Kind::RunAgent,
+            &format!("sweep_resume_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row_id = insert_message(
+            NewMessage::new(conv.id.clone(), SYSTEM, "work")
+                .request(false)
+                .workspace("ws_sweep")
+                .account(conv.account.clone()),
+        )
+        .await;
+        drain(&conv.id).await.expect("drain");
+        let conn = &crate::session::store().conn;
+        // Leave the message row without its conversation so the sweep's queued-wake has no loop
+        // to start: the row alone pins the requeue SQL.
+        conn.execute(
+            "DELETE FROM conversations WHERE id = ?1",
+            params![conv.id.as_str()],
+        )
+        .await
+        .expect("drop conversation");
+
+        sweep().await.expect("sweep");
+
+        let row = get(conn, row_id).await.unwrap().unwrap();
+        assert_eq!(row.status, Status::Queued);
+        assert!(row.resumed, "a dead row lifted by the sweep is resumed");
+        assert_eq!(row.retry_count, 1, "the sweep counts the death");
+        conn.execute("DELETE FROM messages WHERE id = ?1", params![row_id])
+            .await
+            .expect("delete the row");
     }
 
     #[tokio::test]
@@ -4454,6 +4504,7 @@ mod tests {
         let row = get(conn, row_id).await.unwrap().unwrap();
         assert_eq!(row.status, Status::Queued);
         assert_eq!(row.retry_count, 1);
+        assert!(row.resumed, "a requeued failed row is a resumed row");
         assert!(
             row.finished_at.is_none(),
             "an unfinished row has no finish time"
@@ -4777,6 +4828,7 @@ mod tests {
             answer: None,
             reason: None,
             retry_count: 0,
+            resumed: false,
             created_at: String::new(),
             updated_at: String::new(),
             finished_at: None,

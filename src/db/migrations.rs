@@ -66,7 +66,8 @@
 //!   and renames the old `cli` channel to `agents_api`; `122` adds the structured failure details
 //!   (`failure_class`, `failure_attempts`, `failure_error`) to `messages`; `123` adds
 //!   `media_objects`, the head's id-addressed media registry; `124` rewrites a legacy bare account
-//!   script grant as `custom:<script>`. Next id: `125`.
+//!   script grant as `custom:<script>`; `125` adds `messages.resumed`, marking a row returned to
+//!   `queued` after its work had already started. Next id: `126`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -866,6 +867,8 @@ CREATE TABLE IF NOT EXISTS usage_daily (
 ///   `failure_attempts`, `failure_error`).
 /// - `123` adds `media_objects`, the head's id-addressed media registry.
 /// - `124` rewrites a legacy bare account script grant as `custom:<script>`.
+/// - `125` adds `messages.resumed`, marking a row returned to `queued` after its work had already
+///   started.
 pub(crate) const MIGRATIONS: &[Migration] = &[
     Migration {
         id: "24",
@@ -1082,6 +1085,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         target: TargetDb::Core,
         body: MigrationBody::Rust(unify_account_grants),
     },
+    Migration {
+        id: "125",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_message_resumed),
+    },
 ];
 
 /// Apply the catalog to `conn` for one physical database. Each SQL entry's schema change and
@@ -1274,6 +1282,16 @@ fn add_message_failure_details(conn: &Connection) -> BoxFuture<'_, anyhow::Resul
         add_column_if_missing(conn, "messages", "failure_attempts", "INTEGER").await?;
         add_column_if_missing(conn, "messages", "failure_error", "TEXT").await
     })
+}
+/// Entry `125`: whether a message row was returned to `queued` after its work had already
+/// started — an interrupted row resumed, not a genuinely new incoming message.
+fn add_message_resumed(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(add_column_if_missing(
+        conn,
+        "messages",
+        "resumed",
+        "INTEGER NOT NULL DEFAULT 0",
+    ))
 }
 
 /// Entry `121`: when and on which commit the last successful discovery collected the workspace
@@ -6067,6 +6085,7 @@ mod tests {
                 "answer",
                 "reason",
                 "retry_count",
+                "resumed",
                 "created_at",
                 "updated_at",
                 "finished_at",
@@ -6386,9 +6405,9 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "122", "123", "124", "24", "79", "80", "81",
-                "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97", "98",
-                "99"
+                "117", "118", "119", "120", "121", "122", "123", "124", "125", "24", "79", "80",
+                "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97",
+                "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -10488,9 +10507,9 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         .await
         .expect("seed a pre-122 message row");
 
-        run_catalog(&conn, TargetDb::Core, &catalog_before(123))
+        run_catalog(&conn, TargetDb::Core, &catalog_before(126))
             .await
-            .expect("apply entry 122");
+            .expect("apply entry 122 and the entries after it");
 
         for column in ["failure_class", "failure_attempts", "failure_error"] {
             assert!(
@@ -10512,7 +10531,7 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         conn.execute("DELETE FROM schema_migrations WHERE id = '122'", ())
             .await
             .unwrap();
-        run_catalog(&conn, TargetDb::Core, &catalog_before(123))
+        run_catalog(&conn, TargetDb::Core, &catalog_before(126))
             .await
             .expect("a re-run is a no-op");
         let after = &conn
@@ -10525,6 +10544,75 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
         assert!(after.get::<Option<String>>(0).unwrap().is_none());
         assert!(after.get::<Option<i64>>(1).unwrap().is_none());
         assert!(after.get::<Option<String>>(2).unwrap().is_none());
+
+        let fresh = crate::db::open_with_schema(
+            &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::CONSOLIDATED_DB_NAME),
+            "",
+        )
+        .await
+        .expect("fresh store");
+        run_catalog(&fresh, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("fresh catalog");
+        assert_eq!(
+            column_shapes(&conn, "messages").await,
+            column_shapes(&fresh, "messages").await,
+            "the upgraded messages shape equals a fresh store's"
+        );
+    }
+
+    /// Entry `125`: `messages.resumed` defaults to zero on pre-existing rows, a re-run is a no-op,
+    /// and the upgraded shape matches a fresh store's.
+    #[tokio::test]
+    async fn entry_125_adds_message_resumed_defaulting_to_zero() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate125"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-125 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(125))
+            .await
+            .expect("seed the pre-125 catalog");
+        let now = crate::db::now();
+        conn.execute(
+            "INSERT INTO messages (addressee, sender, text, created_at, updated_at) \
+             VALUES ('conv', 'system', 'old', ?1, ?1)",
+            params![now.as_str()],
+        )
+        .await
+        .expect("seed a pre-125 message row");
+
+        run_catalog(&conn, TargetDb::Core, &catalog_before(126))
+            .await
+            .expect("apply entry 125");
+
+        assert!(column_exists(&conn, "messages", "resumed").await.unwrap());
+        let resumed = &conn
+            .query("SELECT resumed FROM messages WHERE text = 'old'", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(*resumed, 0, "a pre-existing row is not resumed");
+
+        conn.execute("DELETE FROM schema_migrations WHERE id = '125'", ())
+            .await
+            .unwrap();
+        run_catalog(&conn, TargetDb::Core, &catalog_before(126))
+            .await
+            .expect("a re-run is a no-op");
+        let after = conn
+            .query("SELECT resumed FROM messages WHERE text = 'old'", ())
+            .await
+            .unwrap()[0]
+            .get::<i64>(0)
+            .unwrap();
+        assert_eq!(after, 0);
 
         let fresh = crate::db::open_with_schema(
             &crate::db::store_db_path(&tmp.path().join("fresh"), crate::db::CONSOLIDATED_DB_NAME),

@@ -512,6 +512,7 @@ mod tests {
             answer: Some("the previous answer".to_string()),
             reason: None,
             retry_count: 0,
+            resumed: false,
             created_at: String::new(),
             updated_at: String::new(),
             finished_at: None,
