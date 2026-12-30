@@ -27,6 +27,8 @@ const RESEARCH_WORK_KEY: &str = "research";
 const STATE_VERSION: u32 = 1;
 /// Deep research allows two follow-up rounds after the initial one.
 const MAX_FOLLOW_UP_ROUNDS: usize = 2;
+/// A step-3 follow-up list carries at most this many entries.
+const MAX_FOLLOW_UPS: usize = 3;
 
 /// The stage of a deep research run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -160,20 +162,46 @@ struct ResearchFindings {
     note: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct FollowUpsDoc {
-    #[serde(default)]
     follow_ups: Vec<FollowUpEntry>,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Deserialize)]
 struct FollowUpEntry {
     #[serde(default)]
     id: Option<i64>,
-    #[serde(default)]
     question: String,
     #[serde(default)]
     worker: bool,
+}
+
+/// Strict conformance of a step-3 reply beyond the JSON shape serde enforces: at most
+/// [`MAX_FOLLOW_UPS`] entries and a non-empty question on each.
+fn validate_follow_ups(doc: &FollowUpsDoc) -> Result<(), String> {
+    if doc.follow_ups.len() > MAX_FOLLOW_UPS {
+        return Err(format!(
+            "expected at most {MAX_FOLLOW_UPS} follow-ups, got {}",
+            doc.follow_ups.len()
+        ));
+    }
+    if doc
+        .follow_ups
+        .iter()
+        .any(|entry| entry.question.trim().is_empty())
+    {
+        return Err("every follow-up needs a non-empty `question`".to_string());
+    }
+    Ok(())
+}
+
+/// One finding as every agenda renderer shows it: `text — source: src`, with its `[n]` position
+/// prepended when numbered. Callers add the `- ` bullet.
+fn finding_line(finding: &Finding, number: Option<usize>) -> String {
+    match number {
+        Some(number) => format!("[{number}] {} — source: {}", finding.text, finding.source),
+        None => format!("{} — source: {}", finding.text, finding.source),
+    }
 }
 
 fn plan_schema() -> Value {
@@ -267,6 +295,7 @@ async fn extract_pass<T: DeserializeOwned + Send>(
     ws_name: &str,
     purpose: &'static str,
     prompt: &str,
+    validate: &crate::ExtractionValidator<T>,
 ) -> anyhow::Result<T> {
     let _call = crate::agent::registry::NON_AGENT_CALLS.register();
     let mut request = crate::agent::chat_request(crate::Role::Analyst, None, Vec::new());
@@ -289,7 +318,7 @@ async fn extract_pass<T: DeserializeOwned + Send>(
         &messages,
         "",
         &request,
-        None,
+        Some(validate),
         Some(&crate::retry::RetryPolicy::extract()),
         crate::agent::extraction::Rules {
             feedback: true,
@@ -563,9 +592,7 @@ fn bullet_list(items: impl IntoIterator<Item = String>, empty: &str) -> String {
 /// A question's existing findings for the researcher prompt: `(none)` when empty.
 fn render_findings(findings: &[Finding]) -> String {
     bullet_list(
-        findings
-            .iter()
-            .map(|finding| format!("{} — source: {}", finding.text, finding.source)),
+        findings.iter().map(|finding| finding_line(finding, None)),
         "(none)",
     )
 }
@@ -584,16 +611,13 @@ fn push_agenda_item(out: &mut String, item: &AgendaItem, mut counter: Option<&mu
         let _ = writeln!(out, "Reason: {reason}");
     }
     for finding in &item.findings {
-        if let Some(counter) = counter.as_mut() {
+        let number = if let Some(counter) = counter.as_mut() {
             **counter += 1;
-            let _ = writeln!(
-                out,
-                "- [{}] {} — source: {}",
-                **counter, finding.text, finding.source
-            );
+            Some(**counter)
         } else {
-            let _ = writeln!(out, "- {} — source: {}", finding.text, finding.source);
-        }
+            None
+        };
+        let _ = writeln!(out, "- {}", finding_line(finding, number));
     }
 }
 
@@ -690,7 +714,7 @@ fn deterministic_report(state: &ResearchState) -> String {
         out.push_str(&item.question);
         out.push('\n');
         for finding in &item.findings {
-            let _ = write!(out, "\n- {} — source: {}", finding.text, finding.source);
+            let _ = write!(out, "\n- {}", finding_line(finding, None));
             sources.push(finding.source.clone());
         }
     }
@@ -861,7 +885,9 @@ async fn deep_follow_up(
     let ws_name = workspace_name(conv, row);
     let agenda = render_agenda(&state.agenda);
     let task = what_else_task(&row.text, &agenda);
-    match extract_pass::<FollowUpsDoc>(&ws_name, "research_follow_up", &task).await {
+    match extract_pass::<FollowUpsDoc>(&ws_name, "research_follow_up", &task, &validate_follow_ups)
+        .await
+    {
         Ok(doc) => {
             let queue = apply_follow_ups(state, doc);
             advance_after_follow_up(state, queue);
@@ -954,6 +980,49 @@ mod tests {
             id,
             question: question.to_string(),
             worker,
+        }
+    }
+
+    #[test]
+    fn follow_up_conformance_rejects_missing_or_malformed_shape() {
+        let empty: FollowUpsDoc =
+            serde_json::from_str(r#"{"follow_ups": []}"#).expect("a valid empty list");
+        assert!(empty.follow_ups.is_empty());
+        assert!(validate_follow_ups(&empty).is_ok());
+
+        let ok: FollowUpsDoc = serde_json::from_str(
+            r#"{"follow_ups": [{"question": "q?"}, {"id": null, "question": "q2?", "worker": true, "note": "extra"}], "extra": 1}"#,
+        )
+        .expect("extra keys neither hide nor break the required shape");
+        assert_eq!(ok.follow_ups.len(), 2);
+        assert_eq!(ok.follow_ups[0].id, None);
+        assert!(!ok.follow_ups[0].worker);
+        assert_eq!(ok.follow_ups[1].id, None);
+        assert!(ok.follow_ups[1].worker);
+        assert!(validate_follow_ups(&ok).is_ok());
+
+        for malformed in [
+            "{}",
+            r#"{"follow_up": []}"#,
+            r#"{"follow_ups": {}}"#,
+            r#"{"follow_ups": ["q?"]}"#,
+            r#"{"follow_ups": [{"id": 1}]}"#,
+            r#"{"follow_ups": [{"question": "q?", "id": "1"}]}"#,
+            r#"{"follow_ups": [{"question": "q?", "worker": "yes"}]}"#,
+        ] {
+            assert!(
+                serde_json::from_str::<FollowUpsDoc>(malformed).is_err(),
+                "accepted {malformed}"
+            );
+        }
+
+        for rejected in [
+            r#"{"follow_ups": [{"question": ""}]}"#,
+            r#"{"follow_ups": [{"question": "  "}]}"#,
+            r#"{"follow_ups": [{"question": "a"},{"question": "b"},{"question": "c"},{"question": "d"}]}"#,
+        ] {
+            let doc: FollowUpsDoc = serde_json::from_str(rejected).expect("shape parses");
+            assert!(validate_follow_ups(&doc).is_err(), "accepted {rejected}");
         }
     }
 
@@ -1690,6 +1759,7 @@ mod tests {
                 "every round slot is placed in the same tick"
             );
         }
+        let pre_round = state.clone();
 
         // Finish the first slot while the second is still queued: nothing is applied until both
         // settle.
@@ -1734,6 +1804,34 @@ mod tests {
         ] {
             assert_eq!(item.status, QuestionStatus::Answered);
             assert_eq!(item.findings.len(), 1, "each finding is applied once");
+            assert_eq!(item.findings[0].text, text);
+            assert_eq!(item.findings[0].source, source);
+        }
+
+        // A failed checkpoint write leaves the pre-round checkpoint in the DB and the sweep
+        // re-drives the tick from it: the same settled slots are joined again, yet their findings
+        // land on the agenda once.
+        save_checkpoint(row.id, row.work.as_ref(), RESEARCH_WORK_KEY, &pre_round)
+            .await
+            .unwrap();
+        let reloaded = agent_messages::get(conn, row.id).await.unwrap().unwrap();
+        let mut redriven = ResearchState::from_work(&reloaded.work).expect("pre-round checkpoint");
+        assert_eq!(redriven.stage, Stage::Research);
+        assert!(redriven.agenda.iter().all(|item| item.findings.is_empty()));
+
+        deep_research(&conv, &reloaded, &exec_dir, &mut redriven)
+            .await
+            .unwrap();
+        assert_eq!(redriven.stage, Stage::FollowUp);
+        for (item, text, source) in [
+            (&redriven.agenda[0], "alpha fact", "https://alpha"),
+            (&redriven.agenda[1], "beta fact", "https://beta"),
+        ] {
+            assert_eq!(
+                item.findings.len(),
+                1,
+                "the re-driven round adds no duplicate"
+            );
             assert_eq!(item.findings[0].text, text);
             assert_eq!(item.findings[0].source, source);
         }
@@ -1987,6 +2085,82 @@ mod tests {
             "{:?}",
             state.stop_reasons
         );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn malformed_follow_up_replies_fail_the_step_instead_of_closing_research() {
+        crate::util::test::init_test_stores().await;
+        let _policy =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        for (i, reply) in [
+            r#"{"follow_up": [{"question": "renamed key?"}]}"#,
+            r#"{"follow_ups": [{"id": 1}]}"#,
+            r#"{"follow_ups": [{"question": ""}]}"#,
+            r#"{"follow_ups": [{"question": "a"},{"question": "b"},{"question": "c"},{"question": "d"}]}"#,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let mut state = ResearchState::fresh();
+            state.stage = Stage::FollowUp;
+            state.round = 1;
+            state
+                .agenda
+                .push(agenda_item(1, "open?", QuestionStatus::Open));
+            let (conv, row) =
+                research_run_fixture(&state, &format!("follow-up-malformed-{i}")).await;
+
+            let fake = std::sync::Arc::new(
+                crate::util::test::FakeProvider::new()
+                    .ok(reply)
+                    .ok(reply)
+                    .ok(reply),
+            );
+            let _guard = crate::util::test::install_fake_provider(fake);
+
+            let outcome = deep_follow_up(&conv, &row, &mut state).await.unwrap();
+            assert!(matches!(outcome, Outcome::Pending));
+            assert_eq!(state.stage, Stage::Synthesis, "accepted {reply}");
+            assert_eq!(state.agenda.len(), 1, "no follow-up was applied: {reply}");
+            assert_eq!(state.agenda[0].question, "open?", "agenda changed: {reply}");
+            assert!(state.queue.is_empty(), "{reply}");
+            assert_eq!(state.stop_reasons.len(), 1, "{reply}");
+            assert!(
+                state.stop_reasons[0].starts_with("what-else-to-research failed:"),
+                "{:?}",
+                state.stop_reasons
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_valid_empty_follow_up_list_closes_research_without_degrading() {
+        crate::util::test::init_test_stores().await;
+        let _policy =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let mut state = ResearchState::fresh();
+        state.stage = Stage::FollowUp;
+        state.round = 1;
+        state
+            .agenda
+            .push(agenda_item(1, "open?", QuestionStatus::Open));
+        let (conv, row) = research_run_fixture(&state, "follow-up-sufficient").await;
+
+        let fake = std::sync::Arc::new(
+            crate::util::test::FakeProvider::new()
+                .ok(r#"{"follow_ups": [], "note": "extra keys are tolerated"}"#),
+        );
+        let _guard = crate::util::test::install_fake_provider(fake.clone());
+
+        let outcome = deep_follow_up(&conv, &row, &mut state).await.unwrap();
+        assert!(matches!(outcome, Outcome::Pending));
+        assert_eq!(state.stage, Stage::Synthesis);
+        assert!(state.stop_reasons.is_empty());
+        assert_eq!(state.agenda[0].status, QuestionStatus::Unresolved);
+        assert_eq!(state.agenda[0].reason.as_deref(), Some("not investigated"));
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 1);
     }
 
     #[tokio::test]

@@ -377,7 +377,7 @@ pub(crate) fn action_entry_schema(
     })
 }
 
-/// Prefix of a failed tool result — shared so the research wrap-up checks the marker this produces.
+/// Prefix of a failed tool result — the marker `format_tool_failure_feedback` opens with.
 pub(crate) const TOOL_FAILURE_MARKER: &str = "Tool call failed.";
 
 /// Character cap for the argument preview inside the failure envelope.

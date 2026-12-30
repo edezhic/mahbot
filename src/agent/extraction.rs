@@ -181,7 +181,7 @@ pub(crate) async fn retry_extract_structured_with<T: DeserializeOwned>(
                             Err(e) => (
                                 FailureClass::Parse,
                                 format!("failed to parse extracted JSON: {e}"),
-                                "the reply was not valid JSON".to_string(),
+                                format!("the reply was not valid JSON or wrong shape: {e}"),
                             ),
                         }
                     } else {
