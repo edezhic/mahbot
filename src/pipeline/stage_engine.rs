@@ -1207,12 +1207,10 @@ pub(crate) async fn sweep_death(row: &AgentMessage, reason: &str) -> anyhow::Res
         agent_messages::settle_cleanups().await;
         return Ok(());
     }
-    let phase: TicketPhase = row
+    let phase = row
         .work
         .as_ref()
-        .and_then(|work| work.get("phase"))
-        .and_then(serde_json::Value::as_str)
-        .and_then(|phase| phase.parse().ok())
+        .and_then(board::phase_from_work)
         .unwrap_or(TicketPhase::InDevelopment);
     let ws_name = if conversation.workspace.is_empty() {
         row.workspace.clone()
@@ -1297,6 +1295,20 @@ async fn stage_death_tx(
         .account(admin);
     agent_messages::insert_tx(tx, &notice_msg).await?;
     Ok((true, stopped))
+}
+
+/// The comment rows of a transition: one row for a non-empty comment, none otherwise (the
+/// emptiness check is exact, not trimmed).
+fn one_comment<'a>(
+    role: &'a str,
+    role_name: Option<&'a str>,
+    comment: &'a str,
+) -> Vec<(&'a str, Option<&'a str>, &'a str)> {
+    if comment.is_empty() {
+        Vec::new()
+    } else {
+        vec![(role, role_name, comment)]
+    }
 }
 
 /// Complete the stage row and apply the ticket transition in ONE transaction: a crash cannot
@@ -1633,11 +1645,7 @@ async fn advance_analysis(
     } else {
         comment.clone()
     };
-    let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
-        Vec::new()
-    } else {
-        vec![(analysis::STAGE, None, comment.as_str())]
-    };
+    let comments = one_comment(analysis::STAGE, None, comment.as_str());
     settle_and_transition(
         stage_row_id,
         &ticket,
@@ -1679,15 +1687,11 @@ async fn consolidate_and_advance(
                 .collect::<Vec<_>>()
                 .join("\n\n");
             let role_name = staffing_role_name(plan, "engineer", crate::Role::Engineer.as_str());
-            let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
-                Vec::new()
-            } else {
-                vec![(
-                    crate::Role::Engineer.as_str(),
-                    role_name.as_deref(),
-                    comment.as_str(),
-                )]
-            };
+            let comments = one_comment(
+                crate::Role::Engineer.as_str(),
+                role_name.as_deref(),
+                comment.as_str(),
+            );
             settle_and_transition(
                 stage_row_id,
                 &ticket,
@@ -1772,11 +1776,8 @@ async fn consolidate_and_advance(
                 None => false,
             };
             let applied = if all_pass && commands_passed {
-                let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![(verification::STAGE, role_name.as_deref(), comment.as_str())]
-                };
+                let comments =
+                    one_comment(verification::STAGE, role_name.as_deref(), comment.as_str());
                 settle_and_transition(
                     stage_row_id,
                     &ticket,
@@ -1839,11 +1840,7 @@ async fn consolidate_and_advance(
             };
             if verdict.pass {
                 let comment = sanitation::pass_comment(&verdict);
-                let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![(sanitation::STAGE, None, comment.as_str())]
-                };
+                let comments = one_comment(sanitation::STAGE, None, comment.as_str());
                 complete_sanitation(stage_row_id, &ticket, ws_name, &comments, &comment).await?;
             } else {
                 let comment = sanitation::failed_comment(&verdict);
@@ -1964,10 +1961,7 @@ async fn bounce(
             &crate::prompt::load_prompt("pipeline/bounce_breaker.md"),
             &[("{{max}}", &max.to_string())],
         );
-        let mut comments: Vec<(&str, Option<&str>, &str)> = Vec::new();
-        if !comment.is_empty() {
-            comments.push((comment_role, role_name, comment));
-        }
+        let mut comments = one_comment(comment_role, role_name, comment);
         comments.push((crate::agent::role::SYSTEM_ROLE, None, trip.as_str()));
         return settle_and_transition(
             stage_row_id,
@@ -1983,11 +1977,7 @@ async fn bounce(
         )
         .await;
     }
-    let comments: Vec<(&str, Option<&str>, &str)> = if comment.is_empty() {
-        Vec::new()
-    } else {
-        vec![(comment_role, role_name, comment)]
-    };
+    let comments = one_comment(comment_role, role_name, comment);
     settle_and_transition(
         stage_row_id,
         ticket,

@@ -2267,7 +2267,7 @@ pub(crate) async fn awaiting_slot_conversations_tx(
 }
 
 /// The phase a stage row's `work` plan names.
-fn phase_from_work(work: &serde_json::Value) -> Option<TicketPhase> {
+pub(crate) fn phase_from_work(work: &serde_json::Value) -> Option<TicketPhase> {
     work.get("phase")
         .and_then(serde_json::Value::as_str)
         .and_then(|phase| phase.parse().ok())
@@ -2425,10 +2425,7 @@ pub(crate) async fn transition_notice_blocks(
     breaker_trip: bool,
 ) -> Option<Vec<String>> {
     let bounce_count = bounce_warning_mark(ticket.bounce_count, increment_bounce);
-    let notify = matches!(
-        target,
-        TicketPhase::Planning | TicketPhase::Done | TicketPhase::Failed
-    ) || bounce_count.is_some();
+    let notify = carries_header(target) || bounce_count.is_some();
     if !notify || crate::session::SESSIONS.get().is_none() {
         return None;
     }
@@ -2604,7 +2601,8 @@ fn envelope_body(blocks: &[String]) -> String {
 }
 
 /// Whether a transition's notification carries the ticket header — the transition line, separator
-/// and the ticket's id, title and new phase. Keyed on the target phase.
+/// and the ticket's id, title and new phase. Keyed on the target phase; also decides which
+/// transitions wake the Manager, so changing the set changes both.
 fn carries_header(target: TicketPhase) -> bool {
     matches!(
         target,
