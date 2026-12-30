@@ -2557,6 +2557,9 @@ mod tests {
             workspace: "jobsearch".to_string(),
             ticket: Some("job-1".to_string()),
             activity: "shell".to_string(),
+            activity_label: None,
+            running_tool: Some("shell".to_string()),
+            round_started_at: Some((now - chrono::Duration::seconds(5)).to_rfc3339()),
             started_at: (now - chrono::Duration::seconds(90)).to_rfc3339(),
         };
         let tool = render_tool_listing(std::slice::from_ref(&entry), now);

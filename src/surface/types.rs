@@ -384,6 +384,15 @@ pub struct ActiveAgent {
     pub workspace: String,
     pub ticket: Option<String>,
     pub activity: String,
+    /// Explicit live activity label for a non-tool LLM phase, when one is set.
+    #[serde(default)]
+    pub activity_label: Option<String>,
+    /// The tool executing right now in the current round, if one is.
+    #[serde(default)]
+    pub running_tool: Option<String>,
+    /// RFC 3339 start of the current round; `None` when no round is in progress.
+    #[serde(default)]
+    pub round_started_at: Option<String>,
     /// RFC 3339 start time; consumers derive elapsed time from it.
     pub started_at: String,
 }
@@ -397,6 +406,15 @@ impl ActiveAgent {
     ) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(&self.started_at)
             .map_or(now, |started| started.with_timezone(&chrono::Utc))
+    }
+
+    /// The current round's start as UTC; `None` when absent or unreadable.
+    #[must_use]
+    pub fn round_started_at_utc(&self) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.round_started_at
+            .as_deref()
+            .and_then(|raw| chrono::DateTime::parse_from_rfc3339(raw).ok())
+            .map(|started| started.with_timezone(&chrono::Utc))
     }
 }
 

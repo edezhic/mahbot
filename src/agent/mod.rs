@@ -693,6 +693,30 @@ impl Agent {
         )
     }
 
+    /// Publish the start of the current round to the live listing.
+    fn round_started(&self) {
+        crate::agent::registry::AGENT_REGISTRY.round_started(&self.agent_id, self.generation);
+    }
+
+    /// Publish the tool currently executing in the current round.
+    fn round_tool_started(&self, tool: &str) {
+        crate::agent::registry::AGENT_REGISTRY.round_tool_started(
+            &self.agent_id,
+            self.generation,
+            tool,
+        );
+    }
+
+    /// Clear the executing tool after the round's tools have finished.
+    fn round_tool_finished(&self) {
+        crate::agent::registry::AGENT_REGISTRY.round_tool_finished(&self.agent_id, self.generation);
+    }
+
+    /// Clear the current round from the live listing.
+    fn round_finished(&self) {
+        crate::agent::registry::AGENT_REGISTRY.round_finished(&self.agent_id, self.generation);
+    }
+
     /// Run a complete agent turn over the rows already drained for this conversation.
     pub(crate) async fn run_turn(
         &mut self,
@@ -791,6 +815,7 @@ impl Agent {
             }
             result = self.llm_loop(midrun_cooldown) => result,
         };
+        self.round_finished();
 
         // Always finalize, even on global shutdown: persist progress.
         if let Err(e) = self.finalize_session().await {
@@ -1106,6 +1131,8 @@ impl Agent {
         let mut tool_rounds = 0usize;
         let mut midrun_compaction_cooldown = initial_cooldown;
         let mut first_call_notified = false;
+        // A retry/repair `continue` keeps the round that is already running.
+        let mut round_active = false;
         loop {
             if self.is_cancelled() {
                 anyhow::bail!("Agent cancelled");
@@ -1135,6 +1162,12 @@ impl Agent {
                 .await
             {
                 tool_rounds = 0;
+            }
+
+            // The round begins with its model call, after the boundary compaction above.
+            if !round_active {
+                self.round_started();
+                round_active = true;
             }
 
             // Leader-stagger signal: fired after the FIRST LLM call completes, success or failure —
@@ -1172,6 +1205,8 @@ impl Agent {
 
             if tool_calls.is_empty() {
                 self.session.push_assistant(history_content);
+                self.round_finished();
+                round_active = false;
                 if let Some(answer) = self.finish_boundary(display_text).await? {
                     return Ok(answer);
                 }
@@ -1201,6 +1236,8 @@ impl Agent {
             let sleep_ended = all_outcomes.iter().any(|o| o.success && o.ends_turn);
 
             self.commit_tool_results(&tool_calls, all_outcomes).await?;
+            self.round_finished();
+            round_active = false;
 
             // Sleep stop: a successful `sleep` ends the run gracefully AFTER this round — every
             // result above is committed. `sleep` is ordinary completion: the finish boundary still
@@ -1221,15 +1258,23 @@ impl Agent {
 
     /// Execute a batch of tool calls: every call starts at the same time.
     async fn execute_tool_group(&self, tool_calls: &[ToolCall]) -> Vec<ToolExecutionOutcome> {
-        self.in_tool_context(async {
-            futures_util::future::join_all(
-                tool_calls
-                    .iter()
-                    .map(|call| self.execute_tool(&call.name, call.arguments.clone())),
-            )
-            .await
-        })
-        .await
+        if let Some(call) = tool_calls.last() {
+            self.round_tool_started(&call.name);
+        }
+        let outcomes = self
+            .in_tool_context(async {
+                futures_util::future::join_all(
+                    tool_calls
+                        .iter()
+                        .map(|call| self.execute_tool(&call.name, call.arguments.clone())),
+                )
+                .await
+            })
+            .await;
+        if !tool_calls.is_empty() {
+            self.round_tool_finished();
+        }
+        outcomes
     }
 
     /// Execute one tool round under the sleep-delivery guard: with a rejection active, every

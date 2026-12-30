@@ -63,6 +63,9 @@ pub(crate) async fn list(viewer: &Conversation) -> Result<Vec<ActiveAgent>> {
             workspace: handle.workspace_name.clone(),
             ticket,
             activity: crate::agent::live_state::action_label(&handle),
+            activity_label: handle.activity,
+            running_tool: handle.running_tool,
+            round_started_at: handle.round_started_at.map(|time| time.to_rfc3339()),
             started_at: handle.started_at.to_rfc3339(),
         });
     }

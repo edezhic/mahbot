@@ -868,6 +868,8 @@ mod tests {
             generation: 1,
             activity: None,
             activity_since: None,
+            round_started_at: None,
+            running_tool: None,
         }
     }
 

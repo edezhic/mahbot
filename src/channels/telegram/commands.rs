@@ -388,7 +388,8 @@ fn telegram_scope(entry: &ActiveAgent, managed_workspaces: &HashSet<String>) -> 
     "?".to_string()
 }
 
-/// The Telegram `/agents` reply: role icon, branch, scope, elapsed time and current tool.
+/// The Telegram `/agents` reply: role icon, branch, scope, run elapsed time, current tool/activity
+/// label and, while a round is in progress, its elapsed time.
 fn render_telegram_listing(
     entries: &[ActiveAgent],
     now: DateTime<Utc>,
@@ -409,13 +410,26 @@ fn render_telegram_listing(
         let scope = telegram_scope(entry, managed_workspaces);
         let started = entry.started_at_or(now);
         let elapsed = crate::util::format_elapsed(now, started);
-        let activity = entry.activity.trim();
-        let tool = if activity.is_empty() || activity == crate::agent::live_state::WORKING {
-            TELEGRAM_NO_TOOL
-        } else {
-            activity
-        };
+        let activity_label = entry
+            .activity_label
+            .as_deref()
+            .map(str::trim)
+            .filter(|label| !label.is_empty());
+        let tool = activity_label
+            .or_else(|| {
+                entry
+                    .running_tool
+                    .as_deref()
+                    .filter(|tool| !tool.is_empty())
+            })
+            .unwrap_or(TELEGRAM_NO_TOOL);
         let _ = write!(line, " for {scope} ({elapsed}) - {tool}");
+        if activity_label.is_none()
+            && let Some(round_started) = entry.round_started_at_utc()
+        {
+            let round_elapsed = crate::util::format_elapsed(now, round_started);
+            let _ = write!(line, " ({round_elapsed})");
+        }
         lines.push(line);
     }
     lines.join("\n")
@@ -436,6 +450,9 @@ mod tests {
             workspace: String::new(),
             ticket: None,
             activity: "shell".to_string(),
+            activity_label: None,
+            running_tool: Some("shell".to_string()),
+            round_started_at: Some((now - chrono::Duration::seconds(5)).to_rfc3339()),
             started_at: (now - chrono::Duration::seconds(5)).to_rfc3339(),
         }
     }
@@ -455,55 +472,78 @@ mod tests {
         branch.branch = Some("my-branch".to_string());
         branch.workspace = "personal:admin".to_string();
         branch.started_at = (now - chrono::Duration::seconds(12)).to_rfc3339();
+        branch.round_started_at = Some((now - chrono::Duration::seconds(3)).to_rfc3339());
         entries.push(branch);
 
         let mut ticket = entry("analyst", now);
         ticket.workspace = "mahbot_peers".to_string();
         ticket.ticket = Some("mahbot_peers-354".to_string());
         ticket.started_at = (now - chrono::Duration::seconds(12 * 60 + 18)).to_rfc3339();
+        ticket.round_started_at = Some((now - chrono::Duration::seconds(65)).to_rfc3339());
         entries.push(ticket);
 
         let mut managed = entry("worker", now);
         managed.workspace = "mahbot_docs".to_string();
         managed.activity = "working".to_string();
+        managed.running_tool = None;
         entries.push(managed);
 
         let mut custom = entry("myrole", now);
         custom.branch = Some("custom-branch".to_string());
         custom.workspace = "personal:admin".to_string();
         custom.activity = "compacting".to_string();
+        custom.activity_label = Some("compacting".to_string());
+        custom.running_tool = None;
         entries.push(custom);
 
         let mut empty = entry("assistant", now);
         empty.activity = "waiting for its ordered work".to_string();
+        empty.activity_label = Some("waiting for its ordered work".to_string());
+        empty.running_tool = None;
         entries.push(empty);
 
         let mut legacy = entry("legacy", now);
         legacy.workspace = "dir-scratch-abc".to_string();
         legacy.activity = String::new();
+        legacy.running_tool = None;
+        legacy.round_started_at = None;
         entries.push(legacy);
 
         let mut custom_path = entry("worker", now);
         custom_path.workspace = "/tmp/scratch".to_string();
+        custom_path.round_started_at = Some(now.to_rfc3339());
         entries.push(custom_path);
 
         let listing = render_telegram_listing(&entries, now, &managed_workspaces);
         assert_eq!(
             listing,
             [
-                "🛠️ my-branch for admin (12s) - shell",
-                "🔬 for mahbot_peers-354 (12m 18s) - shell",
-                "⚙️ for mahbot_docs (5s) - clanking",
+                "🛠️ my-branch for admin (12s) - shell (3s)",
+                "🔬 for mahbot_peers-354 (12m 18s) - shell (1m 05s)",
+                "⚙️ for mahbot_docs (5s) - clanking (5s)",
                 "myrole custom-branch for admin (5s) - compacting",
                 "🤖 for ? (5s) - waiting for its ordered work",
                 "legacy for dir-scratch-abc (5s) - clanking",
-                "⚙️ for /tmp/scratch (5s) - shell",
+                "⚙️ for /tmp/scratch (5s) - shell (0s)",
             ]
             .join("\n")
         );
         assert_eq!(
             render_telegram_listing(&[], now, &managed_workspaces),
             "No active agents."
+        );
+    }
+
+    #[test]
+    fn telegram_listing_omits_an_unreadable_round_start() {
+        let now = DateTime::parse_from_rfc3339("2026-12-27T00:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let mut entry = entry("worker", now);
+        entry.round_started_at = Some("not-a-timestamp".to_string());
+        assert_eq!(
+            render_telegram_listing(&[entry], now, &HashSet::new()),
+            "⚙️ for ? (5s) - shell"
         );
     }
 

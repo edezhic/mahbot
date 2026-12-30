@@ -64,6 +64,11 @@ pub(crate) struct AgentHandle {
     pub activity: Option<String>,
     /// When the live activity label was set — the label's own freshness.
     pub activity_since: Option<DateTime<Utc>>,
+    /// When the current round — its model call plus any tool execution — began, if one is in
+    /// progress.
+    pub round_started_at: Option<DateTime<Utc>>,
+    /// The tool executing right now in the current round, if one is.
+    pub running_tool: Option<String>,
 }
 
 /// The caller's identity for the warning row a tool makes about itself.
@@ -150,6 +155,8 @@ impl AgentRegistry {
             generation,
             activity: None,
             activity_since: None,
+            round_started_at: None,
+            running_tool: None,
         };
         let transcript = Arc::new(ArcSwap::from_pointee(TranscriptSnapshot::default()));
         let replaced_stop = {
@@ -215,6 +222,36 @@ impl AgentRegistry {
         self.update_live(agent_id, generation, |run| {
             run.handle.activity = None;
             run.handle.activity_since = None;
+        });
+    }
+
+    /// Mark the start of the agent's current round, whose model call begins now.
+    pub(crate) fn round_started(&self, agent_id: &str, generation: u64) {
+        self.update_live(agent_id, generation, |run| {
+            run.handle.round_started_at = Some(Utc::now());
+            run.handle.running_tool = None;
+        });
+    }
+
+    /// Mark `tool` as executing in the current round.
+    pub(crate) fn round_tool_started(&self, agent_id: &str, generation: u64, tool: &str) {
+        self.update_live(agent_id, generation, |run| {
+            run.handle.running_tool = Some(tool.to_string());
+        });
+    }
+
+    /// Clear the executing tool once the round's tools have finished.
+    pub(crate) fn round_tool_finished(&self, agent_id: &str, generation: u64) {
+        self.update_live(agent_id, generation, |run| {
+            run.handle.running_tool = None;
+        });
+    }
+
+    /// Clear the current round — a turn end leaves no round in progress.
+    pub(crate) fn round_finished(&self, agent_id: &str, generation: u64) {
+        self.update_live(agent_id, generation, |run| {
+            run.handle.round_started_at = None;
+            run.handle.running_tool = None;
         });
     }
 
@@ -543,6 +580,31 @@ mod tests {
         let _stale = registry.activity_started("reg-stale-activity", old_generation, "stale");
         let _live = registry.activity_started("reg-stale-activity", new_generation, "live");
         assert_eq!(registry.list()[0].activity.as_deref(), Some("live"));
+    }
+
+    #[test]
+    fn round_state_tracks_the_running_tool_and_clears_on_finish() {
+        let registry = AgentRegistry::default();
+        let (generation, _stop) = register_one(&registry, "reg-round");
+        registry.round_started("reg-round", generation);
+        let listed = registry.list();
+        assert!(listed[0].round_started_at.is_some());
+        assert!(listed[0].running_tool.is_none());
+
+        registry.round_tool_started("reg-round", generation, "shell");
+        let listed = registry.list();
+        assert_eq!(listed[0].running_tool.as_deref(), Some("shell"));
+        assert!(listed[0].round_started_at.is_some());
+
+        registry.round_tool_finished("reg-round", generation);
+        let listed = registry.list();
+        assert!(listed[0].running_tool.is_none());
+        assert!(listed[0].round_started_at.is_some());
+
+        registry.round_finished("reg-round", generation);
+        let listed = registry.list();
+        assert!(listed[0].round_started_at.is_none());
+        assert!(listed[0].running_tool.is_none());
     }
 
     #[test]

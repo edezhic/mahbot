@@ -2653,6 +2653,9 @@ mod tests {
             workspace: "ws".to_string(),
             ticket: None,
             activity: String::new(),
+            activity_label: None,
+            running_tool: None,
+            round_started_at: None,
             started_at: "2026-01-01T00:00:00Z".to_string(),
         };
         let mut dash = ready_dashboard();
