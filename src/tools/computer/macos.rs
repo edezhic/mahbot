@@ -20,7 +20,8 @@
 //! retained AX window element ([`HELD_WINDOWS`]) — so a stored id resolves to that very window, and
 //! a closed one fails as `surface-gone`; an app target is the application's own focused window.
 //! Stills are matched to ScreenCaptureKit's list by owning process and frame (`find_sc_window`),
-//! never by title, and a minimized window is refused wherever its frame would be reported or used.
+//! with a title only breaking a frame tie or falling back among the app's windows; a minimized
+//! window is refused for `observe`, a still and coordinate input, while listings still include it.
 //! Order comes from the compositor's list and what lies under a point from the system's hit test
 //! ([`window_at_point`]), not from comparing frames; a window on a Space no display shows is
 //! refused ([`off_active_desktop`], [`core::other_desktop`]). Input pinned to a window is raised
@@ -1954,8 +1955,7 @@ fn surface_geometry_blocking(
     if matches!(target, TargetSpec::Screen) {
         return screen_surface();
     }
-    // Coordinate input maps points through this frame: a pre-minimization frame is refused here
-    // too.
+    // Coordinate input maps points through this frame: a minimized window is refused here too.
     let (window, app) = resolve_window(target, budget)?;
     budget.check()?;
     let label = resolved_surface_label(target, &app, window_title(&window).as_deref())?;
@@ -2299,9 +2299,8 @@ fn capture_filter_to_rgba(
     let (px_w, px_h) = core::capture_size("the target", px_w, px_h)?;
     let (px_w, px_h) = (px_w as usize, px_h as usize);
     let config = unsafe { SCStreamConfiguration::new() };
-    // SAFETY: the config setters are ObjC messages against a live object. No source rect is set:
-    // SCK interprets one filter-locally and would crop off-content, so `core::crop_rgba` crops
-    // instead.
+    // SAFETY: the config setters are ObjC messages against a live object. No source rect is set;
+    // the returned image is converted directly by `capture_image_to_rgba`.
     unsafe {
         config.setWidth(px_w);
         config.setHeight(px_h);
@@ -2383,7 +2382,8 @@ fn capture_image_to_rgba(
     Capture::from_pixels(budget, "a captured frame", px_w, px_h, pixels)
 }
 
-/// The ScreenCaptureKit window an AX window matches: owning process and frame, never a title.
+/// The ScreenCaptureKit window an AX window matches: owning process and frame first, with the
+/// title only breaking a frame tie or falling back among the app's windows.
 fn find_sc_window(
     content: &SCShareableContent,
     pid: u32,
