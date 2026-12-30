@@ -254,8 +254,8 @@ impl Session {
         self.provider.as_ref()
     }
 
-    /// Record the conversation's provider. The in-memory value advances only when the metadata row
-    /// took it, so a write that landed nowhere is retried by the next model call.
+    /// Record the conversation's provider. The in-memory value advances only when the store
+    /// recorded it: `Ok(false)` means the conversation does not exist and nothing was written.
     pub(crate) async fn set_provider(
         &mut self,
         agent_id: &str,

@@ -762,7 +762,8 @@ impl SessionStore {
         None
     }
 
-    /// Record the conversation's provider; returns whether the row took it.
+    /// Record the conversation's provider. `Ok(false)` only when the conversation does not exist
+    /// (nothing written); a write failure is an error.
     pub(crate) async fn set_provider(
         &self,
         agent_id: &str,
@@ -882,6 +883,8 @@ impl SessionStore {
             .and_then(|value| u64::try_from(value).ok())
     }
 
+    /// Upsert one `session_metadata` column. `Ok(false)` only when the conversation does not
+    /// exist (nothing written); `Ok(true)` when the value was recorded (row updated or created).
     async fn set_metadata_value(
         &self,
         agent_id: &str,
@@ -896,29 +899,8 @@ impl SessionStore {
                 if !conversation_exists_tx(tx, &agent_id).await? {
                     return Ok(false);
                 }
-                let before = tx
-                    .execute(
-                        &format!(
-                            "UPDATE session_metadata SET {} = ?1 WHERE agent_id = ?2",
-                            column.as_str()
-                        ),
-                        params![value.clone(), agent_id.as_str()],
-                    )
-                    .await?;
-                if before > 0 {
-                    return Ok(true);
-                }
-                let now = db::now();
-                tx.execute(
-                    &format!(
-                        "INSERT INTO session_metadata (agent_id, last_activity, {}) \
-                         VALUES (?1, ?2, ?3) ON CONFLICT(agent_id) DO NOTHING",
-                        column.as_str()
-                    ),
-                    params![agent_id.as_str(), now.as_str(), value],
-                )
-                .await?;
-                Ok(false)
+                set_metadata_value_in_tx(tx, &agent_id, column, value).await?;
+                Ok(true)
             })
         })
         .await
@@ -1566,6 +1548,32 @@ mod tests {
             "the pin stays stored"
         );
         store.delete(&agent_id).await.expect("cleanup");
+    }
+
+    #[tokio::test]
+    async fn set_provider_creates_a_missing_metadata_row_and_reports_true() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let store = crate::session::store();
+        let agent_id = seed_conversation().await;
+        let pin = crate::providers::selection::StoredProvider {
+            model: format!("session-pin-insert/{}", crate::generate_id()),
+            provider: "first".to_string(),
+        };
+        assert!(
+            store
+                .set_provider(&agent_id, Some(&pin))
+                .await
+                .expect("insert provider")
+        );
+        assert_eq!(store.get_provider(&agent_id).await, Some(pin));
+        store.delete(&agent_id).await.expect("cleanup");
+        let missing = format!("session_missing_{}", crate::generate_id());
+        assert!(
+            !store
+                .set_provider(&missing, None)
+                .await
+                .expect("missing conversation")
+        );
     }
 
     #[tokio::test]

@@ -1810,8 +1810,8 @@ impl Agent {
     }
 
     /// Keep the conversation's stored provider in step with the run's, writing only when it
-    /// changed. Fail- soft: a failed write costs the next run a re-selection, never this run its
-    /// provider.
+    /// changed. Fail-soft: a write the store did not record leaves the in-memory pin unchanged so
+    /// the next call retries, never costs this run its provider.
     async fn persist_provider(&mut self) {
         let stored = self.provider.stored();
         if stored.as_ref() == self.session.provider() {
