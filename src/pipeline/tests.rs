@@ -85,6 +85,80 @@ async fn claim_queued_blocked_by_failed_sibling_until_cancelled() {
     );
 }
 
+/// A stage whose own slot names a custom role the store could not read holds its queued claim and
+/// places no new pass; once the role resolves both run.
+#[tokio::test]
+async fn waiting_role_holds_the_queued_claim_and_pass_placement() {
+    let _guard = crate::util::test::lock_and_init_test_stores().await;
+    let suffix = crate::generate_id();
+    let ws_name = format!("waiting_gate_ws_{suffix}");
+    let ws = create_test_workspace("/tmp/waiting_gate_ws", &ws_name).await;
+
+    let bad = format!("waitingrole{suffix}");
+    crate::custom_role::create(
+        &bad,
+        "own instructions",
+        &[],
+        crate::custom_role::CustomRoleBehavior::OneOff,
+    )
+    .await
+    .expect("create custom role");
+    crate::custom_role::store()
+        .conn
+        .execute(
+            "UPDATE custom_roles SET behavior = 'broken' WHERE name = ?1",
+            crate::db::params![bad.clone()],
+        )
+        .await
+        .expect("corrupt custom role row");
+
+    let blocked = Profile::resolve(Some(&format!(
+        r#"{{"roles":{{"in_development":"{bad}"}},"criteria":{{}}}}"#
+    )))
+    .expect("legal profile");
+    let blocked = crate::workspace_profile::StageStaffing::resolve(&blocked).await;
+    let store = crate::pipeline::board::store();
+    let queued = make_ticket(store, &ws, "Queued", TicketPhase::Queued).await;
+
+    super::run_claim_pipeline(&ws, &blocked).await;
+    assert_eq!(
+        expect_ticket_phase(store, &queued).await,
+        TicketPhase::Queued,
+        "a waiting development role holds the queued claim"
+    );
+
+    let resolved = Profile::default();
+    let resolved = crate::workspace_profile::StageStaffing::resolve(&resolved).await;
+    super::run_claim_pipeline(&ws, &resolved).await;
+    assert_eq!(
+        expect_ticket_phase(store, &queued).await,
+        TicketPhase::InDevelopment,
+        "once the role resolves the queued ticket claims"
+    );
+
+    let dev = make_ticket(store, &ws, "Dev", TicketPhase::InDevelopment).await;
+    super::dispatch_working_phases(&ws, &blocked).await;
+    for ticket in [&queued, &dev] {
+        let pass_rows = store
+            .conn
+            .query_map_strict(
+                "SELECT COUNT(*) FROM messages WHERE addressee IN ( \
+                     SELECT id FROM conversations WHERE kind = 'stage' AND ticket = ?1)",
+                crate::db::params![ticket.as_str()],
+                |row| row.get::<i64>(0),
+            )
+            .await
+            .unwrap()
+            .into_iter()
+            .next()
+            .unwrap_or(0);
+        assert_eq!(
+            pass_rows, 0,
+            "a waiting development role places no stage pass"
+        );
+    }
+}
+
 /// A finished ticket's phase is immutable on every writer, while archiving still works.
 #[tokio::test]
 async fn done_ticket_phase_is_immutable() {

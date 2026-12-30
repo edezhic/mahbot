@@ -5,7 +5,9 @@
 //! each slot is a child row addressed to a fresh `Kind::StageSlot` conversation. The engine places
 //! the plan once, retries failed slots up to three rows, and consolidates the terminal outcomes
 //! into the ticket's next transition. A slot that fails after three rows is a stage death: the
-//! workspace pauses and the Manager receives one notice row in the same transaction.
+//! workspace pauses and the Manager receives one notice row in the same transaction. A phase whose
+//! slot names a custom role the store could not read waits: a fresh pass returns its row to queued
+//! without spending an attempt and never runs the shipped role in the owner's name.
 
 use std::collections::HashMap;
 use std::time::Duration;
@@ -20,7 +22,7 @@ use crate::db::{self, Connection, TxGuard, params};
 use crate::pipeline::board::{self, Ticket, TicketPhase};
 use crate::pipeline::{analysis, development, notice, sanitation, verdict, verification};
 use crate::prompt::{load_prompt_sections, substitute};
-use crate::workspace_profile::{Profile, Slot, SlotRole, Staffed};
+use crate::workspace_profile::{Slot, SlotRole, Staffed, StageStaffing};
 
 /// An Analysis pass is retried once when no analyst answer parses; a further unparseable pass is
 /// a stage death (pause + Manager notice).
@@ -298,7 +300,15 @@ async fn run_inner(conv: &Conversation) -> anyhow::Result<()> {
         } else {
             None
         };
-        let mut plan = build_plan(&ticket, &ws, phase, pass, commands.as_ref()).await;
+        let Some(mut plan) = build_plan(&ticket, &ws, phase, pass, commands.as_ref()).await else {
+            // A slot of this phase names a custom role the store could not read: the pass waits
+            // rather than run the shipped role in the owner's name. `code_step` already marked the
+            // row running, so return it to queued without spending an attempt — otherwise the
+            // sweep would count the wait as a stage death. Waiting for the sweep's once-a-minute
+            // wake instead of the old 100 ms poll is the trade-off for a transient read failure.
+            agent_messages::requeue_running(&conv.id).await?;
+            return Ok(());
+        };
         // The project commands run concurrently with the verification slots; the plan is
         // persisted first and the run starts right after, so a resumed pass knows the run is
         // still owed.
@@ -536,41 +546,53 @@ fn extraction_guidance(cohort: &str) -> Option<String> {
 }
 
 /// Build a fresh pass's plan: the phase's slots from the workspace profile and the ticket's live
-/// comments.
+/// comments. `None` while a slot of `phase` names a custom role the store could not read: the
+/// stage waits for a later tick rather than run the shipped role in the owner's name.
 async fn build_plan(
     ticket: &Ticket,
     ws: &Workspace,
     phase: TicketPhase,
     pass: i64,
     commands: Option<&crate::DiagnosticsCommands>,
-) -> StagePlan {
+) -> Option<StagePlan> {
     let profile = crate::workspace_profile::read(ws).profile;
-    let engineer = staffed_for(&profile, Slot::InDevelopment)
-        .await
-        .unwrap_or_else(|| Staffed::builtin(Slot::InDevelopment));
-    let reviewer = staffed_for(&profile, Slot::Reviewer).await;
-    let tester = staffed_for(&profile, Slot::Tester)
-        .await
-        .unwrap_or_else(|| Staffed::builtin(Slot::Tester));
+    let resolved = StageStaffing::resolve(&profile).await;
+    if !resolved.runnable(phase) {
+        return None;
+    }
 
     let mut review_ran = false;
     let mut review_skipped = false;
     let mut review_head = None;
     let mut review_tree = None;
+    let mut staffing = serde_json::json!({
+        "analyst": crate::Role::Analyst.as_str(),
+        "sanitation": crate::Role::Sanitation.as_str(),
+    });
     let specs: Vec<super::SlotSpec> = match phase {
         TicketPhase::Analysis => analysis::slots(ticket),
         TicketPhase::InDevelopment => {
+            let engineer = required_role(&resolved, Slot::InDevelopment)?;
+            staffing["engineer"] = serde_json::Value::String(super::staffed_role_name(engineer));
             let custom = engineer.name().is_some();
             vec![development::slot(
-                super::staffed_role_name(&engineer),
+                super::staffed_role_name(engineer),
                 custom,
                 ticket,
             )]
         }
         TicketPhase::Verification => {
+            let reviewer = match resolved.role(Slot::Reviewer) {
+                Some(SlotRole::Run(reviewer)) => Some(reviewer),
+                Some(SlotRole::Dropped) => None,
+                Some(SlotRole::Waiting(_)) | None => return None,
+            };
+            let tester = required_role(&resolved, Slot::Tester)?;
+            staffing["reviewer"] = serde_json::json!(reviewer.map(super::staffed_role_name));
+            staffing["tester"] = serde_json::json!(super::staffed_role_name(tester));
             let brief = verification::commands_brief(commands);
             let mut slots = Vec::new();
-            if let Some(reviewer) = reviewer.as_ref() {
+            if let Some(reviewer) = reviewer {
                 if verification::skip_review_for_identical_content(ticket, ws).await {
                     review_skipped = true;
                 } else {
@@ -587,19 +609,12 @@ async fn build_plan(
                     }
                 }
             }
-            slots.push(verification::tester_slot(ticket, &profile, &tester, &brief));
+            slots.push(verification::tester_slot(ticket, &profile, tester, &brief));
             slots
         }
         TicketPhase::InSanitation => sanitation::slots(ws, ticket).await,
         _ => Vec::new(),
     };
-    let staffing = serde_json::json!({
-        "analyst": crate::Role::Analyst.as_str(),
-        "engineer": super::staffed_role_name(&engineer),
-        "reviewer": reviewer.as_ref().map(super::staffed_role_name),
-        "tester": super::staffed_role_name(&tester),
-        "sanitation": crate::Role::Sanitation.as_str(),
-    });
     let slots = specs
         .into_iter()
         .enumerate()
@@ -610,7 +625,7 @@ async fn build_plan(
             cohort: spec.cohort,
         })
         .collect();
-    StagePlan {
+    Some(StagePlan {
         phase: phase.as_ref().to_string(),
         pass,
         staffing,
@@ -622,6 +637,15 @@ async fn build_plan(
         review_head,
         review_tree,
         escalation: None,
+    })
+}
+
+/// A required slot's role; `None` while it waits on an unreadable role (or, defensively, a
+/// dropped non-droppable slot — only the reviewer may be dropped).
+fn required_role(staffing: &StageStaffing, slot: Slot) -> Option<&Staffed> {
+    match staffing.role(slot) {
+        Some(SlotRole::Run(staffed)) => Some(staffed),
+        Some(SlotRole::Dropped | SlotRole::Waiting(_)) | None => None,
     }
 }
 
@@ -674,14 +698,6 @@ async fn start_project_commands(
     Ok(ProjectCommandsStart::Run(Box::pin(async move {
         verification::run_project_commands(commands.as_ref(), &ws).await
     })))
-}
-
-async fn staffed_for(profile: &Profile, slot: Slot) -> Option<Staffed> {
-    match profile.staffed(slot).await {
-        SlotRole::Run(staffed) => Some(staffed),
-        SlotRole::Waiting(_) => Some(Staffed::builtin(slot)),
-        SlotRole::Dropped => None,
-    }
 }
 
 /// The custom role name recorded beside a comment when the plan's staffing names a role other than
@@ -2033,6 +2049,27 @@ mod tests {
         (ticket, stage_conv, stage_row)
     }
 
+    /// Insert a custom role whose stored definition fails to read, so resolving it yields
+    /// `SlotRole::Waiting`.
+    async fn unreadable_role(name: &str) {
+        crate::custom_role::create(
+            name,
+            "own instructions",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create custom role");
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "UPDATE custom_roles SET behavior = 'broken' WHERE name = ?1",
+                params![name],
+            )
+            .await
+            .expect("corrupt custom role row");
+    }
+
     fn plan_with(phase: TicketPhase, slots: Vec<SlotPlan>) -> StagePlan {
         StagePlan {
             phase: phase.as_ref().to_string(),
@@ -2290,6 +2327,103 @@ mod tests {
         assert!(plan.review_head.is_none());
         assert!(plan.review_tree.is_none());
         assert!(plan.escalation.is_none());
+    }
+
+    /// A waiting slot makes its own phase's plan wait instead of running the shipped role; the
+    /// wait is phase-scoped, and a waiting reviewer is never treated as dropped.
+    #[tokio::test]
+    async fn build_plan_waits_on_a_waiting_role_and_scopes_to_the_phase() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let suffix = crate::generate_id();
+        let ws_path = format!("/tmp/stage_plan_ws_{suffix}");
+        let ws_name = format!("stage_plan_ws_{suffix}");
+        let mut ws = crate::util::test::create_test_workspace(&ws_path, &ws_name).await;
+        let store = board::store();
+        let ticket_id = crate::util::test::TicketBuilder::new(store, &ws)
+            .title("T")
+            .desc("D")
+            .phase(TicketPhase::InDevelopment)
+            .create()
+            .await
+            .unwrap();
+        let ticket = store.get_ticket(&ticket_id).await.unwrap().unwrap();
+
+        let bad = format!("waitingrole{suffix}");
+        unreadable_role(&bad).await;
+
+        ws.profile = Some(format!(
+            r#"{{"roles":{{"in_development":"{bad}"}},"criteria":{{}}}}"#
+        ));
+        assert!(
+            build_plan(&ticket, &ws, TicketPhase::InDevelopment, 1, None)
+                .await
+                .is_none(),
+            "a waiting engineer makes development wait instead of running the builtin engineer"
+        );
+
+        ws.profile = Some(format!(
+            r#"{{"roles":{{"tester":"{bad}"}},"criteria":{{}}}}"#
+        ));
+        assert!(
+            build_plan(&ticket, &ws, TicketPhase::Verification, 1, None)
+                .await
+                .is_none(),
+            "a waiting tester makes verification wait instead of running the builtin tester"
+        );
+
+        ws.profile = Some(format!(
+            r#"{{"roles":{{"reviewer":"{bad}"}},"criteria":{{}}}}"#
+        ));
+        assert!(
+            build_plan(&ticket, &ws, TicketPhase::Verification, 1, None)
+                .await
+                .is_none(),
+            "a waiting reviewer stalls verification instead of counting as dropped"
+        );
+        let plan = build_plan(&ticket, &ws, TicketPhase::InDevelopment, 1, None)
+            .await
+            .expect("a waiting reviewer must not stall development");
+        assert_eq!(plan.slots.len(), 1);
+        assert_eq!(plan.slots[0].role, crate::Role::Engineer.as_str());
+        assert_eq!(plan.staffing["engineer"], "engineer");
+
+        ws.profile = Some(r#"{"roles":{"reviewer":"none"},"criteria":{}}"#.to_string());
+        let plan = build_plan(&ticket, &ws, TicketPhase::Verification, 1, None)
+            .await
+            .expect("an explicitly dropped reviewer does not wait");
+        assert_eq!(plan.slots.len(), 1);
+        assert_eq!(plan.slots[0].cohort, "tester");
+    }
+
+    /// A running pass whose slot starts waiting returns its row to queued without spending an
+    /// attempt or saving a builtin plan.
+    #[tokio::test]
+    async fn a_waiting_pass_requeues_without_counting_a_death() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let suffix = crate::generate_id();
+        let ws_name = format!("waiting_run_ws_{suffix}");
+        let (_, conv, row_id) =
+            stage_fixture(TicketPhase::InDevelopment, "/tmp/waiting_run_ws", &ws_name).await;
+        let bad = format!("waitingrole{suffix}");
+        unreadable_role(&bad).await;
+        crate::workspace::store()
+            .set_profile(
+                &ws_name,
+                Some(&format!(
+                    r#"{{"roles":{{"in_development":"{bad}"}},"criteria":{{}}}}"#
+                )),
+            )
+            .await
+            .expect("set waiting workspace profile");
+
+        run_inner(&conv).await.unwrap();
+        let row = agent_messages::get(&crate::session::store().conn, row_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(row.status, Status::Queued);
+        assert_eq!(row.retry_count, 0, "waiting spends no attempt");
+        assert!(row.work.is_none(), "no plan is saved while waiting");
     }
 
     #[test]

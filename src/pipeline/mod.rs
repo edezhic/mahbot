@@ -14,7 +14,9 @@
 //! The gate ([`process_single_workspace`]) runs the pipeline only for a workspace that is unpaused,
 //! past its first discovery and staffed with a confirmed profile: a freeze, an unrun or failed
 //! discovery and an unconfirmed profile hold every claim and pass creation. A workspace holding a
-//! failed ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim.
+//! failed ticket awaiting Manager triage skips the `Queued -> InDevelopment` claim. A stage whose
+//! own slot names a custom role the store could not read waits for a later tick: the queued claim
+//! and pass creation for that stage are held, never filled by the shipped role.
 //!
 //! A stage death pauses the workspace and leaves one notice row in the Manager's conversation (see
 //! [`stage_engine`] and [`notice`]).
@@ -37,7 +39,7 @@ use futures_util::future::join_all;
 use tracing::{debug, error, info, warn};
 
 use crate::pipeline::board::{BoardStore, Ticket, TicketPhase};
-use crate::workspace_profile::Staffed;
+use crate::workspace_profile::{Staffed, StageStaffing};
 use crate::{Workspace, WorkspaceStatus};
 
 #[inline]
@@ -158,8 +160,12 @@ async fn process_single_workspace(ws: Workspace) {
         return;
     }
 
-    run_claim_pipeline(&ws).await;
-    dispatch_working_phases(&ws).await;
+    // The staffing is read once per tick and shared by the claim and the dispatch: a stage whose
+    // own staffed role cannot be read waits for a later tick rather than run the shipped role in
+    // the owner's name.
+    let staffing = StageStaffing::resolve(&read.profile).await;
+    run_claim_pipeline(&ws, &staffing).await;
+    dispatch_working_phases(&ws, &staffing).await;
 }
 
 /// Claim a pending workspace into its first discovery, returning the fresh post-claim
@@ -228,8 +234,9 @@ async fn pickup_claim(ws: &Workspace) -> Option<(i64, bool)> {
 }
 
 /// Claim `Backlog -> Analysis` and `Queued -> InDevelopment` from the board. The queued claim's
-/// predicate already parks the workspace while a failed ticket awaits Manager triage.
-async fn run_claim_pipeline(ws: &Workspace) {
+/// predicate already parks the workspace while a failed ticket awaits Manager triage, and a
+/// waiting development role holds it until the role answers.
+async fn run_claim_pipeline(ws: &Workspace, staffing: &StageStaffing) {
     // The claim-time clock, computed once per round and shared by the probes AND the claims, so
     // eligibility is never evaluated against a different instant.
     let now = crate::db::now();
@@ -245,10 +252,11 @@ async fn run_claim_pipeline(ws: &Workspace) {
     {
         debug!(ticket = %ticket.id, workspace = %ws.name, "Claimed Backlog → Analysis");
     }
-    if board()
-        .queued_claim_candidate_exists(&ws.name)
-        .await
-        .unwrap_or(true)
+    if staffing.runnable(TicketPhase::InDevelopment)
+        && board()
+            .queued_claim_candidate_exists(&ws.name)
+            .await
+            .unwrap_or(true)
         && let Ok(Some(ticket)) = board().claim_queued_for_development(&ws.name, now).await
     {
         debug!(ticket = %ticket.id, workspace = %ws.name, "Claimed Queued → InDevelopment");
@@ -257,8 +265,8 @@ async fn run_claim_pipeline(ws: &Workspace) {
 
 /// Place one new pass row for every working ticket whose stage conversation has no active
 /// top-level row. The stage row is nobody's (`sender = SYSTEM`) and is a request so the stage body
-/// wakes and runs it.
-async fn dispatch_working_phases(ws: &Workspace) {
+/// wakes and runs it. A stage whose own staffed role is waiting places no pass until it answers.
+async fn dispatch_working_phases(ws: &Workspace, staffing: &StageStaffing) {
     let tickets = match board().list_working_tickets(&ws.name).await {
         Ok(tickets) => tickets,
         Err(e) => {
@@ -269,6 +277,15 @@ async fn dispatch_working_phases(ws: &Workspace) {
     let connection = &crate::session::store().conn;
     let admin = crate::users::ADMIN_USER_NAME;
     for (phase, ticket) in tickets {
+        if !staffing.runnable(phase) {
+            debug!(
+                ticket = %ticket.id,
+                workspace = %ws.name,
+                phase = %phase,
+                "A staffed role of this stage cannot be read — the stage waits for a later tick"
+            );
+            continue;
+        }
         // Occupancy: the stage conversation plus the active top-level row, checked and placed in
         // ONE transaction (one active stage row per ticket).
         let task = phase_task_text(&ticket, phase);

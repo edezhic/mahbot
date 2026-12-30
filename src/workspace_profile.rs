@@ -15,6 +15,7 @@
 //! An unconfirmed profile stops the pipeline; a confirmed one this build cannot read never does.
 
 use crate::Workspace;
+use crate::pipeline::board::TicketPhase;
 use crate::util::UnwrapPoison;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,6 +67,15 @@ impl Slot {
         let words: Vec<&str> = Self::ALL.iter().copied().map(Slot::token).collect();
         let (last, rest) = words.split_last().expect("a profile has slots");
         format!("{} or {last}", rest.join(", "))
+    }
+
+    /// The stage the slot staffs: development's engineer, verification's reviewer and tester.
+    #[must_use]
+    pub(crate) const fn stage(self) -> TicketPhase {
+        match self {
+            Self::InDevelopment => TicketPhase::InDevelopment,
+            Self::Reviewer | Self::Tester => TicketPhase::Verification,
+        }
     }
 
     /// The role the slot runs when the owner staffs it with nothing.
@@ -538,6 +548,45 @@ impl Profile {
     }
 }
 
+/// One tick's resolved staffing: each staffable slot's [`SlotRole`], the same resolution used by
+/// the claim, the dispatch and a fresh pass's plan. A slot whose named role could not be read
+/// holds its own stage's check — an unrelated phase is unaffected — and never runs the shipped
+/// role in the owner's name.
+pub(crate) struct StageStaffing {
+    slots: BTreeMap<Slot, SlotRole>,
+}
+
+impl StageStaffing {
+    pub(crate) async fn resolve(profile: &Profile) -> Self {
+        let mut slots = BTreeMap::new();
+        for slot in Slot::ALL {
+            slots.insert(slot, profile.staffed(slot).await);
+        }
+        Self { slots }
+    }
+
+    /// The roles of the slots `phase` staffs.
+    pub(crate) fn roles(&self, phase: TicketPhase) -> impl Iterator<Item = &SlotRole> + '_ {
+        self.slots
+            .iter()
+            .filter(move |(slot, _)| slot.stage() == phase)
+            .map(|(_, role)| role)
+    }
+
+    /// Whether every slot of `phase` resolved: a slot waiting on an unreadable role blocks only
+    /// its own stage.
+    pub(crate) fn runnable(&self, phase: TicketPhase) -> bool {
+        !self
+            .roles(phase)
+            .any(|role| matches!(role, SlotRole::Waiting(_)))
+    }
+
+    /// One slot's resolved role.
+    pub(crate) fn role(&self, slot: Slot) -> Option<&SlotRole> {
+        self.slots.get(&slot)
+    }
+}
+
 /// Role names a slot's read currently fails for: one line per episode keeps a lasting stall
 /// diagnosable, and the entry is dropped as soon as the role answers.
 static UNREADABLE: std::sync::Mutex<BTreeSet<(Slot, String)>> =
@@ -825,6 +874,9 @@ mod tests {
         assert_eq!(Slot::InDevelopment.builtin(), crate::Role::Engineer);
         assert_eq!(Slot::Reviewer.builtin(), crate::Role::Reviewer);
         assert_eq!(Slot::Tester.builtin(), crate::Role::Qa);
+        assert_eq!(Slot::InDevelopment.stage(), TicketPhase::InDevelopment);
+        assert_eq!(Slot::Reviewer.stage(), TicketPhase::Verification);
+        assert_eq!(Slot::Tester.stage(), TicketPhase::Verification);
         assert!(!Slot::InDevelopment.droppable());
         assert!(Slot::Reviewer.droppable());
         assert!(!Slot::Tester.droppable());
@@ -1032,6 +1084,66 @@ mod tests {
             dropped.staffed(Slot::Reviewer).await,
             SlotRole::Dropped
         ));
+    }
+
+    /// A slot whose named role cannot be read holds only its own stage — never an unrelated
+    /// phase — and stays waiting rather than becoming a dropped reviewer.
+    #[tokio::test]
+    async fn stage_staffing_scopes_waiting_to_its_own_stage() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let name = format!("waitingrole{}", crate::generate_id());
+        crate::custom_role::create(
+            &name,
+            "own instructions",
+            &[],
+            crate::custom_role::CustomRoleBehavior::OneOff,
+        )
+        .await
+        .expect("create custom role");
+        crate::custom_role::store()
+            .conn
+            .execute(
+                "UPDATE custom_roles SET behavior = 'broken' WHERE name = ?1",
+                crate::db::params![name.clone()],
+            )
+            .await
+            .expect("corrupt custom role row");
+
+        let stored = StoredProfile {
+            roles: BTreeMap::from([(
+                Slot::Reviewer.token().to_string(),
+                serde_json::Value::String(name.clone()),
+            )]),
+            criteria: BTreeMap::new(),
+        };
+        let profile = Profile::over(&stored);
+        let staffing = StageStaffing::resolve(&profile).await;
+        assert!(
+            matches!(
+                staffing.role(Slot::Reviewer),
+                Some(SlotRole::Waiting(waiting)) if waiting == &name
+            ),
+            "an unreadable reviewer role stays waiting, never dropped"
+        );
+        assert!(!staffing.runnable(TicketPhase::Verification));
+        assert!(
+            staffing.runnable(TicketPhase::InDevelopment),
+            "a waiting verification role must not stall development"
+        );
+        assert!(staffing.runnable(TicketPhase::Analysis));
+        assert!(staffing.runnable(TicketPhase::InSanitation));
+
+        let dropped = Profile::resolve(Some(r#"{"roles":{"reviewer":"none"},"criteria":{}}"#))
+            .expect("legal profile");
+        let dropped = StageStaffing::resolve(&dropped).await;
+        assert!(matches!(
+            dropped.role(Slot::Reviewer),
+            Some(SlotRole::Dropped)
+        ));
+        assert!(
+            dropped.runnable(TicketPhase::Verification),
+            "an explicitly dropped reviewer is not a wait"
+        );
     }
 
     #[tokio::test]
