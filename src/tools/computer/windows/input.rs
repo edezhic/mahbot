@@ -30,11 +30,10 @@ const INPUT_BATCH: usize = 256;
 /// One wheel notch, in `mouseData` units.
 const WHEEL_DELTA: i32 = 120;
 
-const KNOWN_KEYS: &str = "return/enter, tab, space, delete/backspace, forwarddelete, escape/esc, \
-     home, end, pageup/pagedown, up/down/left/right, f1..f24, capslock, insert, minus, equal, \
-     comma, period, slash, semicolon, quote, backslash, backtick, leftbracket, rightbracket, \
-     shift, ctrl/control, alt, cmd/command/win/windows/super/meta (a plain Windows-key tap), a-z, \
-     0-9";
+const TAP_KEYS: &str = "return/enter, tab, space, delete/backspace, forwarddelete, escape/esc, \
+     home, end, pageup/pagedown, up/down/left/right, f1..f24, capslock, insert, \
+     win/windows/super/meta, minus, equal, comma, period, slash, semicolon, quote, backslash, \
+     backtick, leftbracket, rightbracket, a-z, 0-9";
 
 pub(super) fn raw_input(
     target: &TargetSpec,
@@ -535,7 +534,8 @@ fn vk_for(key: &str) -> anyhow::Result<VIRTUAL_KEY> {
         }
     }
     Err(anyhow!(
-        "unknown key name '{key}' — accepted keys: {KNOWN_KEYS}"
+        "unknown key name '{key}' — {}",
+        core::supported_keys(TAP_KEYS)
     ))
 }
 
@@ -621,4 +621,33 @@ fn release_held(landed: &[INPUT]) -> Option<String> {
         "the release of what landed was itself refused, so a key or button may still be held down"
             .to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every name the message advertises is accepted by the parser and this platform's key table:
+    /// a tap key stands alone, and a chord modifier works in a chord.
+    #[test]
+    fn advertised_keys_are_accepted() {
+        for name in core::expand_key_names(TAP_KEYS) {
+            let (mods, key) = core::parse_key_chord(&name)
+                .unwrap_or_else(|e| panic!("advertised tap key '{name}' is refused: {e}"));
+            assert!(mods.is_empty(), "tap key '{name}' parsed as a modifier");
+            assert!(
+                vk_for(&key).is_ok(),
+                "advertised tap key '{name}' is refused"
+            );
+        }
+        for modifier in core::expand_key_names(core::CHORD_MODIFIERS) {
+            let (mods, key) = core::parse_key_chord(&format!("{modifier}+a"))
+                .unwrap_or_else(|e| panic!("advertised modifier '{modifier}' is refused: {e}"));
+            assert!(
+                !mods.is_empty(),
+                "advertised modifier '{modifier}' parsed as a key"
+            );
+            assert_eq!(key, "a");
+        }
+    }
 }

@@ -1526,6 +1526,23 @@ pub(crate) const WINDOW_SETTLE_ATTEMPTS: usize = 20;
 
 pub(crate) const WINDOW_SETTLE: Duration = Duration::from_millis(100);
 
+/// The modifier aliases [`parse_key_chord`] accepts, advertised apart from a platform's tap keys.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    expect(dead_code)
+)]
+pub(crate) const CHORD_MODIFIERS: &str = "ctrl/control, alt/option, shift, cmd/command";
+
+/// What an unknown key is told on a platform: its tap keys and the chord modifiers, kept apart so
+/// a name that taps a key is never confused with one that modifies a chord.
+#[cfg_attr(
+    not(any(target_os = "macos", target_os = "linux", target_os = "windows", test)),
+    expect(dead_code)
+)]
+pub(crate) fn supported_keys(tap_keys: &str) -> String {
+    format!("tap keys: {tap_keys}; chord modifiers: {CHORD_MODIFIERS}")
+}
+
 /// Parse a key chord string ("cmd+shift+t", "return") into modifiers and a single lowercased key
 /// name.
 #[cfg_attr(
@@ -1561,6 +1578,28 @@ pub(crate) fn parse_key_chord(chord: &str) -> anyhow::Result<(Vec<Modifier>, Str
         anyhow::anyhow!("invalid key chord '{chord}' — no key name given (only modifiers)")
     })?;
     Ok((mods, key))
+}
+
+/// Every name an advertised key list stands for: `x/y` is either alias, `a-z` and `0-9` are their
+/// characters, and `f1..f12` is the numbered range.
+#[cfg(test)]
+pub(crate) fn expand_key_names(list: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for token in list.split(',').map(str::trim) {
+        if let Some((from, to)) = token.split_once("..")
+            && let (Some(from), Some(to)) = (from.strip_prefix('f'), to.strip_prefix('f'))
+            && let (Ok(from), Ok(to)) = (from.parse::<u32>(), to.parse::<u32>())
+        {
+            names.extend((from..=to).map(|n| format!("f{n}")));
+        } else if token == "a-z" {
+            names.extend(('a'..='z').map(|c| c.to_string()));
+        } else if token == "0-9" {
+            names.extend(('0'..='9').map(|c| c.to_string()));
+        } else {
+            names.extend(token.split('/').map(str::to_string));
+        }
+    }
+    names
 }
 
 // The tool checks every argument before taking the action lock, and each backend rechecks at entry,
@@ -4045,6 +4084,40 @@ pub(crate) trait Backend: Send + Sync {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The advertised chord modifiers are the aliases the parser turns into modifiers, and
+    /// `meta`/`super` stay tap keys rather than modifiers.
+    #[test]
+    fn advertised_chord_modifiers_are_parser_modifiers() {
+        let advertised = expand_key_names(CHORD_MODIFIERS);
+        assert!(!advertised.is_empty());
+        for name in &advertised {
+            let (mods, key) = parse_key_chord(&format!("{name}+a"))
+                .unwrap_or_else(|e| panic!("advertised modifier '{name}' is refused: {e}"));
+            assert!(
+                !mods.is_empty(),
+                "advertised modifier '{name}' parsed as a key"
+            );
+            assert_eq!(key, "a");
+        }
+        for name in ["meta", "super"] {
+            let (mods, key) = parse_key_chord(name).unwrap();
+            assert!(mods.is_empty());
+            assert_eq!(key, name);
+            assert!(
+                parse_key_chord(&format!("{name}+a")).is_err(),
+                "{name} must stay a tap key"
+            );
+        }
+    }
+
+    #[test]
+    fn supported_keys_keeps_tap_keys_and_modifiers_apart() {
+        assert_eq!(
+            supported_keys("return, meta"),
+            format!("tap keys: return, meta; chord modifiers: {CHORD_MODIFIERS}")
+        );
+    }
 
     fn surface(x: f64, y: f64, w: f64, h: f64) -> SurfaceGeometry {
         SurfaceGeometry {

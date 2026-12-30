@@ -1744,13 +1744,12 @@ fn key_code(key: &str) -> Option<i64> {
     })
 }
 
-const KNOWN_KEYS: &str = "return, enter, tab, space, delete, forwarddelete, escape, home, end, \
+const TAP_KEYS: &str = "return, enter, tab, space, delete, forwarddelete, escape, home, end, \
      pageup, pagedown, up, down, left, right, f1..f12, minus, equal, comma, period, slash, \
-     semicolon, quote, backslash, backtick, leftbracket, rightbracket, capslock, shift, ctrl, \
-     control, alt, option, cmd, command, a-z, 0-9";
+     semicolon, quote, backslash, backtick, leftbracket, rightbracket, capslock, a-z, 0-9";
 
 fn lookup_key(key: &str) -> Result<i64, anyhow::Error> {
-    key_code(key).ok_or_else(|| anyhow!("unknown key '{key}' — supported keys: {KNOWN_KEYS}"))
+    key_code(key).ok_or_else(|| anyhow!("unknown key '{key}' — {}", core::supported_keys(TAP_KEYS)))
 }
 
 fn press_key(key: &str) -> Result<(), anyhow::Error> {
@@ -3939,6 +3938,30 @@ fn window_title(window: &AXUIElement) -> Option<String> {
 mod tests {
     use super::*;
     use objc2_core_graphics::{CGBitmapInfo, CGColorRenderingIntent, CGDataProvider};
+
+    /// Every name the message advertises is accepted by the parser and this platform's key table:
+    /// a tap key stands alone, and a chord modifier works in a chord.
+    #[test]
+    fn advertised_keys_are_accepted() {
+        for name in core::expand_key_names(TAP_KEYS) {
+            let (mods, key) = core::parse_key_chord(&name)
+                .unwrap_or_else(|e| panic!("advertised tap key '{name}' is refused: {e}"));
+            assert!(mods.is_empty(), "tap key '{name}' parsed as a modifier");
+            assert!(
+                key_code(&key).is_some(),
+                "advertised tap key '{name}' has no key code"
+            );
+        }
+        for modifier in core::expand_key_names(core::CHORD_MODIFIERS) {
+            let (mods, key) = core::parse_key_chord(&format!("{modifier}+a"))
+                .unwrap_or_else(|e| panic!("advertised modifier '{modifier}' is refused: {e}"));
+            assert!(
+                !mods.is_empty(),
+                "advertised modifier '{modifier}' parsed as a key"
+            );
+            assert_eq!(key, "a");
+        }
+    }
 
     /// The evidence for the exception route: a raising framework call comes back as a failure.
     #[test]

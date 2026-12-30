@@ -132,10 +132,10 @@ const TEXT_VALUE_ROLES: &[&str] = &[
     "tooltip",
 ];
 
-const KNOWN_KEYS: &str = "return, enter, tab, space, delete/backspace, forwarddelete, escape, \
-     home, end, pageup, pagedown, up, down, left, right, f1..f12, capslock, insert, shift, \
-     ctrl/control, alt, cmd/meta/super, minus, equal, comma, period, slash, semicolon, quote, \
-     backslash, backtick, leftbracket, rightbracket, a-z, 0-9";
+const TAP_KEYS: &str = "return, enter, tab, space, delete/backspace, forwarddelete, escape, \
+     home, end, pageup, pagedown, up, down, left, right, f1..f12, capslock, insert, \
+     meta/super, minus, equal, comma, period/dot, slash, semicolon, quote, backslash, \
+     backtick, leftbracket, rightbracket, a-z, 0-9";
 
 impl LinuxBackend {
     /// The a11y bus connection, established on first use and rebuilt whenever the held one is
@@ -1409,7 +1409,8 @@ fn enigo_key(name: &str) -> Result<Key, String> {
         "rightbracket" => Key::Unicode(']'),
         _ => {
             return Err(format!(
-                "unknown key '{name}' — supported keys: {KNOWN_KEYS}"
+                "unknown key '{name}' — {}",
+                core::supported_keys(TAP_KEYS)
             ));
         }
     };
@@ -3871,6 +3872,30 @@ impl Backend for LinuxBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Every name the message advertises is accepted by the parser and this platform's key table:
+    /// a tap key stands alone, and a chord modifier works in a chord.
+    #[test]
+    fn advertised_keys_are_accepted() {
+        for name in core::expand_key_names(TAP_KEYS) {
+            let (mods, key) = core::parse_key_chord(&name)
+                .unwrap_or_else(|e| panic!("advertised tap key '{name}' is refused: {e}"));
+            assert!(mods.is_empty(), "tap key '{name}' parsed as a modifier");
+            assert!(
+                enigo_key(&key).is_ok(),
+                "advertised tap key '{name}' is refused"
+            );
+        }
+        for modifier in core::expand_key_names(core::CHORD_MODIFIERS) {
+            let (mods, key) = core::parse_key_chord(&format!("{modifier}+a"))
+                .unwrap_or_else(|e| panic!("advertised modifier '{modifier}' is refused: {e}"));
+            assert!(
+                !mods.is_empty(),
+                "advertised modifier '{modifier}' parsed as a key"
+            );
+            assert_eq!(key, "a");
+        }
+    }
 
     #[test]
     fn a_window_still_says_it_is_a_screen_capture_crop() {
