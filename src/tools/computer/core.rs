@@ -675,6 +675,9 @@ pub(crate) fn is_permission_denied(err: &anyhow::Error) -> bool {
     is_refusal(err, RefusalKind::PermissionDenied)
 }
 
+/// A surface's frame. The coordinate space is the source's: [`Observation::surface`] and
+/// [`WindowInfo::surface`] are in the observation space, while [`Backend::surface_geometry`] is in
+/// pixel space for coordinate mapping — the two must not be compared with one another.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub(crate) struct SurfaceGeometry {
     pub x: f64,
@@ -1073,6 +1076,7 @@ impl Truncation {
 pub(crate) struct Observation {
     pub app_name: String,
     pub window_title: Option<String>,
+    /// The window's frame in the accessibility observation space.
     pub surface: SurfaceGeometry,
     pub root: UiNode,
     pub truncation: Truncation,
@@ -1141,6 +1145,8 @@ pub(crate) struct WindowInfo {
     pub app_name: String,
     pub title: String,
     pub key: WindowKey,
+    /// The window's frame in the observation space — the same space [`Observation::surface`]
+    /// reports in — so the two can be compared directly.
     pub surface: SurfaceGeometry,
     pub focused: bool,
     pub rank: Option<usize>,
@@ -3972,8 +3978,14 @@ pub(crate) trait Backend: Send + Sync {
         None
     }
     /// The concrete window a target names right now: an application id re-resolves to the window it
-    /// has focused.
+    /// has focused. Its [`WindowInfo::surface`] is in the observation space, the same space
+    /// [`Backend::observe`] reports in, so a remembered `Observation::surface` can be compared with
+    /// it on every platform.
     async fn surface_window(&self, target: &TargetSpec) -> anyhow::Result<WindowInfo>;
+    /// The target's frame in PIXEL space, for mapping coordinates onto the surface and for screen
+    /// and window-move math. On Linux the observation space is raw accessibility extents reconciled
+    /// with pixel space by the accessibility scale, so this must not be compared with
+    /// `Observation::surface`; read [`Backend::surface_window`] for that.
     async fn surface_geometry(&self, target: &TargetSpec) -> anyhow::Result<SurfaceGeometry>;
     async fn observe(&self, target: &TargetSpec) -> anyhow::Result<Observation>;
     async fn act_on_element(

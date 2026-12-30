@@ -21,8 +21,10 @@
 //! The X screen saver's state is deliberately not read: a screen blanked with no locker still
 //! receives input.
 //!
-//! Surface geometry is PIXELS on Linux: X11 has no stable logical-point space and mixed-DPI makes
-//! translation unreliable — why the tool is accessibility-first here.
+//! Coordinate space on Linux is split: input mapping and captures use PIXELS (X11 has no stable
+//! logical-point space and mixed-DPI makes translation unreliable — why the tool is
+//! accessibility-first here), while accessibility observation geometry is in AT-SPI extents,
+//! reconciled with the pixel space by [`a11y_pixel_scale`].
 //!
 //! A window's identity is its AT-SPI object reference (`unique bus name|object path`): a stored key
 //! resolves to that very window or fails. A window still is a crop of the screen capture, since

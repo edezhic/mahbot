@@ -2657,12 +2657,21 @@ fn no_look() -> String {
     )
 }
 
+/// The surface's frame in the observation space — the space a remembered `Observation.surface`
+/// lives in, so a comparison with it is like-for-like. Callers pass a window target, never Screen.
+/// A minimized window's frame, where a backend still reports one (macOS; Linux and Windows refuse
+/// it), is the last frame it had before minimizing: that is the geometry the remembered observation
+/// holds, so it compares as unmoved, and the action paths refuse a minimized target themselves.
+async fn observed_geometry(surface: &TargetSpec) -> anyhow::Result<core::SurfaceGeometry> {
+    Ok(backend().surface_window(surface).await?.surface)
+}
+
 /// Whether the surface still sits where its remembered look found it.
 async fn surface_state(surface: &TargetSpec) -> String {
     let Some((remembered, taken)) = core::remembered_geometry(surface) else {
         return format!("nothing to compare against — {}", no_look());
     };
-    match backend().surface_geometry(surface).await {
+    match observed_geometry(surface).await {
         Ok(now) => match core::geometry_change(&remembered, &now) {
             Some(change) => format!(
                 "the surface {change} since the observation taken {}",
@@ -2854,7 +2863,7 @@ async fn guard_coordinate_action(surface: &TargetSpec, points: &[(f64, f64)]) ->
                 return None;
             }
             // A tree we could not read does not block the action unless the surface itself moved.
-            if let Ok(now) = backend().surface_geometry(surface).await
+            if let Ok(now) = observed_geometry(surface).await
                 && let Some(change) = core::geometry_change(&look.obs.surface, &now)
             {
                 return Some(
@@ -4450,6 +4459,99 @@ mod tests {
                         .await
                         .is_none(),
                     "the refreshed look matches the current surface"
+                );
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn coordinate_guard_fallback_compares_observation_geometry() {
+        let surface = core::TargetSpec::Focused;
+        let before = fake_observation(0.0);
+        let counts = core::counts(&before.root);
+        let _backend = fake_backend(FakeState {
+            fail_observes: 1,
+            geometry: Some(core::SurfaceGeometry {
+                x: 0.0,
+                y: 0.0,
+                width: 1600.0,
+                height: 1200.0,
+            }),
+            window: Some(test_window_info()),
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-guard-fallback-space".to_string()), async {
+                record_observation_unpinned(&surface, before, counts);
+                assert!(
+                    guard_coordinate_action(&surface, &[(10.0, 10.0)])
+                        .await
+                        .is_none(),
+                    "an unchanged observation-space frame is not stale though pixel geometry differs"
+                );
+                let mut moved = test_window_info();
+                moved.surface.x = 30.0;
+                {
+                    let mut fake = FakeBackend::state();
+                    fake.fail_observes = 1;
+                    fake.window = Some(moved);
+                    fake.geometry = Some(core::SurfaceGeometry {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                    });
+                }
+                let report = guard_coordinate_action(&surface, &[(10.0, 10.0)])
+                    .await
+                    .expect("the moved surface is refused");
+                assert!(report.starts_with(core::ERR_STALE_ELEMENT), "{report}");
+                assert!(report.contains("moved by (30.0, 0.0)"), "{report}");
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(computer_backend)]
+    async fn surface_state_compares_observation_geometry() {
+        let surface = core::TargetSpec::Focused;
+        let before = fake_observation(0.0);
+        let counts = core::counts(&before.root);
+        let _backend = fake_backend(FakeState {
+            window: Some(test_window_info()),
+            geometry: Some(core::SurfaceGeometry {
+                x: 0.0,
+                y: 0.0,
+                width: 1600.0,
+                height: 1200.0,
+            }),
+            ..FakeState::default()
+        });
+        crate::agent::CURRENT_TOOL_AGENT_ID
+            .scope(Some("computer-surface-state-space".to_string()), async {
+                record_observation_unpinned(&surface, before, counts);
+                let state = surface_state(&surface).await;
+                assert!(
+                    state.contains("sits where the observation"),
+                    "an unchanged observation-space frame is not reported as resized: {state}"
+                );
+                let mut moved = test_window_info();
+                moved.surface.x = 30.0;
+                {
+                    let mut fake = FakeBackend::state();
+                    fake.window = Some(moved);
+                    fake.geometry = Some(core::SurfaceGeometry {
+                        x: 0.0,
+                        y: 0.0,
+                        width: 800.0,
+                        height: 600.0,
+                    });
+                }
+                let state = surface_state(&surface).await;
+                assert!(
+                    state.contains("moved by (30.0, 0.0)"),
+                    "a moved observation-space frame is reported: {state}"
                 );
             })
             .await;
