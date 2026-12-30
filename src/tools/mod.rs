@@ -405,6 +405,21 @@ pub(crate) const fn tool_failure_envelope_chars(tool_name_chars: usize) -> usize
         + TOOL_FAILURE_ARGS_PREVIEW_CHARS
 }
 
+/// A provider's own words with media markers broken to their bare kind, so none becomes a file
+/// the tool never produced. The failure envelope applies this to every tool's reason, while the
+/// stored error text and logs keep the provider's words raw. `mcp::render::defuse` differs: it
+/// keeps the path and turns the bracket into a parenthesis for one-line server text.
+#[must_use]
+pub(crate) fn neutralize_media_markers(text: &str) -> String {
+    crate::channels::MEDIA_MARKER_RE
+        .replace_all(text, |caps: &regex::Captures<'_>| {
+            format!("[{}]", &caps["kind"])
+        })
+        .into_owned()
+}
+
+/// The failure result the model reads. The reason is neutralised so a provider's reference to a
+/// file cannot become an attachment; the tool's own arguments stay as the model sent them.
 #[must_use]
 pub(crate) fn format_tool_failure_feedback(
     tool_name: &str,
@@ -413,6 +428,7 @@ pub(crate) fn format_tool_failure_feedback(
 ) -> String {
     let args = tool_args.to_string();
     let args_preview = crate::util::cut_chars(&args, TOOL_FAILURE_ARGS_PREVIEW_CHARS);
+    let reason = neutralize_media_markers(reason);
     format!(
         "{TOOL_FAILURE_MARKER}\n\
          tool: {tool_name}\n\
@@ -1175,6 +1191,37 @@ mod tests {
             fault.chars().count()
         );
         assert_eq!(crate::util::truncate_tool_output(&feedback), feedback);
+    }
+
+    #[test]
+    fn media_marker_neutralisation_breaks_every_kind_and_is_idempotent() {
+        assert_eq!(neutralize_media_markers("[FILE:/tmp/x]"), "[FILE]");
+        assert_eq!(neutralize_media_markers("[AUDIO:/tmp/a]"), "[AUDIO]");
+        assert_eq!(
+            neutralize_media_markers("bad [VOICE:/tmp/v] and [IMAGE:/tmp/i]"),
+            "bad [VOICE] and [IMAGE]"
+        );
+        assert_eq!(
+            neutralize_media_markers("rate limited, try later"),
+            "rate limited, try later"
+        );
+        let once = neutralize_media_markers("[FILE:/tmp/x] and [VIDEO:/tmp/v]");
+        assert_eq!(neutralize_media_markers(&once), once);
+    }
+
+    #[test]
+    fn failure_feedback_neutralises_markers_in_the_reason() {
+        let tool = "video_gen";
+        let reason = tool_failure_reason(tool, "Video generation failed: [FILE:/x] not found");
+        let feedback =
+            format_tool_failure_feedback(tool, &serde_json::json!({ "prompt": "a cat" }), &reason);
+        assert!(
+            feedback.ends_with(
+                "reason:\nError executing video_gen: Video generation failed: [FILE] not found"
+            ),
+            "{feedback}"
+        );
+        assert!(!feedback.contains("[FILE:"), "{feedback}");
     }
 
     #[tokio::test]

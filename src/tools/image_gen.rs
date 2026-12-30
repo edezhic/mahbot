@@ -2,9 +2,9 @@
 //! using the one global image model and returning the file paths the reply can embed.
 
 use super::string_property;
-use crate::channels::MEDIA_MARKER_RE;
 use crate::retry::RETRY_AFTER_MAX_MS;
 use crate::tools::media_catalog::image::{ImageModelInfo, resolve_image_model};
+use crate::tools::neutralize_media_markers;
 use crate::util::error::retry_after_header;
 use crate::util::http::{bearer_auth_header, read_error_body};
 use crate::{Tool, Workspace};
@@ -410,19 +410,6 @@ fn line_chars(lines: usize, fixed: usize) -> usize {
         / lines
 }
 
-/// A provider's own words with media markers broken, so none becomes a file this tool never
-/// produced.
-fn provider_words(text: &str) -> String {
-    if !MEDIA_MARKER_RE.is_match(text) {
-        return text.to_string();
-    }
-    MEDIA_MARKER_RE
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            format!("[{}]", &caps["kind"])
-        })
-        .into_owned()
-}
-
 /// Run one prepared generation: a failure of any step is this generation's own line.
 async fn run_generation(
     ws: &Workspace,
@@ -480,9 +467,10 @@ async fn run_generation(
             let reason = describe_failure(&failures, has_references);
             tracing::info!(model, %reason, "Image generation: model did not serve the request");
             return Ok(Produced::Failed {
-                short: provider_words(&reason),
-                full: lone
-                    .then(|| provider_words(&build_terminal_message(&failures, has_references))),
+                short: neutralize_media_markers(&reason),
+                full: lone.then(|| {
+                    neutralize_media_markers(&build_terminal_message(&failures, has_references))
+                }),
             });
         }
         Err(AttemptOutcome::Aborted) => return Err(Aborted),
@@ -1400,20 +1388,6 @@ mod tests {
 
     fn served(b64: &str) -> serde_json::Value {
         json!({"data": [{"b64_json": b64}]})
-    }
-
-    #[test]
-    fn provider_words_breaks_every_media_marker_kind() {
-        assert_eq!(provider_words("[FILE:/tmp/x]"), "[FILE]");
-        assert_eq!(provider_words("[AUDIO:/tmp/a]"), "[AUDIO]");
-        assert_eq!(
-            provider_words("bad [VOICE:/tmp/v] and [IMAGE:/tmp/i]"),
-            "bad [VOICE] and [IMAGE]"
-        );
-        assert_eq!(
-            provider_words("rate limited, try later"),
-            "rate limited, try later"
-        );
     }
 
     #[test]
