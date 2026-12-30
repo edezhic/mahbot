@@ -456,18 +456,30 @@ fn error_path(err: &ignore::Error) -> Option<&Path> {
     }
 }
 
+/// The previous entries a walk error at `rel` must preserve: `rel` itself (a file) and, when `rel`
+/// is a directory, every key beneath it. Snapshot keys are platform-native relative paths, so the
+/// directory boundary is `rel` plus the platform separator; a sibling like `rel.txt` is not swept
+/// in.
+fn frozen<'a>(
+    previous: &'a Snapshot,
+    rel: &str,
+    sep: char,
+) -> impl Iterator<Item = (&'a String, &'a FileState)> {
+    let prefix = format!("{rel}{sep}");
+    previous.get_key_value(rel).into_iter().chain(
+        previous
+            .range(prefix.clone()..)
+            .take_while(move |(path, _)| path.starts_with(&prefix)),
+    )
+}
+
 /// Copy `rel`'s previous state — and, for a directory prefix, every previous entry beneath it —
-/// into `out`, so a transient error can never read as the user deleting files. The snapshot is a
-/// sorted `BTreeMap`, so the `rel/` subtree is one contiguous `range`.
+/// into `out`, so a transient walk error can never read as the user deleting files.
 fn freeze(previous: Option<&Snapshot>, rel: &str, out: &mut Snapshot) {
     let Some(previous) = previous else {
         return;
     };
-    if let Some(state) = previous.get(rel) {
-        out.insert(rel.to_string(), state.clone());
-    }
-    // Keys beginning with `rel/` sort contiguously, so the range cannot spill into `rel.txt`.
-    for (path, state) in previous.range(format!("{rel}/")..format!("{rel}0")) {
+    for (path, state) in frozen(previous, rel, std::path::MAIN_SEPARATOR) {
         out.insert(path.clone(), state.clone());
     }
 }
@@ -1072,5 +1084,38 @@ mod tests {
                 .await
                 .expect("cleanup session metadata");
         }
+    }
+
+    #[test]
+    fn freeze_preserves_a_directory_subtree_and_its_exact_entry() {
+        let state = FileState {
+            size: 1,
+            mtime_ns: 0,
+            digest: None,
+        };
+        for sep in ['/', '\\'] {
+            let a = format!("dir{sep}a.txt");
+            let b = format!("dir{sep}sub{sep}b");
+            let previous: Snapshot = ["dir", &a, &b, "dir.txt", "other"]
+                .into_iter()
+                .map(|path| (path.to_string(), state.clone()))
+                .collect();
+
+            let mut got: Vec<&str> = frozen(&previous, "dir", sep)
+                .map(|(path, _)| path.as_str())
+                .collect();
+            got.sort_unstable();
+            let mut want = vec!["dir", a.as_str(), b.as_str()];
+            want.sort_unstable();
+            assert_eq!(got, want);
+        }
+
+        let previous: Snapshot = ["dir", "dir.txt"]
+            .into_iter()
+            .map(|path| (path.to_string(), state.clone()))
+            .collect();
+        let mut out = Snapshot::new();
+        freeze(Some(&previous), "dir", &mut out);
+        assert!(out.contains_key("dir"));
     }
 }
