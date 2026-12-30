@@ -70,12 +70,18 @@ struct PendingRunRelease {
 struct PersistedRunRelease {
     namespace: String,
     names: Vec<String>,
+    #[serde(default)]
     attempts: u32,
     /// Epoch seconds at which the record becomes eligible (`0` = now).
+    #[serde(default)]
     next_attempt_at: u64,
+    #[serde(default)]
     held: bool,
+    /// `default` is mandatory on `run` and `left_open`: an old record file carries neither.
+    #[serde(default)]
     run: String,
     /// Passes the browser answered for and left standing, concluded at [`MAX_LEFT_OPEN_ATTEMPTS`].
+    #[serde(default)]
     left_open: u32,
 }
 
@@ -2893,6 +2899,43 @@ exit 0
                 )],
                 "case {case}: names and attempt count restored from the record file"
             );
+        }
+        {
+            let case = "a record file written before the newer fields existed still parses";
+            let guard = ReleaseGuard::install(Duration::from_secs(10)).await;
+            clear_pending_releases();
+            live_conversation("run-legacy").await;
+            let ns = ChromeRunSessions::for_run("run-legacy")
+                .namespace()
+                .to_string();
+            fs::write(
+                guard.store_path(),
+                format!(r#"[{{"namespace":"{ns}","names":["{ns}legacy"]}}]"#),
+            )
+            .expect("write legacy record file");
+
+            restore_pending_releases().await;
+
+            let pending = PENDING_RELEASES.lock().unwrap_poison();
+            assert_eq!(
+                pending.len(),
+                1,
+                "case {case}: a bare namespace/names record is restored"
+            );
+            let record = &pending[0];
+            assert_eq!(record.namespace, ns, "case {case}");
+            assert_eq!(
+                (
+                    record.attempts,
+                    record.held,
+                    record.left_open,
+                    record.run.as_str()
+                ),
+                (0, false, 0, ""),
+                "case {case}: the missing fields take their defaults"
+            );
+            drop(pending);
+            clear_pending_releases();
         }
         {
             let case = "a corrupt record file is ignored";
