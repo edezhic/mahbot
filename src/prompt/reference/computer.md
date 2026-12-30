@@ -16,7 +16,7 @@ Every point and region is normalized 0–1000 of the surface the call names. A r
 - `set_value` — set an element's value by `ref`; `text` is required. Same background-first path as `type` with a ref.
 - `press` — press a key chord in `keys`, e.g. `"ctrl+c"`.
 - `hold` — keep one key down in `keys` (a key name or modifier such as `shift`, `space`, `cmd`) for `seconds` (default 0.5, at most 10), then release it.
-- `scroll` — scroll `direction` (`up`, `down`, `left`, `right`), optionally at a point by `x` and `y` on `target`, by `amount` steps.
+- `scroll` — scroll `direction` (`up`, `down`, `left`, `right`, the direction the view moves, so `down` reveals content further down), optionally at a point by `x` and `y` on `target`, by `amount` steps.
 - `drag` — drag from `from` to `to` on `target`; each end is a point `[x, y]` or an element `ref`, whose current centre is used. A drag runs on one surface.
 - `hover` — move the pointer over a `ref` or a point `x`/`y` without pressing a button; the target window is not raised.
 - `cursor` — report the pointer position.

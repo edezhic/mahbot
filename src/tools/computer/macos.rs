@@ -1848,7 +1848,19 @@ fn mouse_move(point: CGPoint) -> Result<Impact, anyhow::Error> {
     Ok(Impact::Done)
 }
 
-/// Scroll: wheel 1 = vertical (down positive), wheel 2 = horizontal (right positive).
+/// Quartz wheel 1 is positive up and wheel 2 positive left, the opposite of the tool's own
+/// down/right-positive [`ScrollDirection`], so both axes are negated here.
+fn scroll_ticks(direction: ScrollDirection, ticks: i32) -> (i32, i32) {
+    match direction {
+        ScrollDirection::Down => (-ticks, 0),
+        ScrollDirection::Up => (ticks, 0),
+        ScrollDirection::Right => (0, -ticks),
+        ScrollDirection::Left => (0, ticks),
+    }
+}
+
+/// Scroll: tool directions are down/right positive, [`scroll_ticks`] converts them to Quartz wheel
+/// deltas.
 fn scroll(
     point: Option<CGPoint>,
     direction: ScrollDirection,
@@ -1857,12 +1869,7 @@ fn scroll(
     let src = source();
     // The tool bounds the amount; the conversion is total so no magnitude can wrap the direction.
     let ticks = i32::try_from(amount).unwrap_or(i32::MAX);
-    let (w1, w2) = match direction {
-        ScrollDirection::Down => (ticks, 0),
-        ScrollDirection::Up => (-ticks, 0),
-        ScrollDirection::Right => (0, ticks),
-        ScrollDirection::Left => (0, -ticks),
-    };
+    let (w1, w2) = scroll_ticks(direction, ticks);
     let ev =
         CGEvent::new_scroll_wheel_event2(src.as_deref(), CGScrollEventUnit::Line, 2, w1, w2, 0)
             .ok_or_else(|| anyhow!("failed to create a scroll event"))?;
@@ -4006,6 +4013,16 @@ mod tests {
             &corners[..],
             "corners: top-left red, top-right green, bottom-left blue, bottom-right white"
         );
+    }
+
+    /// Quartz wheel 1 is positive up and wheel 2 positive left, while the tool's own directions are
+    /// down/right positive: each arm must flip its axis sign.
+    #[test]
+    fn scroll_ticks_flip_the_quartz_wheel_signs() {
+        assert_eq!(scroll_ticks(ScrollDirection::Down, 3), (-3, 0));
+        assert_eq!(scroll_ticks(ScrollDirection::Up, 3), (3, 0));
+        assert_eq!(scroll_ticks(ScrollDirection::Right, 3), (0, -3));
+        assert_eq!(scroll_ticks(ScrollDirection::Left, 3), (0, 3));
     }
 
     /// The evidence for the desktop rule: it refuses only a window whose own Spaces are known and

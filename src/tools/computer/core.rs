@@ -1426,6 +1426,8 @@ pub(crate) enum Modifier {
     Shift,
 }
 
+/// Tool scroll direction: `Down` and `Right` are the positive directions (the view moves down or
+/// right, toward later content); `Up` and `Left` are negative.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum ScrollDirection {
