@@ -2,10 +2,10 @@
 //!
 //! [`resolve_marker_target`] is the single authority on what a target names — an http(s) address,
 //! an inline payload, a bare word of prose, or a local path (relative ones resolve against the
-//! message's workspace, as `[FILE:…]` does). It reads a scheme as written, so only a lowercase
-//! http(s) target is an address. Only `[FILE:…]` is workspace-confined; the other kinds accept
-//! any location on disk. A missing local path gets [`repaired_local_target`]: one misspelled
-//! directory component is corrected, a file name never is.
+//! message's workspace, as `[FILE:…]` does). An http(s) scheme counts in any ASCII casing. Only
+//! `[FILE:…]` is workspace-confined; the other kinds accept any location on disk. A missing local
+//! path gets [`repaired_local_target`]: one misspelled directory component is corrected, a file
+//! name never is.
 //!
 //! Refusals are worded here too, so the transport and the display layer say the same thing.
 //!
@@ -230,6 +230,8 @@ fn edit_distance_within(a: &[char], b: &[char], limit: usize) -> Option<usize> {
     (previous[b.len()] <= limit).then_some(previous[b.len()])
 }
 
+/// True for an inline payload: the lowercase `data:` scheme, or the placeholder left where one was
+/// stripped.
 #[must_use]
 pub fn is_inline_payload(target: &str) -> bool {
     target.starts_with("data:") || target.starts_with(super::DATA_URI_OMITTED_PREFIX)
@@ -350,7 +352,7 @@ pub fn marker_name(target: &str) -> String {
 #[must_use]
 pub fn recordable_target(target: &str) -> Option<Cow<'_, str>> {
     let target = target.trim();
-    // An inline payload names no path, and every reader takes a scheme as written, so a
+    // An inline payload names no path, and `data:` is read only in lowercase, so a
     // `DATA:`-cased payload is guarded here too.
     if target.to_ascii_lowercase().starts_with("data:") || is_inline_payload(target) {
         return None;
@@ -386,15 +388,12 @@ pub fn marker_refusal_for(target: &str, reason: &str) -> String {
     marker_refusal(&marker_name(target), reason)
 }
 
-/// True when `target` is a well-formed http(s) URL for an image reference: no whitespace, a
-/// non-empty authority, no userinfo, a valid port. Deliberately STRICTER than the config endpoint
-/// check.
+/// True when `target` is a well-formed http(s) URL for an image reference: an http(s) scheme in
+/// any ASCII casing, no whitespace, a non-empty authority, no userinfo, a valid port. Deliberately
+/// STRICTER than the config endpoint check.
 #[must_use]
 pub fn is_valid_remote_url(target: &str) -> bool {
-    let Some(rest) = target
-        .strip_prefix("https://")
-        .or_else(|| target.strip_prefix("http://"))
-    else {
+    let Some(rest) = super::strip_http_scheme(target) else {
         return false;
     };
     if rest.chars().any(char::is_whitespace) {
@@ -642,6 +641,49 @@ mod tests {
         );
         assert_eq!(recordable_target("data:image/png;base64,AAAA"), None);
         assert_eq!(recordable_target("DATA:image/png;base64,AAAA"), None);
+    }
+
+    #[test]
+    fn http_scheme_is_case_insensitive_while_data_payloads_are_not() {
+        assert_eq!(
+            resolve_marker_target("HTTPS://example.com/a.png", &[]),
+            MarkerTarget::Remote
+        );
+        assert_eq!(
+            resolve_marker_target("Http://example.com/a.png", &[]),
+            MarkerTarget::Remote
+        );
+        assert_eq!(
+            classify_media_image_target("HTTPS://example.com/a.png"),
+            MediaTarget::RemoteUrl
+        );
+        assert_eq!(
+            classify_media_image_target("HTTPS://example.com:bad/a.png"),
+            MediaTarget::Invalid
+        );
+        assert!(matches!(
+            remote_marker(MediaMarkerKind::Image, "HTTPS://example.com/a.png"),
+            RemoteMarker::Deliverable
+        ));
+        assert!(matches!(
+            remote_marker(MediaMarkerKind::Image, "HTTPS://example.com:bad/a.png"),
+            RemoteMarker::Refused(reason) if reason == INVALID_ADDRESS_REASON
+        ));
+        assert!(matches!(
+            remote_marker(MediaMarkerKind::File, "HTTPS://example.com/a.png"),
+            RemoteMarker::Refused(reason) if reason == FILE_URL_REASON
+        ));
+
+        // `data:` inline payloads stay lowercase-only, as written.
+        assert_eq!(
+            resolve_marker_target("data:image/png;base64,AAAA", &[]),
+            MarkerTarget::Inline
+        );
+        assert!(!is_inline_payload("DATA:image/png;base64,AAAA"));
+        assert_eq!(
+            resolve_marker_target("DATA:image/png;base64,AAAA", &[]),
+            MarkerTarget::Local(PathBuf::from("DATA:image/png;base64,AAAA"))
+        );
     }
 
     #[test]

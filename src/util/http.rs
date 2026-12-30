@@ -282,12 +282,13 @@ pub(crate) enum Address<'a> {
 }
 
 /// Recognise an address in a reader's `path`, ahead of any path handling — the test the reader and
-/// its command line share. Not a loosening of [`crate::channels::contract::is_http_url`], which
-/// serves media markers on a case-sensitive prefix.
+/// its command line share. Unlike [`crate::channels::contract::is_http_url`], which only checks
+/// the scheme prefix, this also requires a host.
 ///
-/// Only http(s) with a host is readable, the scheme read case-insensitively. `file://` is caught by
-/// its own spelling because `url` gives a file URL no host; a one-letter scheme is a Windows drive
-/// prefix, so it stays a path.
+/// Only http(s) with a host is readable, the scheme read case-insensitively like
+/// [`crate::channels::contract::is_http_url`]. `file://` is caught by its own spelling because
+/// `url` gives a file URL no host; a one-letter scheme is a Windows drive prefix, so it stays a
+/// path.
 pub(crate) fn address_of(target: &str) -> Option<Address<'_>> {
     let trimmed = target.trim();
     // The scheme is read off the spelling: `url` gives a `file://` URL no host, and a one-letter

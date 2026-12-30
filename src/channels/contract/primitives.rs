@@ -137,9 +137,30 @@ pub fn is_video_extension(path: &Path) -> bool {
     extension_of(path).is_some_and(|ext| video_mime_type(&ext).is_some())
 }
 
+/// The remainder after an http(s) scheme written in any ASCII casing, or `None` when `target`
+/// opens with another scheme or none.
+#[must_use]
+pub fn strip_http_scheme(target: &str) -> Option<&str> {
+    let bytes = target.as_bytes();
+    if bytes
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
+    {
+        Some(&target[8..])
+    } else if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        Some(&target[7..])
+    } else {
+        None
+    }
+}
+
+/// True when `target` opens with an http(s) scheme in any ASCII casing.
 #[must_use]
 pub fn is_http_url(target: &str) -> bool {
-    target.starts_with("http://") || target.starts_with("https://")
+    strip_http_scheme(target).is_some()
 }
 
 /// `block_in_place` on a multi-thread runtime, inline on any other.
@@ -373,6 +394,21 @@ mod tests {
             strip_verbatim_prefix(Path::new(r"\\?\")),
             PathBuf::from(r"\\?\")
         );
+    }
+
+    #[test]
+    fn http_scheme_is_case_insensitive_and_stripped_whole() {
+        for url in [
+            "http://example.com",
+            "HTTPS://example.com",
+            "Http://example.com",
+        ] {
+            assert!(is_http_url(url), "{url}");
+            assert_eq!(strip_http_scheme(url), Some("example.com"), "{url}");
+        }
+        assert!(!is_http_url("data:image/png;base64,AAAA"));
+        assert!(!is_http_url("https:/example.com"));
+        assert_eq!(strip_http_scheme("ftp://example.com"), None);
     }
 
     /// A lossy rewrite would name a *different* path: a verbatim drive form with one invalid byte.

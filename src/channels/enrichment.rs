@@ -1400,6 +1400,19 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn uppercase_http_scheme_markers_stay_remote_in_inbound_handling() {
+        let image = "HTTPS://example.com/a.png";
+        let action = handle_image(image, std::path::Path::new(image), None, &[]).await;
+        assert!(matches!(action, ImageAction::Keep));
+        let video = "HTTPS://example.com/clip.mp4";
+        let action = handle_video(video, std::path::Path::new(video), None, &[]).await;
+        assert_eq!(
+            action.replacement.plain(),
+            "[Video link: HTTPS://example.com/clip.mp4]"
+        );
+    }
+
+    #[tokio::test]
     async fn enrich_image_valid_file_converts_to_data_uri_and_consumes_temp() {
         let source_bytes = crate::util::test::noisy_png(2, 1);
         let (msg_dir, tmp) = inbound_attachment_fixture(7001, "photo.png", &source_bytes).await;

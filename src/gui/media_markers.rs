@@ -6,10 +6,10 @@
 //! attachment, for every message and kind: a marker becomes one if and only if its target is a
 //! reference — a path, an address or an inline payload, as [`media_target::resolve_marker_target`]
 //! (the authority a transport's delivery uses too) classifies it. An address counts in any scheme
-//! casing, because [`referenced_target`] canonicalises it first. Prose that merely mentions the
-//! syntax stays text. A reference stays one when its file is gone — the row draws and a click
-//! behaves like any missing file — while a bare word is one only while a workspace file of that
-//! name is. Only a reference that cannot be attached *as that kind* becomes a
+//! casing, because the shared http(s) scheme checks are ASCII-case-insensitive. Prose that merely
+//! mentions the syntax stays text. A reference stays one when its file is gone — the row draws and
+//! a click behaves like any missing file — while a bare word is one only while a workspace file of
+//! that name is. Only a reference that cannot be attached *as that kind* becomes a
 //! [`media_target::marker_refusal`] notice. `[KIND:path]` is defined by [`MediaMarkerKind`] in
 //! `src/channels/contract.rs`, from which [`MEDIA_MARKER_RE`] is generated — the single source of
 //! truth for every kind, in any casing — so a new kind propagates here and to the other surfaces

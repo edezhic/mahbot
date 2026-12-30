@@ -2,7 +2,6 @@
 //! head's message parts and the desktop renderer classify markers through this one pass under the
 //! one rule of [`media_target`]; each caller maps a [`ClassifiedMedia`] to its own media type.
 
-use std::borrow::Cow;
 use std::ops::Range;
 use std::path::PathBuf;
 
@@ -206,7 +205,7 @@ fn classify_marker(
     repair: bool,
 ) -> Option<MarkerReplacement> {
     let target = referenced_target(target)?;
-    match media_target::resolve_marker_target(&target, roots) {
+    match media_target::resolve_marker_target(target, roots) {
         MarkerTarget::NotAReference => None,
         MarkerTarget::Inline => Some(match kind {
             MediaMarkerKind::Image => MarkerReplacement::Media(ClassifiedMedia::Inline {
@@ -221,15 +220,15 @@ fn classify_marker(
                 MarkerReplacement::Text(media_target::inline_marker_refusal(kind))
             }
         }),
-        MarkerTarget::Remote => Some(match media_target::remote_marker(kind, &target) {
+        MarkerTarget::Remote => Some(match media_target::remote_marker(kind, target) {
             media_target::RemoteMarker::Refused(reason) => {
-                MarkerReplacement::Text(media_target::marker_refusal_for(&target, reason))
+                MarkerReplacement::Text(media_target::marker_refusal_for(target, reason))
             }
             media_target::RemoteMarker::Deliverable => {
                 MarkerReplacement::Media(ClassifiedMedia::Remote {
                     url: target.to_string(),
                     kind,
-                    name: file_name_or_path(&target).to_string(),
+                    name: file_name_or_path(target).to_string(),
                 })
             }
         }),
@@ -243,7 +242,7 @@ fn classify_marker(
             Some(MarkerReplacement::Media(ClassifiedMedia::Local {
                 path,
                 kind,
-                name: file_name_or_path(&target).to_string(),
+                name: file_name_or_path(target).to_string(),
             }))
         }
     }
@@ -251,21 +250,15 @@ fn classify_marker(
 
 /// The target as this layer classifies it, or `None` when it names no reference: a scheme-written
 /// target is the address it spells, never a path, and a malformed address names nothing.
-fn referenced_target(target: &str) -> Option<Cow<'_, str>> {
+fn referenced_target(target: &str) -> Option<&str> {
     let target = target.trim();
     if target.is_empty() {
         return None;
     }
-    let Some(scheme) = scheme_of(target) else {
-        return Some(Cow::Borrowed(target));
-    };
-    let canonical = if scheme.chars().any(|c| c.is_ascii_uppercase()) {
-        let rest = &target[scheme.len() + 3..];
-        Cow::Owned(format!("{}://{rest}", scheme.to_ascii_lowercase()))
-    } else {
-        Cow::Borrowed(target)
-    };
-    media_target::is_valid_remote_url(&canonical).then_some(canonical)
+    if scheme_of(target).is_some() && !media_target::is_valid_remote_url(target) {
+        return None;
+    }
+    Some(target)
 }
 
 /// The scheme `target` is written with, if it is RFC-valid, so a `data:` payload holding `://` is

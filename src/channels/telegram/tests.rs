@@ -273,6 +273,58 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     );
 }
 
+#[test]
+fn uppercase_http_scheme_markers_are_remote_for_display_and_telegram() {
+    let marker = "[IMAGE:HTTPS://example.com/a.png]";
+    let (cleaned, att, refusals) = parse_cloud_markers(test_operations(), marker, &[]);
+    assert_eq!(cleaned, "");
+    assert!(refusals.is_empty());
+    assert_eq!(att.len(), 1);
+    assert_eq!(att[0].kind, TelegramAttachmentKind::Image);
+    assert_eq!(att[0].target, "HTTPS://example.com/a.png");
+    assert_eq!(
+        attachment_route(TelegramAttachmentKind::Image, &att[0].target),
+        AttachmentRoute::ByAddress
+    );
+    assert_eq!(
+        attachment_route(TelegramAttachmentKind::Video, "HTTPS://example.com/v.mp4"),
+        AttachmentRoute::FetchThenUpload
+    );
+
+    let scanned = crate::channels::marker_scan::scan(marker, &[]);
+    let display = scanned
+        .edits
+        .into_iter()
+        .find_map(|edit| match edit.replacement {
+            crate::channels::marker_scan::MarkerReplacement::Media(
+                crate::channels::marker_scan::ClassifiedMedia::Remote { url, kind, name },
+            ) => Some((url, kind, name)),
+            _ => None,
+        });
+    assert_eq!(
+        display,
+        Some((
+            att[0].target.clone(),
+            MediaMarkerKind::Image,
+            "a.png".to_string()
+        )),
+        "the display classifies the uppercase-scheme marker as the remote image Telegram delivers"
+    );
+
+    let (cleaned, att, refusals) = parse_cloud_markers(
+        test_operations(),
+        "[IMAGE:HTTPS://example.com:bad/a.png]",
+        &[],
+    );
+    assert_eq!(cleaned, "");
+    assert!(att.is_empty());
+    assert_eq!(
+        refusal_lines(&refusals),
+        vec!["[IMAGE:HTTPS://example.com:bad/a.png]: it is not a valid address."],
+        "a malformed uppercase-scheme address is refused in its written form"
+    );
+}
+
 /// One delivered file leaves one repair record, however many kinds or spellings named it, and a
 /// repaired marker the kind's gate refuses leaves none: the row counts deliveries, not markers.
 #[tokio::test]

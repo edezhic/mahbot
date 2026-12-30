@@ -20,7 +20,7 @@
 //! Unknown `config_kv` rows are ignored on reload; the settings path cannot create new ones.
 
 use crate::Role;
-use crate::util::{UnwrapPoison, is_http_url};
+use crate::util::{UnwrapPoison, strip_http_scheme};
 use anyhow::{Context, Result};
 use directories::UserDirs;
 use std::path::PathBuf;
@@ -1195,18 +1195,14 @@ impl OnboardingState {
 /// Reject common misconfigurations before persisting; [`ConfigData::normalize`] MUST have run.
 fn validate_config(config: &ConfigData) -> Result<()> {
     if let Some(ref ep) = config.provider_endpoint {
-        if !is_http_url(ep) {
+        let Some(rest) = strip_http_scheme(ep) else {
             anyhow::bail!(
                 "Provider endpoint must be a valid URL starting with https:// or http://"
             );
-        }
+        };
         // Empty-host rejection lives here, not in `is_http_url` (prefix-only by design); beyond it
         // nothing is rejected and `https://exa mple.com` is deferred to warmup — do not
         // over-tighten.
-        let rest = ep
-            .strip_prefix("https://")
-            .or_else(|| ep.strip_prefix("http://"))
-            .unwrap();
         let auth_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
         let authority = rest[..auth_end].trim();
         if authority.is_empty() || authority.starts_with(':') {
@@ -1339,6 +1335,23 @@ mod tests {
         };
         config.normalize();
         validate_config(&config).unwrap();
+    }
+
+    #[test]
+    fn validate_config_accepts_an_uppercase_http_scheme() {
+        let mut config = ConfigData {
+            provider_endpoint: Some("HTTPS://example.com/v1".into()),
+            ..ConfigData::STRUCT_FIELDS_DEFAULT
+        };
+        config.normalize();
+        validate_config(&config).unwrap();
+
+        let mut config = ConfigData {
+            provider_endpoint: Some("HTTPS://".into()),
+            ..ConfigData::STRUCT_FIELDS_DEFAULT
+        };
+        config.normalize();
+        validate_config(&config).unwrap_err();
     }
 
     /// Every historical slot default moves to the current one, a user pick stays, a custom

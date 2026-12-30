@@ -39,8 +39,8 @@ pub use primitives::{
     UnwrapPoison, canonical_or_self, caseless_name_key, decode_html_entities, escape_html,
     extension_of, file_name_or_path, has_extension, image_format_native_label, is_http_url,
     is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
-    normalize_reply_text, push_escaped, strip_verbatim_prefix, truncate, truncate_bytes,
-    video_extension, video_mime_type, with_block_in_place,
+    normalize_reply_text, push_escaped, strip_http_scheme, strip_verbatim_prefix, truncate,
+    truncate_bytes, video_extension, video_mime_type, with_block_in_place,
 };
 
 use async_trait::async_trait;
