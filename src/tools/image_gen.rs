@@ -494,7 +494,7 @@ async fn run_generation(
     };
     // The written file's own size — what the user receives, not what the provider claimed.
     let size = crate::util::local_raster_dimensions(&path).await;
-    tracing::info!(model = %model, "Image generation produced a picture");
+    tracing::debug!(model = %model, "Image generation produced a picture");
     Ok(Produced::Picture(Generated { path, size }))
 }
 

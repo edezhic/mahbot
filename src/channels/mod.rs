@@ -836,7 +836,7 @@ pub(crate) async fn prepare_part(
     model: ModelText,
 ) -> IncomingPart {
     let model = if let Some(summaries) = enrich_links(&part.content, links).await {
-        tracing::info!(
+        tracing::debug!(
             channel = %part.channel,
             user_name = %part.user_name,
             "Link enricher: prepended URL summaries to message"

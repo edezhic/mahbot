@@ -1994,7 +1994,7 @@ pub async fn run_voice_pipeline() {
         );
         return;
     }
-    info!("Voice pipeline starting...");
+    debug!("Voice pipeline starting...");
 
     let shutdown_token = crate::shutdown::shutdown_token();
     let (cmd_tx, mut cmd_rx) = mpsc::unbounded_channel::<VoiceCommand>();
@@ -2045,7 +2045,7 @@ pub async fn run_voice_pipeline() {
     loop {
         tokio::select! {
             () = shutdown_token.cancelled() => {
-                info!("Voice pipeline shutting down");
+                debug!("Voice pipeline shutting down");
                 ctx.handle_shutdown();
                 break;
             }
@@ -2130,7 +2130,7 @@ pub async fn run_voice_pipeline() {
         ctx.check_mic_recovery();
     }
 
-    info!("Voice pipeline exited");
+    debug!("Voice pipeline exited");
 }
 
 /// The wake word's phases of the pipeline loop: the Phase 2→3 transition, the Phase 3 collection

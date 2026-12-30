@@ -172,7 +172,7 @@ impl<E: Send + 'static> Lazy<E> {
         let taken = guard.take();
         drop(guard);
         drop(taken);
-        info!("{}: released {why}", self.title());
+        debug!("{}: released {why}", self.title());
         crate::runtime_events::publish_voice();
         true
     }

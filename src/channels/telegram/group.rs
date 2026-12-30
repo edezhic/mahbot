@@ -530,7 +530,7 @@ async fn hand_over(
 ) -> bool {
     let record = released.record(SystemTime::now());
     if released.parts.len() > 1 {
-        tracing::info!(
+        tracing::debug!(
             user_name = %record.user_name,
             parts = record.parts,
             released_by = record.released_by,

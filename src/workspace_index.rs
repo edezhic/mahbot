@@ -91,7 +91,7 @@ fn init_engine_for_workspace(name: &str, path: &Path) -> Result<SearchEngineEntr
     FilePicker::new_with_shared_state(picker.clone(), SharedFrecency::noop(), options)
         .map_err(|e| format!("Failed to create search engine: {e}"))?;
 
-    tracing::info!(
+    tracing::debug!(
         workspace_name = name,
         workspace_path = %path.display(),
         "Search engine created — background scan started"

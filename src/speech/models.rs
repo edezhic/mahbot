@@ -206,7 +206,7 @@ pub async fn check_once() {
             }
         }
     }
-    info!(
+    debug!(
         "Speech model integrity checked in {:.1}s",
         started.elapsed().as_secs_f64()
     );

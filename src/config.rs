@@ -840,7 +840,7 @@ pub async fn reload_from_db() -> Result<()> {
     config.normalize();
 
     CONFIG.swap(config);
-    tracing::info!("Config reloaded from DB");
+    tracing::debug!("Config reloaded from DB");
     Ok(())
 }
 
