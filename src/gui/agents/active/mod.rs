@@ -5,9 +5,9 @@
 //! agent's conversation-derived role, title, ticket and stop key; re-renders otherwise follow
 //! coalesced runtime events.
 //!
-//! Each trace group renders one line derived from its newest step ([`trace_line`]); a group with no
-//! text holds the line already on the card ([`visible_lines`]). Groups project the shared session
-//! ledger, scoped to the CURRENT user turn; parallel tool execution is a history-derived
+//! The card renders one line from the latest group's newest step ([`trace_line`]); a latest group
+//! with no text holds the line already on the card ([`latest_trace`]). Groups project the shared
+//! session ledger, scoped to the CURRENT user turn; parallel tool execution is a history-derived
 //! over-approximation. The instrumentation is purely observational. Tool arguments are shown
 //! EXACTLY as passed, secrets included: the view is transient.
 //!
@@ -40,10 +40,8 @@ use crate::Workspace;
 
 mod trace_line;
 
-const MAX_PREVIOUS_GROUPS: usize = 5;
-
-/// Trace line size in the narrow left column: about half the full-width narration size.
-const COMPACT_LINE_SIZE: f32 = theme::NARRATION_TEXT_SIZE / 2.0;
+/// Trace line size in the narrow left column; full width uses [`theme::NARRATION_TEXT_SIZE`].
+const COMPACT_LINE_SIZE: f32 = 8.5;
 
 /// Maximum width of a metric tooltip body.
 const MAX_METRIC_TOOLTIP_WIDTH: f32 = 360.0;
@@ -117,7 +115,6 @@ pub(crate) async fn active_rows() -> Result<Vec<ActiveRow>, String> {
 /// after a failed read). `workspaces` only labels sort order outside it.
 pub(crate) fn section(
     workspaces: &HashMap<String, Workspace>,
-    expanded: &HashSet<(String, u64)>,
     rows: &[ActiveRow],
     selected: Option<&str>,
     stored: &HashSet<String>,
@@ -150,16 +147,8 @@ pub(crate) fn section(
 
     let mut content = Column::new().spacing(theme::SPACE_10);
     for card in &cards {
-        let is_expanded =
-            expanded.contains(&(card.handle.agent_id.clone(), card.handle.generation));
         let is_selected = selected == Some(card.handle.agent_id.as_str());
-        content = content.push(render_agent_card(
-            card,
-            is_expanded,
-            is_selected,
-            stored,
-            compact,
-        ));
+        content = content.push(render_agent_card(card, is_selected, stored, compact));
     }
     content.into()
 }
@@ -267,14 +256,11 @@ fn workspace_label_for(
     }
 }
 
-/// Render one agent card: the role icon, title, disclosure control and (when full-width) Stop
-/// button in the first row, then the metrics on their own row and the current turn's trace groups.
-/// Each group renders one line; a newer group's line is never repeated, and the placeholder appears
-/// only while the card has none. The current group plus up to [`MAX_PREVIOUS_GROUPS`] show when
-/// expanded.
+/// Render one agent card: the role icon, title and — full width only — Stop button in the first
+/// row, then the metrics on their own row and the current turn's latest trace group. The
+/// placeholder appears only while the card has no line.
 fn render_agent_card(
     card: &AgentCard,
-    expanded: bool,
     selected: bool,
     stored: &HashSet<String>,
     compact: bool,
@@ -297,8 +283,7 @@ fn render_agent_card(
         .spacing(theme::SPACE_6)
         .align_x(Alignment::Start)
         .width(Length::Fill);
-    // The first row: role icon, title, the disclosure control when earlier steps exist, and —
-    // full width only — Stop.
+    // The first row: role icon, title, and — full width only — Stop.
     let title_color = if selected {
         theme::ACCENT
     } else {
@@ -322,9 +307,6 @@ fn render_agent_card(
         )
         .width(Length::Fill),
     );
-    if groups.len() > 1 {
-        title_row = title_row.push(disclosure_toggle(h, expanded));
-    }
     if !compact {
         title_row = title_row.push(
             button(text("Stop").size(theme::TEXT_11))
@@ -341,15 +323,15 @@ fn render_agent_card(
         &card.ticket
     };
     content = content.push(render_metrics(metrics_ticket, token_count, &elapsed));
-    // The line each visible group renders, and the card-level placeholder while none has one.
-    let lines = visible_lines(&groups, expanded);
-    if !lines.iter().any(|line| matches!(line, GroupLine::Line(_))) {
-        content = content.push(clanking_placeholder());
-    }
-    // Trace groups from the live snapshot, scoped to the current turn; content-only answers are
-    // omitted.
-    for group in render_visible_groups(&groups, lines, compact) {
-        content = content.push(group);
+    // The latest group's line, or the card-level placeholder while none has one.
+    match latest_trace(&groups) {
+        Some((latest, line)) => {
+            if line.is_none() {
+                content = content.push(clanking_placeholder());
+            }
+            content = content.push(render_trace_group(latest, line.as_ref(), compact));
+        }
+        None => content = content.push(clanking_placeholder()),
     }
     // The live activity phase label renders as a separate accent line at the bottom.
     if let Some(activity) = &h.activity {
@@ -375,36 +357,6 @@ fn render_agent_card(
     } else {
         card_el
     }
-}
-
-/// The disclosure control that shows earlier trace groups when the card has more than one.
-fn disclosure_toggle(h: &AgentHandle, expanded: bool) -> Element<'static, AgentsMessage> {
-    let (glyph, tip) = if expanded {
-        (
-            lucide::chevron_up::<iced::Theme, iced::Renderer>()
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY),
-            "Collapse",
-        )
-    } else {
-        (
-            lucide::chevron_down::<iced::Theme, iced::Renderer>()
-                .size(theme::TEXT_12)
-                .color(theme::TEXT_SECONDARY),
-            "Show earlier steps",
-        )
-    };
-    widgets::icon_tooltip_button(
-        glyph,
-        tip,
-        Some(AgentsMessage::ToggleAgentExpanded {
-            agent_id: h.agent_id.clone(),
-            generation: h.generation,
-        }),
-        theme::PAD_2,
-        theme::button_text,
-        tooltip::Position::Bottom,
-    )
 }
 
 /// The typography of a trace group's line: italic, wrapping within the row.
@@ -461,72 +413,14 @@ fn render_metrics(
     metrics.into()
 }
 
-enum GroupLine<'a> {
-    Line(trace_line::Line<'a>),
-    /// Nothing to show: no text and no earlier line to hold, or a newer group shows the same line.
-    Blank,
-}
-
-/// Render the visible trace groups: the current one plus up to [`MAX_PREVIOUS_GROUPS`] when
-/// expanded.
-fn render_visible_groups<'a>(
+/// The latest group and the line it shows, if any: its own, or the newest line an earlier group
+/// holds while the latest has none.
+fn latest_trace<'a>(
     groups: &'a [TraceGroup<'a>],
-    lines: Vec<GroupLine<'a>>,
-    compact: bool,
-) -> Vec<Element<'static, AgentsMessage>> {
-    let start = groups.len() - lines.len();
-    let current = groups.len().saturating_sub(1);
-    groups[start..]
-        .iter()
-        .zip(lines)
-        .enumerate()
-        .map(|(offset, (group, line))| {
-            render_trace_group(group, start + offset == current, line, compact)
-        })
-        .collect()
-}
-
-/// The line every visible group renders, oldest first. A group shows its newest step's text; the
-/// current group holds the card's line while it has none. One phrase appears at most once; a group
-/// with nothing to show renders no row.
-fn visible_lines<'a>(groups: &'a [TraceGroup<'a>], expanded: bool) -> Vec<GroupLine<'a>> {
-    let depth = if expanded { MAX_PREVIOUS_GROUPS + 1 } else { 1 };
-    let start = groups.len().saturating_sub(depth);
-    let mut lines: Vec<GroupLine<'a>> = groups[start..]
-        .iter()
-        .map(|group| group_line(group).map_or(GroupLine::Blank, GroupLine::Line))
-        .collect();
-    if let Some(GroupLine::Blank) = lines.last() {
-        // The line the card already shows: the newest visible, else the newest scrolled out.
-        let held = lines[..lines.len() - 1]
-            .iter()
-            .rev()
-            .find_map(|line| match line {
-                GroupLine::Line(line) => Some((line.text.clone(), line.hover)),
-                GroupLine::Blank => None,
-            })
-            .or_else(|| {
-                groups[..start]
-                    .iter()
-                    .rev()
-                    .find_map(group_line)
-                    .map(|line| (line.text, line.hover))
-            });
-        if let Some((text, hover)) = held {
-            *lines.last_mut().expect("non-empty tail") =
-                GroupLine::Line(trace_line::Line { text, hover });
-        }
-    }
-    let mut shown: HashSet<String> = HashSet::new();
-    for line in lines.iter_mut().rev() {
-        let GroupLine::Line(group_line) = line else {
-            continue;
-        };
-        if !shown.insert(group_line.text.clone()) {
-            *line = GroupLine::Blank;
-        }
-    }
-    lines
+) -> Option<(&'a TraceGroup<'a>, Option<trace_line::Line<'a>>)> {
+    let (latest, earlier) = groups.split_last()?;
+    let line = group_line(latest).or_else(|| earlier.iter().rev().find_map(group_line));
+    Some((latest, line))
 }
 
 /// The line a group shows: its newest step's, or an earlier step's while the newest has no text;
@@ -539,60 +433,45 @@ fn group_line<'a>(group: &TraceGroup<'a>) -> Option<trace_line::Line<'a>> {
         .find_map(|step| trace_line::line_for_step(step.narration, step.reasoning))
 }
 
-/// Render one trace group. `expand_current` expands the newest step's calls; `line` is the text
-/// shown, its hover the source step's reasoning. `compact` renders only the line at half size.
+/// Render the latest trace group. `line` is the text shown, its hover the source step's reasoning.
+/// `compact` renders only the line.
 fn render_trace_group<'a>(
     group: &TraceGroup<'a>,
-    expand_current: bool,
-    line: GroupLine<'a>,
+    line: Option<&trace_line::Line<'a>>,
     compact: bool,
 ) -> Element<'static, AgentsMessage> {
     let mut column = Column::new()
         .spacing(theme::SPACE_4)
         .align_x(Alignment::Start);
-    match line {
-        GroupLine::Line(line) => {
-            let size = if compact {
-                COMPACT_LINE_SIZE
-            } else {
-                theme::NARRATION_TEXT_SIZE
-            };
-            let line_el = trace_line_text(&line.text, size).into();
-            // The narrow column drops the reasoning hover and every tool-call line.
-            column = column.push(if compact {
-                line_el
-            } else {
-                reasoning_tooltip(line.hover, line_el)
-            });
-        }
-        // Nothing to show: the card-level placeholder covers it, and another group's line is never
-        // repeated.
-        GroupLine::Blank => {}
+    if let Some(line) = line {
+        let size = if compact {
+            COMPACT_LINE_SIZE
+        } else {
+            theme::NARRATION_TEXT_SIZE
+        };
+        let line_el = trace_line_text(&line.text, size).into();
+        // The narrow column drops the reasoning hover and every tool-call line.
+        column = column.push(if compact {
+            line_el
+        } else {
+            reasoning_tooltip(line.hover, line_el)
+        });
     }
-
     if compact {
         return column.into();
     }
-
-    if expand_current {
-        let (newest, earlier) = group
-            .steps
-            .split_last()
-            .expect("a trace group always carries at least one step");
-        if !earlier.is_empty() {
-            column = column.push(widgets::secondary_text(
-                collapsed_calls_line(earlier),
-                theme::TEXT_10,
-            ));
-        }
-        for entry in newest.calls {
-            column = column.push(tool_row(entry));
-        }
-    } else {
+    let (newest, earlier) = group
+        .steps
+        .split_last()
+        .expect("a trace group always carries at least one step");
+    if !earlier.is_empty() {
         column = column.push(widgets::secondary_text(
-            collapsed_calls_line(&group.steps),
+            collapsed_calls_line(earlier),
             theme::TEXT_10,
         ));
+    }
+    for entry in newest.calls {
+        column = column.push(tool_row(entry));
     }
     column.into()
 }
@@ -664,15 +543,6 @@ fn collapsed_calls_line(steps: &[TraceStep<'_>]) -> String {
         })
         .collect::<Vec<_>>()
         .join(", ")
-}
-
-/// Prune stale expansion keys: a finished or replaced agent must not keep one.
-pub(crate) fn prune_expanded(expanded: &mut HashSet<(String, u64)>, agents: &[AgentHandle]) {
-    let live: HashSet<(String, u64)> = agents
-        .iter()
-        .map(|h| (h.agent_id.clone(), h.generation))
-        .collect();
-    expanded.retain(|key| live.contains(key));
 }
 
 /// One step of an agent's work: a tool-call round with the text it carried.
@@ -797,7 +667,8 @@ mod tests {
         )
     }
 
-    /// What each visible line row shows: the text, or `<blank>`.
+    /// The line follows the newest step, holding the previous one when a silent step leaves it
+    /// empty.
     #[test]
     fn the_line_follows_the_newest_step_and_holds_the_previous_one() {
         const DRIFT: &str = "The parser struct is missing the offset field, so the columns drift.";
@@ -838,6 +709,28 @@ mod tests {
                 assert_eq!(line.hover, Some(*hover), "case {name}: hover");
             }
         }
+    }
+
+    /// A latest group with no text holds the newest earlier group's line.
+    #[test]
+    fn the_latest_line_holds_the_newest_earlier_groups_line() {
+        const FIRST: &str = "Checking the whole file first.";
+        let ledger = build_ledger(&[thinking("", FIRST), round("---")]);
+        let groups = derive_trace_groups(&ledger);
+        assert_eq!(
+            groups.len(),
+            2,
+            "a text-free narration starts a second group"
+        );
+        assert!(
+            group_line(&groups[1]).is_none(),
+            "the latest group has no line"
+        );
+        let (_, line) = latest_trace(&groups).expect("the latest group exists");
+        assert_eq!(
+            line.expect("the latest line holds the earlier one").text,
+            FIRST
+        );
     }
 
     fn active_row(id: i64, parent: Option<i64>, kind: &str, name: &str, text: &str) -> ActiveRow {

@@ -104,12 +104,6 @@ pub(crate) enum AgentsMessage {
     StopDismissed,
     /// The async stop finished; carries the toast outcome.
     StopFinished(Result<String, String>),
-    /// Toggle a card's expansion, keyed by (agent_id, generation) so a recycled id inherits
-    /// nothing.
-    ToggleAgentExpanded {
-        agent_id: String,
-        generation: u64,
-    },
     /// Re-read the session list and the active rows.
     Tick,
     /// The active rows the tick read.
@@ -200,9 +194,6 @@ pub(crate) struct AgentsState {
     active_rows: super::common::PolledList<active::ActiveRow>,
     /// The active-work stop awaiting confirmation; its key is never rendered.
     pending_stop: Option<active::StopTarget>,
-    /// Expanded active cards, keyed by (agent_id, generation) so a recycled id inherits no stale
-    /// entry.
-    running_expanded: HashSet<(String, u64)>,
     selected_session: Option<String>,
     entries: Vec<SessionEntry>,
     entry_md: Vec<Option<ParsedBody>>,
@@ -240,7 +231,6 @@ impl AgentsState {
             sessions: super::common::PolledList::new(),
             active_rows: super::common::PolledList::new(),
             pending_stop: None,
-            running_expanded: HashSet::new(),
             selected_session: None,
             entries: Vec::new(),
             entry_md: Vec::new(),
@@ -308,13 +298,8 @@ impl AgentsState {
         self.sessions.loaded() && self.sessions.error().is_none()
     }
 
-    /// Entering the page: drop expansion state for agents that exited meanwhile, merge the
-    /// selected live transcript and refresh both lists.
+    /// Entering the page: merge the selected live transcript and refresh both lists.
     pub(crate) fn enter(&mut self, workspaces: &HashMap<String, Workspace>) -> Task<AgentsMessage> {
-        active::prune_expanded(
-            &mut self.running_expanded,
-            &crate::agent::registry::AGENT_REGISTRY.list(),
-        );
         Task::batch([self.merge_selected_transcript(workspaces), self.refresh()])
     }
 
@@ -528,10 +513,6 @@ impl AgentsState {
                 self.refresh()
             }
             AgentsMessage::RuntimeChanged => {
-                active::prune_expanded(
-                    &mut self.running_expanded,
-                    &crate::agent::registry::AGENT_REGISTRY.list(),
-                );
                 self.rebuild_session_cache();
                 Task::batch([self.merge_selected_transcript(workspaces), self.refresh()])
             }
@@ -576,20 +557,6 @@ impl AgentsState {
                 Ok(text) => Task::done(AgentsMessage::Toast(ToastMessage::SuccessMsg(text))),
                 Err(text) => Task::done(AgentsMessage::Toast(ToastMessage::Error(text))),
             },
-            AgentsMessage::ToggleAgentExpanded {
-                agent_id,
-                generation,
-            } => {
-                if self
-                    .running_expanded
-                    .contains(&(agent_id.clone(), generation))
-                {
-                    self.running_expanded.remove(&(agent_id, generation));
-                } else {
-                    self.running_expanded.insert((agent_id, generation));
-                }
-                Task::none()
-            }
             AgentsMessage::Tick => self.poll(),
             AgentsMessage::ActiveRows(result) => {
                 self.active_rows.settle(result);
@@ -754,7 +721,6 @@ impl AgentsState {
         left = widgets::push_error_banner(left, self.active_rows.error());
         left = left.push(active::section(
             workspaces,
-            &self.running_expanded,
             self.active_rows.entries(),
             self.selected_session.as_deref(),
             &stored,
