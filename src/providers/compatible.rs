@@ -1672,12 +1672,12 @@ mod tests {
     }
 
     /// The picture cap holds at the wire: a conversation over the cap serializes at most
-    /// [`crate::session::SUMMARIZATION_IMAGE_COUNT`] image parts, and the newest picture is one of
+    /// [`crate::session::COMPACTION_IMAGE_COUNT`] image parts, and the newest picture is one of
     /// them.
     #[test]
     fn the_picture_cap_bounds_the_image_parts_a_request_serializes() {
         let uri = tiny_png_data_uri();
-        let total = crate::session::SUMMARIZATION_IMAGE_COUNT + 11;
+        let total = crate::session::COMPACTION_IMAGE_COUNT + 11;
         let mut messages: Vec<ChatMessage> = (0..total)
             .map(|serial| ChatMessage::user(format!("shot {serial} [IMAGE:{uri}]")))
             .collect();
@@ -1695,10 +1695,7 @@ mod tests {
                 })
         };
         let parts: usize = messages.iter().map(image_parts).sum();
-        assert!(
-            parts <= crate::session::SUMMARIZATION_IMAGE_COUNT,
-            "{parts}"
-        );
+        assert!(parts <= crate::session::COMPACTION_IMAGE_COUNT, "{parts}");
         assert_eq!(
             parts,
             total - 2 * crate::session::image_cap::RETIRE_BATCH,

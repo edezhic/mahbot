@@ -613,8 +613,6 @@ pub struct Agent {
     /// Whether this turn's user message was recorded. The personal-workspace change report rides
     /// that message, so a turn that recorded none must not advance the folder's baseline.
     pub(crate) turn_recorded: bool,
-    /// The turn settled previously dangling tool results — the trail a resume is recovered from.
-    pub(crate) settled_tool_results: bool,
     /// The conversation this turn belongs to (kind, role, account, folder).
     pub(crate) conversation: crate::conversations::Conversation,
     /// The custom role definition, read live for a `Custom` role (no snapshot).

@@ -212,6 +212,19 @@ impl FakeProvider {
     }
 
     #[must_use]
+    pub(crate) fn response(self, response: crate::ChatResponse) -> Self {
+        self.script.lock().unwrap().push_back(Ok(response));
+        self
+    }
+
+    /// Hold the given 1-based scripted call until `gate` is notified.
+    #[must_use]
+    pub(crate) fn hold_call(self, call: usize, gate: std::sync::Arc<tokio::sync::Notify>) -> Self {
+        *self.gate.lock().unwrap() = Some((call, gate));
+        self
+    }
+
+    #[must_use]
     pub(crate) fn ok(self, text: &str) -> Self {
         self.ok_with_finish(text, None)
     }

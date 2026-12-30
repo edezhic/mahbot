@@ -147,9 +147,7 @@ pub(crate) fn build_ledger_with_sources(
 /// empty resume signal.
 pub(crate) fn is_user_turn_boundary(entry: &SessionEntry) -> bool {
     matches!(entry, SessionEntry::Message { role: crate::ChatRole::User, content, .. }
-    if content.as_deref().is_some_and(|c| {
-        !c.trim().is_empty() && !c.starts_with(crate::util::INJECTED_IMAGE_TAG)
-    }))
+    if content.as_deref().is_some_and(super::is_conversational_user_content))
 }
 
 /// The slice of the ledger belonging to the CURRENT user turn; with no boundary, all of it.

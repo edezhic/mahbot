@@ -47,7 +47,7 @@ pub(crate) struct AskTurn {
 
 /// The product's own picture limit, here a REFUSAL: silently dropping a picture the caller named is
 /// the one thing this command must not do.
-const MAX_PICTURES: usize = crate::session::SUMMARIZATION_IMAGE_COUNT;
+const MAX_PICTURES: usize = crate::session::COMPACTION_IMAGE_COUNT;
 
 pub(crate) enum Answer {
     /// The model's answer, or the document it was extracted into.

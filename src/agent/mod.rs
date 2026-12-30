@@ -183,20 +183,20 @@ tokio::task_local! {
     pub(crate) static CURRENT_TOOL_OUTPUT_DIR: Option<std::path::PathBuf>;
 }
 
-/// Tool rounds in one run before a mid-run summarization and round-counter restart.
+/// Tool rounds in one run before a mid-run compaction and round-counter restart.
 ///
 /// A tool round is the LLM call(s) that returned tool calls plus execution and commit of that
 /// group. The counter increments only after a committed group; the final-answer call and the
 /// image-rejection and control-token repair `continue`s do not. There is no hard round limit: the
-/// run summarizes, restarts the counter, and continues.
+/// run compacts, restarts the counter, and continues.
 ///
 /// **DO NOT REDUCE without benchmarking against real ticket tool-round distributions.** 1000 is
 /// deliberate: legitimate work consumes hundreds of rounds before this restart fires.
-const MIDRUN_SUMMARY_ROUNDS: usize = 1000;
+const MIDRUN_COMPACTION_ROUNDS: usize = 1000;
 
-/// Tool rounds skipped after a failed mid-run summarization before it is tried again, so a failure
-/// does not re-fire a full-context summarization call on every round.
-const MIDRUN_SUMMARY_COOLDOWN_ROUNDS: usize = 50;
+/// Tool rounds skipped after a failed mid-run compaction before it is tried again, so a failure
+/// does not re-fire a full-context summary call on every round.
+const MIDRUN_COMPACTION_COOLDOWN_ROUNDS: usize = 50;
 
 /// Retry-exhaustion marker carried by the context of an exhausted `llm_call`/`summarize`.
 const RETRY_EXHAUSTION_MARKER: &str = "exhausted retry budget";
@@ -208,9 +208,9 @@ const SUMMARIZE_ATTEMPTS: u32 = 3;
 /// Boxed future returned by [`Agent::complete_pending_tool_calls`]: naming the box keeps the async
 /// future `Send` for the agent's spawned caller.
 type CompletePendingToolCallsFuture<'a> =
-    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<bool>> + Send + 'a>>;
+    std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + 'a>>;
 
-/// Count DISTINCT data-URI image markers in the session's user messages — the second summarization
+/// Count DISTINCT data-URI image markers in the session's user messages — the second compaction
 /// trigger. The `data:image/` pre-gate keeps the scan cheap and is a deliberate superset.
 fn session_image_marker_count(history: &[ChatMessage]) -> usize {
     crate::session::image_cap::user_image_values(history)
@@ -494,7 +494,6 @@ impl Agent {
             failure_attempts: None,
             run_failure: None,
             turn_recorded: false,
-            settled_tool_results: false,
             conversation,
             custom_role: custom_role.map(|context| context.role),
             running_rows: Vec::new(),
@@ -744,14 +743,10 @@ impl Agent {
 
         // Universal resume-completion: settle the last tool-call frame's result-less calls BEFORE
         // any LLM call, ungated — drain mid-call, hard crash and stage re-drive all converge here.
-        self.settled_tool_results = if crate::shutdown::aborting() {
-            false
-        } else {
-            self.complete_pending_tool_calls().await?
-        };
+        if !crate::shutdown::aborting() {
+            self.complete_pending_tool_calls().await?;
+        }
 
-        // The index the turn's messages start at: a compaction below must keep every one of them.
-        let turn_start = self.session.history().len();
         let added = self.append_running_rows().await?;
         // A crash-resumed turn whose frames are all already in the session and whose last frame is
         // the final assistant answer completes from the session without another model call.
@@ -775,16 +770,19 @@ impl Agent {
             }
         }
 
-        // Pre-maybe_summarize drain check: work starting during the drain must not
+        // Pre-compaction drain check: work starting during the drain must not
         // destructively compact an over-threshold session.
         Self::bail_on_shutdown()?;
-        // Pre-maybe_summarize cancel check: an agent stopped before its first model call must not
-        // spend a summarization call on itself.
+        // Pre-compaction cancel check: an agent stopped before its first model call must not
+        // spend a summary call on itself.
         if self.is_cancelled() {
             anyhow::bail!("Agent cancelled");
         }
 
-        let midrun_cooldown = self.pre_turn_summarize(turn_start).await;
+        let midrun_cooldown = match self.boundary_compact().await {
+            CompactionOutcome::Failed => MIDRUN_COMPACTION_COOLDOWN_ROUNDS,
+            CompactionOutcome::Applied | CompactionOutcome::Noop => 0,
+        };
 
         let shutdown = crate::shutdown::shutdown_token();
         let response_result = tokio::select! {
@@ -797,12 +795,6 @@ impl Agent {
         // Always finalize, even on global shutdown: persist progress.
         if let Err(e) = self.finalize_session().await {
             tracing::error!(error = %e, "Session finalize failed");
-        }
-
-        // Post-delivery compaction: once the turn's answer exists, an over-threshold session is
-        // compacted at turn start so the next turn begins small.
-        if response_result.is_ok() && !self.is_cancelled() {
-            let _ = self.maybe_summarize(turn_start).await;
         }
 
         response_result
@@ -999,12 +991,11 @@ impl Agent {
     /// idempotently.
     ///
     /// Intentionally ungated: drain mid-call, hard crash and stage re-drive all converge here.
-    /// Completed calls are never re-run. Returns `true` when anything settled — the gate both
-    /// summarization checks skip a resume-like turn from.
+    /// Completed calls are never re-run.
     fn complete_pending_tool_calls(&mut self) -> CompletePendingToolCallsFuture<'_> {
         Box::pin(async move {
             let Some(frame) = self.session.pending_tool_frame() else {
-                return Ok(false);
+                return Ok(());
             };
             let calls = frame.calls;
             tracing::info!(
@@ -1063,7 +1054,7 @@ impl Agent {
                         .await;
                     if outcome.suspended {
                         Self::log_drain_cut(&call.name);
-                        return Ok(false);
+                        return Ok(());
                     }
                     let (formatted, fresh_payloads) = tool_result_content(
                         &self.tools,
@@ -1107,13 +1098,13 @@ impl Agent {
                     .mirror_settled(settled)
                     .context("mirror settled results")?;
             }
-            Ok(!pairs.is_empty() || !follow_up.is_empty())
+            Ok(())
         })
     }
 
     async fn llm_loop(&mut self, initial_cooldown: usize) -> anyhow::Result<String> {
         let mut tool_rounds = 0usize;
-        let mut midrun_summary_cooldown = initial_cooldown;
+        let mut midrun_compaction_cooldown = initial_cooldown;
         let mut first_call_notified = false;
         loop {
             if self.is_cancelled() {
@@ -1130,13 +1121,17 @@ impl Agent {
             // current group completes and no new LLM call starts.
             Self::bail_on_shutdown()?;
 
-            // The round boundary: everything queued for this conversation is absorbed here.
-            self.drain_boundary().await?;
+            // The round boundary: everything queued for this conversation is absorbed here. A new
+            // message runs the pre-turn compaction check before the round's model call.
+            if self.drain_boundary().await? {
+                self.pre_turn_compact(&mut tool_rounds, &mut midrun_compaction_cooldown)
+                    .await;
+            }
 
-            // Mid-run compaction: summarize and restart the round counter instead of stopping at
+            // Mid-run compaction: compact and restart the round counter instead of stopping at
             // the round cap or letting the context grow past the mid-run token threshold.
             if self
-                .maybe_compact_midrun(tool_rounds, &mut midrun_summary_cooldown)
+                .maybe_compact_midrun(tool_rounds, &mut midrun_compaction_cooldown)
                 .await
             {
                 tool_rounds = 0;
@@ -1180,6 +1175,8 @@ impl Agent {
                 if let Some(answer) = self.finish_boundary(display_text).await? {
                     return Ok(answer);
                 }
+                self.pre_turn_compact(&mut tool_rounds, &mut midrun_compaction_cooldown)
+                    .await;
                 continue;
             }
 
@@ -1213,6 +1210,8 @@ impl Agent {
                 if let Some(answer) = self.finish_boundary(String::new()).await? {
                     return Ok(answer);
                 }
+                self.pre_turn_compact(&mut tool_rounds, &mut midrun_compaction_cooldown)
+                    .await;
                 continue;
             }
 
@@ -1739,7 +1738,7 @@ impl Agent {
     /// outlasting [`crate::providers::selection::MOVE_AFTER`] moves it. Every call site for the
     /// same conversation *must* use the same parameter sources, or the provider recomputes the
     /// whole KV-cache prefix. The request never carries more pictures than
-    /// [`crate::session::SUMMARIZATION_IMAGE_COUNT`]: the oldest step aside in place
+    /// [`crate::session::COMPACTION_IMAGE_COUNT`]: the oldest step aside in place
     /// ([`crate::session::image_cap`]), so the conversation itself is untouched.
     fn build_chat_request(
         &mut self,
@@ -1789,15 +1788,20 @@ impl Agent {
         self.persist_provider().await;
     }
 
-    /// Summarise the session history. KV-cache: the request is built once and re-sent verbatim, so
-    /// every attempt is byte-identical except the provider. `mid_run` appends the mid-task
-    /// instructions so the summary is a working state the agent resumes from.
+    /// Summarise `messages` — the content a compaction drops — into one summary text. KV-cache:
+    /// the request is built once and re-sent verbatim, so every attempt is byte-identical except
+    /// the provider. `mid_run` appends the mid-task instructions so the summary is a working state
+    /// the agent resumes from.
     ///
     /// A tool call is not a summary: it carries no text, so it is re-asked (`SUMMARIZE_ATTEMPTS` in
     /// total) and never executed. Exhaustion raises the empty-response error, so callers fail open.
-    pub(crate) async fn summarize(&mut self, mid_run: bool) -> anyhow::Result<String> {
-        let _activity = self.activity_guard("summarizing");
-        let mut history = self.session.history().to_vec();
+    pub(crate) async fn summarize(
+        &mut self,
+        messages: &[ChatMessage],
+        mid_run: bool,
+    ) -> anyhow::Result<String> {
+        let _activity = self.activity_guard("compacting");
+        let mut history = messages.to_vec();
         let mut prompt = self.role.summary_prompt();
         if mid_run {
             prompt.push('\n');
@@ -1830,7 +1834,7 @@ impl Agent {
                     input_tokens = u.input_tokens,
                     cached_input_tokens = u.cached_input_tokens,
                     output_tokens = u.output_tokens,
-                    "Summarization token usage",
+                    "Summary token usage",
                 );
             }
 
@@ -1843,28 +1847,26 @@ impl Agent {
         anyhow::bail!("summarization produced empty response")
     }
 
-    /// Run the pre-turn compaction when eligible and return the mid-run cooldown it starts.
-    ///
-    /// Mandatory: the PRE-TURN compaction is SKIPPED on a turn that just settled dangling results —
-    /// the pre-crash trail must survive, and compacting right after settling would drop the settled
-    /// result. An over-threshold session still compacts mid-run once its run continues. A pre-turn
-    /// failure starts the mid-run trigger in cooldown so the same session is not re-summarized at
-    /// round 0.
-    async fn pre_turn_summarize(&mut self, turn_start: usize) -> usize {
-        if self.settled_tool_results {
-            return 0;
-        }
-        match self.maybe_summarize(turn_start).await {
-            SummarizeOutcome::Failed => MIDRUN_SUMMARY_COOLDOWN_ROUNDS,
-            SummarizeOutcome::Applied | SummarizeOutcome::NotTriggered => 0,
+    /// Run the pre-turn compaction check after a new message was absorbed, aligning the
+    /// mid-run state with its outcome.
+    async fn pre_turn_compact(&mut self, tool_rounds: &mut usize, cooldown: &mut usize) {
+        match self.boundary_compact().await {
+            CompactionOutcome::Applied => {
+                *tool_rounds = 0;
+                *cooldown = 0;
+            }
+            CompactionOutcome::Failed => {
+                *cooldown = MIDRUN_COMPACTION_COOLDOWN_ROUNDS;
+            }
+            CompactionOutcome::Noop => {}
         }
     }
 
-    /// Check the summarization triggers and summarise if necessary: the provider-reported session
-    /// token length over [`SUMMARIZATION_THRESHOLD`], or [`SUMMARIZATION_IMAGE_COUNT`] distinct
-    /// data-URI images. A FAILED call never updates the recorded length, and a `None` length only
-    /// disables the token trigger.
-    async fn maybe_summarize(&mut self, turn_start: usize) -> SummarizeOutcome {
+    /// Run the pre-turn compaction check when eligible: the provider-reported session token length
+    /// over [`crate::session::COMPACTION_THRESHOLD`], or
+    /// [`crate::session::COMPACTION_IMAGE_COUNT`] distinct data-URI images. A FAILED call never
+    /// updates the recorded length, and a `None` length only disables the token trigger.
+    async fn boundary_compact(&mut self) -> CompactionOutcome {
         let token_length = self.session.token_length();
         let image_count = session_image_marker_count(self.session.history());
         tracing::debug!(
@@ -1874,24 +1876,74 @@ impl Agent {
             image_count,
             "Session token length / image count",
         );
-        let Some(trigger) = summarization_trigger(token_length, image_count) else {
-            return SummarizeOutcome::NotTriggered;
+        let Some(trigger) = compaction_trigger(token_length, image_count) else {
+            return CompactionOutcome::Noop;
         };
         tracing::debug!(
             agent_id = %self.agent_id,
             role = %self.role,
             token_length,
             image_count,
-            "Session exceeded summarization trigger ({trigger})",
+            "Session exceeded compaction trigger ({trigger})",
         );
-        if self
-            .summarize_and_compact(crate::session::SummaryRetention::TurnStart(turn_start))
-            .await
-        {
-            SummarizeOutcome::Applied
-        } else {
-            SummarizeOutcome::Failed
+        self.compact(false).await
+    }
+
+    /// Compact the session when the retention window would shrink it: compute the window on the
+    /// current history first and, when it drops no non-system message, return
+    /// [`CompactionOutcome::Noop`] without requesting a summary, writing anything or touching token
+    /// accounting. Otherwise summarize `window.summarized`, apply the compaction and persist;
+    /// fail-open on any failure.
+    async fn compact(&mut self, mid_run: bool) -> CompactionOutcome {
+        let window = crate::session::select_retention_window(self.session.history());
+        if !window.shrinks() {
+            tracing::debug!(
+                agent_id = %self.agent_id,
+                role = %self.role,
+                "Nothing to compact — history is context blocks plus the retention window"
+            );
+            return CompactionOutcome::Noop;
         }
+        let outcome = match self.summarize(&window.summarized, mid_run).await {
+            Ok(summary) => {
+                let applied = self
+                    .session
+                    .apply_compaction(
+                        &self.agent_id,
+                        &summary,
+                        &window,
+                        &self.conversation,
+                        self.custom_role.as_ref(),
+                        &self.workspace,
+                        &self.role,
+                        &self.work,
+                    )
+                    .await;
+                if applied {
+                    CompactionOutcome::Applied
+                } else {
+                    tracing::warn!(
+                        agent_id = %self.agent_id,
+                        role = %self.role,
+                        "Compacted history was not persisted — continuing with full history"
+                    );
+                    CompactionOutcome::Failed
+                }
+            }
+            Err(e) => {
+                tracing::warn!(
+                    agent_id = %self.agent_id,
+                    role = %self.role,
+                    error_chain = %crate::util::failure_detail(&format!("{e:#}"), "compaction failure"),
+                    "Compaction failed — continuing with full history"
+                );
+                CompactionOutcome::Failed
+            }
+        };
+        // The ladder may move the run off a dead provider; written here because a cancelled or
+        // draining turn ends without another model call.
+        self.persist_provider().await;
+        outcome
     }
 
     /// Compact mid-run when due. Returns `true` when the run restarted its round counter, and sets
@@ -1901,7 +1953,7 @@ impl Agent {
             *cooldown -= 1;
             return false;
         }
-        let Some(trigger) = midrun_summarization_trigger(tool_rounds, self.session.token_length())
+        let Some(trigger) = midrun_compaction_trigger(tool_rounds, self.session.token_length())
         else {
             return false;
         };
@@ -1910,81 +1962,34 @@ impl Agent {
             role = %self.role,
             tool_rounds,
             token_length = self.session.token_length(),
-            "Mid-run summarization triggered ({trigger})",
+            "Mid-run compaction triggered ({trigger})",
         );
-        if self
-            .summarize_and_compact(crate::session::SummaryRetention::MidRun)
-            .await
-        {
-            true
-        } else {
-            *cooldown = MIDRUN_SUMMARY_COOLDOWN_ROUNDS;
-            false
-        }
-    }
-
-    /// Summarize and apply the compaction with `retention`; fail-open, returning `false` when the
-    /// summarization or the persist failed and the full history remains.
-    async fn summarize_and_compact(&mut self, retention: crate::session::SummaryRetention) -> bool {
-        let mid_run = matches!(retention, crate::session::SummaryRetention::MidRun);
-        let running_ids: Vec<i64> = self.running_rows.iter().map(|row| row.id).collect();
-        let applied = match self.summarize(mid_run).await {
-            Ok(summary) => {
-                let applied = self
-                    .session
-                    .apply_summary(
-                        &self.agent_id,
-                        &summary,
-                        &self.conversation,
-                        self.custom_role.as_ref(),
-                        &self.workspace,
-                        &self.role,
-                        &self.work,
-                        retention,
-                        &running_ids,
-                    )
-                    .await;
-                if !applied {
-                    tracing::warn!(
-                        agent_id = %self.agent_id,
-                        role = %self.role,
-                        "Compacted history was not persisted — continuing with full history"
-                    );
-                }
-                applied
-            }
-            Err(e) => {
-                tracing::warn!(
-                    agent_id = %self.agent_id,
-                    role = %self.role,
-                    error_chain = %crate::util::failure_detail(&format!("{e:#}"), "summarization failure"),
-                    "Summarization failed — continuing with full history"
-                );
+        match self.compact(true).await {
+            CompactionOutcome::Applied => true,
+            CompactionOutcome::Failed => {
+                *cooldown = MIDRUN_COMPACTION_COOLDOWN_ROUNDS;
                 false
             }
-        };
-        // The ladder may move the run off a dead provider; written here because a cancelled or
-        // draining turn ends without another model call.
-        self.persist_provider().await;
-        applied
+            CompactionOutcome::Noop => false,
+        }
     }
 }
 
-/// Outcome of a turn-boundary summarization check.
-enum SummarizeOutcome {
-    NotTriggered,
+/// Outcome of a compaction check: nothing to drop, compacted and persisted, or failed open.
+enum CompactionOutcome {
+    Noop,
     Applied,
-    /// Summarization or compaction failed open; the full history remains.
+    /// Compaction failed open; the full history remains.
     Failed,
 }
 
 /// Which trigger fires, if any: strict `>` for the token threshold but `>=` for the image count —
 /// the asymmetry is deliberate.
 #[must_use]
-fn summarization_trigger(token_length: Option<u64>, image_count: usize) -> Option<&'static str> {
-    if token_length.is_some_and(|t| t > crate::session::SUMMARIZATION_THRESHOLD) {
+fn compaction_trigger(token_length: Option<u64>, image_count: usize) -> Option<&'static str> {
+    if token_length.is_some_and(|t| t > crate::session::COMPACTION_THRESHOLD) {
         Some("token threshold")
-    } else if image_count >= crate::session::SUMMARIZATION_IMAGE_COUNT {
+    } else if image_count >= crate::session::COMPACTION_IMAGE_COUNT {
         Some("image count")
     } else {
         None
@@ -1992,16 +1997,16 @@ fn summarization_trigger(token_length: Option<u64>, image_count: usize) -> Optio
 }
 
 /// Whether a mid-run compaction is due: the session context is strictly above the mid-run token
-/// threshold, or the run reached [`MIDRUN_SUMMARY_ROUNDS`] tool rounds. Mid-run has no image
-/// trigger — turn-boundary summarization owns that one.
+/// threshold, or the run reached [`MIDRUN_COMPACTION_ROUNDS`] tool rounds. Mid-run has no image
+/// trigger — the pre-turn compaction owns that one.
 #[must_use]
-fn midrun_summarization_trigger(
+fn midrun_compaction_trigger(
     tool_rounds: usize,
     token_length: Option<u64>,
 ) -> Option<&'static str> {
-    if token_length.is_some_and(|t| t > crate::session::MIDRUN_SUMMARIZATION_THRESHOLD) {
+    if token_length.is_some_and(|t| t > crate::session::MIDRUN_COMPACTION_THRESHOLD) {
         Some("mid-run token threshold")
-    } else if tool_rounds >= MIDRUN_SUMMARY_ROUNDS {
+    } else if tool_rounds >= MIDRUN_COMPACTION_ROUNDS {
         Some("tool round threshold")
     } else {
         None
@@ -2137,6 +2142,51 @@ impl Drop for RunEndCleanup {
     }
 }
 
+/// Build the agent for a conversation turn: its account tools when the role is the Assistant, the
+/// live custom role definition when the role is a custom one, then [`Agent::new`].
+async fn build_agent(
+    conv: &crate::conversations::Conversation,
+    ws: &crate::Workspace,
+    role: crate::Role,
+    work: crate::work_unit::WorkUnit,
+    channel: String,
+) -> Agent {
+    let account = if role == crate::Role::Assistant {
+        AccountTools::of(&conv.account).await
+    } else {
+        AccountTools::default()
+    };
+    let custom_role = if role == crate::Role::Custom {
+        custom_role_context(&conv.role).await
+    } else {
+        None
+    };
+    Agent::new(conv.clone(), role, ws, work, channel, account, custom_role)
+}
+
+/// Post-round compaction boundary: after a round's answer has been delivered, compact the
+/// conversation's session when its kind compacts after a round. Fail-open: returns immediately on
+/// any other kind or when the process is aborting.
+pub(crate) async fn post_round_compaction(
+    conv: &crate::conversations::Conversation,
+    ws: &crate::Workspace,
+    role: crate::Role,
+    work: &crate::work_unit::WorkUnit,
+) {
+    if !conv.kind.compacts_after_round() || crate::shutdown::aborting() {
+        return;
+    }
+    let token_length = crate::session::store().get_token_length(&conv.id).await;
+    let image_count = session_image_marker_count(&crate::session::store().load(&conv.id).await);
+    if compaction_trigger(token_length, image_count).is_none() {
+        return;
+    }
+    let mut agent = build_agent(conv, ws, role, work.clone(), String::new()).await;
+    agent.session.init(&agent.agent_id).await;
+    agent.adopt_session_provider().await;
+    let _ = agent.compact(false).await;
+}
+
 /// Run one turn for a conversation over the rows already drained for it.
 ///
 /// The turn runs on its own `Agent` (registered in [`crate::agent::registry`] under the
@@ -2150,21 +2200,11 @@ pub(crate) async fn run_conversation_turn(
     rows: Vec<crate::agent_messages::AgentMessage>,
     work: crate::work_unit::WorkUnit,
 ) -> TurnOutcome {
-    let account = if role == crate::Role::Assistant {
-        AccountTools::of(&conv.account).await
-    } else {
-        AccountTools::default()
-    };
-    let custom_role = if role == crate::Role::Custom {
-        custom_role_context(&conv.role).await
-    } else {
-        None
-    };
     let channel = rows
         .first()
         .map(|row| row.channel.clone())
         .unwrap_or_default();
-    let mut agent = Agent::new(conv.clone(), role, ws, work, channel, account, custom_role);
+    let mut agent = build_agent(conv, ws, role, work, channel).await;
     // Everything this run owns is released by this guard, on every path.
     let mut run_end = RunEndCleanup::new(
         agent.agent_id.clone(),
@@ -2350,6 +2390,7 @@ pub async fn run_drain_watch() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::util::test::FakeProvider;
 
     fn retry_error(failures: usize, class: crate::retry::FailureClass) -> anyhow::Error {
         let record = crate::retry::RetryFailureRecord::new_simple(
@@ -2656,6 +2697,845 @@ mod tests {
         assert!(
             err.to_string().contains("Agent cancelled"),
             "a failed ordered-work read enters the wait: {err:#}"
+        );
+    }
+
+    fn compaction_tool_frame(id: &str) -> ChatMessage {
+        ChatMessage::assistant(
+            serde_json::json!({
+                "content": null,
+                "tool_calls": [{
+                    "id": id,
+                    "name": "shell",
+                    "arguments": {},
+                }],
+            })
+            .to_string(),
+        )
+    }
+
+    async fn seed_session_history(
+        agent_id: &str,
+        history: &[ChatMessage],
+        token_length: Option<u64>,
+    ) {
+        let store = crate::session::store();
+        store
+            .replace_messages(
+                agent_id,
+                history,
+                crate::session::BatchMetadata::default().block_len(Some(1)),
+                true,
+            )
+            .await
+            .expect("seed session history");
+        store
+            .set_token_length(agent_id, token_length)
+            .await
+            .expect("seed token length");
+    }
+
+    async fn compaction_agent(
+        name: &str,
+        kind: crate::conversations::Kind,
+        role: crate::Role,
+        account: &str,
+    ) -> (crate::Workspace, crate::conversations::Conversation, Agent) {
+        let ws = crate::util::test::create_test_workspace(&format!("/tmp/{name}"), name).await;
+        let mut spec = crate::conversations::NewConversation::new(kind)
+            .workspace(ws.name.clone())
+            .account(account);
+        if matches!(
+            kind,
+            crate::conversations::Kind::StageSlot | crate::conversations::Kind::Run
+        ) {
+            spec = spec.role(role.as_str());
+        }
+        let conv = crate::conversations::create(&spec)
+            .await
+            .expect("conversation");
+        let agent = Agent::new(
+            conv.clone(),
+            role,
+            &ws,
+            crate::work_unit::WorkUnit::Turn,
+            "gui".to_string(),
+            crate::tools::custom::AccountTools::default(),
+            None,
+        );
+        (ws, conv, agent)
+    }
+
+    /// Old context, fourteen conversational turns, a tool round and its injected image, then the
+    /// current user message: enough non-system traffic for every compaction window to shrink.
+    fn compactable_history() -> Vec<ChatMessage> {
+        let mut history = vec![ChatMessage::system("stale context")];
+        for i in 0..7 {
+            history.push(ChatMessage::user(format!("u{i}")));
+            history.push(ChatMessage::assistant(format!("a{i}")));
+        }
+        history.push(compaction_tool_frame("call_1"));
+        history.push(ChatMessage::tool_result("call_1", "old tool output"));
+        history.push(ChatMessage::user(format!(
+            "{} data:image/png;base64,AAAA",
+            crate::util::INJECTED_IMAGE_TAG
+        )));
+        history.push(ChatMessage::user("last question"));
+        history
+    }
+
+    fn non_system_contents(history: &[ChatMessage]) -> Vec<&str> {
+        history
+            .iter()
+            .filter(|message| message.role != crate::ChatRole::System)
+            .map(|message| message.content.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn compaction_triggers_are_strict_on_tokens_and_inclusive_on_images() {
+        assert!(compaction_trigger(Some(crate::session::COMPACTION_THRESHOLD), 0).is_none());
+        assert!(compaction_trigger(Some(crate::session::COMPACTION_THRESHOLD + 1), 0).is_some());
+        assert!(compaction_trigger(None, crate::session::COMPACTION_IMAGE_COUNT - 1).is_none());
+        assert!(compaction_trigger(None, crate::session::COMPACTION_IMAGE_COUNT).is_some());
+    }
+
+    #[test]
+    fn midrun_compaction_trigger_matches_only_its_thresholds() {
+        assert!(
+            midrun_compaction_trigger(0, Some(crate::session::MIDRUN_COMPACTION_THRESHOLD))
+                .is_none()
+        );
+        assert!(
+            midrun_compaction_trigger(0, Some(crate::session::MIDRUN_COMPACTION_THRESHOLD + 1))
+                .is_some()
+        );
+        assert!(midrun_compaction_trigger(MIDRUN_COMPACTION_ROUNDS - 1, None).is_none());
+        assert!(midrun_compaction_trigger(MIDRUN_COMPACTION_ROUNDS, None).is_some());
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn pre_turn_compaction_replaces_a_non_assistant_session_over_the_token_threshold() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("the summary").ok("final answer"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_pre_turn_stage",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let seeded = compactable_history();
+        seed_session_history(&conv.id, &seeded, Some(250_000)).await;
+
+        let answer = agent.run_turn(Vec::new()).await.expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
+        assert!(
+            fake.request_fingerprints.lock().unwrap()[0].contains("summarize"),
+            "the first call is the summary request"
+        );
+        {
+            let requests = fake.request_messages.lock().unwrap();
+            assert!(
+                requests[0].contains("stale context"),
+                "the summary input carries the old system blocks"
+            );
+            assert!(
+                requests[0].contains("u0"),
+                "the summary input carries the dropped conversation"
+            );
+            assert!(
+                !requests[0].contains("last question"),
+                "retained messages are not re-summarized"
+            );
+        }
+        let history = agent.session.history();
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("stale context")),
+            "fresh context blocks replace the old system block"
+        );
+        assert!(
+            history.iter().any(|message| {
+                message.role == crate::ChatRole::System && message.content.contains("the summary")
+            }),
+            "the summary system message is present"
+        );
+        assert!(
+            history
+                .iter()
+                .filter(|message| message.role == crate::ChatRole::System)
+                .count()
+                > 1,
+            "fresh context blocks are regenerated alongside the summary"
+        );
+        assert_eq!(
+            non_system_contents(history),
+            [
+                "a2",
+                "u3",
+                "a3",
+                "u4",
+                "a4",
+                "u5",
+                "a5",
+                "u6",
+                "a6",
+                "last question",
+                "final answer"
+            ],
+            "only the last ten conversational messages survive the compaction"
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("call_1")),
+            "tool traffic is dropped"
+        );
+        assert_eq!(agent.session.token_length(), None);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            None,
+            "the token length is cleared in the store"
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn pre_turn_compaction_triggers_on_twenty_distinct_images() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("image summary").ok("final answer"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_pre_turn_images",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let mut history = vec![
+            ChatMessage::system("stale context"),
+            ChatMessage::user("old user"),
+            ChatMessage::assistant("old answer"),
+        ];
+        for i in 0..crate::session::COMPACTION_IMAGE_COUNT {
+            history.push(ChatMessage::user(format!(
+                "[IMAGE:data:image/png;base64,IMG{i}]"
+            )));
+        }
+        seed_session_history(&conv.id, &history, None).await;
+
+        let answer = agent.run_turn(Vec::new()).await.expect("turn");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
+        let history = agent.session.history();
+        assert!(
+            history.iter().any(|message| {
+                message.role == crate::ChatRole::System && message.content.contains("image summary")
+            }),
+            "the image-count trigger compacts"
+        );
+        let contents = non_system_contents(history);
+        assert!(
+            !contents.iter().any(|content| *content == "old user"
+                || *content == "old answer"
+                || content.contains("IMG0]")),
+            "the oldest images and older turns are dropped"
+        );
+        assert!(contents.iter().any(|content| content.contains("IMG19]")));
+        assert_eq!(agent.session.token_length(), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn pre_turn_compaction_is_a_noop_when_nothing_would_be_dropped() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("must not be called"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_pre_turn_noop",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let mut image_message = String::new();
+        for i in 0..crate::session::COMPACTION_IMAGE_COUNT {
+            image_message.push_str(&format!("[IMAGE:data:image/png;base64,IMG{i}] "));
+        }
+        let seeded = vec![
+            ChatMessage::system("context"),
+            ChatMessage::user(image_message),
+        ];
+        seed_session_history(&conv.id, &seeded, Some(250_000)).await;
+        agent.session.init(&conv.id).await;
+
+        let outcome = agent.boundary_compact().await;
+        assert!(matches!(outcome, CompactionOutcome::Noop));
+        assert!(
+            fake.request_fingerprints.lock().unwrap().is_empty(),
+            "no summary request is made"
+        );
+        assert_eq!(agent.session.history(), seeded.as_slice());
+        assert_eq!(agent.session.token_length(), Some(250_000));
+        assert_eq!(crate::session::store().load(&conv.id).await, seeded);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            Some(250_000)
+        );
+    }
+
+    fn midrun_in_flight_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::system("stale context"),
+            ChatMessage::user("task"),
+            compaction_tool_frame("call_mid"),
+            ChatMessage::tool_result("call_mid", "mid tool output"),
+            ChatMessage::user(format!(
+                "{} data:image/png;base64,BBBB",
+                crate::util::INJECTED_IMAGE_TAG
+            )),
+        ]
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn midrun_compaction_applies_over_the_midrun_token_threshold() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("mid summary"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_midrun_token",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(
+            &conv.id,
+            &midrun_in_flight_history(),
+            Some(crate::session::MIDRUN_COMPACTION_THRESHOLD + 1),
+        )
+        .await;
+        agent.session.init(&conv.id).await;
+        let mut cooldown = 0usize;
+
+        assert!(agent.maybe_compact_midrun(0, &mut cooldown).await);
+        assert_eq!(cooldown, 0);
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 1);
+        let history = agent.session.history();
+        assert!(
+            history.iter().any(|message| {
+                message.role == crate::ChatRole::System && message.content.contains("mid summary")
+            }),
+            "the summary is present"
+        );
+        assert_eq!(
+            non_system_contents(history),
+            ["task"],
+            "the last user message stays; the in-flight tool rounds are dropped"
+        );
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("call_mid")),
+            "the in-flight tool traffic is gone"
+        );
+        assert_eq!(agent.session.token_length(), None);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn midrun_compaction_applies_at_the_round_cap_and_restarts_the_counter() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().ok("round summary"));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_midrun_rounds",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(&conv.id, &midrun_in_flight_history(), None).await;
+        agent.session.init(&conv.id).await;
+        let mut cooldown = 0usize;
+
+        assert!(
+            !agent
+                .maybe_compact_midrun(MIDRUN_COMPACTION_ROUNDS - 1, &mut cooldown)
+                .await
+        );
+        assert!(fake.request_fingerprints.lock().unwrap().is_empty());
+        assert!(
+            agent
+                .maybe_compact_midrun(MIDRUN_COMPACTION_ROUNDS, &mut cooldown)
+                .await,
+            "a successful mid-run compaction returns true so llm_loop resets tool_rounds"
+        );
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 1);
+        let history = agent.session.history();
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::System && message.content.contains("round summary")
+        }));
+        assert_eq!(non_system_contents(history), ["task"]);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn post_round_compaction_compacts_only_the_assistant_and_the_manager() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(
+            FakeProvider::new()
+                .ok("assistant round summary")
+                .ok("manager round summary"),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+
+        let (ws, conv, agent) = compaction_agent(
+            "compaction_post_round_assistant",
+            crate::conversations::Kind::Assistant,
+            crate::Role::Assistant,
+            "guest_post_round",
+        )
+        .await;
+        drop(agent);
+        seed_session_history(&conv.id, &compactable_history(), Some(250_000)).await;
+        post_round_compaction(
+            &conv,
+            &ws,
+            crate::Role::Assistant,
+            &crate::work_unit::WorkUnit::Turn,
+        )
+        .await;
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 1);
+        let history = crate::session::store().load(&conv.id).await;
+        assert!(
+            history.iter().any(|message| {
+                message.role == crate::ChatRole::System
+                    && message.content.contains("assistant round summary")
+            }),
+            "the Assistant compacts after the round"
+        );
+        assert_eq!(
+            non_system_contents(&history),
+            [
+                "a2",
+                "u3",
+                "a3",
+                "u4",
+                "a4",
+                "u5",
+                "a5",
+                "u6",
+                "a6",
+                "last question"
+            ]
+        );
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            None
+        );
+
+        let (ws, conv, agent) = compaction_agent(
+            "compaction_post_round_manager",
+            crate::conversations::Kind::Manager,
+            crate::Role::Manager,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        drop(agent);
+        seed_session_history(&conv.id, &compactable_history(), Some(250_000)).await;
+        post_round_compaction(
+            &conv,
+            &ws,
+            crate::Role::Manager,
+            &crate::work_unit::WorkUnit::Turn,
+        )
+        .await;
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 2);
+        let history = crate::session::store().load(&conv.id).await;
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::System
+                && message.content.contains("manager round summary")
+        }));
+
+        let (ws, conv, agent) = compaction_agent(
+            "compaction_post_round_stage",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        drop(agent);
+        let untouched = compactable_history();
+        seed_session_history(&conv.id, &untouched, Some(250_000)).await;
+        post_round_compaction(
+            &conv,
+            &ws,
+            crate::Role::Analyst,
+            &crate::work_unit::WorkUnit::Turn,
+        )
+        .await;
+        assert_eq!(
+            fake.request_fingerprints.lock().unwrap().len(),
+            2,
+            "a non-special kind makes no provider call"
+        );
+        assert_eq!(crate::session::store().load(&conv.id).await, untouched);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            Some(250_000)
+        );
+    }
+
+    struct QueueMessageTool {
+        name: &'static str,
+        addressee: String,
+        text: String,
+        ends_turn: bool,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::Tool for QueueMessageTool {
+        fn name(&self) -> &'static str {
+            self.name
+        }
+
+        fn ends_turn_on_success(&self) -> bool {
+            self.ends_turn
+        }
+
+        fn description(&self) -> String {
+            "Queue a message for the agent's conversation.".to_string()
+        }
+
+        fn parameters_schema(&self) -> serde_json::Value {
+            serde_json::json!({"type": "object", "properties": {}})
+        }
+
+        async fn execute(
+            &self,
+            ws: &crate::Workspace,
+            _args: serde_json::Value,
+        ) -> anyhow::Result<String> {
+            let conn = &crate::session::store().conn;
+            let tx = conn.begin_tx().await?;
+            let message = crate::agent_messages::NewMessage::new(
+                self.addressee.clone(),
+                crate::agent_messages::SYSTEM,
+                self.text.clone(),
+            )
+            .workspace(ws.name.clone())
+            .account(crate::users::ADMIN_USER_NAME)
+            .channel("gui");
+            crate::agent_messages::insert_tx(&tx, &message).await?;
+            tx.commit().await?;
+            Ok("queued the test message".to_string())
+        }
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_message_absorbed_at_a_round_boundary_runs_the_pre_turn_compaction() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_round_boundary",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(
+            &conv.id,
+            &[
+                ChatMessage::system("stale context"),
+                ChatMessage::user("initial question"),
+            ],
+            None,
+        )
+        .await;
+        let tool: Box<dyn crate::Tool> = Box::new(QueueMessageTool {
+            name: "queue_message_test",
+            addressee: conv.id.clone(),
+            text: "absorbed message".to_string(),
+            ends_turn: false,
+        });
+        agent.tool_specs.push(crate::ToolSpec {
+            name: tool.name().to_string(),
+            description: tool.description(),
+            parameters: tool.parameters_schema(),
+        });
+        agent.tools.push(tool);
+        let usage = crate::ProviderUsage {
+            input_tokens: Some(crate::session::COMPACTION_THRESHOLD + 1),
+            output_tokens: Some(1),
+            ..crate::ProviderUsage::default()
+        };
+        let fake = Arc::new(
+            FakeProvider::new()
+                .response(crate::ChatResponse {
+                    text: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "queue_message_test".to_string(),
+                        arguments: serde_json::json!({}),
+                    }],
+                    usage: Some(usage),
+                    finish_reason: Some("tool_calls".to_string()),
+                    ..crate::ChatResponse::default()
+                })
+                .ok("absorbed summary")
+                .ok("final answer"),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        agent.session.init(&conv.id).await;
+
+        let answer = agent.llm_loop(0).await.expect("llm loop");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 3);
+        assert!(
+            fake.request_fingerprints.lock().unwrap()[1].contains("summarize"),
+            "the second call is the summary request at the round boundary"
+        );
+        let history = agent.session.history();
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::System && message.content.contains("absorbed summary")
+        }));
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::User && message.content.contains("absorbed message")
+        }));
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("call_1")
+                    || message.content.contains("stale context")),
+            "the old tool traffic and stale context are gone"
+        );
+        assert_eq!(agent.session.token_length(), None);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_message_absorbed_at_the_finish_boundary_runs_the_pre_turn_compaction() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_finish_boundary",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(&conv.id, &compactable_history(), None).await;
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let usage = crate::ProviderUsage {
+            input_tokens: Some(crate::session::COMPACTION_THRESHOLD + 1),
+            output_tokens: Some(1),
+            ..crate::ProviderUsage::default()
+        };
+        let fake = Arc::new(
+            FakeProvider::new()
+                .hold_call(1, Arc::clone(&gate))
+                .response(crate::ChatResponse {
+                    text: Some("first answer".to_string()),
+                    usage: Some(usage),
+                    ..crate::ChatResponse::default()
+                })
+                .ok("finish summary")
+                .ok("final answer"),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        agent.session.init(&conv.id).await;
+
+        // Queue a message while the answer call is in flight, so the message is absorbed at the
+        // finish boundary instead of the round boundary.
+        let fake_for_inserter = Arc::clone(&fake);
+        let conv_id = conv.id.clone();
+        let ws_name = agent.workspace.name.clone();
+        let inserter = tokio::spawn(async move {
+            while fake_for_inserter
+                .request_fingerprints
+                .lock()
+                .unwrap()
+                .is_empty()
+            {
+                tokio::task::yield_now().await;
+            }
+            let conn = &crate::session::store().conn;
+            let tx = conn.begin_tx().await.unwrap();
+            let message = crate::agent_messages::NewMessage::new(
+                conv_id,
+                crate::agent_messages::SYSTEM,
+                "absorbed at finish".to_string(),
+            )
+            .workspace(ws_name)
+            .account(crate::users::ADMIN_USER_NAME)
+            .channel("gui");
+            crate::agent_messages::insert_tx(&tx, &message)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            gate.notify_one();
+        });
+
+        let answer = agent.llm_loop(0).await.expect("llm loop");
+        inserter.await.expect("inserter task");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 3);
+        assert!(
+            fake.request_fingerprints.lock().unwrap()[1].contains("summarize"),
+            "the second call is the summary request after the finish boundary absorption"
+        );
+        let history = agent.session.history();
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::System && message.content.contains("finish summary")
+        }));
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::User && message.content.contains("absorbed at finish")
+        }));
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("call_1")
+                    || message.content.contains("stale context")),
+            "old tool traffic and stale context are gone"
+        );
+        assert_eq!(agent.session.token_length(), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_message_absorbed_at_the_sleep_boundary_runs_the_pre_turn_compaction() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_sleep_boundary",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        seed_session_history(&conv.id, &compactable_history(), None).await;
+        let tool: Box<dyn crate::Tool> = Box::new(QueueMessageTool {
+            name: "sleep",
+            addressee: conv.id.clone(),
+            text: "absorbed during sleep".to_string(),
+            ends_turn: true,
+        });
+        agent.tool_specs.push(crate::ToolSpec {
+            name: tool.name().to_string(),
+            description: tool.description(),
+            parameters: tool.parameters_schema(),
+        });
+        agent.tools.push(tool);
+        let usage = crate::ProviderUsage {
+            input_tokens: Some(crate::session::COMPACTION_THRESHOLD + 1),
+            output_tokens: Some(1),
+            ..crate::ProviderUsage::default()
+        };
+        let fake = Arc::new(
+            FakeProvider::new()
+                .response(crate::ChatResponse {
+                    text: None,
+                    tool_calls: vec![ToolCall {
+                        id: "call_1".to_string(),
+                        name: "sleep".to_string(),
+                        arguments: serde_json::json!({}),
+                    }],
+                    usage: Some(usage),
+                    finish_reason: Some("tool_calls".to_string()),
+                    ..crate::ChatResponse::default()
+                })
+                .ok("sleep summary")
+                .ok("final answer"),
+        );
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        agent.session.init(&conv.id).await;
+
+        let answer = agent.llm_loop(0).await.expect("llm loop");
+        assert_eq!(answer, "final answer");
+        assert_eq!(fake.request_fingerprints.lock().unwrap().len(), 3);
+        assert!(
+            fake.request_fingerprints.lock().unwrap()[1].contains("summarize"),
+            "the second call is the summary request at the sleep boundary"
+        );
+        let history = agent.session.history();
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::System && message.content.contains("sleep summary")
+        }));
+        assert!(history.iter().any(|message| {
+            message.role == crate::ChatRole::User
+                && message.content.contains("absorbed during sleep")
+        }));
+        assert!(
+            !history
+                .iter()
+                .any(|message| message.content.contains("call_1")
+                    || message.content.contains("stale context")),
+            "the old tool traffic and stale context are gone"
+        );
+        assert_eq!(agent.session.token_length(), None);
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(provider, drain)]
+    async fn a_failed_compaction_summary_leaves_history_and_token_length_intact() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let _policy_guard =
+            crate::util::test::install_test_retry_policy(crate::retry::tiny_test_policy());
+        let fake = Arc::new(FakeProvider::new().err(
+            crate::retry::FailureClass::InvalidRequest,
+            "summary refused",
+        ));
+        let _provider_guard = crate::util::test::install_fake_provider(fake.clone());
+        let (_ws, conv, mut agent) = compaction_agent(
+            "compaction_failed_summary",
+            crate::conversations::Kind::StageSlot,
+            crate::Role::Analyst,
+            crate::users::ADMIN_USER_NAME,
+        )
+        .await;
+        let seeded = compactable_history();
+        seed_session_history(&conv.id, &seeded, Some(250_000)).await;
+        agent.session.init(&conv.id).await;
+
+        let outcome = agent.boundary_compact().await;
+        assert!(matches!(outcome, CompactionOutcome::Failed));
+        assert_eq!(agent.session.history(), seeded.as_slice());
+        assert_eq!(agent.session.token_length(), Some(250_000));
+        assert_eq!(crate::session::store().load(&conv.id).await, seeded);
+        assert_eq!(
+            crate::session::store().get_token_length(&conv.id).await,
+            Some(250_000)
         );
     }
 }

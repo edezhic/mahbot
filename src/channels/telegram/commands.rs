@@ -471,7 +471,7 @@ mod tests {
         let mut custom = entry("myrole", now);
         custom.branch = Some("custom-branch".to_string());
         custom.workspace = "personal:admin".to_string();
-        custom.activity = "summarizing".to_string();
+        custom.activity = "compacting".to_string();
         entries.push(custom);
 
         let mut empty = entry("assistant", now);
@@ -494,7 +494,7 @@ mod tests {
                 "🛠️ my-branch for admin (12s) - shell",
                 "🔬 for mahbot_peers-354 (12m 18s) - shell",
                 "⚙️ for mahbot_docs (5s) - clanking",
-                "myrole custom-branch for admin (5s) - summarizing",
+                "myrole custom-branch for admin (5s) - compacting",
                 "🤖 for ? (5s) - waiting for its ordered work",
                 "legacy for dir-scratch-abc (5s) - clanking",
                 "⚙️ for /tmp/scratch (5s) - shell",

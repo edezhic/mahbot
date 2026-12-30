@@ -1,5 +1,5 @@
 //! The picture cap: no request may carry more pictures than the product's one picture number,
-//! [`SUMMARIZATION_IMAGE_COUNT`](super::SUMMARIZATION_IMAGE_COUNT), which the 20-distinct-image
+//! [`COMPACTION_IMAGE_COUNT`](super::COMPACTION_IMAGE_COUNT), which the 20-distinct-image
 //! compaction trigger counts.
 //!
 //! Every request re-sends the conversation, so pictures accumulate until a provider refuses it. The
@@ -10,7 +10,7 @@
 //!
 //! A picture is an `[IMAGE:data:image/…]` marker in a User-role message — what the provider
 //! receives as an image part; a path or link stays text. The count is the same superset the
-//! summarisation trigger counts, so counting costs no decode and can only over-count.
+//! compaction trigger counts, so counting costs no decode and can only over-count.
 
 use crate::channels::{
     MEDIA_MARKER_RE, MediaMarkerKind, has_media_marker, image_marker_targets, parse_media_marker,
@@ -20,7 +20,7 @@ use std::collections::HashSet;
 
 /// Pictures retired per crossing — half the cap. Whole batches, so the retirement point jumps
 /// instead of following every new picture and the provider's cached prefix survives.
-pub(crate) const RETIRE_BATCH: usize = super::SUMMARIZATION_IMAGE_COUNT / 2;
+pub(crate) const RETIRE_BATCH: usize = super::COMPACTION_IMAGE_COUNT / 2;
 
 /// Values of the `[IMAGE:…]` markers in User-role messages — the only role whose markers become
 /// provider vision parts, so the only place a picture can be. Paths and links are included; see
@@ -48,7 +48,7 @@ pub(crate) fn sent_picture_values(messages: &[ChatMessage]) -> HashSet<String> {
     let pictures: Vec<&str> = user_image_values(messages)
         .filter(|value| crate::util::is_data_image_uri(value))
         .collect();
-    let retire = if pictures.len() > super::SUMMARIZATION_IMAGE_COUNT {
+    let retire = if pictures.len() > super::COMPACTION_IMAGE_COUNT {
         retire_count(pictures.len())
     } else {
         0
@@ -61,11 +61,11 @@ pub(crate) fn sent_picture_values(messages: &[ChatMessage]) -> HashSet<String> {
 }
 
 /// Retire the oldest pictures when the request would carry more than the cap, in whole batches of
-/// [`RETIRE_BATCH`], leaving at least one batch and at most `SUMMARIZATION_IMAGE_COUNT - 1` of the
+/// [`RETIRE_BATCH`], leaving at least one batch and at most `COMPACTION_IMAGE_COUNT - 1` of the
 /// newest. The count is derived from `messages` — the exact messages about to be sent.
 pub(crate) fn apply(messages: &mut [ChatMessage]) {
     let total = count(messages);
-    if total <= super::SUMMARIZATION_IMAGE_COUNT {
+    if total <= super::COMPACTION_IMAGE_COUNT {
         return;
     }
     let mut retire = retire_count(total);
@@ -88,7 +88,7 @@ pub(crate) fn apply(messages: &mut [ChatMessage]) {
 
 fn retire_count(total: usize) -> usize {
     let mut retire = RETIRE_BATCH;
-    while total - retire >= super::SUMMARIZATION_IMAGE_COUNT {
+    while total - retire >= super::COMPACTION_IMAGE_COUNT {
         retire += RETIRE_BATCH;
     }
     retire
@@ -113,7 +113,7 @@ fn retire_oldest(content: &str, limit: usize) -> (String, usize) {
 #[cfg(test)]
 mod tests {
     use super::{RETIRE_BATCH, apply, count, user_image_values};
-    use crate::session::SUMMARIZATION_IMAGE_COUNT;
+    use crate::session::COMPACTION_IMAGE_COUNT;
     use crate::{ChatMessage, ChatRole};
 
     /// The marker VALUE (the data URI) of one picture.
@@ -133,7 +133,7 @@ mod tests {
 
     #[test]
     fn over_the_cap_keeps_the_newest_and_notes_the_rest() {
-        let total = SUMMARIZATION_IMAGE_COUNT + 1;
+        let total = COMPACTION_IMAGE_COUNT + 1;
         let mut messages = spread(total);
         apply(&mut messages);
         assert_eq!(count(&messages), total - RETIRE_BATCH);
@@ -144,7 +144,7 @@ mod tests {
 
     #[test]
     fn paths_links_and_non_user_roles_are_never_retired() {
-        let total = SUMMARIZATION_IMAGE_COUNT + 1;
+        let total = COMPACTION_IMAGE_COUNT + 1;
         let mut messages = spread(total);
         messages.push(ChatMessage::user(
             "[IMAGE:/tmp/shot.png] [IMAGE:https://x/y.png]",
@@ -176,7 +176,7 @@ mod tests {
 
     #[test]
     fn padded_markers_retire_like_unpadded_ones() {
-        let total = SUMMARIZATION_IMAGE_COUNT + 1;
+        let total = COMPACTION_IMAGE_COUNT + 1;
         let mut messages = spread(total);
         messages[0].content = "[IMAGE: data:image/png;base64,00000000]".to_string();
         apply(&mut messages);
@@ -188,23 +188,20 @@ mod tests {
     /// prefix.
     #[test]
     fn the_retirement_point_moves_once_per_batch() {
-        let mut messages = spread(SUMMARIZATION_IMAGE_COUNT + 1);
+        let mut messages = spread(COMPACTION_IMAGE_COUNT + 1);
         apply(&mut messages);
-        assert_eq!(
-            count(&messages),
-            SUMMARIZATION_IMAGE_COUNT + 1 - RETIRE_BATCH
-        );
+        assert_eq!(count(&messages), COMPACTION_IMAGE_COUNT + 1 - RETIRE_BATCH);
         let first_retired = messages[0].content.clone();
 
-        let mut total = SUMMARIZATION_IMAGE_COUNT + 1;
-        while total < SUMMARIZATION_IMAGE_COUNT + RETIRE_BATCH {
+        let mut total = COMPACTION_IMAGE_COUNT + 1;
+        while total < COMPACTION_IMAGE_COUNT + RETIRE_BATCH {
             messages.push(ChatMessage::user(picture(total)));
             total += 1;
             apply(&mut messages);
         }
         assert_eq!(
             count(&messages),
-            SUMMARIZATION_IMAGE_COUNT,
+            COMPACTION_IMAGE_COUNT,
             "the request may sit at the cap between retirements"
         );
         assert_eq!(messages[0].content, first_retired, "nothing older moved");
@@ -213,7 +210,7 @@ mod tests {
         apply(&mut messages);
         assert_eq!(
             count(&messages),
-            SUMMARIZATION_IMAGE_COUNT + 1 - RETIRE_BATCH,
+            COMPACTION_IMAGE_COUNT + 1 - RETIRE_BATCH,
             "crossing the cap retires the next whole batch"
         );
     }

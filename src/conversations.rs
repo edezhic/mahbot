@@ -95,6 +95,13 @@ impl Kind {
         matches!(self, Self::StageSlot | Self::RunAgent)
     }
 
+    /// Only the Assistant and the Manager compact their session after a round's answer has been
+    /// delivered.
+    #[must_use]
+    pub(crate) const fn compacts_after_round(self) -> bool {
+        matches!(self, Self::Assistant | Self::Manager)
+    }
+
     /// The conversation's inactivity window in hours, or `None` for a durable conversation.
     #[must_use]
     pub(crate) const fn ttl_hours(self) -> Option<i64> {

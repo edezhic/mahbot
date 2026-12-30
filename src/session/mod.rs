@@ -26,29 +26,20 @@ use crate::{ChatMessage, ChatRole, Reasoning, ToolCall, ToolResultPayload};
 use anyhow::{Context, Result, anyhow};
 use chrono::{DateTime, Utc};
 
-/// Token threshold for summarization: provider-reported input + output of the last call
+/// Token threshold for compaction: provider-reported input + output of the last call
 /// (`session_metadata.token_length`). `None` disables this trigger only.
-pub(crate) const SUMMARIZATION_THRESHOLD: u64 = 200_000;
+pub(crate) const COMPACTION_THRESHOLD: u64 = 200_000;
 
 /// Image-accumulation trigger: DISTINCT `data:image/*` markers in user messages.
-pub(crate) const SUMMARIZATION_IMAGE_COUNT: usize = 20;
+pub(crate) const COMPACTION_IMAGE_COUNT: usize = 20;
 
 /// Mid-run token threshold: a run whose session context is strictly above this compacts and
 /// continues instead of letting the context grow without bound.
-pub(crate) const MIDRUN_SUMMARIZATION_THRESHOLD: u64 = 700_000;
+pub(crate) const MIDRUN_COMPACTION_THRESHOLD: u64 = 700_000;
 
-/// Latest user / assistant messages kept per side after compaction.
-const RETENTION_PER_SIDE: usize = 3;
-
-/// Recent messages a mid-run compaction keeps, widened to complete tool rounds.
-const MIDRUN_RETENTION_MESSAGES: usize = 20;
-
-/// Which retention window a compaction keeps: everything from the turn's start (turn-boundary
-/// compaction) or the recent complete tool rounds (mid-run compaction).
-pub(crate) enum SummaryRetention {
-    TurnStart(usize),
-    MidRun,
-}
+/// Conversational messages kept after compaction: the last this many user messages and plain
+/// assistant answers, in their original order.
+const COMPACTION_RETENTION_MESSAGES: usize = 10;
 
 /// Tool calls of a native assistant history frame, from [`decode_native_history_message`].
 pub(crate) fn decoded_tool_calls(msg: &ChatMessage) -> Option<Vec<ToolCall>> {
@@ -63,78 +54,75 @@ pub(crate) fn is_tool_call_frame(msg: &ChatMessage) -> bool {
     decoded_tool_calls(msg).is_some()
 }
 
-/// Latest [`RETENTION_PER_SIDE`] user and assistant messages, merged chronologically, plus
-/// everything from `keep_from` on — where the in-flight turn starts.
+/// Whether user-message content is a real conversational message, not a synthetic tool-round
+/// frame: an injected tool image or an empty resume signal.
 #[must_use]
-fn select_retention_window(history: &[ChatMessage], keep_from: usize) -> Vec<ChatMessage> {
-    let mut users: Vec<(usize, &ChatMessage)> = Vec::new();
-    let mut assistants: Vec<(usize, &ChatMessage)> = Vec::new();
-    for (idx, msg) in history.iter().enumerate().rev() {
-        match msg.role {
-            ChatRole::User if users.len() < RETENTION_PER_SIDE => users.push((idx, msg)),
-            ChatRole::Assistant
-                if !is_tool_call_frame(msg) && assistants.len() < RETENTION_PER_SIDE =>
-            {
-                assistants.push((idx, msg));
-            }
-            _ => {}
-        }
-        if users.len() == RETENTION_PER_SIDE && assistants.len() == RETENTION_PER_SIDE {
-            break;
-        }
-    }
-    let mut selected: Vec<(usize, &ChatMessage)> = users.into_iter().chain(assistants).collect();
-    selected.extend((keep_from.min(history.len())..history.len()).map(|idx| (idx, &history[idx])));
-    selected.sort_by_key(|(idx, _)| *idx);
-    selected.dedup_by_key(|(idx, _)| *idx);
-    selected.into_iter().map(|(_, m)| m.clone()).collect()
+pub(crate) fn is_conversational_user_content(content: &str) -> bool {
+    !content.trim().is_empty() && !content.starts_with(crate::util::INJECTED_IMAGE_TAG)
 }
 
-/// The tail a mid-run compaction keeps: the last [`MIDRUN_RETENTION_MESSAGES`] messages after the
-/// system block, widened backwards to the assistant tool-call frame of any included tool result so
-/// tool-call/result pairing stays valid, plus every frame whose `message_id` is among the
-/// conversation's running rows (the current turn).
+/// Whether `msg` is a conversational message the retention window keeps: a real user message
+/// (non-empty, not an injected tool-result image) or a plain assistant answer (not a tool-call
+/// frame). System blocks, tool results and synthetic frames are never conversational.
 #[must_use]
-fn select_midrun_retention_window(
-    history: &[ChatMessage],
-    running_ids: &[i64],
-) -> Vec<ChatMessage> {
-    let tail_start = history
-        .iter()
-        .rposition(|msg| msg.role == ChatRole::System)
-        .map_or(0, |idx| idx + 1);
-    let mut start = history
-        .len()
-        .saturating_sub(MIDRUN_RETENTION_MESSAGES)
-        .max(tail_start);
-    // Never cut between a tool result (or its injected image) and the frame it answers.
-    while start > tail_start
-        && (history[start].role == ChatRole::Tool
-            || history[start]
-                .content
-                .starts_with(crate::util::INJECTED_IMAGE_TAG))
-    {
-        start -= 1;
+fn is_conversational(msg: &ChatMessage) -> bool {
+    match msg.role {
+        ChatRole::User => is_conversational_user_content(&msg.content),
+        ChatRole::Assistant => !is_tool_call_frame(msg),
+        ChatRole::System | ChatRole::Tool => false,
     }
+}
 
-    let mut retained_indices: Vec<usize> = Vec::new();
-    for (idx, msg) in history[tail_start..start].iter().enumerate() {
-        let idx = tail_start + idx;
-        if msg.role != ChatRole::User {
-            continue;
-        }
-        if msg.message_id.is_some_and(|id| running_ids.contains(&id)) {
-            retained_indices.push(idx);
+/// What one compaction keeps and what it drops, computed on the history before any model call.
+pub(crate) struct CompactionWindow {
+    /// The last [`COMPACTION_RETENTION_MESSAGES`] conversational messages, in history order.
+    pub(crate) retained: Vec<ChatMessage>,
+    /// Every other message — system blocks, previous summary, tool traffic and dropped
+    /// conversation — passed to the summary request.
+    pub(crate) summarized: Vec<ChatMessage>,
+}
+
+impl CompactionWindow {
+    /// Whether the compaction drops anything at all: at least one non-system message is removed.
+    /// A history that is already regenerated system blocks plus at most the retained window is a
+    /// no-op.
+    #[must_use]
+    pub(crate) fn shrinks(&self) -> bool {
+        self.summarized
+            .iter()
+            .any(|msg| msg.role != ChatRole::System)
+    }
+}
+
+/// The universal retention window: the last [`COMPACTION_RETENTION_MESSAGES`] conversational
+/// messages, plus everything the compaction drops as `summarized`. System blocks are never kept;
+/// the caller regenerates fresh context blocks.
+#[must_use]
+pub(crate) fn select_retention_window(history: &[ChatMessage]) -> CompactionWindow {
+    let mut retained_indices: Vec<usize> = history
+        .iter()
+        .enumerate()
+        .rev()
+        .filter(|(_, msg)| is_conversational(msg))
+        .map(|(idx, _)| idx)
+        .take(COMPACTION_RETENTION_MESSAGES)
+        .collect();
+    retained_indices.sort_unstable();
+    let mut retained = Vec::with_capacity(retained_indices.len());
+    let mut summarized = Vec::new();
+    let mut kept = retained_indices.into_iter().peekable();
+    for (idx, msg) in history.iter().enumerate() {
+        if kept.peek() == Some(&idx) {
+            kept.next();
+            retained.push(msg.clone());
+        } else {
+            summarized.push(msg.clone());
         }
     }
-    retained_indices.sort_unstable();
-    retained_indices.dedup();
-    let mut retained: Vec<ChatMessage> = retained_indices
-        .into_iter()
-        .map(|idx| history[idx].clone())
-        .collect();
-    retained.extend_from_slice(&history[start..]);
-    retained
+    CompactionWindow {
+        retained,
+        summarized,
+    }
 }
 
 /// Render the local datetime in the user-message timestamp format.
@@ -1078,14 +1066,6 @@ mod tests {
         )
     }
 
-    fn user_with_message_id(message_id: i64, content: &str) -> ChatMessage {
-        ChatMessage {
-            role: ChatRole::User,
-            content: content.to_string(),
-            message_id: Some(message_id),
-        }
-    }
-
     /// Create a fresh conversation row for a test session write.
     async fn seed_conversation() -> String {
         let account = format!("session_test_{}", crate::generate_id());
@@ -1099,120 +1079,150 @@ mod tests {
     }
 
     #[test]
-    fn retention_window_keeps_the_latest_three_per_side_and_the_in_flight_turn() {
-        let mut history = vec![ChatMessage::system("system")];
-        for i in 0..5 {
+    fn retention_window_keeps_the_last_ten_conversational_messages_in_order() {
+        let mut history = vec![
+            ChatMessage::system("context"),
+            ChatMessage::system("summary"),
+        ];
+        for i in 0..8 {
             history.push(ChatMessage::user(format!("u{i}")));
             history.push(ChatMessage::assistant(format!("a{i}")));
         }
-        history.push(tool_frame("call_tail"));
-        let keep_from = history.len();
-        history.push(ChatMessage::user("new turn"));
-        let retained = select_retention_window(&history, keep_from);
-        let contents: Vec<&str> = retained.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(
-            contents,
-            ["a2", "u3", "a3", "u4", "a4", "new turn"],
-            "latest three per side (including the in-flight turn) plus the turn itself"
-        );
+        history.push(tool_frame("call_1"));
+        history.push(ChatMessage::tool_result("call_1", "result"));
+        history.push(ChatMessage::user(format!(
+            "{} data:image/png;base64,AAAA",
+            crate::util::INJECTED_IMAGE_TAG
+        )));
+        history.push(ChatMessage::user("   "));
+        history.push(ChatMessage::user("latest"));
 
-        // An overlapping `keep_from` must not duplicate a retained frame.
-        let retained = select_retention_window(&history, 7);
+        let window = select_retention_window(&history);
+        let retained: Vec<&str> = window.retained.iter().map(|m| m.content.as_str()).collect();
         assert_eq!(
-            retained.len(),
-            7,
-            "the tool frame from `keep_from` is kept once"
+            retained,
+            [
+                "a3", "u4", "a4", "u5", "a5", "u6", "a6", "u7", "a7", "latest"
+            ],
+            "the last ten conversational messages, in original order"
+        );
+        assert!(
+            !window.retained.iter().any(|m| m.role == ChatRole::System),
+            "system blocks are never retained"
+        );
+        assert!(
+            !window
+                .retained
+                .iter()
+                .any(|m| is_tool_call_frame(m) || m.role == ChatRole::Tool),
+            "tool traffic is never retained"
+        );
+        assert!(
+            !window
+                .retained
+                .iter()
+                .any(|m| m.content.starts_with(crate::util::INJECTED_IMAGE_TAG)),
+            "injected tool images are never conversational"
         );
         assert_eq!(
-            retained.iter().filter(|m| m.content == "u4").count(),
-            1,
-            "a frame selected by both rules is kept once"
+            window
+                .summarized
+                .iter()
+                .filter(|m| m.role == ChatRole::System)
+                .count(),
+            2,
+            "old context and the previous summary ride in the summarized side"
         );
-        assert_eq!(retained.iter().filter(|m| m.content == "a4").count(), 1);
-        assert_eq!(
-            retained.last().map(|m| m.content.as_str()),
-            Some("new turn")
-        );
-    }
-
-    #[test]
-    fn midrun_retention_keeps_recent_complete_tool_rounds_without_system_blocks() {
-        let mut history = vec![ChatMessage::system("context"), ChatMessage::user("task")];
-        for i in 0..20 {
-            history.push(tool_frame(&format!("call_{i}")));
-            history.push(ChatMessage::tool_result(&format!("call_{i}"), "result"));
+        let summarized: Vec<&str> = window
+            .summarized
+            .iter()
+            .map(|m| m.content.as_str())
+            .collect();
+        for dropped in ["u0", "a0", "u3"] {
+            assert!(
+                summarized.contains(&dropped),
+                "{dropped} is dropped into the summarized side"
+            );
         }
-        let retained = select_midrun_retention_window(&history, &[]);
-        assert!(!retained.iter().any(|m| m.role == ChatRole::System));
+        assert!(!summarized.contains(&"latest"));
         assert!(
-            is_tool_call_frame(&retained[0]),
-            "the tail starts at the tool-call frame, never at an orphan tool result"
+            summarized.contains(&tool_frame("call_1").content.as_str()),
+            "tool traffic rides in the summarized side"
         );
-        assert_eq!(retained.len(), MIDRUN_RETENTION_MESSAGES);
+        assert!(window.shrinks());
     }
 
     #[test]
-    fn midrun_retention_pulls_in_the_frame_when_the_cut_lands_on_a_result() {
-        let mut history = vec![ChatMessage::system("context"), ChatMessage::user("task")];
-        for i in 0..7 {
-            history.push(tool_frame(&format!("call_{i}")));
-            let results = if i == 6 { 4 } else { 3 };
-            for j in 0..results {
-                history.push(ChatMessage::tool_result(&format!("call_{i}_{j}"), "result"));
-            }
-        }
-        let cut = history.len() - MIDRUN_RETENTION_MESSAGES;
-        assert_eq!(
-            history[cut].role,
-            ChatRole::Tool,
-            "fixture must land the cut on a tool result"
-        );
-        let retained = select_midrun_retention_window(&history, &[]);
-        assert!(
-            is_tool_call_frame(&retained[0]),
-            "cutting inside a frame's results must pull its assistant frame back in"
-        );
-        assert_eq!(retained.len(), MIDRUN_RETENTION_MESSAGES + 1);
-    }
-
-    #[test]
-    fn midrun_retention_keeps_the_running_message_rows() {
-        let mut history = vec![
-            ChatMessage::system("context"),
-            user_with_message_id(10, "implement the feature"),
-            user_with_message_id(11, "a comment arrived mid-turn"),
-            user_with_message_id(12, "old unbound user row"),
-        ];
-        for i in 0..30 {
-            history.push(tool_frame(&format!("call_{i}")));
-            history.push(ChatMessage::tool_result(&format!("call_{i}"), "result"));
-        }
-        let retained = select_midrun_retention_window(&history, &[11]);
-        let contents: Vec<&str> = retained.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(contents[0], "a comment arrived mid-turn");
-        assert!(
-            !contents.contains(&"old unbound user row"),
-            "an unbound user row is dropped with the rest of the history"
-        );
-        assert!(
-            !contents.contains(&"implement the feature"),
-            "a frame whose row is no longer running is dropped too"
-        );
-        assert!(is_tool_call_frame(&retained[1]));
-    }
-
-    #[test]
-    fn midrun_retention_keeps_short_histories_and_skips_the_system_block() {
+    fn retention_window_keeps_a_short_history_intact_without_system_blocks() {
         let history = vec![
             ChatMessage::system("context"),
             ChatMessage::user("task"),
             ChatMessage::assistant("answer"),
         ];
-        let retained = select_midrun_retention_window(&history, &[]);
+        let window = select_retention_window(&history);
         assert_eq!(
-            retained.iter().map(|m| m.role).collect::<Vec<_>>(),
-            vec![ChatRole::User, ChatRole::Assistant]
+            window
+                .retained
+                .iter()
+                .map(|m| m.content.as_str())
+                .collect::<Vec<_>>(),
+            vec!["task", "answer"]
         );
+        assert_eq!(window.summarized.len(), 1);
+        assert_eq!(window.summarized[0].role, ChatRole::System);
+        assert!(
+            !window.shrinks(),
+            "system blocks alone are not dropped content"
+        );
+    }
+
+    #[test]
+    fn window_shrinks_only_when_a_non_system_message_is_dropped() {
+        let noop = select_retention_window(&[
+            ChatMessage::system("context"),
+            ChatMessage::user("task"),
+            ChatMessage::assistant("answer"),
+            ChatMessage::user("again"),
+        ]);
+        assert!(
+            !noop.shrinks(),
+            "system blocks plus at most ten conversational messages is a no-op"
+        );
+        assert!(!noop.shrinks());
+        assert_eq!(noop.summarized.len(), 1);
+        assert_eq!(noop.summarized[0].role, ChatRole::System);
+
+        let tool_traffic = select_retention_window(&[
+            ChatMessage::system("context"),
+            ChatMessage::user("task"),
+            tool_frame("call_1"),
+            ChatMessage::tool_result("call_1", "result"),
+        ]);
+        assert!(tool_traffic.shrinks());
+        assert_eq!(tool_traffic.retained.len(), 1);
+        let dropped: Vec<&ChatMessage> = tool_traffic
+            .summarized
+            .iter()
+            .filter(|message| message.role != ChatRole::System)
+            .collect();
+        assert_eq!(dropped.len(), 2);
+
+        let mut long = vec![ChatMessage::system("context")];
+        for i in 0..11 {
+            long.push(ChatMessage::user(format!("u{i}")));
+        }
+        let over = select_retention_window(&long);
+        assert!(
+            over.shrinks(),
+            "an eleventh conversational message is dropped"
+        );
+        assert_eq!(over.retained.len(), 10);
+        let first_dropped = over
+            .summarized
+            .iter()
+            .find(|message| message.role != ChatRole::System)
+            .expect("a dropped conversational message");
+        assert_eq!(first_dropped.content, "u0");
     }
 
     #[tokio::test]
@@ -1665,41 +1675,6 @@ mod tests {
         assert!(!is_tool_call_frame(&ChatMessage::tool_result("a", "ok")));
     }
 
-    #[test]
-    fn retention_window_with_keep_from_at_the_end_keeps_only_the_tail() {
-        let history = vec![
-            ChatMessage::system("system"),
-            ChatMessage::user("u1"),
-            ChatMessage::assistant("a1"),
-            ChatMessage::user("u2"),
-            ChatMessage::assistant("a2"),
-        ];
-        let retained = select_retention_window(&history, history.len());
-        let contents: Vec<&str> = retained.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(
-            contents,
-            ["u1", "a1", "u2", "a2"],
-            "the latest three per side, no extra turn"
-        );
-    }
-
-    #[test]
-    fn midrun_retention_keeps_every_running_frame_in_history_order() {
-        let mut history = vec![
-            ChatMessage::system("context"),
-            user_with_message_id(21, "first running"),
-            user_with_message_id(22, "second running"),
-        ];
-        for i in 0..25 {
-            history.push(tool_frame(&format!("call_{i}")));
-            history.push(ChatMessage::tool_result(&format!("call_{i}"), "result"));
-        }
-        let retained = select_midrun_retention_window(&history, &[21, 22]);
-        let contents: Vec<&str> = retained.iter().map(|m| m.content.as_str()).collect();
-        assert_eq!(contents[0], "first running");
-        assert_eq!(contents[1], "second running");
-        assert!(is_tool_call_frame(&retained[2]));
-    }
     #[tokio::test]
     async fn writes_for_a_deleted_conversation_leave_no_session_rows() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;

@@ -399,49 +399,38 @@ impl Session {
         Ok(RewriteOutcome::Rewritten)
     }
 
-    /// Replace the in-memory and persisted history with a compacted version: a fresh system prompt,
-    /// the `summary_text`, and the retention window `retention` names — the latest
-    /// [`super::RETENTION_PER_SIDE`] user/assistant messages (tool traffic excluded) plus everything
-    /// from the turn's start, or the recent complete tool rounds for a mid-run compaction. The
-    /// messages this compaction deletes are dumped via [`super::compaction_dump`] and the path
-    /// appended to the summary; a dump failure is fail-open. KV-cache: the Agent calls this with
-    /// byte-identical parameters so the provider reuses the cached prefix. Returns `true` when the
-    /// compacted history was persisted and applied; on a persist failure the full in-memory history
-    /// is kept and `false` returned.
+    /// Replace the in-memory and persisted history with a compacted version: fresh system context
+    /// blocks, the `summary_text`, and the universal retention window `window` carries — the last
+    /// [`super::COMPACTION_RETENTION_MESSAGES`] conversational messages (tool traffic, injected frames
+    /// and system blocks excluded). The messages this compaction deletes are dumped via
+    /// [`super::compaction_dump`] and the path appended to the summary; a dump failure is fail-open.
+    /// KV-cache: the Agent calls this with byte-identical parameters so the provider reuses the
+    /// cached prefix. Returns `true` when the compacted history was persisted and applied; on a
+    /// persist failure the full in-memory history is kept and `false` returned.
     #[expect(clippy::too_many_arguments)]
-    pub(crate) async fn apply_summary(
+    pub(crate) async fn apply_compaction(
         &mut self,
         agent_id: &str,
         summary_text: &str,
+        window: &super::CompactionWindow,
         conv: &crate::conversations::Conversation,
         custom_role: Option<&crate::custom_role::CustomRole>,
         ws: &Workspace,
         role: &Role,
         work: &crate::work_unit::WorkUnit,
-        retention: super::SummaryRetention,
-        running_ids: &[i64],
     ) -> bool {
         let (mut compacted, snapshot) = self
             .context_messages(conv, custom_role, ws, role, work, &conv.account)
             .await;
         let context_block_len = compacted.len();
 
-        // Append the summary, then the retained turns in chronological order.
+        // Append the summary, then the retained conversational messages in chronological order.
         let prefix = load_prompt("context/summary_prefix.md");
-        let retained = match retention {
-            super::SummaryRetention::TurnStart(turn_start) => {
-                crate::session::select_retention_window(&self.history, turn_start)
-            }
-            super::SummaryRetention::MidRun => {
-                crate::session::select_midrun_retention_window(&self.history, running_ids)
-            }
-        };
         // Dump what this compaction deletes BEFORE persisting, so the path rides in the persisted
         // summary; a persist failure orphans the dump (accepted).
         let dump_path = super::compaction_dump::dump_deleted_messages(
             agent_id,
-            &self.history,
-            &retained,
+            &window.summarized,
             role,
             &conv.account,
         )
@@ -457,7 +446,7 @@ impl Session {
             ));
         }
         compacted.push(ChatMessage::system(summary));
-        compacted.extend(retained);
+        compacted.extend(window.retained.iter().cloned());
 
         // Persist the compacted history; only on success does the in-memory history follow.
         if let Err(e) = crate::session::store()
@@ -474,7 +463,7 @@ impl Session {
             tracing::error!(
                 agent_id = %agent_id,
                 error = %e,
-                "Failed to persist compacted session after summarization"
+                "Failed to persist compacted session after compaction"
             );
             return false;
         }
@@ -515,7 +504,7 @@ impl Session {
     /// notes, workspaces (admin only), custom tools, custom roles (admin only), MCP servers, board
     /// context (Manager), ticket block.
     ///
-    /// Called by [`Session::apply_summary`] and [`Session::append_user_frames`]. The Assistant
+    /// Called by [`Session::apply_compaction`] and [`Session::append_user_frames`]. The Assistant
     /// block is re-emitted on compaction, so long sessions never lose the capability info.
     ///
     /// A [`Role::Custom`] session opens with the fixed [`custom_role_block`], the role's live
