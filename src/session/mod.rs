@@ -682,19 +682,33 @@ impl SessionStore {
         .await
     }
 
-    /// Delete every message from zero-based `index` on.
+    /// Delete every message from zero-based `index` on, recount the stored message count from the
+    /// remaining rows, and leave `last_activity` and `token_length` untouched.
     pub(crate) async fn truncate_from(&self, agent_id: &str, index: usize) -> Result<usize> {
         let offset = i64::try_from(index).context("session index exceeds i64")?;
-        let removed = self
-            .conn
-            .execute(
-                "DELETE FROM sessions WHERE agent_id = ?1 AND id >= \
-                 (SELECT id FROM sessions WHERE agent_id = ?1 ORDER BY id ASC LIMIT 1 OFFSET ?2)",
-                params![agent_id, offset],
-            )
-            .await
-            .context("truncate session rows")?;
-        Ok(usize::try_from(removed).unwrap_or(0))
+        let agent_id = agent_id.to_string();
+        crate::db::write_tx(&self.conn, move |tx| {
+            let agent_id = agent_id.clone();
+            Box::pin(async move {
+                let removed = tx
+                    .execute(
+                        "DELETE FROM sessions WHERE agent_id = ?1 AND id >= \
+                         (SELECT id FROM sessions WHERE agent_id = ?1 ORDER BY id ASC LIMIT 1 OFFSET ?2)",
+                        params![agent_id.as_str(), offset],
+                    )
+                    .await
+                    .context("truncate session rows")?;
+                tx.execute(
+                    "UPDATE session_metadata SET message_count = \
+                     (SELECT COUNT(*) FROM sessions WHERE agent_id = ?1) WHERE agent_id = ?1",
+                    params![agent_id.as_str()],
+                )
+                .await
+                .context("truncate session metadata")?;
+                Ok(usize::try_from(removed).unwrap_or(0))
+            })
+        })
+        .await
     }
 
     /// Checked session list: stored sessions joined to their conversation, so orphan metadata rows
@@ -1070,6 +1084,22 @@ mod tests {
         .id
     }
 
+    /// Read the stored `(message_count, last_activity)` for a test session.
+    async fn stored_metadata(agent_id: &str) -> (i64, String) {
+        let rows = crate::session::store()
+            .conn
+            .query(
+                "SELECT message_count, last_activity FROM session_metadata WHERE agent_id = ?1",
+                params![agent_id],
+            )
+            .await
+            .expect("read metadata");
+        (
+            rows[0].get::<i64>(0).expect("message count"),
+            rows[0].get::<String>(1).expect("last activity"),
+        )
+    }
+
     #[test]
     fn retention_window_keeps_the_last_ten_conversational_messages_in_order() {
         let mut history = vec![
@@ -1379,6 +1409,17 @@ mod tests {
             .expect("seed rows");
         assert_eq!(store.truncate_from(&agent_id, 99).await.expect("no-op"), 0);
         assert_eq!(store.load(&agent_id).await.len(), 4);
+        assert_eq!(stored_metadata(&agent_id).await.0, 4);
+        let activity = stored_metadata(&agent_id).await.1;
+
+        store
+            .conn
+            .execute(
+                "UPDATE session_metadata SET message_count = 9 WHERE agent_id = ?1",
+                params![agent_id.clone()],
+            )
+            .await
+            .expect("stale count");
         assert_eq!(
             store.truncate_from(&agent_id, 2).await.expect("truncate"),
             2
@@ -1391,6 +1432,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             ["one", "two"]
         );
+        assert_eq!(stored_metadata(&agent_id).await, (2, activity));
         store.delete(&agent_id).await.expect("cleanup");
     }
 
