@@ -142,13 +142,20 @@ pub(crate) struct AutomationTarget {
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct Trigger {
     pub tool: String,
+    /// Defaulted so a row written without the key still decodes; the product always stores it.
+    #[serde(default)]
     pub args: serde_json::Map<String, serde_json::Value>,
     /// Whether [`Self::tool`] names a built-in rather than a shared-folder script, settled when the
     /// automation was armed. Recorded because the two namespaces overlap: a script since deleted
     /// must report itself broken rather than quietly become the built-in of the same name.
+    /// Defaulted so every row written before the bit was recorded keeps firing exactly as it did —
+    /// a script was the only thing a trigger could name then.
+    #[serde(default)]
     pub builtin: bool,
     /// The custom role whose record entitled the check, or `None` when the account's own Assistant
-    /// armed it: the fire-time check rebuilds the very set the arming check built.
+    /// armed it: the fire-time check rebuilds the very set the arming check built. Defaulted so an
+    /// older row is entitled as the account's Assistant.
+    #[serde(default)]
     pub entitled_by_role: Option<String>,
 }
 
@@ -1631,6 +1638,21 @@ mod tests {
             StoredTrigger::decode("not json").render(),
             "(unreadable stored check)"
         );
+    }
+
+    #[test]
+    fn a_stored_trigger_without_the_bit_is_a_script() {
+        let stored: Trigger = serde_json::from_str(r#"{"tool":"weather","args":{}}"#)
+            .expect("a row from before the bit was recorded decodes");
+        assert!(!stored.builtin, "an older row names a script");
+        assert_eq!(stored.entitled_by_role, None);
+        let no_args: Trigger = serde_json::from_str(r#"{"tool":"weather"}"#)
+            .expect("a row without args decodes to empty arguments");
+        assert!(no_args.args.is_empty());
+        assert!(!no_args.builtin);
+        let builtin: Trigger = serde_json::from_str(r#"{"tool":"sleep","args":{},"builtin":true}"#)
+            .expect("a built-in row decodes");
+        assert!(builtin.builtin);
     }
 
     #[test]
