@@ -75,13 +75,17 @@ pub(crate) fn field_value_str(value: &serde_json::Value) -> String {
 
 impl LogEntry {
     /// Whether this row matches the Logs page's search text.
+    ///
+    /// Case-insensitive **ASCII only**, on purpose: it mirrors the stored query's `LIKE`
+    /// (`build_where_clause`), which Turso folds ASCII-case only. A non-ASCII case pair such as
+    /// `É`/`é` therefore does not match, live or stored.
     #[must_use]
     pub fn matches_search(&self, query: &str) -> bool {
-        let query = query.to_lowercase();
+        let query = query.to_ascii_lowercase();
         query.is_empty()
             || SEARCH_PARTS
                 .iter()
-                .any(|(_, value)| value(self).to_lowercase().contains(&query))
+                .any(|(_, value)| value(self).to_ascii_lowercase().contains(&query))
     }
 
     /// Format the entry in full: the raw RFC 3339 timestamp and level, a header line with the
@@ -1315,6 +1319,28 @@ mod tests {
                  zeta: last"
             )
         );
+    }
+
+    #[test]
+    fn matches_search_folds_ascii_case_only() {
+        let entry = LogEntry {
+            target: "Target À".into(),
+            message: "Message É".into(),
+            workspace: "Workspace Î".into(),
+            ticket: "Ticket Ô".into(),
+            ..Default::default()
+        };
+        // ASCII casing matches in every searched column.
+        for query in ["target", "message", "workspace", "ticket"] {
+            assert!(entry.matches_search(query), "query {query:?} should match");
+        }
+        // Non-ASCII case pairs do not match, mirroring Turso's LIKE.
+        for query in ["à", "é", "î", "ô"] {
+            assert!(
+                !entry.matches_search(query),
+                "query {query:?} must not match"
+            );
+        }
     }
 
     /// Open a healthy store in a fresh temp dir, seed one entry, checkpoint, then close.
