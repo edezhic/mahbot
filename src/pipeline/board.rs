@@ -2331,7 +2331,7 @@ pub(crate) async fn after_transition(ticket_id: &str, slots: &[String], manager_
 /// Flush CDC and drain the workspace's buffered transitions for the Manager's next turn, so
 /// routine hops wake nobody yet still reach him when any message does.
 pub(crate) async fn drain_manager_updates(workspace_name: &str) -> String {
-    if let Err(e) = crate::db::cdc::drain_once(&store().conn).await {
+    if let Err(e) = crate::db::cdc::drain_all(&store().conn).await {
         warn!(
             workspace = workspace_name,
             error = %e,
@@ -2440,7 +2440,7 @@ pub(crate) async fn transition_notice_blocks(
         );
         return Some(Vec::new());
     };
-    if let Err(e) = crate::db::cdc::drain_once(&store().conn).await {
+    if let Err(e) = crate::db::cdc::drain_all(&store().conn).await {
         warn!(
             ticket = %ticket.id,
             error = %e,

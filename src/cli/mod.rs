@@ -73,6 +73,12 @@ Usage:
                          through bun or uvx — inspect what they offer, and call
                          one of their tools; 'mahbot mcp reference' lists every
                          action and field
+  mahbot peers <operation> [flags]
+                         Pair with another owner's MahBot instance and message its
+                         assistant — invite, accept, confirm, decline, unlock, list,
+                         describe, grant or revoke «переписка», send text, and show
+                         or change the beacon address; 'mahbot peers reference' lists
+                         every action and field
   mahbot edit <operation> [flags]
                          Write plain text and produce a document with the RUNNING
                          product's edit tool — create, replace, fill a template,
@@ -1320,7 +1326,128 @@ pub(crate) const FAMILIES: &[Family] = &[
             REFERENCE_OPERATION,
         ]),
     },
+    Family {
+        word: "peers",
+        tool: "peers",
+        reference: Some("reference/peers.md"),
+        purpose: "Pair with another owner's MahBot instance and message its assistant — \
+         invite, accept, confirm, decline, unlock, list, describe, grant or revoke \
+         «переписка», send text, and show or change the beacon address",
+        surface: Surface::Operations(&[
+            operation(
+                "invite",
+                "Create (or show the active) invitation token — valid for five minutes; pass \
+                 it to the other owner out-of-band",
+                &[PEERS_FRESH_FLAG],
+            ),
+            operation(
+                "accept",
+                "Enter the invitation token the other owner sent you; pairing starts in the \
+                 background",
+                &[PEERS_INVITATION_FLAG],
+            ),
+            operation(
+                "confirm",
+                "Confirm a pending pairing comparison — only after the owner's explicit \"yes\"",
+                &[PEERS_PEER_FLAG],
+            ),
+            operation(
+                "decline",
+                "Decline a pending pairing comparison; the attempt ends with nothing paired",
+                &[PEERS_PEER_FLAG],
+            ),
+            operation(
+                "unlock",
+                "Clear a pairing attempt or failure lock after repeated failed comparisons",
+                &[PEERS_PEER_FLAG],
+            ),
+            operation(
+                "list",
+                "List every paired peer — name, fingerprint, description, «переписка» and \
+                 connection state",
+                &[],
+            ),
+            operation(
+                "describe",
+                "Set or change a peer's local name and free-text description",
+                &[PEERS_PEER_FLAG, PEERS_NAME_FLAG, PEERS_DESCRIPTION_FLAG],
+            ),
+            operation(
+                "grant",
+                "Grant «переписка» to a peer — the only right",
+                &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
+            ),
+            operation(
+                "revoke",
+                "Revoke «переписка» from a peer; granting it again re-allows messages",
+                &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
+            ),
+            operation(
+                "send",
+                "Queue a text message to a named peer — text only, up to 4 MiB, no attachments",
+                &[PEERS_PEER_FLAG, PEERS_TEXT_FLAG],
+            ),
+            operation(
+                "beacon",
+                "Show the beacon document address, or set it — `default` restores the built-in \
+                 URL",
+                &[PEERS_ADDRESS_FLAG],
+            ),
+            REFERENCE_OPERATION,
+        ]),
+    },
 ];
+
+const PEERS_FRESH_FLAG: Flag = flag(
+    "fresh",
+    FlagKind::Present,
+    "Replace the active invitation with a fresh token instead of showing the current one",
+);
+
+const PEERS_PEER_FLAG: Flag = flag(
+    "peer",
+    FlagKind::Value,
+    "The peer's local name; on `confirm`, `decline` and `unlock` a fingerprint or a unique \
+     prefix (omit it for the pending or most recent attempt)",
+);
+
+const PEERS_NAME_FLAG: Flag = flag(
+    "name",
+    FlagKind::Value,
+    "The peer's new local name — short and unique on this machine",
+);
+
+const PEERS_DESCRIPTION_FLAG: Flag = flag(
+    "description",
+    FlagKind::Value,
+    "The peer's free-text description: who they are and the boundaries of communication",
+);
+
+const PEERS_TEXT_FLAG: Flag = flag(
+    "text",
+    FlagKind::Value,
+    "The message text — text only, up to 4 MiB, no attachments",
+);
+
+const PEERS_INVITATION_FLAG: Flag = flag(
+    "invitation",
+    FlagKind::Value,
+    "The `mahbot-invite:…` token the other owner sent you; write `@file` to read it from a \
+     file",
+);
+
+const PEERS_RIGHT_FLAG: Flag = flag(
+    "right",
+    FlagKind::Value,
+    "The right to grant or revoke; optional — the only value is «переписка»",
+);
+
+const PEERS_ADDRESS_FLAG: Flag = flag(
+    "address",
+    FlagKind::Value,
+    "The beacon document URL; `default` restores the built-in one; omit it to show the \
+     configured address and listener state",
+);
 
 const MCP_SERVER_FLAG: Flag = flag(
     "server",
@@ -4144,25 +4271,27 @@ mod tests {
                 continue;
             };
             let tool = family.tool;
+            let schema = tool_schema(tool);
+            let theirs: Vec<&str> = tool_actions(&schema);
             // `archive` is CLI-only over the surface's archive-all operation: the agent-facing
-            // workspace tool keeps its own action set.
+            // workspace tool keeps its own action set. `peers` prints its `reference` from its own
+            // asset, served by the shared `reference` tool rather than a `peers` action.
             let ours: Vec<&str> = operations
                 .iter()
                 .map(|operation| operation.action)
                 .filter(|action| !(family.word == "workspace" && *action == "archive"))
+                .filter(|action| !(*action == REFERENCE && family.word == "peers"))
                 .collect();
             assert!(
                 !ours.is_empty(),
                 "'{tool}' is fronted by 'mahbot {}' but no operation runs it",
                 family.word
             );
-            let schema = tool_schema(tool);
             if model_dispatcher(family, &schema) {
                 // The model sees the dispatcher and the command line its management set, two
                 // surfaces with nothing in common.
                 continue;
             }
-            let theirs: Vec<&str> = tool_actions(&schema);
             assert!(
                 duplicates(ours.iter().copied()).is_empty(),
                 "the '{}' command line repeats an action of '{tool}'",
@@ -4551,9 +4680,8 @@ mod tests {
         }
     }
 
-    /// Each family's `reference` operation prints its own surface and nothing else: the settings
-    /// text for `config` and the workspaces text for `workspace` — the same bytes each tool's
-    /// `reference` action answers with.
+    /// Each family's `reference` operation prints its own surface: the settings text for `config`,
+    /// the workspaces text for `workspace`, and the peers reference for `peers`.
     #[test]
     fn each_reference_operation_prints_its_own_surface() {
         let reference = |word: &str| -> String {
@@ -4571,6 +4699,11 @@ mod tests {
             reference("workspace"),
             crate::settings::workspace_reference(),
             "'mahbot workspace reference' must print the workspaces reference"
+        );
+        let peers = reference("peers");
+        assert!(
+            peers.contains("# peers — reference") && peers.contains("invite"),
+            "'mahbot peers reference' must print the peers surface: {peers}"
         );
         assert_ne!(
             reference("config"),

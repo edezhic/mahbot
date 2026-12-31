@@ -90,6 +90,9 @@ pub mod bench_openrouter;
 // Model providers: the OpenAI-compatible client, reasoning replay, error classes, and provider
 // selection (the per-model priority list pinned per conversation).
 pub mod providers;
+// Peer-to-peer messaging between mahbot instances: storage, beacon fetch, pairing, the `peers`
+// tool and CLI, and the listener that delivers incoming messages to the admin assistant.
+pub(crate) mod peers;
 // The single retry authority for LLM calls: attempt schedules and backoff.
 pub(crate) mod retry;
 
@@ -220,6 +223,16 @@ pub use speech::run_idle_release as run_speech_idle_release;
 
 /// Pins the speech engines' transcription switches, before any thread exists.
 pub use speech::pin_environment as pin_speech_environment;
+
+/// The peer listener service: opens the machine, runs it and its per-peer runners.
+pub fn run_peers_service() -> impl std::future::Future<Output = ()> + Send + 'static {
+    peers::engine::start_service()
+}
+
+/// Stop the peer listener and drop its machine before the shutdown checkpoint.
+pub fn shutdown_peers() {
+    peers::engine::shutdown_now();
+}
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};

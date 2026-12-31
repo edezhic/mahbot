@@ -314,8 +314,8 @@ static DRAIN_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 /// bottom-up. Public so tests can drive one deterministic drain. A decode failure is logged and
 /// skipped so a bad row never stalls the drainer; a materializer error leaves its row and all later
 /// ones for the next drain, retrying a transient failure instead of losing the transition. Read and
-/// prune both run on the writing connection ([`Connection::upkeep`]). Returns the count taken,
-/// which tells the caller the record is not yet empty.
+/// prune both run on the writing connection ([`Connection::upkeep`]). Returns the number of rows
+/// handled, so a full [`DRAIN_BATCH`] means the record may still hold more.
 pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
     let _drain_guard = DRAIN_LOCK.lock().await;
     let rows = conn
@@ -333,7 +333,7 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
     if rows.is_empty() {
         return Ok(0);
     }
-    let consumed = rows.len();
+    let mut handled = 0usize;
     // Cache table_info per batch for multi-row transactions.
     let mut infos: HashMap<String, TableInfo> = HashMap::new();
     // Tables with a subscriber; other tables are pruned without being decoded.
@@ -348,10 +348,12 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
         let Some(table) = row.get_value(3).ok().and_then(|v| v.as_text().cloned()) else {
             // No table name: drop it so a malformed row never stalls the drainer.
             prune_up_to = change_id;
+            handled += 1;
             continue;
         };
         if EXCLUDED_TABLES.contains(&table.as_str()) {
             prune_up_to = change_id;
+            handled += 1;
             continue;
         }
         let change_type = match row.get_value(2).ok().and_then(|v| v.as_integer().copied()) {
@@ -361,12 +363,14 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
             // COMMIT (2) or unknown: no business row to broadcast.
             _ => {
                 prune_up_to = change_id;
+                handled += 1;
                 continue;
             }
         };
         // Unsubscribed non-ticket tables are pruned but not decoded.
         if table != "tickets" && !subscribed_tables.contains(&table) {
             prune_up_to = change_id;
+            handled += 1;
             continue;
         }
         match decode_row(conn, &mut infos, row, &table, change_type).await {
@@ -390,10 +394,12 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
                 }
                 broadcast_event(&event);
                 prune_up_to = change_id;
+                handled += 1;
             }
             Err(e) => {
                 tracing::warn!(table = %table, change_id, error = %e, "CDC row skipped (decode failed)");
                 prune_up_to = change_id;
+                handled += 1;
             }
         }
     }
@@ -404,7 +410,15 @@ pub(crate) async fn drain_once(conn: &Connection) -> anyhow::Result<usize> {
         )
         .await?;
     }
-    Ok(consumed)
+    Ok(handled)
+}
+
+/// Drain the whole pending backlog in batches: a batch shorter than [`DRAIN_BATCH`] means the
+/// record is empty (or a stuck row was left for the next drain).
+pub(crate) async fn drain_all(conn: &Connection) -> anyhow::Result<()> {
+    let batch = usize::try_from(DRAIN_BATCH).unwrap_or(usize::MAX);
+    while drain_once(conn).await? == batch {}
+    Ok(())
 }
 
 async fn decode_row(

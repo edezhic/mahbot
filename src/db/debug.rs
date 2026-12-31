@@ -515,8 +515,7 @@ async fn dump_over_ipc(read: Read<'_>, root: &Path, physical: &str, label: &str)
     use std::fmt::Write as _;
     let dump = {
         let _watchdog = read.arm()?;
-        let tables_sql = USER_TABLES_SQL.replace("{filter}", turso_mod::USER_OBJECT_FILTER);
-        let resp = ipc_query_readonly(read, root, physical, &tables_sql).await?;
+        let resp = ipc_query_readonly(read, root, physical, &user_tables_sql()).await?;
         let mut out = format!("== schema dump: {label} ==\n");
         for row in &resp.rows {
             read.check()?;
@@ -696,6 +695,20 @@ const USER_TABLES_SQL: &str = "SELECT name, sql FROM sqlite_master \
      WHERE type = 'table' AND sql IS NOT NULL AND {filter} \
      ORDER BY name";
 
+/// The library's sealed peer storage table: hidden from schema dumps and refused by read-only
+/// validation.
+const PEER_STORAGE_TABLE: &str = "peer_storage";
+
+fn user_tables_sql() -> String {
+    USER_TABLES_SQL.replace(
+        "{filter}",
+        &format!(
+            "{} AND name <> '{PEER_STORAGE_TABLE}'",
+            turso_mod::USER_OBJECT_FILTER
+        ),
+    )
+}
+
 /// Build the schema-dump text for one store: a block format (DDL contains newlines and pipes),
 /// tables ordered by name. Internal catalog artifacts (`sqlite_%`, `__turso_internal_%`, plus the
 /// exact names `turso_cdc` and `turso_cdc_version`) are excluded, and the dump reflects the live
@@ -709,8 +722,7 @@ fn dump_schema(
 ) -> Result<String> {
     use std::fmt::Write as _;
     let conn = connect_readonly(db, db_path)?;
-    let tables_sql = USER_TABLES_SQL.replace("{filter}", turso_mod::USER_OBJECT_FILTER);
-    let tables = collect_rows(read, io, &conn, &tables_sql, db_path, |row| {
+    let tables = collect_rows(read, io, &conn, &user_tables_sql(), db_path, |row| {
         let name = format_core_value(row.get_value(0));
         let sql = format_core_value(row.get_value(1));
         (name, sql)
@@ -846,6 +858,12 @@ pub(crate) fn validate_read_only(sql: &str) -> Result<()> {
         bail!("query rejected: {refusal}");
     }
     let tokens = scan_sql(sql).map_err(|e| anyhow!("query rejected: {e}"))?;
+    if tokens
+        .iter()
+        .any(|token| token.text.eq_ignore_ascii_case(PEER_STORAGE_TABLE))
+    {
+        bail!("query rejected: the peer storage table is not readable through debug");
+    }
     for (idx, token) in tokens.iter().enumerate() {
         if !token.quoted {
             if BLOCKLIST.contains(&token.text.to_uppercase().as_str()) {
@@ -1113,6 +1131,42 @@ mod tests {
         ] {
             assert!(validate_read_only(sql).is_err(), "should reject: {sql}");
         }
+    }
+
+    #[test]
+    fn peer_storage_is_not_readable_through_debug() {
+        for sql in [
+            "SELECT * FROM peer_storage",
+            "SELECT value FROM \"peer_storage\"",
+            "SELECT value FROM [PEER_STORAGE]",
+            "SELECT key FROM peer_storage WHERE key = 'identity'",
+        ] {
+            let err = validate_read_only(sql)
+                .expect_err(&format!("should reject: {sql}"))
+                .to_string();
+            assert!(err.contains("peer storage"), "{sql}: {err}");
+        }
+        assert!(
+            validate_read_only("SELECT COUNT(*) FROM sqlite_master WHERE type='table'").is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn the_schema_dump_hides_the_sealed_peer_storage_table() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_consolidated_store(tmp.path())
+            .await
+            .expect("open a consolidated store");
+        drop(conn);
+        let db_path = crate::db::store_db_path(tmp.path(), crate::db::CONSOLIDATED_DB_NAME);
+        let budget = Budget::start();
+        let read = Read::direct("core", &budget);
+        let dump = open_and_run_readonly(read, &db_path, |read, io, db, path| {
+            dump_schema(read, io, db, path, "core")
+        })
+        .expect("dump the schema");
+        assert!(dump.contains("[table] peers\n"), "{dump}");
+        assert!(!dump.contains(PEER_STORAGE_TABLE), "{dump}");
     }
 
     #[test]

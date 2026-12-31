@@ -196,6 +196,14 @@ pub fn media_http_client() -> &'static reqwest::Client {
     MEDIA_HTTP_CLIENT.get_or_init(|| build_http_client(Duration::from_mins(2)))
 }
 
+/// The client for the peer beacon document: one shared 10-second client that follows no redirect
+/// itself, so [`get_guarded`] screens every hop of the redirect chain.
+#[must_use]
+pub(crate) fn beacon_http_client() -> &'static reqwest::Client {
+    static BEACON_HTTP_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    BEACON_HTTP_CLIENT.get_or_init(|| build_no_redirect_http_client(Duration::from_secs(10)))
+}
+
 /// The image-generation client: 10-minute request timeout, so slow generations are not cut short.
 #[must_use]
 pub fn image_gen_http_client() -> &'static reqwest::Client {

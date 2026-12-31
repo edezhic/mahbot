@@ -27,6 +27,7 @@ pub mod media_catalog;
 // The one always-present dispatcher onto every MCP connection.
 pub(crate) mod mcp;
 pub(crate) mod path;
+pub(crate) mod peers;
 pub(crate) mod photocraft;
 pub(crate) mod read;
 pub(crate) mod read_document;
@@ -190,6 +191,7 @@ pub(crate) use files::FilesTool;
 pub(crate) use hyperframes::HyperframesTool;
 pub(crate) use image_gen::ImageGenTool;
 pub(crate) use mcp::McpTool;
+pub(crate) use peers::PeersTool;
 pub(crate) use photocraft::PhotocraftTool;
 pub(crate) use read::ReadTool;
 pub(crate) use say::SayTool;

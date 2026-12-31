@@ -67,7 +67,8 @@
 //!   (`failure_class`, `failure_attempts`, `failure_error`) to `messages`; `123` adds
 //!   `media_objects`, the head's id-addressed media registry; `124` rewrites a legacy bare account
 //!   script grant as `custom:<script>`; `125` adds `messages.resumed`, marking a row returned to
-//!   `queued` after its work had already started. Next id: `126`.
+//!   `queued` after its work had already started; `126` adds the peer layer's tables
+//!   (`peer_storage`, `peers`, `peer_outgoing`, `peer_outcomes`, `peer_attempts`). Next id: `127`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -713,6 +714,45 @@ const MEDIA_OBJECTS_TABLE: &str = "CREATE TABLE IF NOT EXISTS media_objects (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS idx_media_objects_path ON media_objects(path);";
 
+/// Entry `126`: the peer-to-peer layer's records. `peer_storage` holds the library's own records
+/// (encrypted at rest by the product); `peers` the product-side contact data (local name,
+/// description, mirror of the messaging right); `peer_outgoing` the text of queued outbound
+/// messages by the reference the library carries; `peer_outcomes` the terminal delivery outcomes
+/// still owing the owner a notice; `peer_attempts` the last peer a pairing attempt touched, so an
+/// owner can clear a failure lock after a restart.
+const PEER_TABLES: &str = "CREATE TABLE IF NOT EXISTS peer_storage (
+    key   TEXT PRIMARY KEY NOT NULL,
+    value BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peers (
+    fingerprint TEXT PRIMARY KEY NOT NULL,
+    name        TEXT UNIQUE,
+    description TEXT NOT NULL DEFAULT '',
+    messaging   INTEGER NOT NULL DEFAULT 0,
+    created_at  TEXT NOT NULL,
+    updated_at  TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS peer_outgoing (
+    id          TEXT PRIMARY KEY NOT NULL,
+    text        TEXT NOT NULL,
+    envelope_id TEXT,
+    state       TEXT NOT NULL DEFAULT 'queued',
+    created_at  TEXT NOT NULL,
+    settled_at  TEXT
+);
+CREATE TABLE IF NOT EXISTS peer_outcomes (
+    peer       TEXT NOT NULL,
+    wire_id    TEXT NOT NULL,
+    reference  TEXT NOT NULL,
+    reason     TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (peer, wire_id)
+);
+CREATE TABLE IF NOT EXISTS peer_attempts (
+    peer    TEXT PRIMARY KEY NOT NULL,
+    last_at TEXT NOT NULL
+);";
+
 /// The delivery position for the trace file's panic and crash records: its own rows in the logs
 /// store, so clearing the issues view cannot move them. `key` is `position` or `anchor` (the
 /// file's head, so a rewrite is a reset).
@@ -1089,6 +1129,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         id: "125",
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_message_resumed),
+    },
+    Migration {
+        id: "126",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(PEER_TABLES),
     },
 ];
 
@@ -6276,6 +6321,34 @@ mod tests {
                 "last_transition_actor",
             ],
         ),
+        ("peer_attempts", &["peer", "last_at"]),
+        (
+            "peer_outgoing",
+            &[
+                "id",
+                "text",
+                "envelope_id",
+                "state",
+                "created_at",
+                "settled_at",
+            ],
+        ),
+        (
+            "peer_outcomes",
+            &["peer", "wire_id", "reference", "reason", "created_at"],
+        ),
+        ("peer_storage", &["key", "value"]),
+        (
+            "peers",
+            &[
+                "fingerprint",
+                "name",
+                "description",
+                "messaging",
+                "created_at",
+                "updated_at",
+            ],
+        ),
         (
             "user_channels",
             &["user_name", "channel", "identifier", "reply_target"],
@@ -6405,9 +6478,9 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "122", "123", "124", "125", "24", "79", "80",
-                "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96", "97",
-                "98", "99"
+                "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "24", "79",
+                "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96",
+                "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -10691,5 +10764,58 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             .await
             .expect("a re-run is a no-op");
         assert_eq!(grants(&conn).await, expected);
+    }
+
+    /// Entry `126`: an upgraded store matches a fresh one's full peer schema (tables, declared
+    /// column shapes and indexes), and a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_126_upgrades_the_peer_schema_to_the_fresh_shape() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate126"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-126 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(126))
+            .await
+            .expect("seed the pre-126 catalog");
+        assert!(
+            !table_names(&conn)
+                .await
+                .iter()
+                .any(|table| table == "peer_storage")
+        );
+        run_catalog(&conn, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("apply entry 126");
+        let fresh_root = tempfile::TempDir::new().unwrap();
+        let fresh = crate::db::open_consolidated_store(fresh_root.path())
+            .await
+            .expect("open a fresh store");
+        assert_eq!(
+            schema_shape(&conn).await,
+            schema_shape(&fresh).await,
+            "the upgraded core schema equals a fresh store's"
+        );
+        assert_eq!(
+            index_defs(&conn).await,
+            index_defs(&fresh).await,
+            "the upgraded core indexes equal a fresh store's"
+        );
+        conn.execute("DELETE FROM schema_migrations WHERE id = '126'", ())
+            .await
+            .unwrap();
+        run_catalog(&conn, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("a re-run is a no-op");
+        assert_eq!(
+            schema_shape(&conn).await,
+            schema_shape(&fresh).await,
+            "a re-run keeps the schema unchanged"
+        );
     }
 }

@@ -53,6 +53,8 @@ const OLD_DEFAULT_WORKER_MODELS: &[&str] = &[
 pub(crate) const DEFAULT_IMAGE_GEN_MODEL: &str = "google/gemini-nano-banana-3";
 /// The video-generation model used unless another is configured.
 pub(crate) const DEFAULT_VIDEO_MODEL: &str = "google/gemini-omni-1.2-flash";
+/// The public peer beacon document the product fetches unless another address is configured.
+pub(crate) const DEFAULT_PEER_BEACON_URL: &str = "https://mahbot.com/beacon.json";
 
 /// The two chat model slots: every role draws its model and provider priority from one of them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -220,6 +222,8 @@ pub struct ConfigData {
     pub autolaunch: Option<String>,
     /// Update by itself: `"false"` means off; it gates only the unattended trigger.
     pub autoupdate: Option<String>,
+    /// The peer beacon document's URL; empty falls back to [`DEFAULT_PEER_BEACON_URL`].
+    pub peer_beacon: Option<String>,
     pub model_routings: Vec<ModelRouting>,
 }
 
@@ -345,6 +349,7 @@ string_config_fields! {
     onboarding_state [non_empty],
     autolaunch [non_empty],
     autoupdate [non_empty],
+    peer_beacon [or(DEFAULT_PEER_BEACON_URL)],
 }
 
 impl ConfigData {

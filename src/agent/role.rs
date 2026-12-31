@@ -235,8 +235,10 @@ use crate::tools::{
 };
 
 /// Tools the admin Assistant holds that a custom role is never offered: `computer`, `say`,
-/// `show_tab`, and the admin-only settings and accounts surfaces `config` and `users`.
-const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] = &["computer", "say", "show_tab", "config", "users"];
+/// `show_tab`, and the admin-only settings, accounts and peer surfaces `config`, `users` and
+/// `peers`.
+const CUSTOM_ROLE_WITHHELD_TOOLS: &[&str] =
+    &["computer", "say", "show_tab", "config", "users", "peers"];
 
 /// Every built-in tool's name, whatever role holds it.
 #[must_use]
@@ -388,6 +390,9 @@ impl Role {
             t.push(Self::from_registry("debug", ToolGrant::Default));
             t.push(Self::from_registry("workspace", ToolGrant::Default));
             t.push(Self::from_registry("say", ToolGrant::Default));
+            // The admin's peer-to-peer messaging surface: pairing and «переписка» with
+            // another owner's assistant.
+            t.push(Self::from_registry("peers", ToolGrant::Default));
         }
         // The one dispatcher onto the MCP connections: the owner always holds it, a guest only when
         // one was granted.
@@ -721,6 +726,8 @@ mod tests {
             // Acting on the calling session's own automations, or answering through its channel.
             "automations",
             "agents",
+            // Owner-only pairing and messaging, and identity-bound to a live conversation.
+            "peers",
             CustomTool::NAME,
             ReferenceTool::NAME,
         ] {
@@ -764,6 +771,7 @@ mod tests {
                 "hyperframes",
                 "image_gen",
                 "mcp",
+                "peers",
                 "photocraft",
                 "read",
                 "reference",
@@ -1135,7 +1143,7 @@ mod tests {
         let admin = crate::Role::Assistant.tools(&ws, &AccountTools::admin(), test_sessions());
 
         // `computer` and `chrome` are admin-only wherever the platform can serve them.
-        for &name in &["shell", "computer", "chrome"] {
+        for &name in &["shell", "computer", "chrome", "peers"] {
             assert!(
                 !guest.iter().any(|t| t.name() == name),
                 "a guest's Assistant toolset must not contain '{name}'"
@@ -1205,6 +1213,7 @@ mod tests {
             ("config", admin_assistant),
             ("chrome", admin_assistant_or_analyst),
             ("users", admin_assistant),
+            ("peers", admin_assistant),
             ("debug", admin_assistant),
             ("workspace", admin_assistant),
             ("computer", admin_assistant),
@@ -1249,6 +1258,10 @@ mod tests {
         assert!(
             !Role::custom_role_tool_catalog().contains(&"users"),
             "a custom role must not be offered the admin accounts surface"
+        );
+        assert!(
+            !Role::custom_role_tool_catalog().contains(&"peers"),
+            "a custom role must not be offered the admin peers surface"
         );
         assert!(
             Role::custom_role_tool_catalog().contains(&"photocraft"),

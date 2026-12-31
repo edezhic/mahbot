@@ -247,10 +247,49 @@ pub(crate) fn is_system(sender: &str) -> bool {
     sender == SYSTEM
 }
 
-/// Whether the sender names a conversation (not the system, not a user).
+/// The sender prefix of an incoming peer message: `peer:<64-hex fingerprint>`.
+pub(crate) const PEER_SENDER_PREFIX: &str = "peer:";
+
+/// The sender spelling of a peer identified by its fingerprint.
+#[must_use]
+pub(crate) fn peer_sender(fingerprint: &str) -> String {
+    format!("{PEER_SENDER_PREFIX}{fingerprint}")
+}
+
+/// The fingerprint behind a `peer:<fingerprint>` sender, if it is one.
+#[must_use]
+pub(crate) fn sender_peer(sender: &str) -> Option<&str> {
+    sender.strip_prefix(PEER_SENDER_PREFIX)
+}
+
+/// What a message row's sender names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SenderKind<'a> {
+    User(&'a str),
+    Peer(&'a str),
+    System,
+    Conversation,
+}
+
+/// Classify a sender once: `user:<name>`, `peer:<fingerprint>`, the system, or a conversation id.
+#[must_use]
+pub(crate) fn sender_kind(sender: &str) -> SenderKind<'_> {
+    if let Some(user) = sender_user(sender) {
+        return SenderKind::User(user);
+    }
+    if let Some(peer) = sender_peer(sender) {
+        return SenderKind::Peer(peer);
+    }
+    if sender == SYSTEM {
+        return SenderKind::System;
+    }
+    SenderKind::Conversation
+}
+
+/// Whether the sender names a conversation (not the system, not a user, not a peer).
 #[must_use]
 pub(crate) fn is_conversation_sender(sender: &str) -> bool {
-    sender != SYSTEM && !sender.starts_with(USER_PREFIX)
+    matches!(sender_kind(sender), SenderKind::Conversation)
 }
 
 /// The fields a new message is inserted from.
@@ -2227,6 +2266,11 @@ async fn sender_destination_tx(
             user: user.to_string(),
         }));
     }
+    if sender_peer(&row.sender).is_some() {
+        return Ok(Some(Destination::UserChat {
+            user: crate::users::ADMIN_USER_NAME.to_string(),
+        }));
+    }
     if is_system(&row.sender) {
         return Ok(None);
     }
@@ -3325,6 +3369,9 @@ mod tests {
         assert!(is_conversation_sender("conv_1"));
         assert!(!is_conversation_sender(SYSTEM));
         assert!(!is_conversation_sender(&user_sender("alice")));
+        let fingerprint = "ab".repeat(32);
+        let peer = peer_sender(&fingerprint);
+        assert!(!is_conversation_sender(&peer));
     }
 
     #[test]
@@ -4485,6 +4532,64 @@ mod tests {
             .unwrap_or(0);
         assert_eq!(count, 1);
         remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    async fn sender_destination_tx_routes_a_peer_sender_to_the_owner_user_chat() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let admin = conversations::ensure_named(
+            &NewConversation::new(Kind::Assistant).account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .expect("admin assistant");
+        let fingerprint = "ab".repeat(32);
+        let base = message_row(&admin.id, &peer_sender(&fingerprint), "hello from a peer");
+        let empty_account = base.clone();
+        let dest = crate::db::write_tx(conn, move |tx| {
+            let row = empty_account.clone();
+            Box::pin(async move { sender_destination_tx(tx, &row).await })
+        })
+        .await
+        .expect("peer destination");
+        assert!(matches!(
+            dest,
+            Some(Destination::UserChat { ref user }) if user == crate::users::ADMIN_USER_NAME
+        ));
+        // A peer row always reports to the owner, whatever account the row carries.
+        let mut named = base;
+        named.account = "owner_account".to_string();
+        let dest = crate::db::write_tx(conn, move |tx| {
+            let row = named.clone();
+            Box::pin(async move { sender_destination_tx(tx, &row).await })
+        })
+        .await
+        .expect("peer destination");
+        assert!(matches!(
+            dest,
+            Some(Destination::UserChat { ref user }) if user == crate::users::ADMIN_USER_NAME
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_peer_row_stays_invisible_to_a_guest_assistant() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let admin = conversations::ensure_named(
+            &NewConversation::new(Kind::Assistant).account(crate::users::ADMIN_USER_NAME),
+        )
+        .await
+        .expect("admin assistant");
+        let viewer = create_conversation(
+            Kind::Assistant,
+            &format!("peer_viewer_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let row = message_row(&admin.id, &peer_sender(&"ef".repeat(32)), "from a peer");
+        assert!(!visible_to(conn, &viewer, &row).await.expect("visible"));
+        assert!(visible_to(conn, &admin, &row).await.expect("visible"));
+        remove_conversation(&viewer.id).await;
     }
 
     #[tokio::test]

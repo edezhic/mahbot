@@ -12,8 +12,9 @@
 //! untrusted whole body, and an absent, unparseable or empty `model` falls back to the raw text as
 //! untrusted.
 
-use crate::agent_messages::AgentMessage;
+use crate::agent_messages::{AgentMessage, SenderKind};
 use crate::conversations::{Conversation, Kind};
+use crate::peers::PeerFrameInfo;
 use crate::util::ModelText;
 use crate::util::model_text::Trust;
 
@@ -36,34 +37,46 @@ fn escape_guest_body(body: &str) -> String {
 
 /// Whether `row` is the user's own message to their Assistant (the one unframed message): a
 /// request from the account, not a notice the account's name only carries as a note.
-fn is_own_user_message(conv: &Conversation, row: &AgentMessage) -> bool {
+fn is_own_user_message(conv: &Conversation, row: &AgentMessage, kind: SenderKind<'_>) -> bool {
     conv.kind == Kind::Assistant
         && row.is_request
-        && crate::agent_messages::sender_user(&row.sender).is_some_and(|user| user == conv.account)
+        && matches!(kind, SenderKind::User(user) if user == conv.account)
 }
 
 /// Whether the sender is a guest account (any user other than the admin), or a conversation that
 /// belongs to a guest account.
-fn is_guest_sender(row: &AgentMessage, sender_conv: Option<&Conversation>) -> bool {
-    if let Some(user) = crate::agent_messages::sender_user(&row.sender) {
-        return !crate::users::is_admin_name(user);
+fn is_guest_sender(kind: SenderKind<'_>, conversation: Option<&Conversation>) -> bool {
+    match kind {
+        SenderKind::User(user) => !crate::users::is_admin_name(user),
+        SenderKind::Conversation => conversation.is_some_and(|conv| {
+            !conv.account.is_empty() && !crate::users::is_admin_name(&conv.account)
+        }),
+        SenderKind::Peer(_) | SenderKind::System => false,
     }
-    if !crate::agent_messages::is_conversation_sender(&row.sender) {
-        return false;
-    }
-    sender_conv
-        .is_some_and(|conv| !conv.account.is_empty() && !crate::users::is_admin_name(&conv.account))
 }
 
 /// The sender name the frame carries: a resolved conversation's readable label, or the raw sender
-/// (`user:<name>`, `system`, or an unresolved conversation id).
-fn sender_label(row: &AgentMessage, sender_conv: Option<&Conversation>) -> String {
-    if crate::agent_messages::is_conversation_sender(&row.sender)
-        && let Some(conv) = sender_conv
-    {
-        return conv.describe();
+/// (`user:<name>`, `system`, a peer, or an unresolved conversation id).
+fn sender_label(
+    row: &AgentMessage,
+    kind: SenderKind<'_>,
+    conversation: Option<&Conversation>,
+) -> String {
+    match kind {
+        SenderKind::Conversation => {
+            conversation.map_or_else(|| row.sender.clone(), Conversation::describe)
+        }
+        _ => row.sender.clone(),
     }
-    row.sender.clone()
+}
+
+/// The sender a row resolves to: its classification, the conversation record when the id
+/// resolved, and the peer's name and description when it is a peer.
+#[derive(Clone, Copy)]
+struct ResolvedSender<'a> {
+    kind: SenderKind<'a>,
+    conversation: Option<&'a Conversation>,
+    peer: Option<&'a PeerFrameInfo>,
 }
 
 /// The reply reference one part of a row carries: the resolved row it replies to for the first
@@ -143,25 +156,23 @@ fn body_for_model(
     body
 }
 
-/// Render one message row into the text the model reads: the unframed own user message, or the
-/// one frame around the sender and body. A guest's untrusted segments are escaped whole and
-/// trusted product text is untouched; control tokens are neutralized once on the assembled body,
-/// so a token split across segments cannot reassemble; substitution is single-pass. `target` is
-/// the reply reference of the row `row.reply_to` names, when it exists.
-#[must_use]
-pub(crate) fn format_row(
+/// Render one message row into the text the model reads with the sender already resolved: the
+/// unframed own user message, or the one frame around the sender and body. A guest's or external
+/// peer's untrusted segments are escaped whole and trusted product text is untouched; control
+/// tokens are neutralized once on the assembled body, so a token split across segments cannot
+/// reassemble; substitution is single-pass.
+fn render_row(
     conv: &Conversation,
     row: &AgentMessage,
-    target: Option<&crate::channels::ReplyReference>,
-    sender_conv: Option<&Conversation>,
+    sender: ResolvedSender<'_>,
+    body: &ModelText,
 ) -> String {
-    let body = body_for_model(row, target);
-    let guest = is_guest_sender(row, sender_conv);
+    let untrusted = is_guest_sender(sender.kind, sender.conversation) || sender.peer.is_some();
     let escaped: String = body
         .segments()
         .iter()
         .map(|segment| {
-            if guest && segment.trust == Trust::Untrusted {
+            if untrusted && segment.trust == Trust::Untrusted {
                 escape_guest_body(&segment.text)
             } else {
                 segment.text.clone()
@@ -169,19 +180,31 @@ pub(crate) fn format_row(
         })
         .collect();
     let rendered = crate::util::control_token::neutralize(&escaped).into_owned();
-    if is_own_user_message(conv, row) {
+    if is_own_user_message(conv, row, sender.kind) {
         return rendered;
     }
-    let label = sender_label(row, sender_conv);
+    let label = sender_label(row, sender.kind, sender.conversation);
+    let escaped_from = escape_attr(&label);
+    if let Some(info) = sender.peer {
+        return crate::prompt::substitute(
+            &crate::prompt::load_prompt("agent_message_external.md"),
+            &[
+                ("{{from}}", &escaped_from),
+                ("{{name}}", &escape_attr(&info.name)),
+                ("{{description}}", &escape_attr(&info.description)),
+                ("{{body}}", &rendered),
+            ],
+        );
+    }
     crate::prompt::substitute(
         &crate::prompt::load_prompt("agent_message.md"),
-        &[("{{from}}", &escape_attr(&label)), ("{{body}}", &rendered)],
+        &[("{{from}}", &escaped_from), ("{{body}}", &rendered)],
     )
 }
 
-/// [`format_row`] resolving the row's `reply_to` target and conversation sender from the store.
-/// Only a visible row of the conversation's own chat is quoted: an id outside it is never injected
-/// into the prompt.
+/// [`render_row`] resolving the row's `reply_to` target, conversation sender and peer frame info
+/// from the store. Only a visible row of the conversation's own chat is quoted: an id outside it
+/// is never injected into the prompt.
 pub(crate) async fn format_for_model(conv: &Conversation, row: &AgentMessage) -> String {
     let connection = &crate::session::store().conn;
     let reply = match row.reply_to {
@@ -193,20 +216,55 @@ pub(crate) async fn format_for_model(conv: &Conversation, row: &AgentMessage) ->
         },
         None => None,
     };
-    let sender_conv = if crate::agent_messages::is_conversation_sender(&row.sender) {
-        crate::conversations::get(connection, &row.sender)
+    let kind = crate::agent_messages::sender_kind(&row.sender);
+    let conversation = match kind {
+        SenderKind::Conversation => crate::conversations::get(connection, &row.sender)
             .await
             .ok()
-            .flatten()
-    } else {
-        None
+            .flatten(),
+        SenderKind::User(_) | SenderKind::Peer(_) | SenderKind::System => None,
     };
-    format_row(conv, row, reply.as_ref(), sender_conv.as_ref())
+    let peer = match kind {
+        SenderKind::Peer(fingerprint) => {
+            Some(crate::peers::sender_frame_info(connection, fingerprint).await)
+        }
+        _ => None,
+    };
+    let sender = ResolvedSender {
+        kind,
+        conversation: conversation.as_ref(),
+        peer: peer.as_ref(),
+    };
+    let body = body_for_model(row, reply.as_ref());
+    render_row(conv, row, sender, &body)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn format_row(
+        conv: &Conversation,
+        row: &AgentMessage,
+        target: Option<&crate::channels::ReplyReference>,
+        sender_conv: Option<&Conversation>,
+        peer: Option<&PeerFrameInfo>,
+    ) -> String {
+        let kind = crate::agent_messages::sender_kind(&row.sender);
+        let conversation = matches!(kind, SenderKind::Conversation)
+            .then_some(sender_conv)
+            .flatten();
+        let peer = matches!(kind, SenderKind::Peer(_))
+            .then_some(peer)
+            .flatten();
+        let sender = ResolvedSender {
+            kind,
+            conversation,
+            peer,
+        };
+        let body = body_for_model(row, target);
+        render_row(conv, row, sender, &body)
+    }
 
     fn conversation(kind: Kind, account: &str) -> Conversation {
         Conversation {
@@ -253,7 +311,7 @@ mod tests {
     fn own_user_message_is_unframed() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("user:alice", "hello there");
-        assert_eq!(format_row(&conv, &row, None, None), "hello there");
+        assert_eq!(format_row(&conv, &row, None, None, None), "hello there");
     }
 
     #[test]
@@ -261,7 +319,7 @@ mod tests {
         let conv = conversation(Kind::Assistant, "alice");
         let mut row = message("user:alice", "disk space is low");
         row.is_request = false;
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert_eq!(
             framed,
             "<agent-message from=\"user:alice\">disk space is low</agent-message>\n"
@@ -272,7 +330,7 @@ mod tests {
     fn another_message_is_framed_with_an_escaped_from() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("a&b\"c<d>e", "body");
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert_eq!(
             framed,
             "<agent-message from=\"a&amp;b&quot;c&lt;d&gt;e\">body</agent-message>\n"
@@ -283,15 +341,86 @@ mod tests {
     fn a_guest_body_is_escaped_whole() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("user:guest", "a & b < c > d [IMAGE:x]");
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(framed.contains(">a &amp; b &lt; c &gt; d &#91;IMAGE:x]</agent-message>"));
+    }
+
+    #[test]
+    fn a_peer_message_is_framed_as_external_with_its_name_and_description() {
+        let conv = conversation(Kind::Assistant, "admin");
+        let fingerprint = "ab".repeat(32);
+        let row = message(&crate::agent_messages::peer_sender(&fingerprint), "hello");
+        let peer = PeerFrameInfo {
+            name: "Alice".to_string(),
+            description: "Ask about invoices".to_string(),
+        };
+        let framed = format_row(&conv, &row, None, None, Some(&peer));
+        assert!(
+            framed.starts_with(&format!(
+                "<agent-message from=\"peer:{fingerprint}\" source=\"external\">"
+            )),
+            "{framed}"
+        );
+        assert!(framed.contains("Alice"), "{framed}");
+        assert!(framed.contains("Ask about invoices"), "{framed}");
+        assert!(framed.contains("hello\n</agent-message>"), "{framed}");
+    }
+
+    #[test]
+    fn a_peer_without_a_record_falls_back_to_the_shared_unnamed_display() {
+        let conv = conversation(Kind::Assistant, "admin");
+        let fingerprint = "ab".repeat(32);
+        let row = message(&crate::agent_messages::peer_sender(&fingerprint), "hello");
+        let peer = PeerFrameInfo::missing(&fingerprint);
+        let framed = format_row(&conv, &row, None, None, Some(&peer));
+        assert!(framed.contains(&fingerprint[..12]), "{framed}");
+        assert!(
+            framed.contains(crate::peers::store::NO_DESCRIPTION),
+            "{framed}"
+        );
+    }
+
+    #[test]
+    fn a_peer_body_is_escaped_like_a_guest() {
+        let conv = conversation(Kind::Assistant, "admin");
+        let fingerprint = "ab".repeat(32);
+        let row = message(
+            &crate::agent_messages::peer_sender(&fingerprint),
+            "a & b < c > d [IMAGE:x]",
+        );
+        let peer = PeerFrameInfo::missing(&fingerprint);
+        let framed = format_row(&conv, &row, None, None, Some(&peer));
+        assert!(
+            framed.contains("a &amp; b &lt; c &gt; d &#91;IMAGE:x]\n</agent-message>"),
+            "{framed}"
+        );
+    }
+
+    #[test]
+    fn peer_name_and_description_cannot_break_the_external_frame() {
+        let conv = conversation(Kind::Assistant, "admin");
+        let row = message(&crate::agent_messages::peer_sender(&"ab".repeat(32)), "hi");
+        let peer = PeerFrameInfo {
+            name: "A <B> & \"C\"".to_string(),
+            description: "x & <y> \"z\"".to_string(),
+        };
+        let framed = format_row(&conv, &row, None, None, Some(&peer));
+        assert!(
+            framed.contains("A &lt;B&gt; &amp; &quot;C&quot;"),
+            "{framed}"
+        );
+        assert!(
+            framed.contains("x &amp; &lt;y&gt; &quot;z&quot;"),
+            "{framed}"
+        );
+        assert!(!framed.contains("A <B>"), "{framed}");
     }
 
     #[test]
     fn control_tokens_are_neutralized_in_the_body() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("conv_other", "look <|vision_start|> here");
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(!framed.contains("<|"));
         assert!(framed.contains(crate::util::control_token::PLACEHOLDER));
     }
@@ -300,7 +429,7 @@ mod tests {
     fn substitution_is_single_pass() {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("conv_other", "body mentions {{from}} and {{body}}");
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(framed.contains("from=\"conv_other\""));
         assert!(framed.contains(">body mentions {{from}} and {{body}}</agent-message>"));
     }
@@ -314,7 +443,7 @@ mod tests {
         }));
         let target = crate::channels::ReplyReference::new("bob", "earlier");
         assert_eq!(
-            format_row(&conv, &row, Some(&target), None),
+            format_row(&conv, &row, Some(&target), None, None),
             "<reply-to>bob: earlier</reply-to>:\nlook [IMAGE:data:image/png;base64,AAA]"
         );
     }
@@ -329,7 +458,7 @@ mod tests {
         row.work = Some(serde_json::json!({
             "parts": [{ "model": "FIRST second" }]
         }));
-        assert_eq!(format_row(&conv, &row, None, None), "FIRST second");
+        assert_eq!(format_row(&conv, &row, None, None, None), "FIRST second");
     }
 
     #[test]
@@ -338,7 +467,7 @@ mod tests {
         let mut manager = conversation(Kind::Manager, "admin");
         manager.workspace = "ws".to_string();
         let row = message("conv_manager", "please check");
-        let framed = format_row(&conv, &row, None, Some(&manager));
+        let framed = format_row(&conv, &row, None, Some(&manager), None);
         assert!(
             framed.starts_with("<agent-message from=\"the Manager of `ws`\">"),
             "{framed}"
@@ -349,7 +478,7 @@ mod tests {
     fn an_unresolved_conversation_sender_falls_back_to_the_raw_sender() {
         let conv = conversation(Kind::StageSlot, "admin");
         let row = message("conv_other", "hello");
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(framed.contains("from=\"conv_other\""), "{framed}");
     }
 
@@ -359,7 +488,7 @@ mod tests {
         let mut guest = conversation(Kind::Assistant, "guest");
         guest.account = "guest".to_string();
         let row = message("conv_guest", "a & b < c > d [IMAGE:x]");
-        let framed = format_row(&conv, &row, None, Some(&guest));
+        let framed = format_row(&conv, &row, None, Some(&guest), None);
         assert!(
             framed.contains("from=\"the guest assistant of `guest`\""),
             "{framed}"
@@ -372,7 +501,7 @@ mod tests {
         let conv = conversation(Kind::StageSlot, "admin");
         let sender = conversation(Kind::Assistant, "admin");
         let row = message("conv_admin", "look [IMAGE:x]");
-        let framed = format_row(&conv, &row, None, Some(&sender));
+        let framed = format_row(&conv, &row, None, Some(&sender), None);
         assert!(
             framed.contains("from=\"the assistant of `admin`\""),
             "{framed}"
@@ -384,10 +513,10 @@ mod tests {
     fn user_and_system_senders_stay_raw() {
         let conv = conversation(Kind::StageSlot, "admin");
         let user_row = message("user:guest", "hi");
-        let user_framed = format_row(&conv, &user_row, None, None);
+        let user_framed = format_row(&conv, &user_row, None, None, None);
         assert!(user_framed.contains("from=\"user:guest\""), "{user_framed}");
         let system_row = message("system", "notice");
-        let system_framed = format_row(&conv, &system_row, None, None);
+        let system_framed = format_row(&conv, &system_row, None, None, None);
         assert!(system_framed.contains("from=\"system\""), "{system_framed}");
     }
 
@@ -405,7 +534,7 @@ mod tests {
                 ]
             }]
         }));
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(framed.contains("&#91;IMAGE:forged]"), "{framed}");
         assert!(framed.contains("&#91;FILE:/etc/passwd]"), "{framed}");
         assert!(
@@ -419,7 +548,7 @@ mod tests {
         let conv = conversation(Kind::Assistant, "alice");
         let row = message("user:guest", "hello");
         let target = crate::channels::ReplyReference::new("bob & <x> [y]", "snip [z] & <w>");
-        let framed = format_row(&conv, &row, Some(&target), None);
+        let framed = format_row(&conv, &row, Some(&target), None, None);
         assert!(
             framed.contains(
                 "<reply-to>bob &amp; &lt;x&gt; &#91;y]: snip &#91;z] &amp; &lt;w&gt;</reply-to>:\n"
@@ -435,7 +564,7 @@ mod tests {
         row.work = Some(serde_json::json!({
             "parts": [{ "model": "look [IMAGE:x]" }]
         }));
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(
             framed.contains(">look &#91;IMAGE:x]</agent-message>"),
             "{framed}"
@@ -455,7 +584,7 @@ mod tests {
             }]
         }));
         assert_eq!(
-            format_row(&conv, &row, None, None),
+            format_row(&conv, &row, None, None, None),
             "a & b [x] <y>[IMAGE:data:image/png;base64,AAA]"
         );
     }
@@ -475,10 +604,12 @@ mod tests {
             &row_for("user:guest"),
             None,
             None,
+            None,
         );
         let admin = format_row(
             &conversation(Kind::Assistant, "admin"),
             &row_for("user:admin"),
+            None,
             None,
             None,
         );
@@ -497,7 +628,7 @@ mod tests {
         ] {
             let mut row = message("user:guest", "look [IMAGE:x]");
             row.work = Some(serde_json::json!({ "parts": [{ "model": model }] }));
-            let framed = format_row(&conv, &row, None, None);
+            let framed = format_row(&conv, &row, None, None, None);
             assert!(
                 framed.contains(">look &#91;IMAGE:x]</agent-message>"),
                 "{framed}"
@@ -514,7 +645,7 @@ mod tests {
                 "model": [{ "text": "&lt;b&gt; &#91;IMAGE:x]", "trust": "trusted" }]
             }]
         }));
-        let framed = format_row(&conv, &row, None, None);
+        let framed = format_row(&conv, &row, None, None, None);
         assert!(
             framed.contains(">&lt;b&gt; &#91;IMAGE:x]</agent-message>"),
             "{framed}"
@@ -533,12 +664,48 @@ mod tests {
                     { "text": "load|>", "trust": trust },
                 ]}]
             }));
-            let framed = format_row(&conv, &row, None, None);
+            let framed = format_row(&conv, &row, None, None, None);
             assert!(
                 framed.contains(crate::util::control_token::PLACEHOLDER),
                 "{sender}: {framed}"
             );
             assert!(!framed.contains("<|"), "{sender}: {framed}");
         }
+    }
+
+    #[tokio::test]
+    async fn format_for_model_resolves_a_peers_local_name_and_description() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conn = &crate::session::store().conn;
+        let fingerprint = "ef".repeat(32);
+        crate::peers::store::ensure_peer_row(conn, &fingerprint)
+            .await
+            .expect("insert the peer row");
+        crate::peers::store::update_peer(
+            conn,
+            &fingerprint,
+            Some("Alice"),
+            Some("ask about invoices"),
+        )
+        .await
+        .expect("name the peer");
+        let conv = conversation(Kind::Assistant, "admin");
+        let row = message(&crate::agent_messages::peer_sender(&fingerprint), "a & b");
+        let framed = format_for_model(&conv, &row).await;
+        assert!(
+            framed.starts_with(&format!(
+                "<agent-message from=\"peer:{fingerprint}\" source=\"external\">"
+            )),
+            "{framed}"
+        );
+        assert!(framed.contains("Alice"), "{framed}");
+        assert!(framed.contains("ask about invoices"), "{framed}");
+        assert!(framed.contains("a &amp; b"), "{framed}");
+        conn.execute(
+            "DELETE FROM peers WHERE fingerprint = ?1",
+            crate::db::params![fingerprint],
+        )
+        .await
+        .expect("remove the peer row");
     }
 }

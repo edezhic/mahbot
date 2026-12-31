@@ -19,9 +19,9 @@ use super::path::PathAccess;
 use super::shell::ShellMode;
 use super::{
     AgentsTool, AutomationsTool, ComputerTool, ConfigTool, CustomTool, DebugTool, EditTool,
-    FilesTool, HyperframesTool, ImageGenTool, PhotocraftTool, SayTool, SearchArchivedTicketsTool,
-    SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool, UsersTool, VideoGenTool,
-    WorkspaceTool,
+    FilesTool, HyperframesTool, ImageGenTool, PeersTool, PhotocraftTool, SayTool,
+    SearchArchivedTicketsTool, SearchTool, ShellTool, ShowTabTool, SleepTool, StrayProcessesTool,
+    UsersTool, VideoGenTool, WorkspaceTool,
 };
 
 /// One tool the product can offer: the name the model calls and the factory that builds it.
@@ -95,6 +95,7 @@ pub fn init_global() {
         add("search_archived_tickets", |_| {
             Box::new(SearchArchivedTicketsTool)
         });
+        add("peers", |_| Box::new(PeersTool));
     });
 }
 

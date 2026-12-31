@@ -143,6 +143,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
     let automations = crate::automations::AutomationStore { conn: conn.clone() };
     let custom_roles = crate::custom_role::CustomRoleStore { conn: conn.clone() };
     let mcp_servers = crate::mcp::store::McpServerStore { conn: conn.clone() };
+    let peers = crate::peers::store::PeersStore { conn: conn.clone() };
 
     // Set before the cells so a concurrent re-entry short-circuits.
     let _ = DOMAIN_CONN.set(conn.clone());
@@ -167,6 +168,7 @@ pub async fn init_all_stores() -> anyhow::Result<()> {
         "CUSTOM_ROLES",
     )?;
     init_cell(&crate::mcp::store::MCP_SERVERS, mcp_servers, "MCP_SERVERS")?;
+    init_cell(&crate::peers::store::PEERS, peers, "PEERS")?;
 
     Ok(())
 }

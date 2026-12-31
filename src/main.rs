@@ -278,6 +278,13 @@ fn spawn_background_tasks(log_store: Arc<mahbot::logs::LogStore>) {
     spawn_cancellable(
         &mut tasks,
         &shutdown_token,
+        "peers",
+        mahbot::run_peers_service(),
+    );
+
+    spawn_cancellable(
+        &mut tasks,
+        &shutdown_token,
         "telegram-bot-api",
         mahbot::telegram_bot_api::run_supervisor(),
     );
@@ -633,6 +640,9 @@ async fn shutdown_service() {
             warn!(services = %failed.join(", "), "background services failed");
         }
     }
+
+    // Stop the peer listener and drop its machine before the store checkpoints.
+    mahbot::shutdown_peers();
 
     // Single-writer checkpoint: the iced runtime is gone, so no background writer is live.
     mahbot::db::checkpoint::checkpoint_all_databases().await;
