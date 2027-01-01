@@ -18,17 +18,17 @@ mod handover_tests;
 mod rich;
 use commands::is_control_message;
 
-use crate::channels::contract::media_target::{self, MarkerTarget, MediaTarget};
+use crate::channels::contract::media_target::{self, MediaTarget};
 use crate::channels::contract::{
     Accounts, Capabilities, Channel, ChannelMessage, ChannelServices, CredentialOwner,
-    DELIVERABLE_IMAGE_EXTENSIONS, DeliveryRef, IntakeJournal, MEDIA_MARKER_RE, MediaMarkerKind,
-    MenuCommand, Operations, OutboundHttp, RECORDED_PATH_MAX_CHARS, RefusedMarker, RelayMode,
-    ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure, SendMessage, SendOutcome, SenderIdentity,
-    Staging, UnwrapPoison, canonical_or_self, decode_html_entities, escape_html, has_extension,
-    is_http_url, is_video_extension, name_stem, neutralized_name, normalize_reply_text,
-    parse_media_marker, push_escaped, strip_verbatim_prefix, truncate, truncate_bytes,
-    video_extension, with_block_in_place,
+    DELIVERABLE_IMAGE_EXTENSIONS, DeliveryRef, IntakeJournal, MediaMarkerKind, MenuCommand,
+    OutboundHttp, RefusedMarker, RelayMode, ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure,
+    SendMessage, SendOutcome, SenderIdentity, UnwrapPoison, decode_html_entities, escape_html,
+    has_extension, is_http_url, is_video_extension, name_stem, neutralized_name,
+    normalize_reply_text, push_escaped, truncate_bytes, url_last_segment, video_extension,
+    with_block_in_place,
 };
+use crate::channels::markers::{UploadTooLarge, mb, parse_attachment_markers};
 use anyhow::Context;
 use async_trait::async_trait;
 use reqwest::multipart::{Form, Part};
@@ -259,8 +259,9 @@ impl MessageContext {
         message.reply_to_message_id = self.reply_to_message_id;
         message.sent_at = self.update_date;
         message.forwarded = self.forwarded;
-        // A file above the cloud's download limit came through the local server, so keep it.
-        message.attachment_limit = Some(TELEGRAM_MAX_FILE_DOWNLOAD_BYTES);
+        // A file above the cloud's download limit came through the local server, so keep it;
+        // processing stays on the shared owner-upload bound.
+        message.attachment_limit = Some(crate::channels::OWNER_UPLOAD_PROCESSING_LIMIT_BYTES);
         message
     }
 
@@ -953,16 +954,10 @@ fn attachment_route(kind: TelegramAttachmentKind, target: &str) -> AttachmentRou
 }
 
 fn address_file_name(url: &str, fallback: &str) -> String {
-    let parsed = url::Url::parse(url).ok();
-    parsed
-        .as_ref()
-        .and_then(url::Url::path_segments)
-        .and_then(|mut segments| segments.next_back())
-        .filter(|name| !name.is_empty())
-        .map_or_else(
-            || fallback.to_string(),
-            |name| sanitize_attachment_filename(name, fallback),
-        )
+    url_last_segment(url).map_or_else(
+        || fallback.to_string(),
+        |name| sanitize_attachment_filename(&name, fallback),
+    )
 }
 
 fn video_upload_name(url: &str, content_type: Option<&str>) -> String {
@@ -974,270 +969,6 @@ fn video_upload_name(url: &str, content_type: Option<&str>) -> String {
         &address_file_name(url, "video"),
         content_type,
     )
-}
-
-/// The refusal only a `[FILE:...]` marker produces: the other kinds accept any location on disk.
-const OUTSIDE_WORKSPACE_REASON: &str = "it is outside your workspace.";
-
-/// The path a refusal quotes and records, bounded: the target as written, minus what only an
-/// address carries; `None` for an inline payload. Computed once, so the note and the Issues row
-/// agree.
-fn recorded_path(target: &str) -> Option<String> {
-    media_target::recordable_target(target).map(|path| truncate(&path, RECORDED_PATH_MAX_CHARS))
-}
-
-/// Record one local marker's refusal in the Issues view — the durable trace of a failed delivery —
-/// with the path as written and the reason.
-fn record_marker_refusal(
-    operations: &dyn Operations,
-    written: Option<&str>,
-    reason: &str,
-    path: &Path,
-    file_roots: &[PathBuf],
-) {
-    let Some(written) = written else {
-        return;
-    };
-    operations.record_refused_marker(written, reason, path, file_roots);
-}
-
-/// Record one repair in the Issues view: a delivery from a path the marker did not name is
-/// otherwise invisible.
-fn record_marker_repair(
-    operations: &dyn Operations,
-    target: &str,
-    repaired: &Path,
-    file_roots: &[PathBuf],
-) {
-    let Some(written) = recorded_path(target) else {
-        return;
-    };
-    operations.record_repaired_marker(&written, repaired, file_roots);
-}
-
-/// Resolve an outbound `[FILE:...]` target within its authorizing roots: canonicalized first (so
-/// existence is checked before containment), then contained in a root before the directory and
-/// size checks, so a path outside a root has neither disclosed. `Err` is why.
-fn resolve_file_target(
-    staging: &dyn Staging,
-    path: &Path,
-    file_roots: &[PathBuf],
-    upload_max: u64,
-) -> Result<PathBuf, String> {
-    let refuse = |reason: &str| Err(reason.to_string());
-
-    // Nothing authorizes a local file without a workspace: a relative target never found a root.
-    if file_roots.is_empty() {
-        return refuse(media_target::NO_WORKSPACE_REASON);
-    }
-
-    let roots: Vec<PathBuf> = file_roots
-        .iter()
-        .map(|root| canonical_or_self(root))
-        .collect();
-
-    // Containment precedes the directory and size checks: a path outside the workspace must not
-    // have those disclosed.
-    let Ok(canonical) = std::fs::canonicalize(path) else {
-        return refuse(media_target::FILE_NOT_FOUND_REASON);
-    };
-    if !staging.contains(&canonical, &roots) {
-        return refuse(OUTSIDE_WORKSPACE_REASON);
-    }
-
-    let Ok(meta) = std::fs::metadata(&canonical) else {
-        return refuse(media_target::FILE_NOT_FOUND_REASON);
-    };
-    if meta.is_dir() {
-        return refuse(media_target::DIRECTORY_REASON);
-    }
-    if meta.len() > upload_max {
-        return Err(UploadTooLarge {
-            size: meta.len(),
-            max: upload_max,
-        }
-        .to_string());
-    }
-
-    // The plain spelling, not the platform's verbatim form: this becomes `target`.
-    Ok(strip_verbatim_prefix(&canonical))
-}
-
-enum MarkerOutcome {
-    /// A bare word naming no file — prose explaining the syntax. Kept as written.
-    Literal,
-    Attach {
-        target: String,
-        repair: Option<MarkerRepair>,
-    },
-    Refuse(RefusedMarker),
-}
-
-struct MarkerRepair {
-    written: String,
-    repaired: PathBuf,
-}
-
-fn refused_marker(kind: MediaMarkerKind, written: Option<&str>, reason: &str) -> RefusedMarker {
-    let marker = match written {
-        Some(written) => format!("[{}:{written}]", kind.token()),
-        None => format!("[{}]", kind.token()),
-    };
-    RefusedMarker::new(marker, reason)
-}
-
-/// Only a local target reaches here — an address or a payload is refused without a record.
-fn refused(
-    operations: &dyn Operations,
-    target: &str,
-    kind: MediaMarkerKind,
-    reason: &str,
-    path: &Path,
-    file_roots: &[PathBuf],
-) -> MarkerOutcome {
-    // One bounded, credential-free path is shared by the record and the note, so they name the same
-    // path.
-    let written = recorded_path(target);
-    record_marker_refusal(operations, written.as_deref(), reason, path, file_roots);
-    MarkerOutcome::Refuse(refused_marker(kind, written.as_deref(), reason))
-}
-
-fn marker_outcome(
-    operations: &dyn Operations,
-    staging: &dyn Staging,
-    marker_kind: MediaMarkerKind,
-    target: &str,
-    file_roots: &[PathBuf],
-    limits: TransferLimits,
-) -> MarkerOutcome {
-    let path = match media_target::resolve_marker_target(target, file_roots) {
-        MarkerTarget::NotAReference => return MarkerOutcome::Literal,
-        MarkerTarget::Inline => {
-            return MarkerOutcome::Refuse(refused_marker(
-                marker_kind,
-                None,
-                media_target::INLINE_PAYLOAD_REASON,
-            ));
-        }
-        MarkerTarget::Remote => {
-            let written = recorded_path(target);
-            return match media_target::remote_marker(marker_kind, target) {
-                media_target::RemoteMarker::Refused(reason) => {
-                    MarkerOutcome::Refuse(refused_marker(marker_kind, written.as_deref(), reason))
-                }
-                media_target::RemoteMarker::Deliverable => MarkerOutcome::Attach {
-                    target: target.to_string(),
-                    repair: None,
-                },
-            };
-        }
-        MarkerTarget::Local(path) => path,
-    };
-
-    // A marker whose only defect is a mistyped directory names a file that exists: the repair is
-    // the desktop display layer's, applied before the kind's gate so the gate judges the file
-    // actually meant.
-    let repaired = media_target::repaired_local_target(&path);
-    let delivered = repaired.as_deref().unwrap_or(&path);
-    let attach = |delivered_target: String| MarkerOutcome::Attach {
-        target: delivered_target,
-        repair: repaired.as_ref().map(|repaired| MarkerRepair {
-            written: target.to_string(),
-            repaired: repaired.clone(),
-        }),
-    };
-
-    if marker_kind == MediaMarkerKind::File {
-        return match resolve_file_target(staging, delivered, file_roots, limits.upload) {
-            Ok(canonical) => attach(canonical.to_string_lossy().into_owned()),
-            Err(reason) => refused(
-                operations,
-                target,
-                marker_kind,
-                &reason,
-                delivered,
-                file_roots,
-            ),
-        };
-    }
-
-    // Only `[FILE:...]` is workspace-confined; the kind's gate still applies. Nothing is decoded
-    // here — a local image goes out as a document, so a large valid raster is delivered.
-    if let Some(reason) = media_target::local_refusal(marker_kind, delivered) {
-        return refused(
-            operations,
-            target,
-            marker_kind,
-            reason,
-            delivered,
-            file_roots,
-        );
-    }
-    attach(delivered.to_string_lossy().into_owned())
-}
-
-/// Parse `[KIND:path]` markers: the text with them removed, the attachments, the refusals. Markers
-/// are independent, so one refusal costs neither the others nor the text.
-fn parse_attachment_markers(
-    operations: &dyn Operations,
-    staging: &dyn Staging,
-    message: &str,
-    file_roots: &[PathBuf],
-    limits: TransferLimits,
-) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
-    let mut attachments: Vec<TelegramAttachment> = Vec::new();
-    let mut refusals: Vec<RefusedMarker> = Vec::new();
-    let mut repairs: Vec<MarkerRepair> = Vec::new();
-
-    let cleaned = MEDIA_MARKER_RE
-        .replace_all(message, |caps: &regex::Captures| {
-            let (marker_kind, path) = parse_media_marker(caps);
-            match marker_outcome(
-                operations,
-                staging,
-                marker_kind,
-                path.trim(),
-                file_roots,
-                limits,
-            ) {
-                MarkerOutcome::Literal => caps.get_match().as_str().to_string(),
-                MarkerOutcome::Attach { target, repair } => {
-                    repairs.extend(repair);
-                    if !already_attached(&attachments, Path::new(&target)) {
-                        attachments.push(TelegramAttachment {
-                            kind: TelegramAttachmentKind::from(marker_kind),
-                            target,
-                        });
-                    }
-                    String::new()
-                }
-                MarkerOutcome::Refuse(notice) => {
-                    refusals.push(notice);
-                    String::new()
-                }
-            }
-        })
-        .to_string();
-
-    let mut recorded: HashSet<PathBuf> = HashSet::new();
-    for repair in repairs {
-        let key = canonical_or_self(&repair.repaired);
-        if already_attached(&attachments, &repair.repaired) && recorded.insert(key) {
-            record_marker_repair(operations, &repair.written, &repair.repaired, file_roots);
-        }
-    }
-
-    (cleaned.trim().to_string(), attachments, refusals)
-}
-
-/// Whether this message already delivers `target`, compared on the file: `[FILE:…]` carries a
-/// canonical path while the media kinds carry the resolved one, so their texts would look like two
-/// files.
-fn already_attached(attachments: &[TelegramAttachment], target: &Path) -> bool {
-    let key = canonical_or_self(target);
-    attachments
-        .iter()
-        .any(|attachment| canonical_or_self(Path::new(&attachment.target)) == key)
 }
 
 pub(crate) const CLOUD_API_BASE: &str = "https://api.telegram.org";
@@ -1418,18 +1149,13 @@ async fn bot_account(
     })
 }
 
-/// Cloud download cap, recorded on each inbound message as the [`ChannelMessage::attachment_limit`]
-/// the enrichment gate reads.
+/// Cloud download cap for files the bot fetches from Telegram: Telegram's own transport limit,
+/// numerically equal to the owner upload processing bound.
 pub(crate) const TELEGRAM_MAX_FILE_DOWNLOAD_BYTES: u64 = 20 * 1024 * 1024;
 
 const TELEGRAM_CLOUD_MAX_UPLOAD_BYTES: u64 = 50 * 1024 * 1024;
 
 const TELEGRAM_LOCAL_MAX_UPLOAD_BYTES: u64 = 2000 * 1024 * 1024;
-
-/// A byte cap as whole MB, derived from the cap so notices cannot drift.
-fn mb(bytes: u64) -> u64 {
-    bytes / (1024 * 1024)
-}
 
 /// User-facing reason when a declared size exceeds the inbound limit, `None` when it fits.
 #[must_use]
@@ -1486,31 +1212,10 @@ const ATTACHMENT_DIR_REFUSED_REASON: &str =
 
 const ATTACHMENT_SAVE_REFUSED_REASON: &str = "the file could not be saved locally";
 
-/// An outbound file over the upload limit. Its text names the limit and nothing else, so it is safe
-/// to render.
-#[derive(Debug)]
-struct UploadTooLarge {
-    size: u64,
-    max: u64,
-}
-
 fn upload_too_large(err: &anyhow::Error) -> Option<&UploadTooLarge> {
     err.chain()
         .find_map(|cause| cause.downcast_ref::<UploadTooLarge>())
 }
-
-impl std::fmt::Display for UploadTooLarge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "it is {} MB, larger than the {} MB limit.",
-            self.size.div_ceil(1024 * 1024),
-            mb(self.max)
-        )
-    }
-}
-
-impl std::error::Error for UploadTooLarge {}
 
 /// Reason when the transport failed to deliver a local file. Static: the error embeds the URL,
 /// which carries the token.
@@ -2034,6 +1739,33 @@ impl TelegramChannel {
         } else {
             TransferLimits::CLOUD
         }
+    }
+
+    /// Parse `content`'s attachment markers: the text left, the attachments to deliver, the
+    /// refusals.
+    fn resolve_attachments(
+        &self,
+        content: &str,
+        file_roots: &[PathBuf],
+    ) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
+        let parsed = with_block_in_place(|| {
+            parse_attachment_markers(
+                self.services.operations.as_ref(),
+                self.services.staging.as_ref(),
+                content,
+                file_roots,
+                self.limits().upload,
+            )
+        });
+        let attachments = parsed
+            .attachments
+            .into_iter()
+            .map(|attachment| TelegramAttachment {
+                kind: TelegramAttachmentKind::from(attachment.kind),
+                target: attachment.target,
+            })
+            .collect();
+        (parsed.text, attachments, parsed.refusals)
     }
 
     pub(crate) fn running(&self) -> bool {
@@ -4017,15 +3749,8 @@ impl Channel for TelegramChannel {
             };
         }
 
-        let (text_without_markers, attachments, refusals) = with_block_in_place(|| {
-            parse_attachment_markers(
-                self.services.operations.as_ref(),
-                self.services.staging.as_ref(),
-                content,
-                &message.file_roots,
-                self.limits(),
-            )
-        });
+        let (text_without_markers, attachments, refusals) =
+            self.resolve_attachments(content, &message.file_roots);
 
         // A refused marker leaves nothing in the delivered body — the conversation that wrote it is
         // told instead — so the owner gets no broken attachment.

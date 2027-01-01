@@ -151,6 +151,14 @@ pub(crate) fn tool_output_dir() -> Option<std::path::PathBuf> {
         .unwrap_or(None)
 }
 
+/// Synchronous read of [`CURRENT_TOOL_WORKSPACES`]: the workspace keys whose folders anchor a
+/// call's outbound media markers. Empty outside an agent run.
+pub(crate) fn tool_workspaces() -> Vec<String> {
+    CURRENT_TOOL_WORKSPACES
+        .try_with(std::clone::Clone::clone)
+        .unwrap_or_default()
+}
+
 // Set once per tool batch (per `execute_tool_group` round), not per individual tool `execute()`,
 // and read synchronously — before any `tokio::spawn` boundary when the value must cross one.
 // Background agents (management, maintainer, workspace) fall back to an empty string.
@@ -181,6 +189,8 @@ tokio::task_local! {
     /// Where a command-line call's produced files must land — set ONLY by [`crate::cli::instance`].
     /// `None` means the tool's own workspace directory.
     pub(crate) static CURRENT_TOOL_OUTPUT_DIR: Option<std::path::PathBuf>;
+    /// The workspace keys whose folders anchor a tool call's outbound media markers.
+    pub(crate) static CURRENT_TOOL_WORKSPACES: Vec<String>;
 }
 
 /// Tool rounds in one run before a mid-run compaction and round-counter restart.
@@ -1402,6 +1412,10 @@ impl Agent {
                 .unwrap_or_default(),
         });
         let conversation = Some(self.conversation.clone());
+        let workspaces = crate::agent_messages::turn_media_workspaces(
+            &self.conversation,
+            self.running_rows.iter().map(|row| row.workspace.as_str()),
+        );
         CURRENT_TOOL_USER_NAME
             .scope(user_name, async {
                 CURRENT_TOOL_CHANNEL
@@ -1414,8 +1428,12 @@ impl Agent {
                                             .scope(agent_id, async {
                                                 CURRENT_TOOL_AGENT_TRACKING
                                                     .scope(agent_tracking, async {
-                                                        CURRENT_TOOL_CONVERSATION
-                                                            .scope(conversation, fut)
+                                                        CURRENT_TOOL_WORKSPACES
+                                                            .scope(workspaces, async {
+                                                                CURRENT_TOOL_CONVERSATION
+                                                                    .scope(conversation, fut)
+                                                                    .await
+                                                            })
                                                             .await
                                                     })
                                                     .await
@@ -2492,6 +2510,7 @@ pub async fn run_drain_watch() {
         let busy = !registry::AGENT_REGISTRY.list().is_empty()
             || conversation_loop::any_code_live()
             || conversation_loop::any_turn_live()
+            || conversation_loop::any_row_preparing()
             || !registry::NON_AGENT_CALLS.is_empty();
         if !busy {
             tracing::info!("Drain complete — no in-flight work; exiting");

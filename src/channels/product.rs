@@ -37,7 +37,7 @@ pub(crate) fn services_over(
     ChannelServices {
         intake,
         relay,
-        staging: Arc::new(Files),
+        staging: Arc::clone(&FILES),
         http: Arc::new(Http::default()),
         credential: Arc::new(Credential::new(channel)),
         accounts: Arc::new(ProductAccounts),
@@ -126,11 +126,17 @@ impl IntakeJournal for Journal {
     }
 }
 
-/// Staging and its containment rule.
+/// Staging and its containment rule: one instance for the service bundle and every external
+/// caller.
 struct Files;
+static FILES: std::sync::LazyLock<Arc<dyn Staging>> = std::sync::LazyLock::new(|| Arc::new(Files));
 
-/// The product's control-plane answers.
-#[cfg(test)]
+/// The product's staging rule, for a caller outside the channel service bundle.
+pub(crate) fn staging() -> &'static dyn Staging {
+    FILES.as_ref()
+}
+
+/// The product's control-plane answers, for a caller outside the channel service bundle.
 pub(crate) fn operations() -> &'static dyn Operations {
     static OPERATIONS: ProductOperations = ProductOperations;
     &OPERATIONS

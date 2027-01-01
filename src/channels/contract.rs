@@ -1,11 +1,11 @@
 //! The channel interface: the one vocabulary a transport and the product share.
 //!
 //! It names only its own types and general-purpose crates (`std`, `serde`, `serde_json`, `anyhow`,
-//! `async-trait`, `regex`, `strum`, `reqwest`, `tokio`, `image`, `base64`, `unicode-normalization`,
-//! `unicase`) — no ticket, store, config or pipeline. That is what lets this file become a
-//! package of its own, and it holds by review: nothing here names the product. The intended
-//! package split has two directions: the package must not depend on the product, and the product
-//! may depend on the package.
+//! `async-trait`, `regex`, `strum`, `reqwest`, `url`, `tokio`, `image`, `base64`,
+//! `unicode-normalization`, `unicase`) — no ticket, store, config or pipeline. That is what lets
+//! this file become a package of its own, and it holds by review: nothing here names the product.
+//! The intended package split has two directions: the package must not depend on the product, and
+//! the product may depend on the package.
 //!
 //! Every struct is `#[non_exhaustive]`, so a field added later never breaks a transport: a type a
 //! transport *constructs* has a constructor (or `Default`, where an empty value means something),
@@ -40,7 +40,7 @@ pub use primitives::{
     extension_of, file_name_or_path, has_extension, image_format_native_label, is_http_url,
     is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
     normalize_reply_text, push_escaped, strip_http_scheme, strip_verbatim_prefix, truncate,
-    truncate_bytes, video_extension, video_mime_type, with_block_in_place,
+    truncate_bytes, url_last_segment, video_extension, video_mime_type, with_block_in_place,
 };
 
 use async_trait::async_trait;
@@ -647,6 +647,34 @@ impl MediaMarkerKind {
     pub fn noun(self) -> String {
         self.token().to_ascii_lowercase()
     }
+
+    /// The kind a wire spelling (`image`, `audio`, …) names, case-insensitively; `None` for an
+    /// unknown spelling.
+    #[must_use]
+    pub fn from_noun(text: &str) -> Option<Self> {
+        use strum::IntoEnumIterator as _;
+        Self::iter().find(|kind| kind.token().eq_ignore_ascii_case(text))
+    }
+}
+
+impl Serialize for MediaMarkerKind {
+    fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        serializer.serialize_str(&self.noun())
+    }
+}
+
+impl<'de> Deserialize<'de> for MediaMarkerKind {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let text = String::deserialize(deserializer)?;
+        Self::from_noun(&text)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown media marker kind '{text}'")))
+    }
 }
 
 /// Matches `[IMAGE:path]`, `[AUDIO:path]`, `[VIDEO:path]`, `[VOICE:path]` or `[FILE:path]`, any
@@ -781,5 +809,16 @@ mod tests {
                     [FILE:/tmp/f.txt] [IMAGE:] [IMAGE:unclosed";
         let paths: Vec<&str> = image_marker_targets(text).collect();
         assert_eq!(paths, [" /tmp/a.png", "/tmp/b.png"]);
+    }
+
+    #[test]
+    fn media_marker_kind_json_accepts_known_spellings_and_rejects_unknown() {
+        let kind: MediaMarkerKind = serde_json::from_str("\"image\"").expect("image");
+        assert_eq!(kind, MediaMarkerKind::Image);
+        assert_eq!(
+            serde_json::to_string(&MediaMarkerKind::Voice).unwrap(),
+            "\"voice\""
+        );
+        assert!(serde_json::from_str::<MediaMarkerKind>("\"bogus\"").is_err());
     }
 }

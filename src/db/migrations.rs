@@ -68,7 +68,9 @@
 //!   `media_objects`, the head's id-addressed media registry; `124` rewrites a legacy bare account
 //!   script grant as `custom:<script>`; `125` adds `messages.resumed`, marking a row returned to
 //!   `queued` after its work had already started; `126` adds the peer layer's tables
-//!   (`peer_storage`, `peers`, `peer_outgoing`, `peer_outcomes`, `peer_attempts`). Next id: `127`.
+//!   (`peer_storage`, `peers`, `peer_outgoing`, `peer_outcomes`, `peer_attempts`); `127` adds
+//!   `peer_outgoing.attachments`, the JSON of a queued message's durable attachment paths and kinds.
+//!   Next id: `128`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -1135,6 +1137,11 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         target: TargetDb::Core,
         body: MigrationBody::Sql(PEER_TABLES),
     },
+    Migration {
+        id: "127",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_peer_outgoing_attachments),
+    },
 ];
 
 /// Apply the catalog to `conn` for one physical database. Each SQL entry's schema change and
@@ -1336,6 +1343,16 @@ fn add_message_resumed(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
         "messages",
         "resumed",
         "INTEGER NOT NULL DEFAULT 0",
+    ))
+}
+/// Entry `127`: the durable attachment paths and kinds of a queued outgoing message, as one JSON
+/// array; NULL on legacy text-only rows.
+fn add_peer_outgoing_attachments(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(add_column_if_missing(
+        conn,
+        "peer_outgoing",
+        "attachments",
+        "TEXT",
     ))
 }
 
@@ -6331,6 +6348,7 @@ mod tests {
                 "state",
                 "created_at",
                 "settled_at",
+                "attachments",
             ],
         ),
         (
@@ -6478,9 +6496,9 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "24", "79",
-                "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95", "96",
-                "97", "98", "99"
+                "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "24",
+                "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95",
+                "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -10807,6 +10825,66 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             "the upgraded core indexes equal a fresh store's"
         );
         conn.execute("DELETE FROM schema_migrations WHERE id = '126'", ())
+            .await
+            .unwrap();
+        run_catalog(&conn, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("a re-run is a no-op");
+        assert_eq!(
+            schema_shape(&conn).await,
+            schema_shape(&fresh).await,
+            "a re-run keeps the schema unchanged"
+        );
+    }
+
+    /// Entry `127`: an upgraded store matches a fresh one's full core schema (tables, declared
+    /// column shapes and indexes) once `peer_outgoing.attachments` is added, and a re-run is a
+    /// no-op.
+    #[tokio::test]
+    async fn entry_127_adds_peer_outgoing_attachments_matching_the_fresh_shape() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate127"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-127 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(127))
+            .await
+            .expect("seed the pre-127 catalog");
+        assert!(
+            !column_exists(&conn, "peer_outgoing", "attachments")
+                .await
+                .unwrap(),
+            "the pre-127 peer_outgoing table has no attachments column"
+        );
+        run_catalog(&conn, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("apply entry 127");
+        assert!(
+            column_exists(&conn, "peer_outgoing", "attachments")
+                .await
+                .unwrap(),
+            "entry 127 adds peer_outgoing.attachments"
+        );
+        let fresh_root = tempfile::TempDir::new().unwrap();
+        let fresh = crate::db::open_consolidated_store(fresh_root.path())
+            .await
+            .expect("open a fresh store");
+        assert_eq!(
+            schema_shape(&conn).await,
+            schema_shape(&fresh).await,
+            "the upgraded core schema equals a fresh store's"
+        );
+        assert_eq!(
+            index_defs(&conn).await,
+            index_defs(&fresh).await,
+            "the upgraded core indexes equal a fresh store's"
+        );
+        conn.execute("DELETE FROM schema_migrations WHERE id = '127'", ())
             .await
             .unwrap();
         run_catalog(&conn, TargetDb::Core, MIGRATIONS)

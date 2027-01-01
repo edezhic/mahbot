@@ -25,12 +25,44 @@ static CODE_BODIES: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::n
 /// `run_turn` returns).
 static LIVE_TURNS: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(|| Mutex::new(HashSet::new()));
 
+/// The `running` message rows whose preparation is live right now, per conversation: while any is
+/// preparing, the conversation is live and its rows must not be requeued by the sweep until
+/// preparation settles them.
+static PREPARING_ROWS: LazyLock<Mutex<HashMap<String, HashSet<i64>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
 /// Whether a live turn (a model loop or a code body) exists for `conversation`.
 #[must_use]
 pub(crate) fn is_live(conversation: &str) -> bool {
     crate::agent::registry::AGENT_REGISTRY.contains(conversation)
         || is_code_live(conversation)
         || is_turn_live(conversation)
+        || has_preparing_rows(conversation)
+}
+
+/// Whether any row is being prepared for `conversation` before it becomes `queued`.
+#[must_use]
+pub(crate) fn has_preparing_rows(conversation: &str) -> bool {
+    PREPARING_ROWS
+        .lock()
+        .unwrap_poison()
+        .contains_key(conversation)
+}
+
+/// Whether row `row_id` of `conversation` itself has a live preparation right now.
+#[must_use]
+pub(crate) fn is_row_preparing(conversation: &str, row_id: i64) -> bool {
+    PREPARING_ROWS
+        .lock()
+        .unwrap_poison()
+        .get(conversation)
+        .is_some_and(|rows| rows.contains(&row_id))
+}
+
+/// Whether any message row is being prepared right now.
+#[must_use]
+pub(crate) fn any_row_preparing() -> bool {
+    !PREPARING_ROWS.lock().unwrap_poison().is_empty()
 }
 
 /// Whether a code body is live for `conversation`.
@@ -75,7 +107,46 @@ pub(crate) fn live_conversation_ids() -> Vec<String> {
             ids.push(id.clone());
         }
     }
+    for id in PREPARING_ROWS.lock().unwrap_poison().keys() {
+        if !ids.contains(id) {
+            ids.push(id.clone());
+        }
+    }
     ids
+}
+
+/// Marks one `running` message row (`row_id`) as being prepared for its conversation, and removes
+/// it however the preparation ends — normally or by panic.
+pub(crate) struct RowPreparationGuard {
+    row_id: i64,
+    conversation: String,
+}
+
+impl RowPreparationGuard {
+    pub(crate) fn new(row_id: i64, conversation: &str) -> Self {
+        PREPARING_ROWS
+            .lock()
+            .unwrap_poison()
+            .entry(conversation.to_string())
+            .or_default()
+            .insert(row_id);
+        Self {
+            row_id,
+            conversation: conversation.to_string(),
+        }
+    }
+}
+
+impl Drop for RowPreparationGuard {
+    fn drop(&mut self) {
+        let mut preparing = PREPARING_ROWS.lock().unwrap_poison();
+        if let Some(rows) = preparing.get_mut(&self.conversation) {
+            rows.remove(&self.row_id);
+            if rows.is_empty() {
+                preparing.remove(&self.conversation);
+            }
+        }
+    }
 }
 
 /// Wake the conversation: notify a registered loop, start one, or start a code body. The lookup
@@ -459,9 +530,10 @@ pub(crate) async fn perform_deliveries(deliveries: Vec<Delivery>) {
 /// folder after commit.
 async fn fail_rows(conversation: &str, reason: &str) {
     let conn = &crate::session::store().conn;
-    let Ok(rows) = agent_messages::unfinished_for(conn, conversation).await else {
+    let Ok(mut rows) = agent_messages::unfinished_for(conn, conversation).await else {
         return;
     };
+    rows.retain(|row| !agent_messages::awaits_preparation(row));
     if rows.is_empty() {
         return;
     }
@@ -850,6 +922,36 @@ mod tests {
             assert!(live_conversation_ids().iter().any(|live| live == id));
         }
         assert!(!is_turn_live(id));
+        assert!(!is_live(id));
+        assert!(!live_conversation_ids().iter().any(|live| live == id));
+    }
+
+    #[test]
+    fn a_row_preparation_guard_marks_the_conversation_and_its_row_live_until_dropped() {
+        let id = "test-conversation-loop-row-preparation";
+        assert!(!has_preparing_rows(id));
+        {
+            let _guard = RowPreparationGuard::new(1, id);
+            assert!(has_preparing_rows(id));
+            assert!(is_row_preparing(id, 1));
+            assert!(is_live(id));
+            assert!(live_conversation_ids().iter().any(|live| live == id));
+            {
+                let _second = RowPreparationGuard::new(2, id);
+                assert!(has_preparing_rows(id));
+                assert!(is_row_preparing(id, 2));
+            }
+            assert!(
+                has_preparing_rows(id),
+                "an overlapping preparation keeps the conversation live"
+            );
+            assert!(
+                is_row_preparing(id, 1) && !is_row_preparing(id, 2),
+                "dropping one row's guard leaves the other row preparing"
+            );
+        }
+        assert!(!has_preparing_rows(id));
+        assert!(!is_row_preparing(id, 1));
         assert!(!is_live(id));
         assert!(!live_conversation_ids().iter().any(|live| live == id));
     }

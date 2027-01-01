@@ -4,8 +4,7 @@ Peers are other MahBot instances run by other owners. Each paired peer has a loc
 free-text description kept on this machine (the two sides need not use the same name); the
 description tells you who the peer is, what device it runs on and the boundaries of communication,
 and is an instruction to you rather than a programmatic restriction. The one right in this version
-is «переписка»: it lets the peer send this machine text messages. Text only — attachments are
-never accepted or sent.
+is «переписка»: it lets the peer send this machine messages — text and attachments.
 
 The admin Assistant is the only holder of this tool; guests and custom roles never see it, and it
 cannot be armed as an automation check. `mahbot peers` exposes the same actions from a terminal,
@@ -43,14 +42,27 @@ with `_` written `-` in the operation and field flags (`mahbot peers describe --
 - `grant` (fields: `peer`, `right` optional) — grant «переписка» to the peer. `right` may be
   omitted; the only value is «переписка».
 - `revoke` (fields: `peer`, `right` optional) — revoke «переписка»: the peer can no longer send
-  messages to this machine; granting it again re-allows them.
+  messages or attachments to this machine; granting it again re-allows them.
 
 ## Sending
 
-- `send` (fields: `peer`, `text`) — queue a text message to a named peer. Success means queued for
-  delivery; a terminal failure (for example the peer revoked «переписка» on their side) arrives
-  later as a notice, and the owner decides whether to resend. Text only, up to 4 MiB; no
-  attachments.
+- `send` (fields: `peer`, `text`) — queue a message to a named peer. The message is the text;
+  attachment markers written in it — `[IMAGE:…]`, `[AUDIO:…]`, `[VIDEO:…]`, `[VOICE:…]`,
+  `[FILE:…]`, the same grammar and file rules as for the owner — are resolved to real files and
+  sent as attachments, and their markers are removed from the text. A marker that cannot be
+  attached is stripped and left out while the rest still goes, and the result names it; when no
+  text is left and nothing was attached, nothing is queued. Success means queued for delivery; a
+  terminal failure (for example the peer revoked «переписка» on their side, or an attached file
+  failed on the way) arrives later as a notice, and the owner decides whether to resend. Text up
+  to 4 MiB; attached files follow the peer library's own limits.
+
+## Receiving
+
+A peer's message reaches your conversation framed as external and untrusted. Files the peer sent
+as attachments arrive like an owner upload: saved into your workspace `uploads/` and enriched —
+an image shown as an image, audio transcribed, files text-extracted. Markers written in the
+peer's text are never resolved: only real files the peer sent become attachments. To forward a
+received file to the owner or another peer, name its workspace path in a marker.
 
 ## Beacon
 

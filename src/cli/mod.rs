@@ -76,7 +76,7 @@ Usage:
   mahbot peers <operation> [flags]
                          Pair with another owner's MahBot instance and message its
                          assistant — invite, accept, confirm, decline, unlock, list,
-                         describe, grant or revoke «переписка», send text, and show
+                         describe, grant or revoke «переписка», send messages, and show
                          or change the beacon address; 'mahbot peers reference' lists
                          every action and field
   mahbot edit <operation> [flags]
@@ -1332,7 +1332,7 @@ pub(crate) const FAMILIES: &[Family] = &[
         reference: Some("reference/peers.md"),
         purpose: "Pair with another owner's MahBot instance and message its assistant — \
          invite, accept, confirm, decline, unlock, list, describe, grant or revoke \
-         «переписка», send text, and show or change the beacon address",
+         «переписка», send messages, and show or change the beacon address",
         surface: Surface::Operations(&[
             operation(
                 "invite",
@@ -1379,12 +1379,13 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "revoke",
-                "Revoke «переписка» from a peer; granting it again re-allows messages",
+                "Revoke «переписка» from a peer; granting it again re-allows messages and attachments",
                 &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
             ),
             operation(
                 "send",
-                "Queue a text message to a named peer — text only, up to 4 MiB, no attachments",
+                "Queue a message to a named peer — attachment markers in its text \
+                 ([IMAGE:…], [FILE:…], …) become real attachments; text up to 4 MiB",
                 &[PEERS_PEER_FLAG, PEERS_TEXT_FLAG],
             ),
             operation(
@@ -1426,7 +1427,8 @@ const PEERS_DESCRIPTION_FLAG: Flag = flag(
 const PEERS_TEXT_FLAG: Flag = flag(
     "text",
     FlagKind::Value,
-    "The message text — text only, up to 4 MiB, no attachments",
+    "The message text — [IMAGE:…]/[AUDIO:…]/[VIDEO:…]/[VOICE:…]/[FILE:…] markers in it \
+     become real attachments; up to 4 MiB",
 );
 
 const PEERS_INVITATION_FLAG: Flag = flag(

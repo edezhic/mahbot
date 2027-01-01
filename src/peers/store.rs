@@ -6,6 +6,8 @@
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashSet;
 
+use super::attachments::WireFile;
+use crate::channels::contract::MediaMarkerKind;
 use crate::db::{self, Connection, Row, TxGuard};
 
 crate::define_store! {
@@ -372,20 +374,57 @@ pub(crate) struct OutgoingRow {
     pub settled_at: Option<String>,
 }
 
-/// Insert one queued outgoing message's text before the library queues it.
-pub(crate) async fn insert_outgoing(conn: &Connection, id: &str, text: &str) -> Result<()> {
+impl OutgoingRow {
+    /// Whether the library still carries this queued row's message: its wire id is in every known
+    /// peer's queue.
+    fn queued_in_library(&self, pending: &HashSet<String>) -> bool {
+        self.state == "queued"
+            && self
+                .envelope_id
+                .as_deref()
+                .is_some_and(|wire| pending.contains(wire))
+    }
+
+    /// Whether this row still owns its durable attachment directory: a queued row the library
+    /// carries, or one whose wire id was never recorded until its row retention expires.
+    pub(crate) fn keeps_attachments(&self, pending: &HashSet<String>, cutoff: &str) -> bool {
+        self.queued_in_library(pending)
+            || (self.state == "queued"
+                && self.envelope_id.is_none()
+                && self.created_at.as_str() >= cutoff)
+    }
+}
+
+/// Insert one queued outgoing message's text and durable attachment paths before the library
+/// queues it; `attachments` is stored as one JSON array, or NULL when there are none.
+pub(crate) async fn insert_outgoing(
+    conn: &Connection,
+    id: &str,
+    text: &str,
+    attachments: &[(String, MediaMarkerKind)],
+) -> Result<()> {
     let id = id.to_string();
     let text = text.to_string();
+    let attachments = if attachments.is_empty() {
+        None
+    } else {
+        let entries: Vec<WireFile> = attachments
+            .iter()
+            .map(|(path, kind)| WireFile::path(path.clone(), *kind))
+            .collect();
+        Some(serde_json::to_string(&entries)?)
+    };
     let now = db::now();
     crate::db::write_tx(conn, move |tx| {
         let id = id.clone();
         let text = text.clone();
+        let attachments = attachments.clone();
         let now = now.clone();
         Box::pin(async move {
             tx.execute(
-                "INSERT INTO peer_outgoing (id, text, state, created_at) \
-                 VALUES (?1, ?2, 'queued', ?3)",
-                db::params![id, text, now],
+                "INSERT INTO peer_outgoing (id, text, attachments, state, created_at) \
+                 VALUES (?1, ?2, ?3, 'queued', ?4)",
+                db::params![id, text, attachments, now],
             )
             .await?;
             Ok(())
@@ -436,57 +475,76 @@ pub(crate) async fn mark_outgoing_failed(conn: &Connection, id: &str) -> Result<
     .await
 }
 
-/// The text behind a queued message's reference, for the library's provider callback.
-pub(crate) async fn outgoing_text(conn: &Connection, id: &str) -> Result<Option<String>> {
+/// The text and durable attachments behind a queued message's reference, for the library's
+/// provider callback. A NULL or invalid attachments value reads as no attachments (legacy
+/// text-only rows).
+pub(crate) async fn outgoing_fields(
+    conn: &Connection,
+    id: &str,
+) -> Result<Option<(String, Vec<(String, MediaMarkerKind)>)>> {
     let rows = conn
         .query(
-            "SELECT text FROM peer_outgoing WHERE id = ?1",
+            "SELECT text, attachments FROM peer_outgoing WHERE id = ?1",
             db::params![id],
         )
         .await?;
-    rows.first()
-        .map(|row| Ok::<_, anyhow::Error>(row.get::<String>(0)?))
-        .transpose()
+    let Some(row) = rows.first() else {
+        return Ok(None);
+    };
+    let text = row.get::<String>(0)?;
+    let raw = row.get::<Option<String>>(1)?;
+    Ok(Some((text, parse_outgoing_attachments(raw.as_deref()))))
 }
 
-/// How long outbound message rows stay after they settle (or stop being queued).
-pub(crate) const OUTGOING_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+fn parse_outgoing_attachments(raw: Option<&str>) -> Vec<(String, MediaMarkerKind)> {
+    raw.and_then(|raw| serde_json::from_str::<Vec<WireFile>>(raw).ok())
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|file| Some((file.path?, file.kind.0)))
+        .collect()
+}
 
-/// Delete stale outbound rows: failed rows past retention, and queued rows past retention that
-/// the library no longer carries (`pending` holds the wire ids still in its queue per peer). A
-/// queued row whose peer is absent from `pending` (engine unavailable) is kept — the caller passes
-/// an empty set only when it knows the queue state.
-pub(crate) async fn sweep_outgoing(
-    conn: &Connection,
-    cutoff: &str,
-    pending: &HashSet<String>,
-) -> Result<usize> {
+/// Every outgoing row, for the attachment-directory sweep.
+pub(crate) async fn outgoing_rows(conn: &Connection) -> Result<Vec<OutgoingRow>> {
     let rows = conn
         .query(
             "SELECT id, envelope_id, state, created_at, settled_at FROM peer_outgoing",
             (),
         )
         .await?;
+    rows.iter().map(outgoing_row).collect()
+}
+
+fn outgoing_row(row: &Row) -> Result<OutgoingRow> {
+    Ok(OutgoingRow {
+        id: row.get::<String>(0)?,
+        envelope_id: row.get::<Option<String>>(1)?,
+        state: row.get::<String>(2)?,
+        created_at: row.get::<String>(3)?,
+        settled_at: row.get::<Option<String>>(4)?,
+    })
+}
+
+/// How long outbound message rows stay after they settle (or stop being queued).
+pub(crate) const OUTGOING_RETENTION_SECS: i64 = 30 * 24 * 60 * 60;
+
+/// Delete stale outbound rows: failed rows past retention, and queued rows past retention that
+/// the library no longer carries (`pending` holds the wire ids still in every known peer's queue;
+/// the caller skips this sweep when any queue could not be read).
+pub(crate) async fn sweep_outgoing(
+    conn: &Connection,
+    cutoff: &str,
+    pending: &HashSet<String>,
+) -> Result<usize> {
+    let rows = outgoing_rows(conn).await?;
     let mut doomed = Vec::new();
-    for row in &rows {
-        let outgoing = OutgoingRow {
-            id: row.get::<String>(0)?,
-            envelope_id: row.get::<Option<String>>(1)?,
-            state: row.get::<String>(2)?,
-            created_at: row.get::<String>(3)?,
-            settled_at: row.get::<Option<String>>(4)?,
-        };
+    for outgoing in rows {
         let settled = outgoing
             .settled_at
             .as_deref()
             .unwrap_or(&outgoing.created_at);
         let expired = settled < cutoff;
-        let still_queued = outgoing.state == "queued"
-            && outgoing
-                .envelope_id
-                .as_deref()
-                .is_some_and(|wire| pending.contains(wire));
-        if expired && !still_queued {
+        if expired && !outgoing.queued_in_library(pending) {
             doomed.push(outgoing.id);
         }
     }
@@ -508,48 +566,118 @@ pub(crate) async fn sweep_outgoing(
     Ok(count)
 }
 
-/// Insert one message row addressed to the admin Assistant's conversation. `inbound_id` makes
-/// the insert idempotent. Returns the conversation id to wake when a row was inserted (`None` on
-/// a duplicate).
-pub(crate) async fn insert_admin_message(
+/// The admin Assistant's conversation as an insert needs it: its id and its personal-workspace
+/// folder.
+#[derive(Clone)]
+pub(crate) struct AdminTarget {
+    pub(crate) conversation: String,
+    pub(crate) workspace: String,
+}
+
+impl AdminTarget {
+    async fn resolve_tx(tx: &TxGuard<'_>) -> Result<Self> {
+        let target =
+            crate::agent_messages::assistant_conversation_tx(tx, crate::users::ADMIN_USER_NAME)
+                .await?;
+        let workspace = target.folder();
+        Ok(Self {
+            conversation: target.id,
+            workspace,
+        })
+    }
+}
+
+/// The row and admin conversation one accepted incoming peer message was written to.
+pub(crate) struct InsertedInbound {
+    pub(crate) row_id: i64,
+    pub(crate) conversation: String,
+}
+
+/// Insert one incoming peer message as an agent-addressed request row to the admin Assistant,
+/// held `running` until the preparation step queues it. `inbound_id` makes the insert idempotent;
+/// the admin conversation is resolved in the same transaction.
+pub(crate) async fn insert_peer_inbound(
     conn: &Connection,
     sender: String,
     content: String,
-    channel: Option<&str>,
-    inbound_id: Option<String>,
-) -> Result<Option<String>> {
-    let channel = channel.map(str::to_string);
+    work: Option<serde_json::Value>,
+    inbound_id: String,
+) -> Result<Option<InsertedInbound>> {
     crate::db::write_tx(conn, move |tx| {
         let sender = sender.clone();
         let content = content.clone();
-        let channel = channel.clone();
+        let work = work.clone();
         let inbound_id = inbound_id.clone();
-        Box::pin(
-            async move { insert_admin_message_tx(tx, sender, content, channel, inbound_id).await },
-        )
+        Box::pin(async move {
+            let target = AdminTarget::resolve_tx(tx).await?;
+            let conversation = target.conversation.clone();
+            let row_id = insert_admin_message_tx(
+                tx,
+                target,
+                AdminMessage {
+                    sender,
+                    content,
+                    channel: Some(super::PEER_CHANNEL.to_string()),
+                    work,
+                    inbound_id: Some(inbound_id),
+                    status: crate::agent_messages::Status::Running,
+                },
+            )
+            .await?;
+            Ok(row_id.map(|row_id| InsertedInbound {
+                row_id,
+                conversation,
+            }))
+        })
     })
     .await
 }
 
-async fn insert_admin_message_tx(
-    tx: &TxGuard<'_>,
+/// The row id already recorded for `inbound_id`, when one exists.
+pub(crate) async fn row_by_inbound(conn: &Connection, inbound_id: &str) -> Result<Option<i64>> {
+    let rows = conn
+        .query(
+            "SELECT id FROM messages WHERE inbound_id = ?1 LIMIT 1",
+            db::params![inbound_id],
+        )
+        .await?;
+    match rows.first() {
+        Some(row) => Ok(Some(row.get::<i64>(0)?)),
+        None => Ok(None),
+    }
+}
+
+/// One row written into the admin Assistant's conversation.
+struct AdminMessage {
     sender: String,
     content: String,
     channel: Option<String>,
+    work: Option<serde_json::Value>,
     inbound_id: Option<String>,
-) -> Result<Option<String>> {
+    status: crate::agent_messages::Status,
+}
+
+async fn insert_admin_message_tx(
+    tx: &TxGuard<'_>,
+    target: AdminTarget,
+    message: AdminMessage,
+) -> Result<Option<i64>> {
     let admin = crate::users::ADMIN_USER_NAME;
-    let target = crate::agent_messages::assistant_conversation_tx(tx, admin).await?;
-    let mut msg = crate::agent_messages::NewMessage::new(target.id.clone(), sender, content)
-        .request(true)
-        .workspace(target.folder())
-        .account(admin)
-        .inbound_id(inbound_id);
-    if let Some(channel) = channel {
+    let mut msg = crate::agent_messages::NewMessage::new(
+        target.conversation,
+        message.sender,
+        message.content,
+    )
+    .request(true)
+    .workspace(target.workspace)
+    .account(admin)
+    .work(message.work)
+    .inbound_id(message.inbound_id)
+    .status(message.status);
+    if let Some(channel) = message.channel {
         msg = msg.channel(channel);
     }
-    let inserted = crate::agent_messages::insert_tx(tx, &msg).await?;
-    Ok(inserted.map(|_| target.id))
+    crate::agent_messages::insert_tx(tx, &msg).await
 }
 
 /// Write a peer notice in `tx` the way an automation notification is written: `sender =
@@ -561,14 +689,22 @@ async fn insert_peer_notice_tx(
     inbound_id: Option<String>,
 ) -> Result<Option<String>> {
     let admin = crate::users::ADMIN_USER_NAME;
+    let target = AdminTarget::resolve_tx(tx).await?;
+    let conversation = target.conversation.clone();
     insert_admin_message_tx(
         tx,
-        crate::agent_messages::user_sender(admin),
-        content,
-        None,
-        inbound_id,
+        target,
+        AdminMessage {
+            sender: crate::agent_messages::user_sender(admin),
+            content,
+            channel: None,
+            work: None,
+            inbound_id,
+            status: crate::agent_messages::Status::Queued,
+        },
     )
     .await
+    .map(|inserted| inserted.map(|_| conversation))
 }
 
 /// Write an idempotent peer notice into the admin Assistant's conversation (`inbound_id`).
@@ -909,5 +1045,46 @@ mod tests {
             .map(|row| row.get::<String>(0).unwrap())
             .collect();
         assert_eq!(ids, vec!["queued-pending".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn outgoing_fields_round_trip_attachments_and_read_legacy_rows() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = PeersStore::open(tmp.path())
+            .await
+            .expect("open peers store");
+        let attached = vec![
+            (
+                "/root/peers/outgoing/ref-1/a.png".to_string(),
+                MediaMarkerKind::Image,
+            ),
+            (
+                "/root/peers/outgoing/ref-1/b.txt".to_string(),
+                MediaMarkerKind::File,
+            ),
+        ];
+        insert_outgoing(&store.conn, "ref-1", "hi", &attached)
+            .await
+            .unwrap();
+        let fields = outgoing_fields(&store.conn, "ref-1")
+            .await
+            .unwrap()
+            .expect("row");
+        assert_eq!(fields, ("hi".to_string(), attached));
+        PeersStore::insert_outgoing_raw(
+            &store.conn,
+            "ref-legacy",
+            "old",
+            "queued",
+            None,
+            "2026-01-01T00:00:00Z",
+        )
+        .await
+        .unwrap();
+        let legacy = outgoing_fields(&store.conn, "ref-legacy")
+            .await
+            .unwrap()
+            .expect("legacy row");
+        assert_eq!(legacy, ("old".to_string(), Vec::new()));
     }
 }

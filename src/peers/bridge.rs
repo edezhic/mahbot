@@ -27,7 +27,7 @@ use mahbot_peers::peer::{
 
 use crate::db::Connection;
 
-use super::{PEER_CHANNEL, Wake, store};
+use super::{Wake, attachments, inbound, store};
 
 const BLOB_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -67,7 +67,8 @@ enum Request {
         sender: String,
         wire_id: String,
         text: String,
-        has_attachments: bool,
+        attachments: Vec<inbound::IncomingFile>,
+        metadata: Option<String>,
         reply: Reply<bool>,
     },
     Outcome {
@@ -88,7 +89,8 @@ pub(crate) struct PeersBridge {
 }
 
 impl PeersBridge {
-    /// Start the dedicated worker thread over `conn`, sealing records under `root`'s peer key.
+    /// Start the dedicated worker thread over `conn`, sealing records under `root`'s peer key, and
+    /// the ordered preparation lane on the service runtime.
     pub(crate) fn spawn(conn: Connection, root: PathBuf, wake: Wake) -> Result<Arc<Self>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -97,10 +99,18 @@ impl PeersBridge {
                 anyhow::anyhow!("starting the peers storage worker runtime failed: {error}")
             })?;
         let (requests, receiver) = std_mpsc::channel::<Request>();
+        let (prepare, prepare_queue) =
+            tokio::sync::mpsc::unbounded_channel::<inbound::PendingInbound>();
+        let queue_conn = conn.clone();
+        let queue_wake = wake.clone();
+        wake.handle().spawn(async move {
+            inbound::run_prepare_queue(queue_conn, prepare_queue, queue_wake).await;
+        });
+        let worker_prepare = prepare.clone();
         std::thread::Builder::new()
             .name("mahbot-peers-store".to_string())
             .spawn(move || {
-                let mut worker = Worker::new(conn, root, wake);
+                let mut worker = Worker::new(conn, root, wake, worker_prepare);
                 for request in receiver {
                     let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         worker.handle(request, &runtime);
@@ -192,13 +202,21 @@ impl PeersBridge {
         )
     }
 
-    fn deliver(&self, sender: &str, wire_id: &str, text: &str, has_attachments: bool) -> bool {
+    fn deliver(
+        &self,
+        sender: &str,
+        wire_id: &str,
+        text: &str,
+        attachments: &[inbound::IncomingFile],
+        metadata: Option<&str>,
+    ) -> bool {
         self.call(
             |reply| Request::Deliver {
                 sender: sender.to_string(),
                 wire_id: wire_id.to_string(),
                 text: text.to_string(),
-                has_attachments,
+                attachments: attachments.to_vec(),
+                metadata: metadata.map(str::to_string),
                 reply,
             },
             || false,
@@ -290,11 +308,27 @@ impl MessageProvider for PeerCallbacks {
 
 impl Deliveries for PeerCallbacks {
     fn deliver(&self, delivery: Delivery) -> Acceptance {
+        let Delivery {
+            sender,
+            envelope,
+            text,
+            attachments,
+            metadata,
+            ..
+        } = delivery;
+        let attachments: Vec<inbound::IncomingFile> = attachments
+            .into_iter()
+            .map(|attachment| inbound::IncomingFile {
+                name: attachment.published,
+                path: attachment.path,
+            })
+            .collect();
         let accepted = self.bridge.deliver(
-            &delivery.sender.to_string(),
-            &delivery.envelope.wire_id(),
-            &delivery.text,
-            !delivery.attachments.is_empty(),
+            &sender.to_string(),
+            &envelope.wire_id(),
+            &text,
+            &attachments,
+            metadata.as_deref(),
         );
         if accepted {
             Acceptance::Taken
@@ -334,21 +368,29 @@ struct Worker {
     root: PathBuf,
     key: Option<[u8; KEY_LEN]>,
     wake: Wake,
+    prepare: tokio::sync::mpsc::UnboundedSender<inbound::PendingInbound>,
     /// Outcomes the database could not take yet; kept here until a later drain records them.
     held_outcomes: Vec<store::PendingOutcome>,
 }
 
 impl Worker {
-    fn new(conn: Connection, root: PathBuf, wake: Wake) -> Self {
+    fn new(
+        conn: Connection,
+        root: PathBuf,
+        wake: Wake,
+        prepare: tokio::sync::mpsc::UnboundedSender<inbound::PendingInbound>,
+    ) -> Self {
         Self {
             conn,
             root,
             key: None,
             wake,
+            prepare,
             held_outcomes: Vec::new(),
         }
     }
 
+    #[expect(clippy::too_many_lines)] // one arm per request kind
     fn handle(&mut self, request: Request, runtime: &tokio::runtime::Runtime) {
         match request {
             Request::StorageRead { key, reply } => {
@@ -384,13 +426,21 @@ impl Worker {
             }
             Request::ProviderFields { reference, reply } => {
                 let answer = runtime
-                    .block_on(store::outgoing_text(&self.conn, &reference))
+                    .block_on(store::outgoing_fields(&self.conn, &reference))
                     .ok()
                     .flatten()
-                    .map(|text| MessageFields {
-                        text,
-                        attachments: Vec::new(),
-                        metadata: None,
+                    .map(|(text, stored)| {
+                        let metadata = attachments::kinds_metadata(
+                            &stored.iter().map(|(_, kind)| *kind).collect::<Vec<_>>(),
+                        );
+                        MessageFields {
+                            text,
+                            attachments: stored
+                                .into_iter()
+                                .map(|(path, _)| PathBuf::from(path))
+                                .collect(),
+                            metadata,
+                        }
                     });
                 let _ = reply.send(answer);
             }
@@ -398,18 +448,31 @@ impl Worker {
                 sender,
                 wire_id,
                 text,
-                has_attachments,
+                attachments,
+                metadata,
                 reply,
             } => {
-                if has_attachments {
-                    tracing::info!(peer = %sender, "refusing an incoming peer message with attachments — text only");
-                    let _ = reply.send(false);
-                    return;
-                }
-                match runtime.block_on(deliver_inbound(&self.conn, &sender, &wire_id, text)) {
-                    Ok(conversation) => {
-                        if let Some(conversation) = conversation {
-                            self.wake.wake(&conversation);
+                match runtime.block_on(inbound::accept_inbound(
+                    &self.conn,
+                    &sender,
+                    &wire_id,
+                    text,
+                    attachments,
+                    metadata.as_deref(),
+                )) {
+                    Ok(inbound::Accepted::Duplicate) => {
+                        let _ = reply.send(true);
+                    }
+                    Ok(inbound::Accepted::Pending(pending)) => {
+                        if let Err(error) = self.prepare.send(pending) {
+                            tracing::warn!(
+                                peer = %sender,
+                                "the peer inbound preparation queue stopped; queueing the message \
+                                 without enrichment"
+                            );
+                            runtime.block_on(inbound::settle_pending_plain(
+                                &self.conn, error.0, &self.wake,
+                            ));
                         }
                         let _ = reply.send(true);
                     }
@@ -505,7 +568,7 @@ impl Worker {
         }
         self.held_outcomes = still_held;
         runtime
-            .block_on(settle_queued_outcomes(&self.conn))
+            .block_on(settle_queued_outcomes(&self.conn, &self.root))
             .map_err(|error| error.to_string())
     }
 
@@ -540,28 +603,9 @@ fn hold_outcome(held: &mut Vec<store::PendingOutcome>, outcome: store::PendingOu
     held.push(outcome);
 }
 
-/// Insert one incoming peer message as an agent-addressed request row to the admin Assistant;
-/// returns the conversation to wake, or `None` for a duplicate inbound id.
-async fn deliver_inbound(
-    conn: &Connection,
-    sender: &str,
-    wire_id: &str,
-    text: String,
-) -> Result<Option<String>> {
-    let inbound_id = format!("peer-in:{sender}:{wire_id}");
-    store::insert_admin_message(
-        conn,
-        crate::agent_messages::peer_sender(sender),
-        text,
-        Some(PEER_CHANNEL),
-        Some(inbound_id),
-    )
-    .await
-}
-
 /// Deliver every queued terminal outcome: settle its outgoing row and deduplicated owner notice.
 /// Returns the conversations to wake; a failed row stays queued for the next pass.
-async fn settle_queued_outcomes(conn: &Connection) -> Result<Vec<String>> {
+async fn settle_queued_outcomes(conn: &Connection, root: &Path) -> Result<Vec<String>> {
     let mut wakes = Vec::new();
     for outcome in store::pending_outcomes(conn).await? {
         let content = outcome_notice_content(conn, &outcome).await?;
@@ -571,6 +615,7 @@ async fn settle_queued_outcomes(conn: &Connection) -> Result<Vec<String>> {
         {
             wakes.push(conversation);
         }
+        attachments::remove_outgoing_dir(root, &outcome.reference);
     }
     Ok(wakes)
 }
@@ -737,6 +782,7 @@ fn open_record(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::channels::MediaMarkerKind;
 
     fn key() -> [u8; KEY_LEN] {
         [7u8; KEY_LEN]
@@ -782,10 +828,7 @@ mod tests {
             .await
             .expect("open peers store");
         let root = tmp.path().join("root");
-        let wake = Wake::recording(
-            tokio::runtime::Handle::current(),
-            Arc::new(std::sync::Mutex::new(Vec::new())),
-        );
+        let (wake, _recorded) = crate::peers::recording_wake();
         let bridge =
             PeersBridge::spawn(store.conn.clone(), root, wake).expect("spawn the storage bridge");
         let storage = PeerStorage {
@@ -818,34 +861,111 @@ mod tests {
         assert_ne!(blob, b"private identity material");
     }
 
+    fn request_delivery(
+        bridge: &PeersBridge,
+        sender: &str,
+        wire_id: &str,
+        text: &str,
+        attachments: Vec<inbound::IncomingFile>,
+        metadata: Option<String>,
+    ) -> bool {
+        let (reply, answered) = std_mpsc::channel();
+        bridge
+            .requests
+            .send(Request::Deliver {
+                sender: sender.to_string(),
+                wire_id: wire_id.to_string(),
+                text: text.to_string(),
+                attachments,
+                metadata,
+                reply,
+            })
+            .expect("queue a delivery");
+        answered.recv().expect("reply")
+    }
+
+    fn files_named(dir: &std::path::Path, name: &str) -> usize {
+        let mut count = 0;
+        let mut pending = vec![dir.to_path_buf()];
+        while let Some(current) = pending.pop() {
+            let Ok(entries) = std::fs::read_dir(&current) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    pending.push(path);
+                } else if path.file_name().and_then(std::ffi::OsStr::to_str) == Some(name) {
+                    count += 1;
+                }
+            }
+        }
+        count
+    }
+
+    async fn wait_for_prepared_row(
+        store: &crate::peers::store::PeersStore,
+        inbound_id: &str,
+    ) -> (String, serde_json::Value) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        loop {
+            let rows = store
+                .conn
+                .query(
+                    "SELECT status, text, work FROM messages WHERE inbound_id = ?1",
+                    crate::db::params![inbound_id],
+                )
+                .await
+                .expect("read staged row");
+            if let Some(row) = rows.first()
+                && row.get::<String>(0).unwrap() == "queued"
+            {
+                let text: String = row.get(1).unwrap();
+                let work: String = row.get::<Option<String>>(2).unwrap().expect("work");
+                return (text, serde_json::from_str(&work).expect("work JSON"));
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for the prepared row"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
     #[tokio::test]
     async fn incoming_peer_message_is_an_agent_addressed_request_row_deduped_per_peer_by_wire_id() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = crate::peers::store::PeersStore::open(tmp.path())
             .await
             .expect("open peers store");
+        let (wake, recorded) = crate::peers::recording_wake();
+        let bridge = PeersBridge::spawn(store.conn.clone(), tmp.path().join("root"), wake)
+            .expect("spawn bridge");
         let fp = "aa".repeat(32);
         let other = "cc".repeat(32);
-        let first = deliver_inbound(&store.conn, &fp, "wire-1", "hello owner".to_string())
-            .await
-            .expect("deliver");
-        assert!(first.is_some(), "first delivery wakes the assistant");
-        let second = deliver_inbound(&store.conn, &fp, "wire-1", "hello owner".to_string())
-            .await
-            .expect("duplicate deliver");
-        assert!(second.is_none(), "a redelivery inserts no second row");
-        let from_other = deliver_inbound(&store.conn, &other, "wire-1", "hi owner".to_string())
-            .await
-            .expect("another peer's delivery");
         assert!(
-            from_other.is_some(),
+            request_delivery(&bridge, &fp, "wire-1", "hello owner", Vec::new(), None),
+            "first delivery is accepted"
+        );
+        assert!(
+            request_delivery(&bridge, &fp, "wire-1", "hello owner", Vec::new(), None),
+            "a redelivery is taken without inserting a second row"
+        );
+        assert!(
+            request_delivery(&bridge, &other, "wire-1", "hi owner", Vec::new(), None),
             "the dedupe key is scoped per peer, so another sender's wire id is accepted"
+        );
+        crate::peers::wait_for_wakes(&recorded, 2).await;
+        assert_eq!(
+            recorded.lock().unwrap().len(),
+            2,
+            "the two accepted deliveries wake the assistant and the duplicate does not"
         );
         let inbound_id = format!("peer-in:{fp}:wire-1");
         let rows = store
             .conn
             .query(
-                "SELECT sender, addressee, channel, account, is_request, status, text \
+                "SELECT sender, addressee, channel, account, is_request, status, text, work \
                  FROM messages WHERE inbound_id = ?1",
                 crate::db::params![inbound_id],
             )
@@ -856,11 +976,15 @@ mod tests {
             rows[0].get::<String>(0).unwrap(),
             crate::agent_messages::peer_sender(&fp)
         );
-        assert_eq!(rows[0].get::<String>(2).unwrap(), PEER_CHANNEL);
+        assert_eq!(
+            rows[0].get::<String>(2).unwrap(),
+            crate::peers::PEER_CHANNEL
+        );
         assert_eq!(rows[0].get::<String>(3).unwrap(), "admin");
         assert_eq!(rows[0].get::<i64>(4).unwrap(), 1);
         assert_eq!(rows[0].get::<String>(5).unwrap(), "queued");
         assert_eq!(rows[0].get::<String>(6).unwrap(), "hello owner");
+        assert!(rows[0].get::<Option<String>>(7).unwrap().is_none());
         let conv = store
             .conn
             .query(
@@ -877,6 +1001,7 @@ mod tests {
         assert!(!crate::agent_messages::is_conversation_sender(
             &crate::agent_messages::peer_sender(&fp)
         ));
+        drop(bridge);
     }
 
     #[tokio::test]
@@ -886,13 +1011,15 @@ mod tests {
             .await
             .expect("open peers store");
         let fp = "bb".repeat(32);
-        store::insert_outgoing(&store.conn, "ref-1", "hi peer")
+        store::insert_outgoing(&store.conn, "ref-1", "hi peer", &[])
             .await
             .expect("insert outgoing");
         store::enqueue_outcome(&store.conn, &fp, "wire-2", "ref-1", "rights")
             .await
             .expect("queue outcome");
-        let first = settle_queued_outcomes(&store.conn).await.expect("drain");
+        let first = settle_queued_outcomes(&store.conn, tmp.path())
+            .await
+            .expect("drain");
         assert_eq!(
             first.len(),
             1,
@@ -901,7 +1028,7 @@ mod tests {
         store::enqueue_outcome(&store.conn, &fp, "wire-2", "ref-1", "rights")
             .await
             .expect("repeat outcome");
-        let second = settle_queued_outcomes(&store.conn)
+        let second = settle_queued_outcomes(&store.conn, tmp.path())
             .await
             .expect("repeat drain");
         assert!(second.is_empty(), "the notice is deduplicated");
@@ -934,51 +1061,114 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn incoming_attachments_are_refused_while_text_is_accepted() {
+    async fn an_attachment_outcome_notice_names_the_failed_attachments() {
         let tmp = tempfile::TempDir::new().unwrap();
         let store = crate::peers::store::PeersStore::open(tmp.path())
             .await
             .expect("open peers store");
-        let recorded = Arc::new(std::sync::Mutex::new(Vec::new()));
-        let wake = Wake::recording(tokio::runtime::Handle::current(), recorded.clone());
+        let fp = "ee".repeat(32);
+        store::insert_outgoing(&store.conn, "ref-att", "with photo", &[])
+            .await
+            .expect("insert outgoing");
+        store::enqueue_outcome(&store.conn, &fp, "wire-att", "ref-att", "attachment")
+            .await
+            .expect("queue outcome");
+        let _ = settle_queued_outcomes(&store.conn, tmp.path())
+            .await
+            .expect("drain");
+        let notices = store
+            .conn
+            .query(
+                "SELECT text FROM messages WHERE inbound_id = ?1",
+                crate::db::params![format!("peer-outcome:{fp}:wire-att")],
+            )
+            .await
+            .expect("notice row");
+        let notice: String = notices[0].get(0).unwrap();
+        assert!(notice.contains("was not delivered"), "{notice}");
+        assert!(
+            notice.contains("the message's attachments failed to send"),
+            "{notice}"
+        );
+    }
+
+    #[tokio::test]
+    async fn incoming_attachments_are_staged_prepared_and_deduped_per_peer() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::peers::store::PeersStore::open(tmp.path())
+            .await
+            .expect("open peers store");
+        let source = tempfile::TempDir::new().unwrap();
+        let suffix = crate::generate_id();
+        let photo_name = format!("photo-{suffix}.png");
+        let report_name = format!("report-{suffix}.txt");
+        let photo_path = source.path().join(&photo_name);
+        let report_path = source.path().join(&report_name);
+        tokio::fs::write(&photo_path, crate::util::test::solid_png(2, 2))
+            .await
+            .expect("write photo");
+        tokio::fs::write(&report_path, b"report body")
+            .await
+            .expect("write report");
+        let (wake, recorded) = crate::peers::recording_wake();
         let bridge = PeersBridge::spawn(store.conn.clone(), tmp.path().join("root"), wake)
             .expect("spawn bridge");
         let fp = "dd".repeat(32);
-        let (reply, answered) = std_mpsc::channel();
-        bridge
-            .requests
-            .send(Request::Deliver {
-                sender: fp.clone(),
-                wire_id: "wire-att".to_string(),
-                text: "with a file".to_string(),
-                has_attachments: true,
-                reply,
-            })
-            .expect("queue an attachment delivery");
-        assert!(!answered.recv().expect("reply"));
+        let metadata = attachments::kinds_metadata(&[
+            crate::channels::MediaMarkerKind::Image,
+            crate::channels::MediaMarkerKind::File,
+        ]);
+        let files = || {
+            vec![
+                inbound::IncomingFile {
+                    name: photo_name.clone(),
+                    path: photo_path.clone(),
+                },
+                inbound::IncomingFile {
+                    name: report_name.clone(),
+                    path: report_path.clone(),
+                },
+            ]
+        };
+        assert!(
+            request_delivery(
+                &bridge,
+                &fp,
+                "wire-att",
+                "with a file hello",
+                files(),
+                metadata.clone(),
+            ),
+            "an attachment delivery is now accepted"
+        );
         let inbound_id = format!("peer-in:{fp}:wire-att");
-        let rows = store
-            .conn
-            .query(
-                "SELECT COUNT(*) FROM messages WHERE inbound_id = ?1",
-                crate::db::params![inbound_id.clone()],
-            )
-            .await
-            .expect("count refused rows");
-        assert_eq!(rows[0].get::<i64>(0).unwrap(), 0);
-
-        let (reply, answered) = std_mpsc::channel();
-        bridge
-            .requests
-            .send(Request::Deliver {
-                sender: fp,
-                wire_id: "wire-att".to_string(),
-                text: "text only".to_string(),
-                has_attachments: false,
-                reply,
-            })
-            .expect("queue a text delivery");
-        assert!(answered.recv().expect("reply"));
+        let (text, work) = wait_for_prepared_row(&store, &inbound_id).await;
+        assert!(text.contains("with a file hello"), "{text}");
+        let model = crate::util::ModelText::from_json(&work["parts"][0]["model"])
+            .expect("prepared model segments");
+        let plain = model.plain();
+        assert!(plain.contains("[IMAGE:data:image/png;base64,"), "{plain}");
+        assert!(plain.contains("with a file hello"), "{plain}");
+        crate::peers::wait_for_wakes(&recorded, 1).await;
+        let uploads = crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
+            .join(crate::users::UPLOADS_DIR);
+        assert_eq!(
+            files_named(&uploads, &report_name),
+            1,
+            "the prepared attachment is copied once"
+        );
+        // A redelivery of the same wire id is taken but copies and inserts nothing new.
+        assert!(
+            request_delivery(
+                &bridge,
+                &fp,
+                "wire-att",
+                "with a file hello",
+                files(),
+                metadata,
+            ),
+            "a redelivery is taken"
+        );
         let rows = store
             .conn
             .query(
@@ -988,17 +1178,73 @@ mod tests {
             .await
             .expect("count accepted rows");
         assert_eq!(rows[0].get::<i64>(0).unwrap(), 1);
-        for _ in 0..100 {
-            if !recorded.lock().unwrap().is_empty() {
-                break;
-            }
-            tokio::task::yield_now().await;
-        }
+        tokio::task::yield_now().await;
         assert_eq!(
             recorded.lock().unwrap().len(),
             1,
-            "only the accepted text delivery wakes the assistant"
+            "a redelivery does not wake the assistant again"
+        );
+        // The unique staged name has no leftover copy under the staging root, and the redelivery
+        // copied no second workspace upload.
+        assert!(
+            crate::peers::staged_files_named(&photo_name).is_empty(),
+            "the staged copy is discarded after preparation"
+        );
+        assert_eq!(
+            files_named(&uploads, &report_name),
+            1,
+            "a redelivery copies no second attachment"
         );
         drop(bridge);
+    }
+
+    #[tokio::test]
+    async fn queued_attachment_paths_survive_a_restart_and_are_offered_by_the_provider() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let root = tmp.path();
+        let store = crate::peers::store::PeersStore::open(root)
+            .await
+            .expect("open peers store");
+        let source = tempfile::TempDir::new().unwrap();
+        let png = crate::util::test::solid_png(2, 2);
+        let source_path = source.path().join("photo.png");
+        tokio::fs::write(&source_path, png)
+            .await
+            .expect("write photo");
+        let dir = attachments::create_outgoing_dir(root, "ref-restart").expect("outgoing dir");
+        let saved = attachments::copy_into(&source_path, &dir, "photo.png")
+            .await
+            .expect("copy attachment");
+        store::insert_outgoing(
+            &store.conn,
+            "ref-restart",
+            "with photo",
+            &[(saved.to_string_lossy().into_owned(), MediaMarkerKind::Image)],
+        )
+        .await
+        .expect("insert outgoing");
+        store::mark_outgoing_queued(&store.conn, "ref-restart", "wire-restart")
+            .await
+            .expect("mark queued");
+        drop(store);
+
+        let reopened = crate::peers::store::PeersStore::open(root)
+            .await
+            .expect("reopen peers store");
+        let (wake, _recorded) = crate::peers::recording_wake();
+        let bridge = PeersBridge::spawn(reopened.conn.clone(), root.to_path_buf(), wake)
+            .expect("spawn bridge after restart");
+        let fields = bridge
+            .provider_fields("ref-restart")
+            .expect("the provider still fills the queued message after a restart");
+        assert_eq!(fields.text, "with photo");
+        assert_eq!(fields.attachments, vec![saved.clone()]);
+        let metadata: serde_json::Value =
+            serde_json::from_str(fields.metadata.as_deref().expect("kinds metadata"))
+                .expect("metadata JSON");
+        assert_eq!(metadata["kinds"], serde_json::json!(["image"]));
+        assert!(saved.is_file(), "the durable attachment copy still exists");
+        drop(bridge);
+        drop(reopened);
     }
 }

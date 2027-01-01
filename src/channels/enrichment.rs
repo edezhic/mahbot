@@ -1023,17 +1023,34 @@ pub struct EnrichedMessage {
 /// a VOICE marker stays in the display as the recording reference. `msg.content` and
 /// `msg.display_content` carry the plain text, while the returned model text keeps each piece's
 /// provenance.
-#[expect(clippy::too_many_lines)]
 pub async fn enrich_message(
     msg: &mut ChannelMessage,
     workspace_path: Option<&std::path::Path>,
+) -> EnrichedMessage {
+    enrich_message_into(msg, workspace_path, None).await
+}
+
+/// [`enrich_message`] with every copy placed in `upload_subdir`, a subdirectory of the workspace
+/// uploads folder: a per-message folder lets a crash-recovered preparation replace its copies
+/// instead of adding duplicates.
+#[expect(clippy::too_many_lines)]
+pub async fn enrich_message_into(
+    msg: &mut ChannelMessage,
+    workspace_path: Option<&std::path::Path>,
+    upload_subdir: Option<&str>,
 ) -> EnrichedMessage {
     let mut batch = EnrichmentBatch::default();
     let mut body = ModelText::default();
     // The bubble's body in step with `body`: an image names its durable copy instead of a data
     // URI.
     let mut display_body = String::new();
-    let uploads_dir = workspace_path.map(|p| p.join(crate::users::UPLOADS_DIR));
+    let uploads_dir = workspace_path.map(|p| {
+        let dir = p.join(crate::users::UPLOADS_DIR);
+        match upload_subdir.map(crate::util::neutralized_name) {
+            Some(sub) if !sub.is_empty() && sub != "." && sub != ".." => dir.join(sub),
+            _ => dir,
+        }
+    });
     let staging_dirs = msg.attachment_dirs.clone();
     // Automatic processing stops at the transport's bound for whole-file reads.
     let processing_bound = msg.attachment_limit;

@@ -6,8 +6,8 @@
 //! `Recording*` doubles are composed over them.
 
 use super::*;
-use crate::channels::LocalRelay;
 use crate::channels::telegram::commands::control_input;
+use crate::channels::{LocalRelay, RefusedMarker, Staging};
 use crate::intake_ledger::{IntakeLedgerStore, RETENTION_HOURS};
 use crate::util::test::canonical_without_verbatim_prefix;
 use std::collections::VecDeque;
@@ -153,13 +153,22 @@ fn parse_cloud_markers(
     message: &str,
     roots: &[PathBuf],
 ) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
-    parse_attachment_markers(
+    let parsed = parse_attachment_markers(
         operations,
         test_staging(),
         message,
         roots,
-        TransferLimits::CLOUD,
-    )
+        TransferLimits::CLOUD.upload,
+    );
+    let attachments = parsed
+        .attachments
+        .into_iter()
+        .map(|attachment| TelegramAttachment {
+            kind: TelegramAttachmentKind::from(attachment.kind),
+            target: attachment.target,
+        })
+        .collect();
+    (parsed.text, attachments, parsed.refusals)
 }
 
 #[test]

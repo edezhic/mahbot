@@ -11,6 +11,7 @@ pub mod contract;
 mod enrichment;
 pub mod lifecycle;
 pub(crate) mod marker_scan;
+pub(crate) mod markers;
 pub mod product;
 pub mod registry;
 pub(crate) mod reply;
@@ -24,7 +25,7 @@ pub use contract::{
 };
 #[cfg(test)]
 pub(crate) use enrichment::TranscribingGuard;
-pub(crate) use enrichment::{LinkBudget, enrich_links, enrich_message};
+pub(crate) use enrichment::{LinkBudget, enrich_links, enrich_message, enrich_message_into};
 pub(crate) use enrichment::{is_transcribing, marked_transcript};
 pub use registry::{CHANNEL_REGISTRY, ChannelRegistry, channel_registry};
 pub use reply::reply_marker;
@@ -42,6 +43,10 @@ use tokio_util::sync::CancellationToken;
 
 /// Telegram's typing action expires after ~5s, so it is refreshed well inside that window.
 const CHANNEL_TYPING_REFRESH_INTERVAL_SECS: u64 = 4;
+/// The largest owner upload the enrichment pipeline reads whole (transcribes, extracts); a larger
+/// file is saved to the workspace but not processed. Channel producers set
+/// [`ChannelMessage::attachment_limit`] to this bound, and peer attachments share it.
+pub(crate) const OWNER_UPLOAD_PROCESSING_LIMIT_BYTES: u64 = 20 * 1024 * 1024;
 /// The first readiness re-check's wait; each following one doubles towards
 /// [`USER_DELIVERY_WAIT_CAP`].
 const USER_DELIVERY_WAIT_FIRST: std::time::Duration = std::time::Duration::from_millis(100);
@@ -823,6 +828,27 @@ pub(crate) struct IncomingPart {
     /// The model-facing text for this part: enriched, link summaries included, no reply marker,
     /// kept as trusted/untrusted provenance segments.
     pub model: ModelText,
+}
+
+/// Turn one enriched message into the [`IncomingPart`] the acceptance transaction stores: its
+/// bubble display (durable copies, data URIs stripped) and its model text with link summaries
+/// included.
+pub(crate) async fn enriched_part(
+    msg: &mut ChannelMessage,
+    raw: &str,
+    model: ModelText,
+    links: &mut LinkBudget,
+) -> IncomingPart {
+    let display_enriched = msg
+        .display_content
+        .clone()
+        .unwrap_or_else(|| msg.content.clone());
+    let display = if display_enriched == raw {
+        raw.to_string()
+    } else {
+        crate::util::strip_data_uris(&display_enriched)
+    };
+    prepare_part(msg, raw, display, links, model).await
 }
 
 /// Finish one enriched incoming part: its bubble display and its model-facing text (link summaries

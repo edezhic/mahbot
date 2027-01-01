@@ -1,5 +1,5 @@
-//! The peer layer's rights: the «переписка» right (text messages only) and the stable local pair
-//! binding it is granted on.
+//! The peer layer's rights: the «переписка» right (messages and attachments) and the stable local
+//! pair binding it is granted on.
 
 use anyhow::{Result, anyhow, bail};
 use mahbot_peers::identity::Fingerprint;
@@ -16,7 +16,8 @@ pub(crate) fn messaging_right_name() -> Result<RightName> {
 }
 
 /// Refuse an owner-supplied right selector other than the one declared right — the visible
-/// «переписка» label or the library's ASCII identifier, in any case; `None` means that right.
+/// «переписка» label (messages and attachments) or the library's ASCII identifier, in any case;
+/// `None` means that right.
 pub(crate) fn validate_right_selector(selector: Option<&str>) -> Result<()> {
     if let Some(selector) = selector.map(str::trim).filter(|value| !value.is_empty()) {
         let key = crate::util::caseless_name_key(selector);
@@ -25,7 +26,7 @@ pub(crate) fn validate_right_selector(selector: Option<&str>) -> Result<()> {
         {
             bail!(
                 "unknown right '{selector}' — the only right in this version is «{RIGHT_LABEL}» \
-                 (text messaging)"
+                 (messages and attachments)"
             );
         }
     }
@@ -58,13 +59,13 @@ pub(crate) fn withdraw_messaging_right(rights: &Rights, pair: &Pair) -> Result<(
         .map_err(|error| anyhow!("revoking «{RIGHT_LABEL}» failed: {error}"))
 }
 
-/// The rights declaration: the one right, guarding only text messages; attachment reception is
-/// never mapped, so the library refuses attachments.
+/// The rights declaration: the one right, guarding both received messages and their attachments.
 pub(crate) fn rights_config() -> Result<RightsConfig> {
     let name = messaging_right_name()?;
     Ok(RightsConfig::new()
         .right(name.clone())
-        .operation(Operation::ReceiveMessage, name))
+        .operation(Operation::ReceiveMessage, name.clone())
+        .operation(Operation::ReceiveAttachments, name))
 }
 
 /// The stable local binding label of every pair on this machine.

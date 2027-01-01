@@ -52,15 +52,21 @@ fn strip_data_uri_payloads(content: &str) -> String {
     RE.replace_all(content, "").into_owned()
 }
 
-/// Recursively enumerate REGULAR files under `dir` (missing dir → empty). Entry-level symlinks are
-/// skipped ENTIRELY: a symlinked directory planted inside generated/uploads must not be traversed,
-/// or the deletion pass would collect real files OUTSIDE the userspace root. A top-level
-/// generated/uploads dir that is itself a symlink is guarded by the caller (`read_dir` would
-/// resolve it). Runs on the blocking pool — the sweep runs on the async runtime.
-async fn list_files(dir: &Path) -> Vec<PathBuf> {
+/// Recursively enumerate REGULAR files and directories under `dir` (missing dir → empty).
+/// Entry-level symlinks are skipped ENTIRELY: a symlinked directory planted inside generated/uploads
+/// must not be traversed, or the deletion pass would collect real files OUTSIDE the userspace root.
+/// A top-level generated/uploads dir that is itself a symlink is guarded by the caller (`read_dir`
+/// would resolve it). Runs on the blocking pool — the sweep runs on the async runtime.
+#[derive(Default)]
+struct Walked {
+    files: Vec<PathBuf>,
+    dirs: Vec<PathBuf>,
+}
+
+async fn list_entries(dir: &Path) -> Walked {
     let dir = dir.to_path_buf();
     tokio::task::spawn_blocking(move || {
-        fn walk(dir: &Path, out: &mut Vec<PathBuf>) {
+        fn walk(dir: &Path, files: &mut Vec<PathBuf>, dirs: &mut Vec<PathBuf>) {
             let Ok(rd) = std::fs::read_dir(dir) else {
                 return;
             };
@@ -71,15 +77,17 @@ async fn list_files(dir: &Path) -> Vec<PathBuf> {
                 };
                 let path = entry.path();
                 if ft.is_dir() {
-                    walk(&path, out);
+                    dirs.push(path.clone());
+                    walk(&path, files, dirs);
                 } else if ft.is_file() {
-                    out.push(path);
+                    files.push(path);
                 }
             }
         }
-        let mut out = Vec::new();
-        walk(&dir, &mut out);
-        out
+        let mut files = Vec::new();
+        let mut dirs = Vec::new();
+        walk(&dir, &mut files, &mut dirs);
+        Walked { files, dirs }
     })
     .await
     .unwrap_or_default()
@@ -338,17 +346,28 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
     // Basename uniqueness across this user's generated+uploads union.
     let mut base_counts: HashMap<String, usize> = HashMap::new();
     let mut files: Vec<PathBuf> = Vec::new();
+    // One clock read for the pass; the age floor is checked per file and directory.
+    let now = SystemTime::now();
+    let mut old_dirs: Vec<PathBuf> = Vec::new();
     for dir in SWEPT_MEDIA_DIRS {
         let d = user_path.join(dir);
         // `symlink_metadata` (no-follow): a top-level generated/uploads symlink must not be walked.
-        // `read_dir` would resolve it, and the per-entry no-follow in `list_files` cannot catch it.
+        // `read_dir` would resolve it, and the per-entry no-follow in `list_entries` cannot catch it.
         let Ok(md) = tokio::fs::symlink_metadata(&d).await else {
             continue;
         };
         if md.file_type().is_symlink() {
             continue;
         }
-        for f in list_files(&d).await {
+        let walked = list_entries(&d).await;
+        // Old empty subfolders are collected before the file pass: deleting a file updates its
+        // folder's mtime, so the folder's own age must be read from before that.
+        for path in walked.dirs {
+            if past_age_floor(&path, now).await {
+                old_dirs.push(path);
+            }
+        }
+        for f in walked.files {
             if let Some(b) = f.file_name().and_then(|n| n.to_str()) {
                 *base_counts.entry(b.to_string()).or_default() += 1;
             }
@@ -357,8 +376,6 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
     }
     // Lowercase the keep-set ONCE — the video case-insensitive match shares it.
     let content_lower = content.to_ascii_lowercase();
-    // One clock read for the pass; the age floor is checked per file.
-    let now = SystemTime::now();
     let mut deleted = 0u64;
     for f in files {
         if !past_age_floor(&f, now).await {
@@ -378,7 +395,23 @@ async fn sweep_unmentioned_files(user_path: &Path, content: &str) -> u64 {
             }
         }
     }
+    // Deepest first: a subfolder left empty by the deletion pass goes with its parent.
+    for dir in old_dirs.into_iter().rev() {
+        if is_empty_dir(&dir).await
+            && let Err(e) = tokio::fs::remove_dir(&dir).await
+        {
+            tracing::debug!(dir = %dir.display(), error = %e, "Media sweep: folder delete failed");
+        }
+    }
     deleted
+}
+
+/// Whether `dir` currently holds no entries.
+async fn is_empty_dir(dir: &Path) -> bool {
+    let Ok(mut entries) = tokio::fs::read_dir(dir).await else {
+        return false;
+    };
+    matches!(entries.next_entry().await, Ok(None))
 }
 
 /// Is `file` at least [`MEDIA_MIN_AGE`] old by its OWN mtime? An unreadable or future stamp keeps
@@ -603,6 +636,29 @@ mod tests {
             .expect("set mtime");
     }
 
+    fn backdate_dir(path: &Path) {
+        let when = SystemTime::now() - MEDIA_MIN_AGE - Duration::from_mins(1);
+        #[cfg(windows)]
+        let dir = {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            // A directory handle needs backup semantics, file-write-attributes access and shared
+            // delete/read/write access for SetFileTime.
+            const FILE_WRITE_ATTRIBUTES: u32 = 0x0100;
+            const FILE_SHARE_READ_WRITE_DELETE: u32 = 0x0000_0007;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            std::fs::OpenOptions::new()
+                .access_mode(FILE_WRITE_ATTRIBUTES)
+                .share_mode(FILE_SHARE_READ_WRITE_DELETE)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)
+        };
+        #[cfg(not(windows))]
+        let dir = std::fs::File::open(path);
+        dir.expect("open media dir")
+            .set_modified(when)
+            .expect("set dir mtime");
+    }
+
     async fn write_gen_file(userspaces: &Path, user: &str, name: &str) -> PathBuf {
         let path = userspaces.join(user).join("generated").join(name);
         tokio::fs::write(&path, "x").await.expect("write file");
@@ -651,6 +707,51 @@ mod tests {
         assert!(!upload_orphan.exists(), "unmentioned upload deleted");
         assert!(fresh.exists(), "a fresh file under the age floor is kept");
 
+        cleanup_conversations(std::slice::from_ref(&conv.id)).await;
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(media_sweep)]
+    async fn sweep_removes_only_old_empty_media_subfolders() {
+        let _guard = init_stores().await;
+        let suffix = crate::generate_id();
+        let user = format!("sweep_dirs_user_{suffix}");
+        let userspaces = media_fixture(&user).await;
+        let uploads = userspaces.path().join(&user).join("uploads");
+        let old_empty = uploads.join("peer_old_empty");
+        let old_filled = uploads.join("peer_old_filled");
+        let fresh_empty = uploads.join("peer_fresh_empty");
+        for dir in [&old_empty, &old_filled, &fresh_empty] {
+            tokio::fs::create_dir_all(dir)
+                .await
+                .expect("create upload subfolder");
+        }
+        let old_file = old_filled.join("old.png");
+        tokio::fs::write(&old_file, "x")
+            .await
+            .expect("write old upload");
+        backdate(&old_file);
+        backdate_dir(&old_empty);
+        backdate_dir(&old_filled);
+
+        let conv = assistant_conversation(&user).await;
+        insert_session_content(&conv.id, "nothing mentioned").await;
+        reset_media_cursors().await;
+        let deleted = sweep_media_at(userspaces.path()).await.expect("sweep");
+        assert_eq!(deleted, 1);
+        assert!(!old_file.exists(), "the old unmentioned upload is deleted");
+        assert!(
+            !old_empty.exists(),
+            "an old empty peer upload folder is removed"
+        );
+        assert!(
+            !old_filled.exists(),
+            "a folder left empty by the deletion pass is removed"
+        );
+        assert!(
+            fresh_empty.exists(),
+            "a fresh empty folder under the age floor is kept"
+        );
         cleanup_conversations(std::slice::from_ref(&conv.id)).await;
     }
 

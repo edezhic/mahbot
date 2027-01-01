@@ -11,6 +11,7 @@
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -28,6 +29,7 @@ use crate::util::UnwrapPoison;
 
 use super::Wake;
 use super::addresses::local_declared_addresses;
+use super::attachments;
 use super::bridge::{PeerCallbacks, PeerStorage, PeersBridge, SystemMoment};
 use super::rights::{self, MessagingRightState};
 use super::store;
@@ -164,7 +166,7 @@ pub(crate) fn start_service() -> impl std::future::Future<Output = ()> + Send + 
             return None;
         };
         let wake = Wake::production(handle.clone());
-        let bridge = match PeersBridge::spawn(store.conn.clone(), root, wake.clone()) {
+        let bridge = match PeersBridge::spawn(store.conn.clone(), root.clone(), wake.clone()) {
             Ok(bridge) => bridge,
             Err(error) => {
                 tracing::error!(error = %error, "peer operations are unavailable");
@@ -184,6 +186,7 @@ pub(crate) fn start_service() -> impl std::future::Future<Output = ()> + Send + 
             handle,
             wake,
             library,
+            root,
         ));
         let _ = ENGINE.set(engine.clone());
         Some(engine)
@@ -208,6 +211,8 @@ pub(crate) struct PendingConfirmation {
 /// The shared engine state.
 pub(crate) struct PeersEngine {
     pub(crate) conn: Connection,
+    /// The storage root the engine keeps its peer files under.
+    root: PathBuf,
     bridge: Arc<PeersBridge>,
     storage: Arc<PeerStorage>,
     callbacks: Arc<PeerCallbacks>,
@@ -252,6 +257,8 @@ struct EngineStatus {
     /// Whether the running machine was opened with a beacon (a failure then comes from the
     /// library's beacon session rather than the supervisor's own fetch).
     beacon_in_use: bool,
+    /// Why this machine cannot receive peer attachments, `None` while the directory is ready.
+    incoming_attachments_error: Option<String>,
     /// Whether this generation's listener task ended; set when that task stops.
     stopped: bool,
 }
@@ -302,11 +309,13 @@ impl PeersEngine {
         service: tokio::runtime::Handle,
         wake: Wake,
         library: Arc<LibraryRuntime>,
+        root: PathBuf,
     ) -> Self {
         let callbacks = Arc::new(PeerCallbacks::new(bridge.clone()));
         let storage = Arc::new(PeerStorage::new(bridge.clone()));
         Self {
             conn,
+            root,
             bridge,
             storage,
             callbacks,
@@ -321,6 +330,7 @@ impl PeersEngine {
                 beacon_pinned: None,
                 beacon_error: None,
                 beacon_in_use: false,
+                incoming_attachments_error: None,
                 stopped: false,
             }),
             pending: Mutex::new(HashMap::new()),
@@ -343,6 +353,12 @@ impl PeersEngine {
     /// Whether a pairing ceremony is in flight right now.
     pub(crate) fn pairing_in_flight(&self) -> bool {
         self.pairing_active.load(Ordering::SeqCst) > 0
+    }
+
+    /// The storage root the engine keeps its peer files under.
+    #[must_use]
+    pub(crate) fn storage_root(&self) -> &Path {
+        &self.root
     }
 
     /// The running machine, or a clear "peers unavailable" error.
@@ -599,31 +615,40 @@ impl PeersEngine {
             return;
         }
         *swept_at = Some(Instant::now());
-        let machine = machine.clone();
-        let pending = tokio::task::spawn_blocking(move || -> Option<HashSet<String>> {
-            let paired = paired_fingerprints(&machine);
-            let mut pending = HashSet::new();
-            for peer in paired {
-                let envelopes = machine.messages().pending(&peer).ok()?;
-                for envelope in envelopes {
-                    pending.insert(envelope.wire_id());
-                }
+        // List the outgoing rows before taking the library queue snapshot below: a row listed here
+        // with a wire id was queued before the listing, so the later snapshot still carries that
+        // wire id while the message is pending. A send queued after the listing is absent here,
+        // so its fresh directory is unknown below and kept by the orphan-age rule.
+        let rows = match store::outgoing_rows(&self.conn).await {
+            Ok(rows) => Some(rows),
+            Err(error) => {
+                tracing::warn!(error = %error, "the outgoing peer attachments sweep failed");
+                None
             }
-            Some(pending)
-        })
-        .await
-        .ok()
-        .flatten();
-        let Some(pending) = pending else {
-            // Without the queue list a queued row would be indistinguishable from a delivered one.
+        };
+        let Some(pending) = library_pending(&self.conn, machine).await else {
+            // Without every queue listed a queued row would look delivered.
             return;
         };
+        // Queued rows without a recorded wire id keep their files until row retention deletes
+        // them: their message may still sit in the library's queue after a failed wire-id write.
         let cutoff = (chrono::Utc::now()
             - chrono::Duration::seconds(store::OUTGOING_RETENTION_SECS))
         .to_rfc3339();
         if let Err(error) = store::sweep_outgoing(&self.conn, &cutoff, &pending).await {
             tracing::warn!(error = %error, "the outgoing peer message sweep failed");
         }
+        let outgoing = rows.map(|rows| outgoing_dir_liveness(rows, &pending, &cutoff));
+        let root = self.root.clone();
+        // The directory sweeps read and remove many files: keep them off the supervisor's async
+        // loop, like the library queue snapshot above.
+        let _ = tokio::task::spawn_blocking(move || {
+            attachments::sweep_incoming_dir(&root);
+            if let Some((live, known)) = outgoing {
+                attachments::sweep_outgoing_dirs(&root, &live, &known);
+            }
+        })
+        .await;
     }
 
     async fn run(self: Arc<Self>) {
@@ -923,13 +948,47 @@ impl PeersEngine {
         let callbacks = self.callbacks.clone();
         let rights = rights::rights_config()?;
         let binding = rights::binding()?;
+        let (attachments_dir, attachments_error) = match attachments::ensure_incoming_dir(
+            &self.root,
+        ) {
+            Ok(dir) => (Some(dir), None),
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "the peer attachments directory is unavailable; incoming attachments will be refused"
+                );
+                (None, Some(error.to_string()))
+            }
+        };
+        self.status
+            .lock()
+            .unwrap_poison()
+            .incoming_attachments_error = attachments_error;
         self.library
             .handle()
             .spawn(async move {
-                open_machine_on_runtime(storage, callbacks, beacon, rights, binding).await
+                open_machine_on_runtime(
+                    storage,
+                    callbacks,
+                    beacon,
+                    rights,
+                    binding,
+                    attachments_dir,
+                )
+                .await
             })
             .await
             .map_err(|error| anyhow!("the peer machine open task failed: {error}"))?
+    }
+
+    /// Why this machine cannot receive peer attachments, `None` while its directory is ready.
+    #[must_use]
+    pub(crate) fn incoming_attachments_unavailable(&self) -> Option<String> {
+        self.status
+            .lock()
+            .unwrap_poison()
+            .incoming_attachments_error
+            .clone()
     }
 }
 
@@ -1174,6 +1233,7 @@ async fn open_machine_on_runtime(
     beacon: Option<BeaconConfig>,
     rights: RightsConfig,
     binding: Binding,
+    attachments_dir: Option<PathBuf>,
 ) -> Result<Arc<Machine>> {
     let runtime: Arc<dyn mahbot_peers::peer::Runtime> = Arc::new(quinn::TokioRuntime);
     let socket = std::net::UdpSocket::bind("0.0.0.0:0").context("binding the peer UDP socket")?;
@@ -1194,6 +1254,9 @@ async fn open_machine_on_runtime(
                 .declared(declared);
         if let Some(beacon) = beacon {
             config = config.beacon(beacon);
+        }
+        if let Some(dir) = attachments_dir {
+            config = config.attachments(dir);
         }
         let deliveries: Arc<dyn Deliveries> = callbacks.clone();
         let outcomes: Arc<dyn Outcomes> = callbacks.clone();
@@ -1259,6 +1322,60 @@ fn paired_fingerprints(machine: &Arc<Machine>) -> Vec<Fingerprint> {
         .collect()
 }
 
+/// The wire ids still queued by the library for every peer this machine knows, or `None` when the
+/// peer list or any peer's queue could not be read: an incomplete listing must never make a
+/// queued message look delivered.
+async fn library_pending(conn: &Connection, machine: &Arc<Machine>) -> Option<HashSet<String>> {
+    let state = machine.state();
+    if state.unread.is_some()
+        || state.trouble.is_some()
+        || state.peers.iter().any(|peer| peer.trouble.is_some())
+    {
+        return None;
+    }
+    let mut fingerprints: Vec<Fingerprint> =
+        state.peers.into_iter().map(|peer| peer.peer).collect();
+    for row in store::list_peers(conn).await.ok()? {
+        if let Some(fingerprint) = Fingerprint::from_hex(&row.fingerprint)
+            && !fingerprints.contains(&fingerprint)
+        {
+            fingerprints.push(fingerprint);
+        }
+    }
+    let machine = machine.clone();
+    tokio::task::spawn_blocking(move || -> Option<HashSet<String>> {
+        let mut pending = HashSet::new();
+        for peer in fingerprints {
+            let envelopes = machine.messages().pending(&peer).ok()?;
+            for envelope in envelopes {
+                pending.insert(envelope.wire_id());
+            }
+        }
+        Some(pending)
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+/// Split the outgoing rows into the directories still keeping attachments and every row's
+/// directory name; the liveness rule itself is [`store::OutgoingRow::keeps_attachments`].
+fn outgoing_dir_liveness(
+    rows: Vec<store::OutgoingRow>,
+    pending: &HashSet<String>,
+    retention_cutoff: &str,
+) -> (HashSet<String>, HashSet<String>) {
+    let mut live = HashSet::new();
+    let mut known = HashSet::new();
+    for row in rows {
+        if row.keeps_attachments(pending, retention_cutoff) {
+            live.insert(row.id.clone());
+        }
+        known.insert(row.id);
+    }
+    (live, known)
+}
+
 fn pair_error_peer(error: &mahbot_peers::peer::PairError) -> Option<Fingerprint> {
     use mahbot_peers::peer::PairError;
     match error {
@@ -1317,10 +1434,13 @@ pub(crate) async fn test_engine() -> (Arc<PeersEngine>, tempfile::TempDir) {
         .expect("open peers store");
     let handle = tokio::runtime::Handle::current();
     let wake = Wake::recording(handle.clone(), Arc::new(Mutex::new(Vec::new())));
-    let bridge = PeersBridge::spawn(store.conn.clone(), tmp.path().to_path_buf(), wake.clone())
+    let root = tmp.path().to_path_buf();
+    let bridge = PeersBridge::spawn(store.conn.clone(), root.clone(), wake.clone())
         .expect("spawn the storage bridge");
     let library = LibraryRuntime::spawn().expect("spawn the library runtime");
-    let engine = Arc::new(PeersEngine::new(store.conn, bridge, handle, wake, library));
+    let engine = Arc::new(PeersEngine::new(
+        store.conn, bridge, handle, wake, library, root,
+    ));
     (engine, tmp)
 }
 
@@ -1344,6 +1464,27 @@ mod tests {
         assert!(engine.ready_machine().is_ok());
         let reason = engine.beacon_unavailable_reason().expect("unavailable");
         assert!(reason.contains("unreachable"), "{reason}");
+        engine.shutdown_now();
+        drop(engine);
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_blocked_attachments_dir_is_reported_as_unavailable() {
+        let (engine, tmp) = test_engine().await;
+        let peers_dir = tmp.path().join("peers");
+        std::fs::create_dir_all(&peers_dir).expect("create peers dir");
+        std::fs::write(peers_dir.join("attachments"), b"blocked").expect("block attachments dir");
+        let machine = engine
+            .open_machine(None)
+            .await
+            .expect("open the machine without incoming attachments");
+        engine.set_machine(machine, 1, "https://example.invalid/beacon.json", false);
+        assert!(engine.ready_machine().is_ok());
+        assert!(
+            engine.incoming_attachments_unavailable().is_some(),
+            "the blocked attachments directory is reported"
+        );
         engine.shutdown_now();
         drop(engine);
         drop(tmp);
@@ -1525,6 +1666,21 @@ mod tests {
         }
     }
 
+    async fn wait_until<T>(
+        what: &str,
+        timeout: Duration,
+        mut probe: impl AsyncFnMut() -> Option<T>,
+    ) -> T {
+        let deadline = Instant::now() + timeout;
+        loop {
+            if let Some(value) = probe().await {
+                return value;
+            }
+            assert!(Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
     fn start_peer_runner(side: &BeaconSide, peer: &Fingerprint) {
         let runner = side.machine.peer(peer).expect("the peer is paired");
         side.engine.library_handle().spawn(async move {
@@ -1533,8 +1689,8 @@ mod tests {
     }
 
     async fn wait_for_peer_text(side: &BeaconSide, sender: &Fingerprint, text: &str) {
-        let deadline = Instant::now() + Duration::from_secs(20);
-        loop {
+        let what = format!("peer text '{text}'");
+        wait_until(&what, Duration::from_secs(20), async || {
             let rows = side
                 .engine
                 .conn
@@ -1544,25 +1700,81 @@ mod tests {
                 )
                 .await
                 .expect("read delivered peer messages");
-            if let Some(row) = rows.first() {
-                assert_eq!(
-                    row.get::<String>(0).expect("sender"),
-                    crate::agent_messages::peer_sender(&sender.to_string())
-                );
-                assert_eq!(
-                    row.get::<String>(1).expect("channel"),
-                    crate::peers::PEER_CHANNEL
-                );
-                assert_eq!(row.get::<i64>(2).expect("is_request"), 1);
-                return;
-            }
-            let state = side.machine.peer(sender).ok().and_then(|peer| peer.state());
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for peer text '{text}'; peer state {state:?}"
+            let row = rows.first()?;
+            assert_eq!(
+                row.get::<String>(0).expect("sender"),
+                crate::agent_messages::peer_sender(&sender.to_string())
             );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+            assert_eq!(
+                row.get::<String>(1).expect("channel"),
+                crate::peers::PEER_CHANNEL
+            );
+            assert_eq!(row.get::<i64>(2).expect("is_request"), 1);
+            Some(())
+        })
+        .await;
+    }
+
+    fn wire_id_from_answer(answer: &str) -> String {
+        answer
+            .split("(peer message id ")
+            .nth(1)
+            .and_then(|rest| rest.split(')').next())
+            .expect("the send answer names the wire id")
+            .to_string()
+    }
+
+    async fn wait_for_queued_row(side: &BeaconSide, inbound_id: &str) -> (String, Option<String>) {
+        let what = format!("queued peer row {inbound_id}");
+        wait_until(&what, Duration::from_secs(20), async || {
+            let rows = side
+                .engine
+                .conn
+                .query(
+                    "SELECT status, text, work FROM messages WHERE inbound_id = ?1",
+                    crate::db::params![inbound_id],
+                )
+                .await
+                .expect("read delivered peer message");
+            let row = rows.first()?;
+            (row.get::<String>(0).ok()? == "queued").then(|| {
+                (
+                    row.get::<String>(1).expect("text"),
+                    row.get::<Option<String>>(2).expect("work"),
+                )
+            })
+        })
+        .await
+    }
+
+    async fn wait_for_prepared_attachment_row(
+        side: &BeaconSide,
+        inbound_id: &str,
+    ) -> (String, serde_json::Value) {
+        let (text, work) = wait_for_queued_row(side, inbound_id).await;
+        let work = work.expect("prepared row work");
+        (text, serde_json::from_str(&work).expect("work JSON"))
+    }
+
+    async fn wait_for_peer_notice(side: &BeaconSide) -> String {
+        wait_until(
+            "a delivery failure notice",
+            Duration::from_secs(20),
+            async || {
+                let rows = side
+                    .engine
+                    .conn
+                    .query(
+                        "SELECT text FROM messages WHERE inbound_id LIKE 'peer-outcome:%' LIMIT 1",
+                        (),
+                    )
+                    .await
+                    .expect("read peer outcome notice");
+                rows.first()
+                    .map(|row| row.get::<String>(0).expect("notice text"))
+            },
+        )
+        .await
     }
 
     /// Whether this host declares a non-loopback interface address a local datagram can reach:
@@ -1593,12 +1805,18 @@ mod tests {
         false
     }
 
-    #[tokio::test]
-    async fn a_local_beacon_pairs_two_machines_through_the_product_api() {
-        let beacon = crate::peers::test_beacon::spawn();
-        let url = "http://127.0.0.1/beacon.json";
-        let first = side_on_beacon(&beacon, url).await;
-        let second = side_on_beacon(&beacon, url).await;
+    struct PairedSides {
+        first: BeaconSide,
+        second: BeaconSide,
+        first_api: crate::peers::api::Api,
+        second_api: crate::peers::api::Api,
+        first_fingerprint: Fingerprint,
+        second_fingerprint: Fingerprint,
+    }
+
+    async fn pair_sides(beacon: &crate::peers::test_beacon::TestBeacon, url: &str) -> PairedSides {
+        let first = side_on_beacon(beacon, url).await;
+        let second = side_on_beacon(beacon, url).await;
         let first_api = crate::peers::api::Api::for_engine(&first.engine);
         let second_api = crate::peers::api::Api::for_engine(&second.engine);
         wait_for("both machines to register with the beacon", || {
@@ -1657,68 +1875,458 @@ mod tests {
         })
         .await;
 
-        let used = second_api
-            .accept(&token)
-            .expect_err("a used invitation is refused");
+        let used = wait_until(
+            "the used invitation to be refused",
+            Duration::from_secs(10),
+            async || match second_api.accept(&token) {
+                Ok(message) if message.contains("already being paired") => None,
+                Ok(message) => panic!("a used invitation was accepted: {message}"),
+                Err(error) => Some(error),
+            },
+        )
+        .await;
         assert!(used.to_string().contains("already used"), "{used}");
-        let deadline = Instant::now() + Duration::from_secs(10);
-        loop {
-            let first_list = first_api.list().await.expect("first list");
-            let second_list = second_api.list().await.expect("second list");
-            if first_list.contains(&second_fingerprint.to_string())
-                && second_list.contains(&first_fingerprint.to_string())
-            {
-                assert!(
-                    first_list.contains(&format!("{RIGHT_LABEL}: on")),
-                    "{first_list}"
-                );
-                assert!(
-                    second_list.contains(&format!("{RIGHT_LABEL}: on")),
-                    "{second_list}"
-                );
-                assert!(!first_list.contains("stored state only"), "{first_list}");
-                break;
-            }
-            assert!(
-                Instant::now() < deadline,
-                "timed out waiting for the paired peers in the list"
-            );
-            tokio::time::sleep(Duration::from_millis(20)).await;
-        }
+        let (first_list, second_list) = wait_until(
+            "the paired peers in the list",
+            Duration::from_secs(10),
+            async || {
+                let first_list = first_api.list().await.expect("first list");
+                let second_list = second_api.list().await.expect("second list");
+                (first_list.contains(&second_fingerprint.to_string())
+                    && second_list.contains(&first_fingerprint.to_string()))
+                .then_some((first_list, second_list))
+            },
+        )
+        .await;
+        assert!(
+            first_list.contains(&format!("{RIGHT_LABEL}: on")),
+            "{first_list}"
+        );
+        assert!(
+            second_list.contains(&format!("{RIGHT_LABEL}: on")),
+            "{second_list}"
+        );
+        assert!(!first_list.contains("stored state only"), "{first_list}");
 
-        first_api
+        PairedSides {
+            first,
+            second,
+            first_api,
+            second_api,
+            first_fingerprint,
+            second_fingerprint,
+        }
+    }
+
+    async fn running_paired_sides() -> (crate::peers::test_beacon::TestBeacon, PairedSides) {
+        let beacon = crate::peers::test_beacon::spawn();
+        let url = "http://127.0.0.1/beacon.json";
+        let paired = pair_sides(&beacon, url).await;
+        paired
+            .first_api
             .describe(
-                &second_fingerprint.to_string(),
+                &paired.second_fingerprint.to_string(),
                 Some("Second"),
                 Some("other owner's laptop"),
             )
             .await
             .expect("describe the peer");
+        start_peer_runner(&paired.first, &paired.second_fingerprint);
+        start_peer_runner(&paired.second, &paired.first_fingerprint);
+        (beacon, paired)
+    }
+
+    async fn wait_prepared_model(
+        receiver: &BeaconSide,
+        sender_fp: &Fingerprint,
+        sent: &str,
+    ) -> (String, crate::util::ModelText) {
+        let wire_id = wire_id_from_answer(sent);
+        let inbound_id = format!("peer-in:{sender_fp}:{wire_id}");
+        let (row_text, work) = wait_for_prepared_attachment_row(receiver, &inbound_id).await;
+        let model = crate::util::ModelText::from_json(&work["parts"][0]["model"])
+            .expect("prepared model segments");
+        (row_text, model)
+    }
+
+    fn admin_uploads() -> PathBuf {
+        crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
+            .join(crate::users::UPLOADS_DIR)
+    }
+
+    async fn send_with_markers(
+        api: &crate::peers::api::Api,
+        workspace: &Path,
+        markers: &str,
+        text: &str,
+    ) -> String {
+        let message = if text.is_empty() {
+            markers.to_string()
+        } else {
+            format!("{markers}\n{text}")
+        };
+        let sent = api
+            .send("Second", &message, &[workspace.to_path_buf()])
+            .await
+            .expect("send attachments");
+        assert!(sent.contains("queued"), "{sent}");
+        sent
+    }
+
+    #[tokio::test]
+    async fn a_local_beacon_pairs_two_machines_and_exchanges_text() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                first_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+
         let listed = first_api.list().await.expect("list after describe");
         assert!(listed.contains("Second"), "{listed}");
         assert!(listed.contains("other owner's laptop"), "{listed}");
-
-        start_peer_runner(&first, &second_fingerprint);
-        start_peer_runner(&second, &first_fingerprint);
         let sent = first_api
-            .send("Second", "hello over the local beacon")
+            .send("Second", "hello over the local beacon", &[])
             .await
             .expect("send over the local beacon");
         assert!(sent.contains("queued"), "{sent}");
         wait_for_peer_text(&second, &first_fingerprint, "hello over the local beacon").await;
 
+        let error = first_api
+            .send("Second", "[FILE:missing.txt]", &[])
+            .await
+            .expect_err("nothing left to send is refused");
+        assert!(
+            error.to_string().starts_with("Nothing was sent to Second"),
+            "{error}"
+        );
+
         if local_direct_dial_possible() {
-            drop(beacon);
+            drop(_beacon);
             let sent = first_api
-                .send("Second", "hello without the beacon")
+                .send("Second", "hello without the beacon", &[])
                 .await
                 .expect("queue a direct message");
             assert!(sent.contains("queued"), "{sent}");
             wait_for_peer_text(&second, &first_fingerprint, "hello without the beacon").await;
         }
-
         first.engine.shutdown_now();
         second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    async fn a_local_beacon_gates_text_and_attachments_by_the_messaging_right() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                second_api,
+                first_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+
+        let suffix = crate::generate_id();
+        let ws = tempfile::TempDir::new().expect("attachment workspace");
+        let uploads = admin_uploads();
+        let receiver_rows = || async {
+            let rows = second
+                .engine
+                .conn
+                .query(
+                    "SELECT COUNT(*) FROM messages WHERE sender = ?1",
+                    crate::db::params![crate::agent_messages::peer_sender(
+                        &first_fingerprint.to_string()
+                    )],
+                )
+                .await
+                .expect("count delivered peer rows");
+            rows[0].get::<i64>(0).unwrap()
+        };
+        let rows_before_revoke = receiver_rows().await;
+        let revoked = second_api
+            .revoke(&first_fingerprint.to_string(), None)
+            .await
+            .expect("revoke messaging");
+        assert!(revoked.contains("Revoked"), "{revoked}");
+        let blocked = ws.path().join(format!("blocked-{suffix}.txt"));
+        std::fs::write(&blocked, b"blocked body").expect("write blocked report");
+        send_with_markers(
+            &first_api,
+            ws.path(),
+            &format!("[FILE:{}]", blocked.display()),
+            "",
+        )
+        .await;
+        let notice = wait_for_peer_notice(&first).await;
+        assert!(notice.contains("not delivered"), "{notice}");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            receiver_rows().await,
+            rows_before_revoke,
+            "a revoked receiver records no new row"
+        );
+
+        let granted = second_api
+            .grant(&first_fingerprint.to_string(), None)
+            .await
+            .expect("grant messaging again");
+        assert!(granted.contains("Granted"), "{granted}");
+        let sent = first_api
+            .send("Second", "hello after grant", &[])
+            .await
+            .expect("send after grant");
+        assert!(sent.contains("queued"), "{sent}");
+        wait_for_peer_text(&second, &first_fingerprint, "hello after grant").await;
+
+        let regranted = ws.path().join(format!("regranted-{suffix}.txt"));
+        std::fs::write(&regranted, b"after grant body").expect("write regranted report");
+        let sent = send_with_markers(
+            &first_api,
+            ws.path(),
+            &format!("[FILE:{}]", regranted.display()),
+            "after grant with attachment",
+        )
+        .await;
+        assert!(sent.contains("Attached files: 1."), "{sent}");
+        let (row_text, model) = wait_prepared_model(&second, &first_fingerprint, &sent).await;
+        assert!(
+            row_text.contains("after grant with attachment"),
+            "{row_text}"
+        );
+        assert!(
+            model
+                .plain()
+                .contains(&format!("[FILE:{}", uploads.display())),
+            "{}",
+            model.plain()
+        );
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    async fn a_local_beacon_carries_attachments_and_keeps_literal_markers_inert() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                first_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+
+        let ws = tempfile::TempDir::new().expect("attachment workspace");
+        let suffix = crate::generate_id();
+        let photo_path = ws.path().join(format!("photo-{suffix}.png"));
+        let report_path = ws.path().join(format!("report-{suffix}.txt"));
+        std::fs::write(&photo_path, crate::util::test::solid_png(2, 2)).expect("write photo");
+        std::fs::write(&report_path, b"report body").expect("write report");
+        let uploads = admin_uploads();
+        let markers = format!(
+            "[IMAGE:{}]\n[FILE:{}]",
+            photo_path.display(),
+            report_path.display()
+        );
+        let sent =
+            send_with_markers(&first_api, ws.path(), &markers, "hello with attachments").await;
+        assert!(sent.contains("Attached files: 2."), "{sent}");
+        let (row_text, model) = wait_prepared_model(&second, &first_fingerprint, &sent).await;
+        assert!(row_text.contains("hello with attachments"), "{row_text}");
+        let plain = model.plain();
+        assert!(plain.contains("[IMAGE:data:image/png;base64,"), "{plain}");
+        assert!(plain.contains("hello with attachments"), "{plain}");
+        assert!(
+            !plain.contains(&photo_path.display().to_string())
+                && !plain.contains(&report_path.display().to_string()),
+            "the sender's marker paths are replaced by the enriched attachments: {plain}"
+        );
+        assert!(
+            plain.contains(&format!("[FILE:{}", uploads.display())),
+            "{plain}"
+        );
+        assert!(
+            model.segments().iter().any(|segment| {
+                segment.trust == crate::util::model_text::Trust::Untrusted
+                    && segment.text.contains("hello with attachments")
+            }),
+            "peer text reaches the model as untrusted segments"
+        );
+
+        // An attachments-only message (no peer text) is accepted and enriched too.
+        let only_path = ws.path().join(format!("only-{suffix}.txt"));
+        std::fs::write(&only_path, b"only body").expect("write only report");
+        let sent = send_with_markers(
+            &first_api,
+            ws.path(),
+            &format!("[FILE:{}]", only_path.display()),
+            "",
+        )
+        .await;
+        let (only_text, only_model) = wait_prepared_model(&second, &first_fingerprint, &sent).await;
+        assert!(only_text.contains("[FILE:"), "{only_text}");
+        assert!(
+            only_model
+                .plain()
+                .contains(&format!("[FILE:{}", uploads.display())),
+            "{}",
+            only_model.plain()
+        );
+
+        // A literal marker in the peer's text is never resolved: send it untouched from the
+        // sender's message store so the sender's own marker parser does not strip it.
+        let inert_text = "inert [FILE:/etc/hosts] stays text";
+        let inert_reference = format!("{:032x}", rand::random::<u128>());
+        store::insert_outgoing(&first.engine.conn, &inert_reference, inert_text, &[])
+            .await
+            .expect("insert the literal-marker outgoing row");
+        let second_fingerprint = second.machine.identity();
+        let envelope = PeersEngine::run_on_machine(first.machine.clone(), {
+            let reference = inert_reference.clone();
+            move |machine| {
+                machine
+                    .send(&second_fingerprint, reference)
+                    .map_err(|error| anyhow::anyhow!("{error}"))
+            }
+        })
+        .await
+        .expect("queue the literal-marker message");
+        let inert_inbound = format!("peer-in:{first_fingerprint}:{}", envelope.wire_id());
+        let (delivered_text, delivered_work) = wait_for_queued_row(&second, &inert_inbound).await;
+        assert_eq!(delivered_text, inert_text);
+        assert!(
+            delivered_work.is_none(),
+            "a text-only peer message carries no work or attachments"
+        );
+
+        // The body limit is checked before attachments are copied or fetched.
+        let outgoing_root = first.engine.storage_root().join("peers").join("outgoing");
+        let dirs_before = std::fs::read_dir(&outgoing_root)
+            .map(|entries| entries.count())
+            .unwrap_or(0);
+        let oversized = format!(
+            "{}[FILE:{}]",
+            "x".repeat(mahbot_peers::peer::MAX_BODY_BYTES),
+            report_path.display()
+        );
+        let error = first_api
+            .send("Second", &oversized, &[ws.path().to_path_buf()])
+            .await
+            .expect_err("an over-limit message is refused");
+        assert!(error.to_string().contains("text limit"), "{error}");
+        assert_eq!(
+            std::fs::read_dir(&outgoing_root)
+                .map(|entries| entries.count())
+                .unwrap_or(0),
+            dirs_before,
+            "an over-limit send creates no outgoing attachment directory"
+        );
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    #[serial_test::serial(ffmpeg_live, ffmpeg_releases)]
+    async fn a_local_beacon_delivers_audio_video_and_voice_attachments() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                first_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+
+        let ws = tempfile::TempDir::new().expect("media workspace");
+        let suffix = crate::generate_id();
+        let audio_path = ws.path().join(format!("sound-{suffix}.oga"));
+        let video_path = ws.path().join(format!("clip-{suffix}.mp4"));
+        let voice_path = ws.path().join(format!("voice-{suffix}.oga"));
+        std::fs::write(&audio_path, b"fake audio content").expect("write audio");
+        let mp4_header: &[u8] = &[
+            0x00, 0x00, 0x00, 0x18, 0x66, 0x74, 0x79, 0x70, 0x69, 0x73, 0x6F, 0x6D, 0x00, 0x00,
+            0x00, 0x00, 0x69, 0x73, 0x6F, 0x6D, 0x69, 0x73, 0x6F, 0x32,
+        ];
+        std::fs::write(&video_path, mp4_header).expect("write video");
+        std::fs::write(&voice_path, b"fake voice content").expect("write voice");
+        let markers = format!(
+            "[AUDIO:{}]\n[VIDEO:{}]\n[VOICE:{}]",
+            audio_path.display(),
+            video_path.display(),
+            voice_path.display()
+        );
+        let sent = send_with_markers(&first_api, ws.path(), &markers, "media from peer").await;
+        assert!(sent.contains("Attached files: 3."), "{sent}");
+        let wire_id = wire_id_from_answer(&sent);
+        let inbound_id = format!("peer-in:{first_fingerprint}:{wire_id}");
+        let (row_text, work) = wait_for_prepared_attachment_row(&second, &inbound_id).await;
+        assert!(row_text.contains("media from peer"), "{row_text}");
+        let model = crate::util::ModelText::from_json(&work["parts"][0]["model"])
+            .expect("prepared model segments");
+        let plain = model.plain();
+        assert_eq!(
+            plain.matches("[Saved audio:").count(),
+            2,
+            "both the audio and the voice attachment are saved: {plain}"
+        );
+        assert!(plain.contains("[Saved video:"), "{plain}");
+        assert!(plain.contains("media from peer"), "{plain}");
+        assert!(
+            !plain.contains(&audio_path.display().to_string())
+                && !plain.contains(&video_path.display().to_string())
+                && !plain.contains(&voice_path.display().to_string()),
+            "the sender's marker paths are replaced by the enriched attachments: {plain}"
+        );
+        assert!(
+            model.segments().iter().any(|segment| {
+                segment.trust == crate::util::model_text::Trust::Untrusted
+                    && segment.text.contains("media from peer")
+            }),
+            "peer text reaches the model as untrusted segments"
+        );
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[test]
+    fn outgoing_dir_liveness_keeps_queued_rows_until_the_library_no_longer_carries_them() {
+        let now = chrono::Utc::now();
+        let recent = (now - chrono::Duration::days(29)).to_rfc3339();
+        let stale = (now - chrono::Duration::days(31)).to_rfc3339();
+        let cutoff = (now - chrono::Duration::days(30)).to_rfc3339();
+        let row =
+            |id: &str, wire: Option<&str>, state: &str, created_at: &str| store::OutgoingRow {
+                id: id.to_string(),
+                envelope_id: wire.map(str::to_string),
+                state: state.to_string(),
+                created_at: created_at.to_string(),
+                settled_at: None,
+            };
+        let rows = vec![
+            row("queued-pending", Some("wire-pending"), "queued", &stale),
+            row("queued-unlinked-recent", None, "queued", &recent),
+            row("queued-unlinked-stale", None, "queued", &stale),
+            row("queued-delivered", Some("wire-gone"), "queued", &stale),
+            row("failed", Some("wire-pending"), "failed", &stale),
+        ];
+        let pending: HashSet<String> = ["wire-pending".to_string()].into_iter().collect();
+        let (live, known) = outgoing_dir_liveness(rows, &pending, &cutoff);
+        assert!(live.contains("queued-pending"));
+        assert!(live.contains("queued-unlinked-recent"));
+        assert!(!live.contains("queued-unlinked-stale"));
+        assert!(!live.contains("queued-delivered"));
+        assert!(!live.contains("failed"));
+        assert_eq!(known.len(), 5);
     }
 
     #[tokio::test]

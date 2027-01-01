@@ -152,6 +152,10 @@ async fn bootstrap_mahbot(
         );
     }
 
+    // Peer attachment rows a crash left mid-preparation are finished before the boot sweep lifts
+    // them or requeues them as plain text.
+    mahbot::recover_peers_inbound().await;
+
     // Boot recovery: the message sweep lifts dead running rows, starts queued code kinds and
     // requeues running rows whose turn is not live.
     mahbot::agent::boot_recovery().await;

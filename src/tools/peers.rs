@@ -1,5 +1,5 @@
 //! Peer-to-peer messaging between the admin assistants of paired MahBot instances: invitation
-//! pairing, the «переписка» right, text messages, peer descriptions and the beacon address. One
+//! pairing, the «переписка» right, messages, peer descriptions and the beacon address. One
 //! implementation backs this tool and `mahbot peers` alike ([`crate::peers::api`]); the whole
 //! field reference is `reference/peers.md`, served by the shared `reference` tool.
 
@@ -94,8 +94,9 @@ fn build_schema() -> serde_json::Value {
                  of communication."
             ),
             "text": string_property(
-                "(send) The message text — text only, up to 4 MiB; no attachments are accepted \
-                 or sent."
+                "(send) The message text — any `[IMAGE:…]`/`[AUDIO:…]`/`[VIDEO:…]`/`[VOICE:…]`/\
+                 `[FILE:…]` markers in it are resolved and sent as real attachments (the same rules \
+                 as to the owner) and stripped from the text; up to 4 MiB of text."
             ),
             "invitation": string_property(
                 "(accept) The whole `mahbot-invite:…` token the other owner sent you."
@@ -201,7 +202,17 @@ impl PeersTool {
             }
             Action::Send => {
                 let text = super::get_str(&args, "text")?;
-                api.send(super::get_str(&args, "peer")?, text).await?
+                let user = crate::agent::tool_user_name();
+                let user = if user.is_empty() {
+                    crate::users::ADMIN_USER_NAME.to_string()
+                } else {
+                    user
+                };
+                let roots =
+                    crate::users::delivery_file_roots(&user, &crate::agent::tool_workspaces())
+                        .await;
+                api.send(super::get_str(&args, "peer")?, text, &roots)
+                    .await?
             }
             Action::Beacon => {
                 let address = super::get_opt_str_strict(&args, "address")?;
@@ -247,7 +258,15 @@ mod tests {
         }
         assert!(
             schema["properties"].get("attachments").is_none(),
-            "the peers tool carries text only and declares no attachment argument"
+            "the peers tool carries attachments through text markers and declares no attachment \
+             argument"
+        );
+        assert!(
+            schema["properties"]["text"]["description"]
+                .as_str()
+                .is_some_and(|description| description.contains("[IMAGE:…]")
+                    && description.contains("[FILE:…]")),
+            "the text description names the attachment markers"
         );
     }
 

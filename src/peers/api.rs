@@ -3,15 +3,20 @@
 
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{MAX_BODY_BYTES, Machine, Recovery};
 
+use crate::channels::contract::{MediaMarkerKind, RefusedMarker};
+use crate::channels::markers::{self, UploadTooLarge};
 use crate::db::Connection;
+use crate::util::with_block_in_place;
 
 use super::RIGHT_LABEL;
+use super::attachments;
 use super::engine::{self, PeersEngine};
 use super::pairing;
 use super::rights::{self, MessagingRightState};
@@ -151,7 +156,7 @@ impl Api {
             .await?;
         self.update_messaging_mirror(&row, true, "granted").await;
         Ok(format!(
-            "Granted «{RIGHT_LABEL}» to {} — the peer may send text messages to this machine.",
+            "Granted «{RIGHT_LABEL}» to {} — the peer may send messages and attachments to this machine.",
             row.display()
         ))
     }
@@ -178,7 +183,7 @@ impl Api {
         self.update_messaging_mirror(&row, false, "revoked").await;
         if was_live {
             Ok(format!(
-                "Revoked «{RIGHT_LABEL}» from {} — the peer can no longer send text messages to \
+                "Revoked «{RIGHT_LABEL}» from {} — the peer can no longer send messages or attachments to \
                  this machine. Granting it again re-allows them.",
                 row.display()
             ))
@@ -205,23 +210,61 @@ impl Api {
         }
     }
 
-    /// Send a text message to a paired peer; success means queued for delivery.
-    pub(crate) async fn send(&self, peer: &str, text: &str) -> Result<String> {
+    /// Send a text message and any media-marker attachments to a paired peer; success means
+    /// queued for delivery.
+    pub(crate) async fn send(
+        &self,
+        peer: &str,
+        text: &str,
+        file_roots: &[PathBuf],
+    ) -> Result<String> {
         if text.trim().is_empty() {
             bail!("the message text is empty");
-        }
-        if text.len() > MAX_BODY_BYTES {
-            bail!(
-                "the message is {} bytes; the peer library's text limit is {MAX_BODY_BYTES} bytes",
-                text.len()
-            );
         }
         let row = store::resolve_peer(&self.conn, peer).await?;
         let fingerprint = parse_fingerprint(&row)?;
         let engine = self.require_engine()?;
         let machine = engine.ready_machine()?;
+        let incoming_attachments_error = engine.incoming_attachments_unavailable();
         let reference = format!("{:032x}", rand::random::<u128>());
-        store::insert_outgoing(&self.conn, &reference, text).await?;
+        let root = engine.storage_root().to_path_buf();
+        let parsed = parse_outgoing(text, file_roots, mahbot_peers::peer::MAX_FILE_BYTES);
+        let ParsedOutgoing {
+            text: cleaned_text,
+            attachments: resolved,
+            refusals,
+        } = parsed;
+        if cleaned_text.len() > MAX_BODY_BYTES {
+            return Err(body_limit_error(cleaned_text.len()));
+        }
+        let (copies, refusals) = copy_outgoing(
+            &root,
+            &reference,
+            resolved,
+            refusals,
+            mahbot_peers::peer::MAX_FILE_BYTES,
+        )
+        .await;
+        if cleaned_text.is_empty() && copies.is_empty() {
+            let mut answer = nothing_sent_answer(&row.display(), &refusals);
+            append_incoming_attachments_warning(&mut answer, incoming_attachments_error.as_deref());
+            return Err(anyhow!(answer));
+        }
+        let body = outgoing_body_len(&cleaned_text, &copies);
+        if body > MAX_BODY_BYTES {
+            attachments::remove_outgoing_dir(&root, &reference);
+            return Err(body_limit_error(body));
+        }
+        let stored: Vec<(String, MediaMarkerKind)> = copies
+            .iter()
+            .map(|(path, kind)| (path.to_string_lossy().into_owned(), *kind))
+            .collect();
+        if let Err(error) =
+            store::insert_outgoing(&self.conn, &reference, &cleaned_text, &stored).await
+        {
+            attachments::remove_outgoing_dir(&root, &reference);
+            return Err(error);
+        }
         let sent = {
             let reference_task = reference.clone();
             PeersEngine::run_on_machine(machine, move |machine| {
@@ -244,15 +287,29 @@ impl Api {
                         "the outgoing peer message was queued but its wire id was not recorded"
                     );
                 }
-                Ok(format!(
+                let mut answer = format!(
                     "Message to {} queued for delivery (peer message id {}). Success means queued; \
                      a terminal failure will arrive as a notice.",
                     row.display(),
                     envelope.wire_id()
-                ))
+                );
+                if !copies.is_empty() {
+                    let _ = write!(answer, " Attached files: {}.", copies.len());
+                }
+                append_refusals(
+                    &mut answer,
+                    Some("Refused markers (stripped from the text, not attached):"),
+                    &refusals,
+                );
+                append_incoming_attachments_warning(
+                    &mut answer,
+                    incoming_attachments_error.as_deref(),
+                );
+                Ok(answer)
             }
             Err(error) => {
                 let _ = store::mark_outgoing_failed(&self.conn, &reference).await;
+                attachments::remove_outgoing_dir(&root, &reference);
                 Err(anyhow!("sending to {} failed: {error}", row.display()))
             }
         }
@@ -303,6 +360,209 @@ impl Api {
             None => out.push_str("\npeer listener: not running"),
         }
         Ok(out)
+    }
+}
+
+/// The body the library carries for a send: the cleaned text plus the kinds metadata for the
+/// accepted attachments (refused markers add none).
+fn outgoing_body_len(text: &str, copies: &[(PathBuf, MediaMarkerKind)]) -> usize {
+    let kinds: Vec<MediaMarkerKind> = copies.iter().map(|(_, kind)| *kind).collect();
+    text.len()
+        + attachments::kinds_metadata(&kinds)
+            .as_deref()
+            .map_or(0, str::len)
+}
+
+fn body_limit_error(len: usize) -> anyhow::Error {
+    anyhow!("the message is {len} bytes; the peer library's text limit is {MAX_BODY_BYTES} bytes")
+}
+
+/// The refusal reason for a file that could not be attached: a size limit keeps its own wording,
+/// anything else is generic by source.
+fn attachment_failure_reason(error: &anyhow::Error, remote: bool) -> String {
+    if let Some(too_large) = error
+        .chain()
+        .find_map(|cause| cause.downcast_ref::<UploadTooLarge>())
+    {
+        return too_large.to_string();
+    }
+    if remote {
+        "it could not be fetched.".to_string()
+    } else {
+        "it could not be attached.".to_string()
+    }
+}
+
+/// Why a file of `size` exceeds `max` on its own or together with `total`, if it does.
+fn attachment_limit_reason(size: u64, total: u64, max: u64) -> Option<String> {
+    if size > max {
+        return Some(UploadTooLarge { size, max }.to_string());
+    }
+    let combined = total.saturating_add(size);
+    (combined > max).then(|| {
+        format!(
+            "the message's attachments together are {} MB, larger than the {} MB limit.",
+            combined.div_ceil(1024 * 1024),
+            markers::mb(max)
+        )
+    })
+}
+
+/// Copy or fetch one resolved attachment into `dir`, refusing it when its source fails or the
+/// message's aggregate attachment budget would be exceeded. `total` is updated on success.
+async fn attach_outgoing(
+    dir: &Path,
+    attachment: &markers::MarkerAttachment,
+    total: &mut u64,
+    max_bytes: u64,
+) -> std::result::Result<PathBuf, String> {
+    let target = attachment.target.as_str();
+    let remote = crate::channels::contract::is_http_url(target);
+    if !remote
+        && let Ok(metadata) = std::fs::metadata(target)
+        && metadata.is_file()
+        && let Some(reason) = attachment_limit_reason(metadata.len(), *total, max_bytes)
+    {
+        return Err(reason);
+    }
+    let attached = if remote {
+        let name = attachments::remote_file_name(target);
+        attachments::fetch_into(target, dir, &name).await
+    } else {
+        let name = Path::new(target)
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .map_or_else(|| "file".to_string(), attachments::safe_attachment_name);
+        attachments::copy_into(Path::new(target), dir, &name).await
+    };
+    let path = attached.map_err(|error| attachment_failure_reason(&error, remote))?;
+    let size = tokio::fs::metadata(&path).await.map_or(0, |m| m.len());
+    if let Some(reason) = attachment_limit_reason(size, *total, max_bytes) {
+        let _ = tokio::fs::remove_file(&path).await;
+        return Err(reason);
+    }
+    *total = total.saturating_add(size);
+    Ok(path)
+}
+
+/// Why peer attachments could not be taken at all on this machine.
+const ATTACHMENTS_UNAVAILABLE: &str = "peer attachments are unavailable on this machine.";
+
+/// Refuse every resolved marker with the same reason, quoting each marker as it was written.
+fn unavailable_refusals(
+    resolved: impl IntoIterator<Item = markers::MarkerAttachment>,
+) -> Vec<RefusedMarker> {
+    resolved
+        .into_iter()
+        .map(|attachment| RefusedMarker::new(attachment.marker, ATTACHMENTS_UNAVAILABLE))
+        .collect()
+}
+
+/// What parsing one outgoing send's markers produced, before any file is copied or fetched.
+struct ParsedOutgoing {
+    text: String,
+    attachments: Vec<markers::MarkerAttachment>,
+    refusals: Vec<RefusedMarker>,
+}
+
+/// Resolve `text`'s media markers into the attachment targets and refusals without copying or
+/// fetching any file; file markers still resolve and inspect their source paths, so the caller can
+/// check the body limit before paying for a copy or fetch.
+fn parse_outgoing(text: &str, file_roots: &[PathBuf], max_bytes: u64) -> ParsedOutgoing {
+    let parsed = with_block_in_place(|| {
+        markers::parse_attachment_markers(
+            crate::channels::product::operations(),
+            crate::channels::product::staging(),
+            text,
+            file_roots,
+            max_bytes,
+        )
+    });
+    // A text-only send keeps its text exactly as written; the trim applies only when a marker
+    // was actually resolved or refused.
+    ParsedOutgoing {
+        text: if parsed.changed {
+            parsed.text
+        } else {
+            text.to_string()
+        },
+        attachments: parsed.attachments,
+        refusals: parsed.refusals,
+    }
+}
+
+/// Copy or fetch the resolved attachment targets into the durable outgoing directory; a failed
+/// copy or an unavailable directory becomes a refusal and the rest continue. No HTTP transport
+/// limit applies: every file and the aggregate are bounded by the peer library's own limit.
+async fn copy_outgoing(
+    root: &Path,
+    reference: &str,
+    resolved: Vec<markers::MarkerAttachment>,
+    mut refusals: Vec<RefusedMarker>,
+    max_bytes: u64,
+) -> (Vec<(PathBuf, MediaMarkerKind)>, Vec<RefusedMarker>) {
+    let mut copies: Vec<(PathBuf, MediaMarkerKind)> = Vec::new();
+    if resolved.is_empty() {
+        return (copies, refusals);
+    }
+    match attachments::create_outgoing_dir(root, reference) {
+        Ok(dir) => {
+            let mut total = 0_u64;
+            for attachment in resolved {
+                match attach_outgoing(&dir, &attachment, &mut total, max_bytes).await {
+                    Ok(path) => copies.push((path, attachment.kind)),
+                    Err(reason) => {
+                        refusals.push(RefusedMarker::new(attachment.marker, reason));
+                    }
+                }
+            }
+            if copies.is_empty() {
+                attachments::remove_outgoing_dir(root, reference);
+            }
+        }
+        Err(error) => {
+            tracing::debug!(
+                reference,
+                error = %error,
+                "creating the outgoing peer attachment directory failed"
+            );
+            refusals.extend(unavailable_refusals(resolved));
+        }
+    }
+    (copies, refusals)
+}
+
+/// Append one `- marker: reason` line per refused marker, under `header` when given.
+fn append_refusals(answer: &mut String, header: Option<&str>, refusals: &[RefusedMarker]) {
+    if refusals.is_empty() {
+        return;
+    }
+    if let Some(header) = header {
+        let _ = write!(answer, "\n{header}");
+    }
+    for refusal in refusals {
+        let _ = write!(answer, "\n- {}: {}", refusal.marker, refusal.reason);
+    }
+}
+
+/// The answer when every marker was refused and the message leaves no text or attachment to send.
+fn nothing_sent_answer(peer: &str, refusals: &[RefusedMarker]) -> String {
+    let mut answer = format!(
+        "Nothing was sent to {peer}: every attachment marker was refused and no text is left."
+    );
+    append_refusals(&mut answer, None, refusals);
+    answer
+}
+
+/// Tell the assistant when this machine cannot receive peer attachments, while outgoing sends
+/// keep working.
+fn append_incoming_attachments_warning(answer: &mut String, error: Option<&str>) {
+    if let Some(error) = error {
+        let _ = write!(
+            answer,
+            "\nWarning: incoming peer attachments are unavailable on this machine ({error}); \
+             peers' files will be refused. Text messages still work."
+        );
     }
 }
 
@@ -427,6 +687,19 @@ mod tests {
         assert!(validate_beacon_url(&format!("https://mahbot.com/{}", "a".repeat(2100))).is_err());
     }
 
+    #[test]
+    fn the_incoming_attachments_warning_names_the_outage() {
+        let mut answer = "queued".to_string();
+        append_incoming_attachments_warning(&mut answer, None);
+        assert_eq!(answer, "queued");
+        append_incoming_attachments_warning(&mut answer, Some("the directory was blocked"));
+        assert!(
+            answer.contains("incoming peer attachments are unavailable"),
+            "{answer}"
+        );
+        assert!(answer.contains("the directory was blocked"), "{answer}");
+    }
+
     #[tokio::test]
     async fn describe_and_list_read_product_rows_without_the_listener() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
@@ -464,5 +737,408 @@ mod tests {
             .to_string();
         assert!(error.starts_with("peers unavailable:"), "{error}");
         assert_eq!(error.matches("peers unavailable").count(), 1, "{error}");
+    }
+
+    #[test]
+    fn accepted_attachment_kinds_count_toward_the_body_limit_but_refused_markers_do_not() {
+        let metadata = attachments::kinds_metadata(&[MediaMarkerKind::File]).expect("metadata");
+        let text = "x".repeat(MAX_BODY_BYTES - metadata.len() + 1);
+        assert!(outgoing_body_len(&text, &[]) <= MAX_BODY_BYTES);
+        assert!(
+            outgoing_body_len(&text, &[(PathBuf::from("f"), MediaMarkerKind::File)])
+                > MAX_BODY_BYTES
+        );
+    }
+
+    fn workspace_fixture(files: &[(&str, &[u8])]) -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::TempDir::new().expect("workspace dir");
+        for (file, bytes) in files {
+            std::fs::write(dir.path().join(file), bytes).expect("write workspace file");
+        }
+        let path = dir.path().to_path_buf();
+        (dir, path)
+    }
+
+    async fn resolve_with(
+        root: &Path,
+        reference: &str,
+        text: &str,
+        roots: &[PathBuf],
+        max_bytes: u64,
+    ) -> (String, Vec<(PathBuf, MediaMarkerKind)>, Vec<RefusedMarker>) {
+        let parsed = parse_outgoing(text, roots, max_bytes);
+        let (attachments, refusals) = copy_outgoing(
+            root,
+            reference,
+            parsed.attachments,
+            parsed.refusals,
+            max_bytes,
+        )
+        .await;
+        (parsed.text, attachments, refusals)
+    }
+
+    async fn resolve_for(
+        root: &Path,
+        reference: &str,
+        text: &str,
+        ws: PathBuf,
+    ) -> (String, Vec<(PathBuf, MediaMarkerKind)>, Vec<RefusedMarker>) {
+        resolve_with(
+            root,
+            reference,
+            text,
+            std::slice::from_ref(&ws),
+            mahbot_peers::peer::MAX_FILE_BYTES,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn resolve_outgoing_copies_every_kind_under_sanitized_names_with_kinds_metadata() {
+        let root = tempfile::TempDir::new().expect("peer root");
+        let png = crate::util::test::solid_png(2, 2);
+        let (_ws, ws) = workspace_fixture(&[
+            ("photo.png", png.as_slice()),
+            ("sound.mp3", b"audio bytes"),
+            ("clip.mp4", b"video bytes"),
+            ("note.ogg", b"voice bytes"),
+            ("report.txt", b"file bytes"),
+        ]);
+        let text = "[IMAGE:photo.png][AUDIO:sound.mp3][VIDEO:clip.mp4][VOICE:note.ogg]\
+                    [FILE:report.txt] caption";
+        let reference = "ref-multi";
+        let (cleaned, files, refusals) =
+            resolve_for(root.path(), reference, text, ws.clone()).await;
+        let kinds = [
+            MediaMarkerKind::Image,
+            MediaMarkerKind::Audio,
+            MediaMarkerKind::Video,
+            MediaMarkerKind::Voice,
+            MediaMarkerKind::File,
+        ];
+        assert_eq!(cleaned, "caption");
+        assert!(refusals.is_empty(), "{refusals:?}");
+        assert_eq!(
+            files.iter().map(|(_, kind)| *kind).collect::<Vec<_>>(),
+            kinds.to_vec()
+        );
+        let dir = attachments::outgoing_dir(root.path(), reference);
+        for (path, _) in &files {
+            assert!(
+                path.starts_with(&dir),
+                "{} not under {}",
+                path.display(),
+                dir.display()
+            );
+            assert!(path.exists(), "{} missing", path.display());
+        }
+        let names: Vec<String> = files
+            .iter()
+            .map(|(path, _)| {
+                path.file_name()
+                    .and_then(std::ffi::OsStr::to_str)
+                    .expect("name")
+                    .to_string()
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                "photo.png".to_string(),
+                "sound.mp3".to_string(),
+                "clip.mp4".to_string(),
+                "note.ogg".to_string(),
+                "report.txt".to_string()
+            ]
+        );
+        let metadata = attachments::kinds_metadata(&kinds);
+        assert_eq!(
+            attachments::parse_kinds(metadata.as_deref(), 5),
+            kinds.to_vec()
+        );
+    }
+
+    #[tokio::test]
+    async fn resolve_outgoing_refuses_missing_and_outside_root_file_markers_and_keeps_the_text() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let outside = workspace_fixture(&[("secret.txt", b"secret")]);
+        let (_ws, ws) = workspace_fixture(&[("ok.txt", b"ok")]);
+        let reference = "ref-missing";
+        let (cleaned, files, refusals) = resolve_for(
+            root.path(),
+            reference,
+            "before [FILE:missing.txt] after",
+            ws.clone(),
+        )
+        .await;
+        assert!(cleaned.contains("before"), "{cleaned}");
+        assert!(cleaned.contains("after"), "{cleaned}");
+        assert!(!cleaned.contains("missing.txt"), "{cleaned}");
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(refusals[0].marker.contains("missing.txt"));
+        assert_eq!(refusals[0].reason, "file not found.");
+        assert!(!attachments::outgoing_dir(root.path(), reference).exists());
+
+        let reference = "ref-outside";
+        let text = format!("[FILE:{}] inside", outside.1.join("secret.txt").display());
+        let (cleaned, files, refusals) =
+            resolve_for(root.path(), reference, &text, ws.clone()).await;
+        assert_eq!(cleaned, "inside");
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].reason, "it is outside your workspace.");
+        assert!(!attachments::outgoing_dir(root.path(), reference).exists());
+    }
+
+    #[tokio::test]
+    async fn markers_only_message_where_nothing_resolved_leaves_nothing_to_queue() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let (_ws, ws) = workspace_fixture(&[("ok.txt", b"ok")]);
+        let reference = "ref-nothing";
+        let (cleaned, files, refusals) =
+            resolve_for(root.path(), reference, "[FILE:missing.txt]", ws.clone()).await;
+        assert!(cleaned.is_empty());
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 1);
+        assert!(!attachments::outgoing_dir(root.path(), reference).exists());
+        let answer = nothing_sent_answer("Peer", &refusals);
+        assert!(
+            answer.starts_with(
+                "Nothing was sent to Peer: every attachment marker was refused and no text is left."
+            ),
+            "{answer}"
+        );
+        assert!(
+            answer.contains("- [FILE:missing.txt]: file not found."),
+            "{answer}"
+        );
+    }
+
+    #[tokio::test]
+    async fn attachments_only_text_is_allowed() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let (_ws, ws) = workspace_fixture(&[("ok.txt", b"ok")]);
+        let reference = "ref-attachment-only";
+        let (cleaned, files, refusals) =
+            resolve_for(root.path(), reference, "[FILE:ok.txt]", ws.clone()).await;
+        assert!(cleaned.is_empty());
+        assert_eq!(files.len(), 1);
+        assert!(refusals.is_empty());
+        assert!(attachments::outgoing_dir(root.path(), reference).exists());
+    }
+
+    #[tokio::test]
+    async fn resolve_outgoing_collapses_duplicate_markers() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let (_ws, ws) = workspace_fixture(&[("ok.txt", b"ok")]);
+        let reference = "ref-duplicate";
+        let (cleaned, files, refusals) = resolve_for(
+            root.path(),
+            reference,
+            "[FILE:ok.txt][FILE:ok.txt][FILE:./ok.txt] caption",
+            ws.clone(),
+        )
+        .await;
+        assert_eq!(cleaned, "caption");
+        assert_eq!(files.len(), 1);
+        assert!(refusals.is_empty());
+        let kinds: Vec<_> = files.iter().map(|(_, kind)| *kind).collect();
+        assert_eq!(
+            attachments::kinds_metadata(&kinds).as_deref(),
+            Some(r#"{"kinds":["file"]}"#)
+        );
+    }
+
+    #[tokio::test]
+    async fn downstream_refusals_quote_markers_as_written_not_resolved_paths() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let png = crate::util::test::solid_png(2, 2);
+        let (_ws, ws) = workspace_fixture(&[("photo.png", png.as_slice()), ("ok.txt", b"ok")]);
+        std::fs::create_dir_all(root.path().join("peers")).expect("create peers dir");
+        std::fs::write(root.path().join("peers").join("outgoing"), b"blocked")
+            .expect("block the outgoing directory");
+        for text in ["[FILE:ok.txt] kept", "[IMAGE:./photo.png] kept"] {
+            let expected = text.split_once(" kept").expect("marker text").0;
+            let reference = format!("ref-written-{}", crate::generate_id());
+            let (_, files, refusals) = resolve_with(
+                root.path(),
+                &reference,
+                text,
+                std::slice::from_ref(&ws),
+                mahbot_peers::peer::MAX_FILE_BYTES,
+            )
+            .await;
+            assert!(files.is_empty());
+            assert_eq!(refusals.len(), 1, "{refusals:?}");
+            assert_eq!(
+                refusals[0].marker, expected,
+                "a downstream refusal keeps the marker as written"
+            );
+        }
+        let fresh = tempfile::TempDir::new().expect("fresh peer root");
+        let reference = "ref-written-limit";
+        let (_, files, refusals) = resolve_with(
+            fresh.path(),
+            reference,
+            "[FILE:ok.txt] kept",
+            std::slice::from_ref(&ws),
+            1,
+        )
+        .await;
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert_eq!(refusals[0].marker, "[FILE:ok.txt]");
+        assert!(
+            refusals[0].reason.starts_with("it is "),
+            "{}",
+            refusals[0].reason
+        );
+    }
+
+    #[tokio::test]
+    async fn a_marker_with_brackets_and_spaces_stores_a_marker_safe_name() {
+        let root = tempfile::TempDir::new().expect("peer root");
+        let (_ws, ws) = workspace_fixture(&[("my file[1.txt", b"payload")]);
+        let reference = "ref-weird";
+        let (cleaned, files, refusals) = resolve_for(
+            root.path(),
+            reference,
+            "[FILE:my file[1.txt] done",
+            ws.clone(),
+        )
+        .await;
+        assert_eq!(cleaned, "done");
+        assert_eq!(files.len(), 1);
+        assert!(refusals.is_empty());
+        let name = files[0]
+            .0
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .expect("name");
+        assert_eq!(name, "my file_1.txt");
+        assert!(!name.contains(['[', ']', '\n', '/', '\\', ':']));
+        assert!(mahbot_peers::peer::FolderPath::new(name).is_ok(), "{name}");
+    }
+
+    #[tokio::test]
+    async fn text_only_sends_keep_their_whitespace_and_literal_markers_exactly() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let (_ws, ws) = workspace_fixture(&[("ok.txt", b"ok")]);
+        for text in ["  spaced text  ", "  see [IMAGE:path] prose  "] {
+            let reference = format!("ref-{}", crate::generate_id());
+            let (cleaned, files, refusals) = resolve_with(
+                root.path(),
+                &reference,
+                text,
+                &[ws.clone()],
+                mahbot_peers::peer::MAX_FILE_BYTES,
+            )
+            .await;
+            assert_eq!(cleaned, text);
+            assert!(files.is_empty());
+            assert!(refusals.is_empty());
+            assert!(!attachments::outgoing_dir(root.path(), &reference).exists());
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_outgoing_refuses_aggregate_and_single_files_beyond_the_attachment_limit() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let png = crate::util::test::solid_png(2, 2);
+        let (_ws, ws) = workspace_fixture(&[
+            ("a.bin", b"123456"),
+            ("b.bin", b"abcdef"),
+            ("photo1.png", png.as_slice()),
+            ("photo2.png", png.as_slice()),
+        ]);
+        let reference = "ref-aggregate";
+        let (cleaned, files, refusals) = resolve_with(
+            root.path(),
+            reference,
+            "[FILE:a.bin][FILE:b.bin] caption",
+            &[ws.clone()],
+            10,
+        )
+        .await;
+        assert_eq!(cleaned, "caption");
+        assert_eq!(files.len(), 1);
+        assert_eq!(refusals.len(), 1, "{refusals:?}");
+        assert!(
+            refusals[0].reason.contains("attachments together are"),
+            "{}",
+            refusals[0].reason
+        );
+
+        let limit = png.len() as u64 - 1;
+        let reference = "ref-all-rejected";
+        let (cleaned, files, refusals) = resolve_with(
+            root.path(),
+            reference,
+            "[IMAGE:photo1.png][IMAGE:photo2.png]",
+            &[ws],
+            limit,
+        )
+        .await;
+        assert!(cleaned.is_empty());
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 2, "{refusals:?}");
+        for refusal in &refusals {
+            assert!(refusal.reason.starts_with("it is "), "{}", refusal.reason);
+        }
+        assert!(!attachments::outgoing_dir(root.path(), reference).exists());
+    }
+
+    #[tokio::test]
+    async fn resolve_outgoing_turns_an_unavailable_or_failed_copy_into_refusals_and_keeps_text() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let root = tempfile::TempDir::new().expect("peer root");
+        let (_ws, ws) = workspace_fixture(&[("ok.txt", b"ok")]);
+        std::fs::create_dir_all(root.path().join("peers")).expect("create peers dir");
+        std::fs::write(root.path().join("peers").join("outgoing"), b"blocked")
+            .expect("block the outgoing directory");
+        let reference = "ref-blocked";
+        let (cleaned, files, refusals) = resolve_for(
+            root.path(),
+            reference,
+            "[FILE:ok.txt] still sent",
+            ws.clone(),
+        )
+        .await;
+        assert_eq!(cleaned, "still sent");
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(
+            refusals[0].reason,
+            "peer attachments are unavailable on this machine."
+        );
+        assert!(!attachments::outgoing_dir(root.path(), reference).exists());
+
+        let fresh = tempfile::TempDir::new().expect("fresh peer root");
+        let reference = "ref-remote-failed";
+        let (cleaned, files, refusals) = resolve_with(
+            fresh.path(),
+            reference,
+            "keep [IMAGE:http://127.0.0.1:1/none.png]",
+            &[],
+            mahbot_peers::peer::MAX_FILE_BYTES,
+        )
+        .await;
+        assert_eq!(cleaned, "keep");
+        assert!(files.is_empty());
+        assert_eq!(refusals.len(), 1);
+        assert_eq!(refusals[0].reason, "it could not be fetched.");
+        assert!(
+            !attachments::outgoing_dir(fresh.path(), reference).exists(),
+            "a failed copy leaves no outgoing directory"
+        );
     }
 }

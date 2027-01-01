@@ -1,6 +1,7 @@
 //! Peer-to-peer messaging between mahbot instances: the admin assistants of two paired instances
-//! exchange text through the `mahbot-peers` library, with the product owning storage, the beacon
-//! fetch, pairing notices, rights and the delivery of incoming messages to the admin assistant.
+//! exchange messages (with attachments) through the `mahbot-peers` library, with the product owning
+//! storage, the beacon fetch, pairing notices, rights and the delivery of incoming messages to the
+//! admin assistant.
 //!
 //! The library's synchronous callbacks are driven by a dedicated database worker thread
 //! ([`bridge`]); the product's async database connection is never held behind a library call.
@@ -9,8 +10,10 @@
 
 pub(crate) mod addresses;
 pub(crate) mod api;
+pub(crate) mod attachments;
 pub(crate) mod bridge;
 pub(crate) mod engine;
+pub(crate) mod inbound;
 pub(crate) mod pairing;
 pub(crate) mod rights;
 pub(crate) mod store;
@@ -28,6 +31,21 @@ pub(crate) const RIGHT_LABEL: &str = "переписка";
 /// The stable local binding label every pair on this machine uses; the owner-given peer name is
 /// product-side and separate.
 pub(crate) const PAIR_BINDING_LABEL: &str = "mahbot";
+
+/// Re-drive any peer attachment preparation a crash left `running`, before the boot sweep can
+/// requeue those rows as plain text.
+pub(crate) async fn recover_pending_inbound() {
+    let Some(store) = store::PEERS.get() else {
+        return;
+    };
+    let Ok(handle) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    let wake = Wake::silent(handle);
+    if let Err(error) = inbound::recover_pending(&store.conn, &wake).await {
+        tracing::warn!(%error, "recovering unfinished incoming peer attachments failed");
+    }
+}
 
 /// The peer's local name and description carried in an external message frame.
 pub(crate) struct PeerFrameInfo {
@@ -76,6 +94,15 @@ impl Wake {
         }
     }
 
+    /// A wake handle that only carries the runtime: boot-time recovery queues rows, and the boot
+    /// sweep wakes every queued conversation afterwards.
+    pub(crate) fn silent(service: tokio::runtime::Handle) -> Self {
+        Self {
+            service,
+            deliver: std::sync::Arc::new(|_| {}),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn recording(
         service: tokio::runtime::Handle,
@@ -90,6 +117,11 @@ impl Wake {
                     .push(conversation.to_string());
             }),
         }
+    }
+
+    /// The service runtime handle, so preparation work spawns where waking does.
+    pub(crate) fn handle(&self) -> tokio::runtime::Handle {
+        self.service.clone()
     }
 
     /// Wake one conversation on the service runtime.
@@ -107,6 +139,56 @@ impl Wake {
             self.wake(&conversation);
         }
     }
+}
+
+/// A wake handle recording every conversation it wakes, for tests.
+#[cfg(test)]
+pub(crate) fn recording_wake() -> (Wake, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let recorded = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let wake = Wake::recording(tokio::runtime::Handle::current(), recorded.clone());
+    (wake, recorded)
+}
+
+/// Wait until `recorded` has at least `expected` wakes.
+#[cfg(test)]
+pub(crate) async fn wait_for_wakes(
+    recorded: &std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    expected: usize,
+) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+    loop {
+        if recorded
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
+            >= expected
+        {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "timed out waiting for wakes"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
+
+/// Every staged copy of `name` under the staging root, for tests.
+#[cfg(test)]
+pub(crate) fn staged_files_named(name: &str) -> Vec<std::path::PathBuf> {
+    let mut found = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(crate::staging::root()) {
+        for entry in entries.flatten() {
+            if let Ok(inner) = std::fs::read_dir(entry.path()) {
+                for file in inner.flatten() {
+                    if file.file_name().to_string_lossy() == name {
+                        found.push(file.path());
+                    }
+                }
+            }
+        }
+    }
+    found
 }
 
 #[cfg(test)]

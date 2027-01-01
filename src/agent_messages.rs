@@ -83,6 +83,19 @@ impl Status {
     }
 }
 
+/// The `work` key of a row whose content is still being prepared out of band: the row is held
+/// `running` with safe placeholder text and becomes `queued` only when preparation settles it.
+/// Generic row transitions (re-queue, fail, complete) leave such a row alone.
+pub(crate) const PREPARING_WORK_KEY: &str = "preparing";
+
+/// Whether `row` is held `running` while its content is still being prepared.
+#[must_use]
+pub(crate) fn awaits_preparation(row: &AgentMessage) -> bool {
+    row.work
+        .as_ref()
+        .is_some_and(|work| work.get(PREPARING_WORK_KEY).is_some())
+}
+
 /// One row of `messages`.
 #[derive(Debug, Clone)]
 pub(crate) struct AgentMessage {
@@ -307,9 +320,10 @@ pub(crate) struct NewMessage {
     pub work: Option<Value>,
     pub inbound_id: Option<String>,
     pub reply_to: Option<i64>,
-    /// Written terminal at once (`done`, `finished_at` = the write time) instead of `queued`: a
-    /// row to the user is never work the loop takes.
-    pub terminal: bool,
+    /// The status the row is written with: `queued` by default, `done` for a row to the user
+    /// written terminal at once (`finished_at` = the write time), or `running` for a row the
+    /// caller prepares before queueing it.
+    pub status: Status,
 }
 
 impl NewMessage {
@@ -332,7 +346,7 @@ impl NewMessage {
             work: None,
             inbound_id: None,
             reply_to: None,
-            terminal: false,
+            status: Status::Queued,
         }
     }
     #[must_use]
@@ -381,8 +395,14 @@ impl NewMessage {
         self
     }
     #[must_use]
+    pub(crate) fn status(mut self, status: Status) -> Self {
+        self.status = status;
+        self
+    }
+
+    #[must_use]
     pub(crate) fn terminal(mut self) -> Self {
-        self.terminal = true;
+        self.status = Status::Done;
         self
     }
 }
@@ -480,11 +500,8 @@ pub(crate) async fn insert_tx(tx: &TxGuard<'_>, msg: &NewMessage) -> Result<Opti
         .map(serde_json::to_string)
         .transpose()
         .context("serialize messages.work")?;
-    let (status, finished_at) = if msg.terminal {
-        ("done", Some(now.as_str()))
-    } else {
-        ("queued", None)
-    };
+    let status = msg.status.as_str();
+    let finished_at = msg.status.is_terminal().then_some(now.as_str());
     let inserted = tx
         .execute_one(
             "INSERT INTO messages \
@@ -551,7 +568,7 @@ pub(crate) async fn send(msg: NewMessage) -> Result<Option<i64>> {
         Box::pin(async move { insert_tx(tx, &msg).await })
     })
     .await?;
-    if id.is_some() && !msg.terminal && sender_user(&msg.addressee).is_none() {
+    if id.is_some() && !msg.status.is_terminal() && sender_user(&msg.addressee).is_none() {
         wake(&msg.addressee);
     }
     Ok(id)
@@ -938,13 +955,17 @@ async fn requeue_running_where(addressee: &str, workspace: Option<&str>) -> Resu
         Box::pin(async move {
             let rows = tx
                 .query(
-                    "UPDATE messages SET status = 'queued', resumed = 1, updated_at = ?1, \
-                         failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
-                     WHERE addressee = ?2 AND status = 'running' \
-                       AND (?3 IS NULL OR workspace = ?3 OR (workspace = '' AND EXISTS ( \
-                         SELECT 1 FROM conversations c \
-                         WHERE c.id = messages.addressee AND c.workspace = ?3))) \
-                     RETURNING id",
+                    &format!(
+                        "UPDATE messages SET status = 'queued', resumed = 1, updated_at = ?1, \
+                             failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
+                         WHERE addressee = ?2 AND status = 'running' \
+                           AND (?3 IS NULL OR workspace = ?3 OR (workspace = '' AND EXISTS ( \
+                             SELECT 1 FROM conversations c \
+                             WHERE c.id = messages.addressee AND c.workspace = ?3))) \
+                           AND (work IS NULL \
+                                OR json_extract(work, '$.{PREPARING_WORK_KEY}') IS NULL) \
+                         RETURNING id"
+                    ),
                     params![db::now().as_str(), addressee.as_str(), workspace.as_deref()],
                 )
                 .await?;
@@ -1738,6 +1759,25 @@ enum RowDelivery {
     },
 }
 
+/// The workspace keys whose folders anchor a turn's outbound media markers: the conversation's
+/// own folder first when non-empty, then every non-empty unique workspace in order.
+pub(crate) fn turn_media_workspaces<'a>(
+    conversation: &Conversation,
+    workspaces: impl IntoIterator<Item = &'a str>,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let folder = conversation.folder();
+    if !folder.is_empty() {
+        keys.push(folder);
+    }
+    for workspace in workspaces {
+        if !workspace.is_empty() && !keys.iter().any(|known| known == workspace) {
+            keys.push(workspace.to_string());
+        }
+    }
+    keys
+}
+
 /// Complete a turn: transform each `running` row's answer by its own schema, then in one
 /// transaction settle every `running` row of `addressee`, write the turn's deliveries, and return
 /// them to perform after commit.
@@ -1755,7 +1795,11 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
     let conversation = conversations::get(conn, addressee).await?.ok_or_else(|| {
         anyhow::anyhow!("completing a turn for unknown conversation '{addressee}'")
     })?;
-    let running = running_for(conn, addressee).await?;
+    let running: Vec<AgentMessage> = running_for(conn, addressee)
+        .await?
+        .into_iter()
+        .filter(|row| !awaits_preparation(row))
+        .collect();
     if running.is_empty() {
         return Ok(Vec::new());
     }
@@ -2043,17 +2087,12 @@ pub(crate) async fn complete_turn(addressee: &str, result: TurnResult) -> Result
 
             // The workspace keys whose folders anchor the turn's outbound media markers: the
             // conversation's own folder first, then every settled row's workspace.
-            let mut turn_workspaces = Vec::new();
-            let folder = conv_ref.folder();
-            if !folder.is_empty() {
-                turn_workspaces.push(folder);
-            }
-            for settled_row in &settled_now {
-                let workspace = &settled_row.row.workspace;
-                if !workspace.is_empty() && !turn_workspaces.contains(workspace) {
-                    turn_workspaces.push(workspace.clone());
-                }
-            }
+            let turn_workspaces = turn_media_workspaces(
+                conv_ref,
+                settled_now
+                    .iter()
+                    .map(|settled_row| settled_row.row.workspace.as_str()),
+            );
             for delivery in &mut deliveries {
                 delivery.workspaces.clone_from(&turn_workspaces);
             }
@@ -2402,6 +2441,11 @@ pub(crate) async fn sweep() -> Result<()> {
     let mut to_requeue: Vec<(i64, String)> = Vec::new();
     let mut to_fail: Vec<AgentMessage> = Vec::new();
     for row in &running {
+        // A row still held for preparation is settled by its preparation (or by boot recovery at
+        // startup), never by the dead-row sweep.
+        if awaits_preparation(row) {
+            continue;
+        }
         if crate::agent::conversation_loop::is_live(&row.addressee) {
             continue;
         }
@@ -2944,24 +2988,70 @@ pub(crate) async fn has_unfinished_ordered(conn: &Connection, conversation: &str
     Ok(!rows.is_empty())
 }
 
+/// Queue a `running` row whose content was prepared out of band (a channel enrichment): set its
+/// text and `work` and move it to `queued` (CAS: a row no longer `running` is left alone), touching
+/// its conversation when it changed.
+pub(crate) async fn queue_prepared_row_tx(
+    tx: &TxGuard<'_>,
+    id: i64,
+    text: &str,
+    work: Option<&str>,
+) -> Result<bool> {
+    let changed = tx
+        .execute(
+            "UPDATE messages SET text = ?1, work = ?2, status = 'queued', updated_at = ?3 \
+             WHERE id = ?4 AND status = 'running'",
+            params![text, work, db::now().as_str(), id],
+        )
+        .await?;
+    if changed > 0 {
+        touch_addressee_tx(tx, id).await?;
+    }
+    Ok(changed > 0)
+}
+
+/// What a failure does to the row's `work` column.
+#[derive(Clone, Copy)]
+enum FailureWork {
+    Keep,
+    Clear,
+}
+
 /// Fail a row that is still unfinished (CAS: a row already settled keeps its status).
 pub(crate) async fn fail_row_tx(tx: &TxGuard<'_>, id: i64, reason: &str) -> Result<bool> {
-    set_failed_tx(tx, id, reason, "'queued', 'running'").await
+    set_failed_tx(tx, id, reason, "'queued', 'running'", FailureWork::Keep).await
+}
+
+/// Fail a `running` row whose content was still being prepared: unlike [`fail_row_tx`] it clears
+/// its preparation `work`, since the row keeps nothing of the placeholder.
+pub(crate) async fn fail_preparing_row_tx(tx: &TxGuard<'_>, id: i64, reason: &str) -> Result<bool> {
+    set_failed_tx(tx, id, reason, "'running'", FailureWork::Clear).await
 }
 
 /// Fail a `done` row whose answer could not be accepted (a verdict that failed to parse, a
 /// discovery answer that could not be stored). A row that is not `done` is left alone.
 pub(crate) async fn fail_done_row_tx(tx: &TxGuard<'_>, id: i64, reason: &str) -> Result<bool> {
-    set_failed_tx(tx, id, reason, "'done'").await
+    set_failed_tx(tx, id, reason, "'done'", FailureWork::Keep).await
 }
 
 /// CAS one row from `from` statuses to `failed`, touching its conversation when it changed.
-async fn set_failed_tx(tx: &TxGuard<'_>, id: i64, reason: &str, from: &str) -> Result<bool> {
+/// `work` says whether the failure clears the row's preparation `work`.
+async fn set_failed_tx(
+    tx: &TxGuard<'_>,
+    id: i64,
+    reason: &str,
+    from: &str,
+    work: FailureWork,
+) -> Result<bool> {
+    let work_set = match work {
+        FailureWork::Keep => "",
+        FailureWork::Clear => ", work = NULL",
+    };
     let now = db::now();
     let sql = format!(
         "UPDATE messages \
          SET status = 'failed', reason = ?1, updated_at = ?2, finished_at = ?2, \
-             failure_class = NULL, failure_attempts = NULL, failure_error = NULL \
+             failure_class = NULL, failure_attempts = NULL, failure_error = NULL{work_set} \
          WHERE id = ?3 AND status IN ({from})"
     );
     let changed = tx.execute(&sql, params![reason, now.as_str(), id]).await?;
@@ -3506,6 +3596,75 @@ mod tests {
             "a planned requeue marks the rows resumed without spending an attempt"
         );
 
+        remove_conversation(&conv.id).await;
+    }
+
+    #[tokio::test]
+    async fn preparing_rows_are_left_alone_by_requeue_and_completion_until_settled() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let conv = create_conversation(
+            Kind::Assistant,
+            &format!("prep_account_{}", crate::generate_id()),
+            "",
+        )
+        .await;
+        let for_preparing = || {
+            NewMessage::new(conv.id.clone(), "peer:aa", "safe text")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone())
+                .work(Some(serde_json::json!({
+                    PREPARING_WORK_KEY: { "staging_dir": "peer" }
+                })))
+                .status(Status::Running)
+        };
+        let preparing = insert_message(for_preparing()).await;
+        let to_fail = insert_message(for_preparing()).await;
+        let normal = insert_message(
+            NewMessage::new(conv.id.clone(), "user:alice", "run")
+                .request(true)
+                .workspace("ws")
+                .account(conv.account.clone()),
+        )
+        .await;
+        let drained = drain(&conv.id).await.expect("drain");
+        assert_eq!(drained.len(), 1);
+        assert_eq!(drained[0].id, normal);
+        assert_eq!(
+            requeue_running(&conv.id).await.expect("requeue"),
+            vec![normal],
+            "a preparing row is not requeued"
+        );
+        drain(&conv.id).await.expect("drain again");
+        complete_turn(&conv.id, TurnResult::answered("done"))
+            .await
+            .expect("complete turn");
+        let conn = &crate::session::store().conn;
+        for id in [preparing, to_fail] {
+            let row = get(conn, id).await.expect("get").expect("row");
+            assert_eq!(row.status, Status::Running, "a preparing row stays running");
+        }
+        let queued = crate::db::write_tx(conn, move |tx| {
+            Box::pin(
+                async move { queue_prepared_row_tx(tx, preparing, "prepared text", None).await },
+            )
+        })
+        .await
+        .expect("queue prepared row");
+        assert!(queued);
+        let row = get(conn, preparing).await.expect("get").expect("row");
+        assert_eq!(row.status, Status::Queued);
+        assert_eq!(row.text, "prepared text");
+        assert!(row.work.is_none());
+        let failed = crate::db::write_tx(conn, move |tx| {
+            Box::pin(async move { fail_preparing_row_tx(tx, to_fail, "lost").await })
+        })
+        .await
+        .expect("fail preparing row");
+        assert!(failed);
+        let row = get(conn, to_fail).await.expect("get").expect("row");
+        assert_eq!(row.status, Status::Failed);
+        assert!(row.work.is_none());
         remove_conversation(&conv.id).await;
     }
 

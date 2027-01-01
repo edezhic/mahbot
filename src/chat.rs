@@ -904,20 +904,11 @@ pub(crate) async fn send_chat(args: &SendRequest) -> Result<SendResult> {
             .attachments
             .iter()
             .map(|attachment| {
-                let token = attachment.kind.marker().token();
-                format!("[{token}:{}]", attachment.path.display())
+                crate::channels::markers::marker_text(attachment.kind.marker(), &attachment.path)
             })
             .collect::<Vec<_>>()
             .join("\n");
-        let blocks: Vec<&str> = [
-            (!markers.is_empty()).then_some(markers.as_str()),
-            (!part.text.is_empty()).then_some(part.text.as_str()),
-        ]
-        .into_iter()
-        .flatten()
-        .filter(|block| !block.is_empty())
-        .collect();
-        let raw = blocks.join("\n\n");
+        let raw = crate::channels::markers::compose_raw_text(&markers, &part.text);
         if raw.trim().is_empty() {
             continue;
         }
@@ -934,21 +925,10 @@ pub(crate) async fn send_chat(args: &SendRequest) -> Result<SendResult> {
         }
         msg.attachment_dirs = dirs;
         let enriched = crate::channels::enrich_message(&mut msg, Some(workspace.as_path())).await;
-        let display_enriched = msg
-            .display_content
-            .clone()
-            .unwrap_or_else(|| msg.content.clone());
-        let display = if display_enriched == raw {
-            raw.clone()
-        } else {
-            crate::util::strip_data_uris(&display_enriched)
-        };
         pending_notices.extend(enriched.notices);
         created_copies.extend(enriched.created);
-        incoming_parts.push(
-            crate::channels::prepare_part(&mut msg, &raw, display, &mut links, enriched.model)
-                .await,
-        );
+        incoming_parts
+            .push(crate::channels::enriched_part(&mut msg, &raw, enriched.model, &mut links).await);
     }
     anyhow::ensure!(!incoming_parts.is_empty(), "the message is empty");
     let content = raw_parts

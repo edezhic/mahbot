@@ -182,6 +182,18 @@ pub fn file_name_or_path(path: &str) -> &str {
         .unwrap_or(path)
 }
 
+/// The last path segment of `url` when it parses and its path names one, so a saved download
+/// falls back to a constant when the address names no file.
+#[must_use]
+pub fn url_last_segment(url: &str) -> Option<String> {
+    let parsed = url::Url::parse(url).ok()?;
+    parsed
+        .path_segments()?
+        .next_back()
+        .filter(|segment| !segment.is_empty())
+        .map(str::to_string)
+}
+
 /// `NFD(toCasefold(NFD(name)))`: the full fold (`ß` = `ss`) and canonical decomposition, so
 /// composed and decomposed accents are one key.
 #[must_use]
@@ -409,6 +421,24 @@ mod tests {
         assert!(!is_http_url("data:image/png;base64,AAAA"));
         assert!(!is_http_url("https:/example.com"));
         assert_eq!(strip_http_scheme("ftp://example.com"), None);
+    }
+
+    #[test]
+    fn url_last_segment_names_a_file_or_none() {
+        assert_eq!(
+            url_last_segment("https://example.com/files/photo.png").as_deref(),
+            Some("photo.png")
+        );
+        assert_eq!(
+            url_last_segment("https://example.com/files/photo.png?size=large").as_deref(),
+            Some("photo.png")
+        );
+        assert_eq!(
+            url_last_segment("https://example.com/files/"),
+            None,
+            "a trailing slash names no file"
+        );
+        assert_eq!(url_last_segment("not a url"), None);
     }
 
     /// A lossy rewrite would name a *different* path: a verbatim drive form with one invalid byte.
