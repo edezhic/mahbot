@@ -76,7 +76,7 @@ Usage:
   mahbot peers <operation> [flags]
                          Pair with another owner's MahBot instance and message its
                          assistant — invite, accept, confirm, decline, unlock, list,
-                         describe, grant or revoke «переписка», send messages, and show
+                         describe, grant or revoke the messaging right, send messages, and show
                          or change the beacon address; 'mahbot peers reference' lists
                          every action and field
   mahbot edit <operation> [flags]
@@ -1332,7 +1332,7 @@ pub(crate) const FAMILIES: &[Family] = &[
         reference: Some("reference/peers.md"),
         purpose: "Pair with another owner's MahBot instance and message its assistant — \
          invite, accept, confirm, decline, unlock, list, describe, grant or revoke \
-         «переписка», send messages, and show or change the beacon address",
+         the messaging right, send messages, and show or change the beacon address",
         surface: Surface::Operations(&[
             operation(
                 "invite",
@@ -1363,8 +1363,8 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "list",
-                "List every paired peer — name, fingerprint, description, «переписка» and \
-                 connection state",
+                "List every paired peer — name, fingerprint, description, messaging and \
+                 connection state, and, when connected, the route (direct or via the beacon)",
                 &[],
             ),
             operation(
@@ -1374,12 +1374,13 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "grant",
-                "Grant «переписка» to a peer — the only right",
+                "Grant the messaging right to a peer — the only right",
                 &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
             ),
             operation(
                 "revoke",
-                "Revoke «переписка» from a peer; granting it again re-allows messages and attachments",
+                "Revoke the messaging right from a peer; granting it again re-allows messages and \
+                 attachments",
                 &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
             ),
             operation(
@@ -1441,7 +1442,7 @@ const PEERS_INVITATION_FLAG: Flag = flag(
 const PEERS_RIGHT_FLAG: Flag = flag(
     "right",
     FlagKind::Value,
-    "The right to grant or revoke; optional — the only value is «переписка»",
+    "The right to grant or revoke; optional — the only value is `messaging`",
 );
 
 const PEERS_ADDRESS_FLAG: Flag = flag(

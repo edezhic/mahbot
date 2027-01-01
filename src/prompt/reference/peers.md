@@ -4,7 +4,7 @@ Peers are other MahBot instances run by other owners. Each paired peer has a loc
 free-text description kept on this machine (the two sides need not use the same name); the
 description tells you who the peer is, what device it runs on and the boundaries of communication,
 and is an instruction to you rather than a programmatic restriction. The one right in this version
-is «переписка»: it lets the peer send this machine messages — text and attachments.
+is `messaging`: it lets the peer send this machine messages — text and attachments.
 
 The admin Assistant is the only holder of this tool; guests and custom roles never see it, and it
 cannot be armed as an automation check. `mahbot peers` exposes the same actions from a terminal,
@@ -34,15 +34,15 @@ with `_` written `-` in the operation and field flags (`mahbot peers describe --
 
 ## Peers and rights
 
-- `list` — every paired peer: name, fingerprint, description, «переписка» on/off, connection
-  state.
+- `list` — every paired peer: name, fingerprint, description, messaging on/off, connection state,
+  and for a peer with a live connection its route: direct, or via the beacon.
 - `describe` (fields: `peer`, `name`, `description`) — set or change the local name (short, unique
   on this machine) and/or the free-text description. Renaming never re-pairs and never loses the
   rights or state. After pairing the assistant asks the owner for the first name and description.
-- `grant` (fields: `peer`, `right` optional) — grant «переписка» to the peer. `right` may be
-  omitted; the only value is «переписка».
-- `revoke` (fields: `peer`, `right` optional) — revoke «переписка»: the peer can no longer send
-  messages or attachments to this machine; granting it again re-allows them.
+- `grant` (fields: `peer`, `right` optional) — grant the messaging right to the peer. `right` may
+  be omitted; the only value is `messaging`.
+- `revoke` (fields: `peer`, `right` optional) — revoke the messaging right: the peer can no
+  longer send messages or attachments to this machine; granting it again re-allows them.
 
 ## Sending
 
@@ -52,9 +52,9 @@ with `_` written `-` in the operation and field flags (`mahbot peers describe --
   sent as attachments, and their markers are removed from the text. A marker that cannot be
   attached is stripped and left out while the rest still goes, and the result names it; when no
   text is left and nothing was attached, nothing is queued. Success means queued for delivery; a
-  terminal failure (for example the peer revoked «переписка» on their side, or an attached file
-  failed on the way) arrives later as a notice, and the owner decides whether to resend. Text up
-  to 4 MiB; attached files follow the peer library's own limits.
+  terminal failure (for example the peer revoked the messaging right on their side, or an
+  attached file failed on the way) arrives later as a notice, and the owner decides whether to
+  resend. Text up to 4 MiB; attached files follow the peer library's own limits.
 
 ## Receiving
 

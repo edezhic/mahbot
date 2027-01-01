@@ -24,10 +24,8 @@ pub(crate) mod test_beacon;
 /// answer to the owner is delivered like any owner-facing report while the peer row itself never
 /// appears in the owner's chat (its sender is not the owner).
 pub(crate) const PEER_CHANNEL: &str = "peer";
-/// The library's ASCII identifier for the messaging right; the owner sees [`RIGHT_LABEL`].
+/// The library's ASCII identifier for the messaging right; it is also the visible label.
 pub(crate) const MESSAGING_RIGHT: &str = "messaging";
-/// The visible name of the messaging right.
-pub(crate) const RIGHT_LABEL: &str = "переписка";
 /// The stable local binding label every pair on this machine uses; the owner-given peer name is
 /// product-side and separate.
 pub(crate) const PAIR_BINDING_LABEL: &str = "mahbot";

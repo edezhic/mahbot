@@ -21,7 +21,7 @@ pub(crate) struct PeerRow {
     pub fingerprint: String,
     pub name: Option<String>,
     pub description: String,
-    /// The product-side mirror of the «переписка» right; the library's record is authoritative.
+    /// The product-side mirror of the messaging right; the library's record is authoritative.
     pub messaging: bool,
 }
 
@@ -208,7 +208,7 @@ pub(crate) async fn ensure_peer_row(conn: &Connection, fingerprint: &str) -> Res
     .await
 }
 
-/// Mirror of the «переписка» right after a grant or revoke.
+/// Mirror of the messaging right after a grant or revoke.
 pub(crate) async fn set_peer_messaging(
     conn: &Connection,
     fingerprint: &str,

@@ -1,4 +1,4 @@
-Pairing completed with peer {{peer}}. The «переписка» right is granted on both sides.
+Pairing completed with peer {{peer}}. The messaging right is granted on both sides.
 
 Ask the owner for this peer's local name and a description: who this peer is, what device it runs
 on and the boundaries of communication (tone and scope). The name is this machine's own contact

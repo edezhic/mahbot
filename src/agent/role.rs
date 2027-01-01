@@ -390,8 +390,8 @@ impl Role {
             t.push(Self::from_registry("debug", ToolGrant::Default));
             t.push(Self::from_registry("workspace", ToolGrant::Default));
             t.push(Self::from_registry("say", ToolGrant::Default));
-            // The admin's peer-to-peer messaging surface: pairing and «переписка» with
-            // another owner's assistant.
+            // The admin's peer-to-peer messaging surface: pairing and messaging with another
+            // owner's assistant.
             t.push(Self::from_registry("peers", ToolGrant::Default));
         }
         // The one dispatcher onto the MCP connections: the owner always holds it, a guest only when

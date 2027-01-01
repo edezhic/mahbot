@@ -709,7 +709,7 @@ impl PeersEngine {
         runners.abort_all();
     }
 
-    /// Ensure a paired peer has its product row, the default «переписка» right when it was never
+    /// Ensure a paired peer has its product row, the default messaging right when it was never
     /// granted, and (when `announce_name`) the naming ask when the peer is still unnamed. Runs
     /// once per peer per process (idempotent in the database, so a crash between pairing and this
     /// step is repaired on the next start).
@@ -1447,7 +1447,7 @@ pub(crate) async fn test_engine() -> (Arc<PeersEngine>, tempfile::TempDir) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::peers::RIGHT_LABEL;
+    use crate::peers::MESSAGING_RIGHT;
 
     #[tokio::test]
     async fn an_offline_machine_opens_without_a_beacon_and_reports_pairing_unavailable() {
@@ -1899,14 +1899,15 @@ mod tests {
         )
         .await;
         assert!(
-            first_list.contains(&format!("{RIGHT_LABEL}: on")),
+            first_list.contains(&format!("{MESSAGING_RIGHT}: on")),
             "{first_list}"
         );
         assert!(
-            second_list.contains(&format!("{RIGHT_LABEL}: on")),
+            second_list.contains(&format!("{MESSAGING_RIGHT}: on")),
             "{second_list}"
         );
         assert!(!first_list.contains("stored state only"), "{first_list}");
+        assert!(!first_list.contains("route:"), "{first_list}");
 
         PairedSides {
             first,
@@ -1986,9 +1987,23 @@ mod tests {
             },
         ) = running_paired_sides().await;
 
-        let listed = first_api.list().await.expect("list after describe");
+        let listed = wait_until(
+            "the live route in the list",
+            Duration::from_secs(10),
+            async || {
+                let listed = first_api.list().await.expect("list after describe");
+                (listed.contains("\n  route: direct")
+                    || listed.contains("\n  route: via the beacon"))
+                .then_some(listed)
+            },
+        )
+        .await;
         assert!(listed.contains("Second"), "{listed}");
         assert!(listed.contains("other owner's laptop"), "{listed}");
+        assert!(
+            listed.contains(&format!("{MESSAGING_RIGHT}: on")),
+            "{listed}"
+        );
         let sent = first_api
             .send("Second", "hello over the local beacon", &[])
             .await

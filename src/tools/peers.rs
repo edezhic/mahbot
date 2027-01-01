@@ -1,5 +1,5 @@
 //! Peer-to-peer messaging between the admin assistants of paired MahBot instances: invitation
-//! pairing, the «переписка» right, messages, peer descriptions and the beacon address. One
+//! pairing, the messaging right, messages, peer descriptions and the beacon address. One
 //! implementation backs this tool and `mahbot peers` alike ([`crate::peers::api`]); the whole
 //! field reference is `reference/peers.md`, served by the shared `reference` tool.
 
@@ -103,7 +103,7 @@ fn build_schema() -> serde_json::Value {
             ),
             "right": string_property(
                 "(grant / revoke) The right to grant or revoke; omit it — the only value is \
-                 «переписка»."
+                 `messaging`."
             ),
             "address": string_property(
                 "(beacon) The beacon document URL, or `default` to restore the built-in one; \

@@ -452,6 +452,7 @@ impl Worker {
                 metadata,
                 reply,
             } => {
+                let files = attachments.len();
                 match runtime.block_on(inbound::accept_inbound(
                     &self.conn,
                     &sender,
@@ -464,6 +465,7 @@ impl Worker {
                         let _ = reply.send(true);
                     }
                     Ok(inbound::Accepted::Pending(pending)) => {
+                        tracing::info!(peer = %sender, files, "accepted an incoming peer message");
                         if let Err(error) = self.prepare.send(pending) {
                             tracing::warn!(
                                 peer = %sender,
@@ -641,8 +643,8 @@ async fn outcome_notice_content(
 fn reason_phrase(spelling: &str) -> String {
     match spelling {
         "product" => "the peer's product refused the message".to_string(),
-        "rights" => "the peer's side refused it — the peer may have revoked the «переписка» \
-             (messaging) right on their side"
+        "rights" => "the peer's side refused it — the peer may have revoked the messaging right \
+             on their side"
             .to_string(),
         "not-supplied" => "the peer does not accept messages".to_string(),
         "floor" => "the peer's policy refused the message".to_string(),

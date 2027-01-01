@@ -1,4 +1,4 @@
-//! The peer layer's rights: the «переписка» right (messages and attachments) and the stable local
+//! The peer layer's rights: the messaging right (messages and attachments) and the stable local
 //! pair binding it is granted on.
 
 use anyhow::{Result, anyhow, bail};
@@ -7,26 +7,23 @@ use mahbot_peers::peer::{
     Binding, Label, Machine, Operation, Pair, PersonName, Right, RightName, Rights, RightsConfig,
 };
 
-use super::{MESSAGING_RIGHT, PAIR_BINDING_LABEL, RIGHT_LABEL};
+use super::{MESSAGING_RIGHT, PAIR_BINDING_LABEL};
 
-/// The library's name for the right «переписка».
+/// The library's name for the messaging right.
 pub(crate) fn messaging_right_name() -> Result<RightName> {
     RightName::new(MESSAGING_RIGHT)
         .map_err(|error| anyhow!("cannot name the messaging right: {error}"))
 }
 
-/// Refuse an owner-supplied right selector other than the one declared right — the visible
-/// «переписка» label (messages and attachments) or the library's ASCII identifier, in any case;
-/// `None` means that right.
+/// Refuse an owner-supplied right selector other than the one declared right — `messaging`
+/// (messages and attachments), in any case; `None` means that right.
 pub(crate) fn validate_right_selector(selector: Option<&str>) -> Result<()> {
     if let Some(selector) = selector.map(str::trim).filter(|value| !value.is_empty()) {
         let key = crate::util::caseless_name_key(selector);
-        if key != crate::util::caseless_name_key(RIGHT_LABEL)
-            && key != crate::util::caseless_name_key(MESSAGING_RIGHT)
-        {
+        if key != crate::util::caseless_name_key(MESSAGING_RIGHT) {
             bail!(
-                "unknown right '{selector}' — the only right in this version is «{RIGHT_LABEL}» \
-                 (messages and attachments)"
+                "unknown right '{selector}' — the only right in this version is \
+                 '{MESSAGING_RIGHT}' (messages and attachments)"
             );
         }
     }
@@ -39,24 +36,24 @@ pub(crate) fn owner_person_name() -> Result<PersonName> {
         .map_err(|error| anyhow!("cannot name the owner: {error}"))
 }
 
-/// Grant the «переписка» right to a pair as the owner.
+/// Grant the messaging right to a pair as the owner.
 pub(crate) fn grant_messaging_right(rights: &Rights, pair: &Pair) -> Result<()> {
     let right = messaging_right_name()?;
     let by = owner_person_name()?;
     rights
         .grant(pair, right, by, None)
         .map(|_| ())
-        .map_err(|error| anyhow!("granting «{RIGHT_LABEL}» failed: {error}"))
+        .map_err(|error| anyhow!("granting the messaging right failed: {error}"))
 }
 
-/// Revoke the «переписка» right from a pair as the owner.
+/// Revoke the messaging right from a pair as the owner.
 pub(crate) fn withdraw_messaging_right(rights: &Rights, pair: &Pair) -> Result<()> {
     let right = messaging_right_name()?;
     let by = owner_person_name()?;
     rights
         .withdraw(pair, right, by)
         .map(|_| ())
-        .map_err(|error| anyhow!("revoking «{RIGHT_LABEL}» failed: {error}"))
+        .map_err(|error| anyhow!("revoking the messaging right failed: {error}"))
 }
 
 /// The rights declaration: the one right, guarding both received messages and their attachments.
@@ -93,20 +90,20 @@ pub(crate) fn ensure_bound_pair(rights: &Rights, peer: &Fingerprint) -> Result<P
         .ok_or_else(|| anyhow!("the paired record has no binding"))
 }
 
-/// State of the «переписка» right on a pair.
+/// State of the messaging right on a pair.
 pub(crate) enum MessagingRightState {
     Absent,
     Off,
     Live,
 }
 
-/// Whether the «переписка» right is among these rights.
+/// Whether the messaging right is among these rights.
 pub(crate) fn rights_have_messaging(rows: &[Right]) -> bool {
     rows.iter()
         .any(|right| right.name().as_str() == MESSAGING_RIGHT)
 }
 
-/// Read the pair's «переписка» right: never granted, granted but not live, or live.
+/// Read the pair's messaging right: never granted, granted but not live, or live.
 pub(crate) fn messaging_right_state(rights: &Rights, pair: &Pair) -> Result<MessagingRightState> {
     let rows = rights
         .rights(pair)
@@ -124,7 +121,7 @@ pub(crate) fn messaging_right_state(rights: &Rights, pair: &Pair) -> Result<Mess
     }
 }
 
-/// Whether a paired peer's «переписка» right is live; false when the peer has no binding or no
+/// Whether a paired peer's messaging right is live; false when the peer has no binding or no
 /// live right. A storage or rights read failure is propagated.
 pub(crate) fn peer_messaging_live(machine: &Machine, peer: &Fingerprint) -> Result<bool> {
     let rights = machine.rights();
@@ -145,19 +142,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn validate_right_selector_accepts_the_visible_label_and_identifier_in_any_case() {
-        for selector in [
-            None,
-            Some(""),
-            Some("переписка"),
-            Some("ПЕРЕПИСКА"),
-            Some("messaging"),
-            Some("MESSAGING"),
-        ] {
+    fn validate_right_selector_accepts_the_identifier_in_any_case() {
+        for selector in [None, Some(""), Some("messaging"), Some("MESSAGING")] {
             validate_right_selector(selector)
                 .unwrap_or_else(|error| panic!("{selector:?}: {error}"));
         }
-        assert!(validate_right_selector(Some("переписки")).is_err());
         assert!(validate_right_selector(Some("other")).is_err());
     }
 }

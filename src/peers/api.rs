@@ -8,14 +8,14 @@ use std::sync::Arc;
 
 use anyhow::{Result, anyhow, bail};
 use mahbot_peers::identity::Fingerprint;
-use mahbot_peers::peer::{MAX_BODY_BYTES, Machine, Recovery};
+use mahbot_peers::peer::{MAX_BODY_BYTES, Machine, Recovery, Route};
 
 use crate::channels::contract::{MediaMarkerKind, RefusedMarker};
 use crate::channels::markers::{self, UploadTooLarge};
 use crate::db::Connection;
 use crate::util::with_block_in_place;
 
-use super::RIGHT_LABEL;
+use super::MESSAGING_RIGHT;
 use super::attachments;
 use super::engine::{self, PeersEngine};
 use super::pairing;
@@ -85,7 +85,8 @@ impl Api {
         pairing::unlock(&engine, peer).await
     }
 
-    /// List paired peers: name, fingerprint, description, «переписка» and connection state.
+    /// List paired peers: name, fingerprint, description, messaging and connection state, and a
+    /// live connection's route.
     pub(crate) async fn list(&self) -> Result<String> {
         let peers = store::list_peers(&self.conn).await?;
         if peers.is_empty() {
@@ -98,14 +99,18 @@ impl Api {
         let live = self.live_states().await;
         let mut lines = Vec::with_capacity(peers.len());
         for peer in &peers {
-            let (state, messaging) = peer_list_state(peer, &live);
-            lines.push(format!(
-                "{} — {}\n  description: {}\n  rights: {RIGHT_LABEL}: {}\n  state: {state}",
+            let (state, messaging, route) = peer_list_state(peer, &live);
+            let mut block = format!(
+                "{} — {}\n  description: {}\n  rights: {MESSAGING_RIGHT}: {}\n  state: {state}",
                 peer.display(),
                 peer.fingerprint,
                 peer.description_text(),
                 if messaging { "on" } else { "off" }
-            ));
+            );
+            if let Some(route) = route {
+                let _ = write!(block, "\n  route: {route}");
+            }
+            lines.push(block);
         }
         Ok(lines.join("\n"))
     }
@@ -141,7 +146,7 @@ impl Api {
         ))
     }
 
-    /// Grant «переписка» to a paired peer.
+    /// Grant the messaging right to a paired peer.
     pub(crate) async fn grant(&self, peer: &str, right: Option<&str>) -> Result<String> {
         rights::validate_right_selector(right)?;
         let row = store::resolve_peer(&self.conn, peer).await?;
@@ -156,12 +161,12 @@ impl Api {
             .await?;
         self.update_messaging_mirror(&row, true, "granted").await;
         Ok(format!(
-            "Granted «{RIGHT_LABEL}» to {} — the peer may send messages and attachments to this machine.",
+            "Granted the messaging right to {} — the peer may send messages and attachments to this machine.",
             row.display()
         ))
     }
 
-    /// Revoke «переписка» from a paired peer.
+    /// Revoke the messaging right from a paired peer.
     pub(crate) async fn revoke(&self, peer: &str, right: Option<&str>) -> Result<String> {
         rights::validate_right_selector(right)?;
         let row = store::resolve_peer(&self.conn, peer).await?;
@@ -183,19 +188,19 @@ impl Api {
         self.update_messaging_mirror(&row, false, "revoked").await;
         if was_live {
             Ok(format!(
-                "Revoked «{RIGHT_LABEL}» from {} — the peer can no longer send messages or attachments to \
-                 this machine. Granting it again re-allows them.",
+                "Revoked the messaging right from {} — the peer can no longer send messages or \
+                 attachments to this machine. Granting it again re-allows them.",
                 row.display()
             ))
         } else {
             Ok(format!(
-                "«{RIGHT_LABEL}» was already off for {}.",
+                "The messaging right was already off for {}.",
                 row.display()
             ))
         }
     }
 
-    /// Update the product-side mirror of the «переписка» right after the library already changed
+    /// Update the product-side mirror of the messaging right after the library already changed
     /// it: a failed mirror write is logged, not reported as failure of the already-applied change.
     async fn update_messaging_mirror(&self, row: &PeerRow, messaging: bool, change: &str) {
         if let Err(error) = store::set_peer_messaging(&self.conn, &row.fingerprint, messaging).await
@@ -204,7 +209,7 @@ impl Api {
                 peer = %row.fingerprint,
                 error = %error,
                 change,
-                "the «{RIGHT_LABEL}» right was changed in the peer library but its local mirror \
+                "the messaging right was changed in the peer library but its local mirror \
                  was not updated"
             );
         }
@@ -566,29 +571,35 @@ fn append_incoming_attachments_warning(answer: &mut String, error: Option<&str>)
     }
 }
 
-/// One paired peer's library-reported state.
+/// One paired peer's library-reported state and live route.
 struct LivePeer {
     state: String,
     messaging: bool,
+    route: Option<&'static str>,
 }
 
-/// One peer's `(state, messaging)` for the list: its live state when the listener reports it,
-/// the stored mirror and a reason otherwise.
+/// One peer's `(state, messaging, route)` for the list: its live state when the listener reports
+/// it, the stored mirror and no route otherwise.
 fn peer_list_state(
     peer: &PeerRow,
     live: &Result<HashMap<String, LivePeer>, String>,
-) -> (String, bool) {
+) -> (String, bool, Option<&'static str>) {
     match live {
         Ok(states) => states.get(&peer.fingerprint).map_or_else(
             || {
                 (
                     "not in the peer listener's paired set — stored state only".to_string(),
                     peer.messaging,
+                    None,
                 )
             },
-            |found| (found.state.clone(), found.messaging),
+            |found| (found.state.clone(), found.messaging, found.route),
         ),
-        Err(reason) => (format!("{reason} — stored state only"), peer.messaging),
+        Err(reason) => (
+            format!("{reason} — stored state only"),
+            peer.messaging,
+            None,
+        ),
     }
 }
 
@@ -598,18 +609,18 @@ async fn collect_live_states(machine: Arc<Machine>) -> Result<HashMap<String, Li
         let state = machine.state();
         for paired in state.peers {
             let fingerprint = paired.peer.to_string();
-            let state_text = match machine.peer(&paired.peer) {
+            let (state_text, route) = match machine.peer(&paired.peer) {
                 Ok(peer) => match peer.state() {
                     Some(peer_state) => {
                         let mut text = recovery_label(&peer_state.recovery);
                         if let Some(trouble) = &paired.trouble {
                             let _ = write!(text, "; trouble: {trouble}");
                         }
-                        text
+                        (text, route_label(peer_state.route))
                     }
-                    None => "stopped".to_string(),
+                    None => ("stopped".to_string(), None),
                 },
-                Err(refusal) => format!("unavailable: {refusal}"),
+                Err(refusal) => (format!("unavailable: {refusal}"), None),
             };
             let messaging = rights::peer_messaging_live(&machine, &paired.peer)?;
             live.insert(
@@ -617,6 +628,7 @@ async fn collect_live_states(machine: Arc<Machine>) -> Result<HashMap<String, Li
                 LivePeer {
                     state: state_text,
                     messaging,
+                    route,
                 },
             );
         }
@@ -624,6 +636,15 @@ async fn collect_live_states(machine: Arc<Machine>) -> Result<HashMap<String, Li
     })
     .await
     .map_err(|error| anyhow!("the peer state task failed: {error}"))?
+}
+
+/// The visible label of a live connection's route; `None` when there is no live route.
+fn route_label(route: Option<Route>) -> Option<&'static str> {
+    match route? {
+        Route::Direct => Some("direct"),
+        Route::Beacon => Some("via the beacon"),
+        _ => None,
+    }
 }
 
 fn recovery_label(recovery: &Recovery) -> String {
@@ -688,6 +709,13 @@ mod tests {
     }
 
     #[test]
+    fn route_labels_show_the_live_route_only() {
+        assert_eq!(route_label(Some(Route::Direct)), Some("direct"));
+        assert_eq!(route_label(Some(Route::Beacon)), Some("via the beacon"));
+        assert_eq!(route_label(None), None);
+    }
+
+    #[test]
     fn the_incoming_attachments_warning_names_the_outage() {
         let mut answer = "queued".to_string();
         append_incoming_attachments_warning(&mut answer, None);
@@ -715,8 +743,9 @@ mod tests {
         assert!(answer.contains("Alice"), "{answer}");
         let listed = api.list().await.expect("list");
         assert!(listed.contains("Alice"), "{listed}");
-        assert!(listed.contains(RIGHT_LABEL), "{listed}");
+        assert!(listed.contains("rights: messaging: "), "{listed}");
         assert!(listed.contains("peers unavailable"), "{listed}");
+        assert!(!listed.contains("route:"), "{listed}");
         assert!(api.describe("nobody", Some("x"), None).await.is_err());
         api.conn
             .execute(
