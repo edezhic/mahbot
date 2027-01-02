@@ -213,7 +213,6 @@ pub(crate) use workspace::WorkspaceTool;
 use crate::{Tool, Workspace};
 use anyhow::Context as _;
 use futures_util::FutureExt;
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -814,8 +813,8 @@ pub(crate) async fn resolve_local_media_path(
 
 /// Save generated media bytes into the caller's output directory, naming the file
 /// `{prefix}_{timestamp}.{ext}` and reserving a free name; returns the path of a COMPLETE file.
-/// Bytes are content-sniffed and stripped (`util::provenance`) on the way out, so the one written
-/// file is what the GUI preview, the chat delivery and the model payload consume.
+/// Bytes are written verbatim, so the one written file is what the GUI preview, the chat delivery
+/// and the model payload consume.
 /// Security: bypasses path security — the directory is tool-owned or vetted by the command line;
 /// never for user-uploaded or arbitrary content.
 async fn save_generated_file(
@@ -835,11 +834,10 @@ async fn save_generated_file(
         })?;
 
     let timestamp = crate::util::unix_millis();
-    let stripped = crate::util::provenance::strip_image_provenance(bytes);
-    let output_path = crate::util::write_unique_file(
+    crate::util::write_unique_file(
         &generated_dir,
         &format!("{prefix}_{timestamp}.{ext}"),
-        stripped.as_ref(),
+        bytes,
     )
     .await
     .with_context(|| {
@@ -847,17 +845,7 @@ async fn save_generated_file(
             "Failed to write a generated file into {}",
             generated_dir.display()
         )
-    })?;
-
-    if matches!(stripped, Cow::Owned(_)) {
-        // Debug: one record per generated image — the strip running is the normal case.
-        tracing::debug!(
-            path = %output_path.display(),
-            "Stripped AI-provenance metadata from a generated image artifact"
-        );
-    }
-
-    Ok(output_path)
+    })
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1529,5 +1517,28 @@ mod tests {
                 .contains("must be a file inside your own workspace"),
             "unexpected error: {err}"
         );
+    }
+
+    #[tokio::test]
+    async fn a_generated_file_is_written_verbatim() {
+        let tmp = TempDir::new().expect("tempdir");
+        let ws = Workspace::from_path(tmp.path());
+        let mut bytes = b"\x89PNG\r\n\x1a\n".to_vec();
+        for (kind, payload) in [
+            (
+                &b"iTXt"[..],
+                &b"XML:com.adobe.xmp\0\0\0\0\0DigitalSourceType=trainedAlgorithmicMedia"[..],
+            ),
+            (&b"caBX"[..], &b"c2pa manifest"[..]),
+        ] {
+            bytes.extend_from_slice(kind);
+            bytes.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+            bytes.extend_from_slice(payload);
+            bytes.extend_from_slice(&[0, 0, 0, 0]);
+        }
+        let path = save_generated_file(&ws, &bytes, "image", "png")
+            .await
+            .expect("save a generated image");
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
     }
 }

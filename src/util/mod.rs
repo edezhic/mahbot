@@ -20,7 +20,6 @@ pub(crate) mod model_text;
 pub(crate) mod owner_path;
 #[cfg(any(target_os = "linux", windows))]
 pub(crate) mod proc_table;
-pub(crate) mod provenance;
 #[cfg(windows)]
 pub(crate) mod registry;
 #[cfg(test)]
