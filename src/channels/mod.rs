@@ -10,6 +10,7 @@ pub mod composition;
 pub mod contract;
 mod enrichment;
 pub mod lifecycle;
+pub(crate) mod marker_rule;
 pub(crate) mod marker_scan;
 pub(crate) mod markers;
 pub mod product;
@@ -352,7 +353,8 @@ pub async fn notify_bindings(
                 continue;
             }
         };
-        let message = SendMessage::new(content.clone(), recipient);
+        let message = SendMessage::new(content.clone(), recipient)
+            .confined(!crate::users::marker_admin(user_name));
         match deliver(channel.as_ref(), &message).await {
             Ok(_) => delivered = true,
             Err(failure) => {
@@ -564,6 +566,13 @@ pub fn restart_owner_of(key: &str) -> anyhow::Result<bool> {
     lifecycle::restart(owner.channel)
 }
 
+/// `text` without its attachment markers (a marker inside code stays as written), trimmed.
+fn strip_markers(text: &str) -> String {
+    marker_rule::map_markers(text, |_| Some(String::new()))
+        .trim()
+        .to_string()
+}
+
 /// Mirror a message typed on a local surface (GUI, voice, chat API) to the account's other
 /// channels as a quote, before enrichment, so the typed text is preserved. Returns the deliveries
 /// the mirror performed, so the caller can record their message ids on the row.
@@ -581,7 +590,7 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) -> Vec<DeliveryRe
     if trimmed.is_empty() {
         return Vec::new();
     }
-    let content = MEDIA_MARKER_RE.replace_all(trimmed, "").trim().to_string();
+    let content = strip_markers(trimmed);
     let quoted = match &message.reply_reference {
         Some(reply) => {
             let header = format!("↩ {}: {}", reply.author, reply.snippet);
@@ -606,7 +615,8 @@ pub async fn mirror_to_user_channels(message: &ChannelMessage) -> Vec<DeliveryRe
 
 /// Deliver `text` to every reachable channel binding of `user`, optionally excluding one channel.
 /// Media markers resolve against the resolved folders of `workspaces` and the user's own personal
-/// workspace. Returns the media markers the transport refused — those of replies that arrived
+/// workspace; the admin side's markers may name any readable regular file, a guest's stay inside
+/// those roots. Returns the media markers the transport refused — those of replies that arrived
 /// (`arrived`) and those of replies whose send failed before the body reached the owner (`lost`) —
 /// and the delivered message ids. The fan-out mechanism behind answers ([`deliver_row`]) and
 /// local-surface mirrors; notices persist through [`post_notice`] and reach the origin channel
@@ -640,7 +650,9 @@ pub(crate) async fn deliver_to_bindings(
         };
         match deliver(
             channel.as_ref(),
-            &SendMessage::new(text, recipient).file_roots(file_roots.clone()),
+            &SendMessage::new(text, recipient)
+                .file_roots(file_roots.clone())
+                .confined(!crate::users::marker_admin(user)),
         )
         .await
         {
@@ -934,22 +946,27 @@ fn inbound_key(intake_ids: &[i64]) -> Option<String> {
 
 /// Turn one channel part's content into plain text and head media references: a local staged
 /// attachment marker becomes a media object and is removed from the text; anything else stays.
+/// Inbound staging keeps its own containment rule — a marker registers only a file the channel
+/// staged for this message.
 async fn split_part_media(part: &ChannelMessage) -> (String, Vec<crate::surface::MediaRef>) {
-    use crate::channels::marker_scan::{self, ClassifiedMedia, MarkerReplacement, Resolved};
+    use crate::channels::contract::media_target::{self, MarkerTarget};
+    use crate::channels::marker_rule;
+    use crate::channels::marker_scan;
     let mut media = Vec::new();
-    let mut removals: Vec<(std::ops::Range<usize>, Resolved<()>)> = Vec::new();
-    for edit in marker_scan::scan_markers(&part.content, &[]) {
-        let MarkerReplacement::Media(ClassifiedMedia::Local { path, kind, name }) =
-            edit.replacement
+    let mut removals: Vec<(std::ops::Range<usize>, marker_scan::Resolved<()>)> = Vec::new();
+    for marker in marker_rule::markers_in_text(&part.content) {
+        let MarkerTarget::Local(path) =
+            media_target::resolve_marker_target(marker.target.trim(), &[])
         else {
             continue;
         };
         if !path.is_file() || !crate::staging::is_staged(&path, &part.attachment_dirs).await {
             continue;
         }
+        let name = crate::util::file_name_or_path(marker.target.trim()).to_string();
         let Ok(reference) = crate::surface::media::register_file(
             &path,
-            crate::surface::MediaKind::from_marker(kind),
+            crate::surface::MediaKind::from_marker(marker.kind),
             Some(&name),
             None,
         )
@@ -957,7 +974,7 @@ async fn split_part_media(part: &ChannelMessage) -> (String, Vec<crate::surface:
         else {
             continue;
         };
-        removals.push((edit.range, Resolved::Text(String::new())));
+        removals.push((marker.range, marker_scan::Resolved::Text(String::new())));
         media.push(reference);
     }
     let (text, _) = marker_scan::apply_edits(&part.content, removals);

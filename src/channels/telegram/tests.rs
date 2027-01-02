@@ -6,6 +6,7 @@
 //! `Recording*` doubles are composed over them.
 
 use super::*;
+use crate::channels::marker_rule::MarkerRule;
 use crate::channels::telegram::commands::control_input;
 use crate::channels::{LocalRelay, RefusedMarker, Staging};
 use crate::intake_ledger::{IntakeLedgerStore, RETENTION_HOURS};
@@ -146,20 +147,23 @@ fn write_test_png(path: &std::path::Path) {
     std::fs::write(path, buf).unwrap();
 }
 
-/// Parse markers with the fixed staging double and cloud transfer limits every marker check below
-/// shares; only the operations, message and roots vary.
+/// Parse markers under the admin rule with cloud transfer limits; only the operations, message and
+/// roots vary.
 fn parse_cloud_markers(
     operations: &dyn crate::channels::Operations,
     message: &str,
     roots: &[PathBuf],
 ) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
-    let parsed = parse_attachment_markers(
-        operations,
-        test_staging(),
-        message,
-        roots,
-        TransferLimits::CLOUD.upload,
-    );
+    parse_cloud_markers_as(operations, message, &MarkerRule::new(true, roots))
+}
+
+/// Parse markers under an explicit rule with cloud transfer limits.
+fn parse_cloud_markers_as(
+    operations: &dyn crate::channels::Operations,
+    message: &str,
+    rule: &MarkerRule,
+) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
+    let parsed = parse_attachment_markers(operations, message, rule, TransferLimits::CLOUD.upload);
     let attachments = parsed
         .attachments
         .into_iter()
@@ -220,9 +224,15 @@ fn parse_attachment_markers_attach_known_targets_and_refuse_the_rest() {
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 2);
     assert_eq!(att[0].kind, TelegramAttachmentKind::Image);
-    assert_eq!(att[0].target, png.to_string_lossy());
+    assert_eq!(
+        att[0].target,
+        canonical_without_verbatim_prefix(&png).to_string_lossy()
+    );
     assert_eq!(att[1].kind, TelegramAttachmentKind::Audio);
-    assert_eq!(att[1].target, ogg.to_string_lossy());
+    assert_eq!(
+        att[1].target,
+        canonical_without_verbatim_prefix(&ogg).to_string_lossy()
+    );
 
     let (cleaned, att, refusals) = parse_cloud_markers(
         test_operations(),
@@ -300,7 +310,7 @@ fn uppercase_http_scheme_markers_are_remote_for_display_and_telegram() {
         AttachmentRoute::FetchThenUpload
     );
 
-    let scanned = crate::channels::marker_scan::scan(marker, &[]);
+    let scanned = crate::channels::marker_scan::scan(marker, MarkerRule::new(true, &[]));
     let display = scanned
         .edits
         .into_iter()
@@ -507,10 +517,10 @@ async fn marker_row_workspaces(
         .collect()
 }
 
-/// `[FILE:...]` is local-only: it resolves against the authorizing workspace roots, carries the
-/// CANONICAL path, and reports every refusal with the marker as written.
+/// The one marker rule: the admin side takes any readable local file (delivering the canonical
+/// path), a guest stays inside its workspace roots, and code-region markers never attach.
 #[test]
-fn parse_file_markers_resolve_within_workspace_roots() {
+fn file_markers_follow_the_one_rule_for_admin_and_guest() {
     let dir = tempfile::tempdir().unwrap();
     let outside = tempfile::tempdir().unwrap();
     let roots = vec![dir.path().to_path_buf()];
@@ -520,10 +530,12 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let pdf = dir.path().join("specs.pdf");
     std::fs::write(&pdf, b"fake-pdf").unwrap();
     let canonical = canonical_without_verbatim_prefix(&pdf);
-    let (cleaned, att, refusals) = parse_cloud_markers(
+    let guest = MarkerRule::new(false, &roots);
+
+    let (cleaned, att, refusals) = parse_cloud_markers_as(
         test_operations(),
         &format!("Here: [FILE:{}]", pdf.display()),
-        &roots,
+        &guest,
     );
     assert_eq!(cleaned, "Here:");
     assert!(refusals.is_empty());
@@ -532,7 +544,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     assert_eq!(att[0].target, canonical.to_string_lossy());
 
     let (cleaned, att, refusals) =
-        parse_cloud_markers(test_operations(), "[FILE:specs.pdf]", &roots);
+        parse_cloud_markers_as(test_operations(), "[FILE:specs.pdf]", &guest);
     assert_eq!(cleaned, "");
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1);
@@ -543,11 +555,10 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     let other = tempfile::tempdir().unwrap();
     let relayed = other.path().join("relayed.pdf");
     std::fs::write(&relayed, b"fake-pdf").unwrap();
-    let (cleaned, att, refusals) = parse_cloud_markers(
-        test_operations(),
-        "[FILE:relayed.pdf]",
-        &[dir.path().to_path_buf(), other.path().to_path_buf()],
-    );
+    let relay_roots = vec![dir.path().to_path_buf(), other.path().to_path_buf()];
+    let relay_guest = MarkerRule::new(false, &relay_roots);
+    let (cleaned, att, refusals) =
+        parse_cloud_markers_as(test_operations(), "[FILE:relayed.pdf]", &relay_guest);
     assert_eq!(cleaned, "");
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 1);
@@ -556,18 +567,25 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         canonical_without_verbatim_prefix(&relayed).to_string_lossy()
     );
 
-    let (cleaned, att, refusals) = parse_cloud_markers(
-        test_operations(),
-        &format!("[FILE:{}]", escape.display()),
-        &roots,
-    );
+    // A guest is confined to its roots; the admin side takes the same outside file.
+    let text = format!("[FILE:{}]", escape.display());
+    let (cleaned, att, refusals) = parse_cloud_markers_as(test_operations(), &text, &guest);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     let outside_marker = format!("[FILE:{}]: it is outside your workspace.", escape.display());
     assert_eq!(refusal_lines(&refusals), vec![outside_marker]);
+    let admin = MarkerRule::new(true, &roots);
+    let (cleaned, att, refusals) = parse_cloud_markers_as(test_operations(), &text, &admin);
+    assert_eq!(cleaned, "");
+    assert_eq!(att.len(), 1);
+    assert!(refusals.is_empty());
+    assert_eq!(
+        att[0].target,
+        canonical_without_verbatim_prefix(&escape).to_string_lossy()
+    );
 
     let (cleaned, att, refusals) =
-        parse_cloud_markers(test_operations(), "[FILE:missing.pdf]", &roots);
+        parse_cloud_markers_as(test_operations(), "[FILE:missing.pdf]", &guest);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -577,10 +595,10 @@ fn parse_file_markers_resolve_within_workspace_roots() {
 
     let sub = dir.path().join("reports");
     std::fs::create_dir(&sub).unwrap();
-    let (_, att, refusals) = parse_cloud_markers(
+    let (_, att, refusals) = parse_cloud_markers_as(
         test_operations(),
         &format!("[FILE:{}]", sub.display()),
-        &roots,
+        &guest,
     );
     assert!(att.is_empty());
     assert_eq!(
@@ -589,7 +607,7 @@ fn parse_file_markers_resolve_within_workspace_roots() {
     );
 
     let (cleaned, att, refusals) =
-        parse_cloud_markers(test_operations(), "[FILE:http://x/y.pdf]", &roots);
+        parse_cloud_markers_as(test_operations(), "[FILE:http://x/y.pdf]", &guest);
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
     assert_eq!(
@@ -597,15 +615,33 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         vec!["[FILE:http://x/y.pdf]: an address is not a local file."]
     );
 
+    // An absolute target needs no root on the admin side; a guest without roots is outside.
     let (cleaned, att, refusals) =
         parse_cloud_markers(test_operations(), &format!("[FILE:{}]", pdf.display()), &[]);
     assert_eq!(cleaned, "");
-    assert!(att.is_empty());
-    let unknown = format!(
-        "[FILE:{}]: the message's workspace is unknown.",
-        pdf.display()
+    assert_eq!(att.len(), 1);
+    assert!(refusals.is_empty());
+    let rootless_guest = MarkerRule::new(false, &[]);
+    let (_, att, refusals) = parse_cloud_markers_as(
+        test_operations(),
+        &format!("[FILE:{}]", pdf.display()),
+        &rootless_guest,
     );
-    assert_eq!(refusal_lines(&refusals), vec![unknown]);
+    assert!(att.is_empty());
+    assert_eq!(
+        refusal_lines(&refusals),
+        vec![format!(
+            "[FILE:{}]: it is outside your workspace.",
+            pdf.display()
+        )]
+    );
+    let (_, att, refusals) =
+        parse_cloud_markers_as(test_operations(), "[FILE:specs.pdf]", &rootless_guest);
+    assert!(att.is_empty());
+    assert_eq!(
+        refusal_lines(&refusals),
+        vec!["[FILE:specs.pdf]: the message's workspace is unknown."]
+    );
 
     let blob = format!("[FILE:data:application/pdf;base64,{}]", "A".repeat(500));
     let (cleaned, att, refusals) = parse_cloud_markers(test_operations(), &blob, &roots);
@@ -615,6 +651,13 @@ fn parse_file_markers_resolve_within_workspace_roots() {
         refusal_lines(&refusals),
         vec!["[FILE]: it carries an inline payload, not a file."]
     );
+
+    // A marker inside a code block is an example, never an attachment.
+    let fenced = format!("```\n[FILE:{}]\n```", pdf.display());
+    let (cleaned, att, refusals) = parse_cloud_markers(test_operations(), &fenced, &roots);
+    assert_eq!(cleaned, fenced);
+    assert!(att.is_empty());
+    assert!(refusals.is_empty());
 }
 
 /// Relative `[IMAGE:…]` and `[FILE:…]` markers resolve inside the authorizing workspace root: the
@@ -641,7 +684,10 @@ fn relative_image_and_file_markers_resolve_within_the_workspace_root() {
     assert!(refusals.is_empty());
     assert_eq!(att.len(), 2);
     assert_eq!(att[0].kind, TelegramAttachmentKind::Image);
-    assert_eq!(att[0].target, image.to_string_lossy());
+    assert_eq!(
+        att[0].target,
+        canonical_without_verbatim_prefix(&image).to_string_lossy()
+    );
     assert_eq!(att[1].kind, TelegramAttachmentKind::Document);
     assert_eq!(
         att[1].target,
@@ -649,8 +695,8 @@ fn relative_image_and_file_markers_resolve_within_the_workspace_root() {
     );
 }
 
-/// A symlink inside the workspace pointing outside it is refused: containment is checked against
-/// the CANONICAL target, so the link cannot smuggle a file out.
+/// A symlink inside the workspace pointing outside it is refused for a guest: containment is
+/// checked against the CANONICAL target, so the link cannot smuggle a file out.
 #[cfg(unix)]
 #[test]
 fn parse_file_markers_refuse_symlink_out_of_workspace() {
@@ -661,10 +707,12 @@ fn parse_file_markers_refuse_symlink_out_of_workspace() {
     let link = dir.path().join("link.txt");
     std::os::unix::fs::symlink(&escape, &link).unwrap();
 
-    let (cleaned, att, refusals) = parse_cloud_markers(
+    let roots = [dir.path().to_path_buf()];
+    let guest = MarkerRule::new(false, &roots);
+    let (cleaned, att, refusals) = parse_cloud_markers_as(
         test_operations(),
         &format!("[FILE:{}]", link.display()),
-        &[dir.path().to_path_buf()],
+        &guest,
     );
     assert_eq!(cleaned, "");
     assert!(att.is_empty());
@@ -715,10 +763,10 @@ async fn a_video_reaches_the_chat_as_one_document_upload() {
     std::fs::write(&clip, b"fake-mov-bytes").unwrap();
 
     telegram
-        .send(&SendMessage::new(
-            format!("[VIDEO:{}]", clip.display()),
-            "42".to_string(),
-        ))
+        .send(
+            &SendMessage::new(format!("[VIDEO:{}]", clip.display()), "42".to_string())
+                .confined(false),
+        )
         .await
         .expect("the video is delivered");
 
@@ -1370,7 +1418,7 @@ fn sanitize_attachment_filename_neutralizes_traversal() {
     );
     assert_eq!(
         sanitize_attachment_filename("C:\\evil\\x.txt", fallback),
-        "C:_evil_x.txt"
+        "C__evil_x.txt"
     );
     assert_eq!(
         sanitize_attachment_filename("a\nb\r\t.txt", fallback),
@@ -3719,7 +3767,7 @@ fn recording_services(
     services
 }
 
-/// The staging rule a marker check needs: lexical containment over the roots it is handed.
+/// The staging double a channel-message check needs: its directory names.
 struct TestStaging;
 
 impl Staging for TestStaging {
@@ -3736,14 +3784,14 @@ impl Staging for TestStaging {
     }
 }
 
-fn test_operations() -> &'static dyn crate::channels::Operations {
-    static OPERATIONS: RecordingOperations = RecordingOperations::SILENT;
-    &OPERATIONS
-}
-
 fn test_staging() -> &'static dyn Staging {
     static STAGING: TestStaging = TestStaging;
     &STAGING
+}
+
+fn test_operations() -> &'static dyn crate::channels::Operations {
+    static OPERATIONS: RecordingOperations = RecordingOperations::SILENT;
+    &OPERATIONS
 }
 
 /// Control commands call the surface operations and format their replies for Telegram: `/board`
@@ -4076,10 +4124,10 @@ async fn outbound_send_reports_the_platform_message_ids() {
     let clip = dir.path().join("clip.mov");
     std::fs::write(&clip, b"fake-mov-bytes").unwrap();
     let outcome = telegram
-        .send(&SendMessage::new(
-            format!("see [VIDEO:{}]", clip.display()),
-            "42".to_string(),
-        ))
+        .send(
+            &SendMessage::new(format!("see [VIDEO:{}]", clip.display()), "42".to_string())
+                .confined(false),
+        )
         .await
         .expect("text and video are delivered");
     assert_eq!(

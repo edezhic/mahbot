@@ -70,6 +70,56 @@ pub fn name_stem(name: &str) -> &str {
     }
 }
 
+/// Characters that break or reorder a line beyond what [`neutralized_name`] maps, as the peer
+/// library's own folder rules refuse them.
+fn reorders_a_line(character: char) -> bool {
+    matches!(
+        character,
+        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
+/// Make `name` safe as one attachment path component within `max_bytes` bytes: marker, frame,
+/// path, line-breaking, reordering and filesystem-reserved characters become `_`, trailing dots
+/// and spaces are dropped, a leading dot gets a `_` prefix, and an over-long name keeps as much of
+/// its extension as fits.
+#[must_use]
+pub fn safe_file_name(name: &str, max_bytes: usize) -> String {
+    let neutralized = neutralized_name(name);
+    let mapped: String = neutralized
+        .chars()
+        .map(|character| {
+            if matches!(character, ':' | '*' | '?' | '"' | '|') || reorders_a_line(character) {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    let mut safe = mapped.trim_end_matches(['.', ' ']).to_string();
+    if safe.is_empty() {
+        safe = "file".to_string();
+    }
+    if safe.starts_with('.') {
+        safe.insert(0, '_');
+    }
+    if safe.len() > max_bytes {
+        let stem = name_stem(&safe);
+        let extension = &safe[stem.len()..];
+        let truncated = truncate_bytes(stem, max_bytes.saturating_sub(extension.len()));
+        safe = if truncated.is_empty() {
+            truncate_bytes(&safe, max_bytes).to_string()
+        } else {
+            format!("{truncated}{extension}")
+        };
+        safe = safe.trim_end_matches(['.', ' ']).to_string();
+        if safe.is_empty() {
+            safe = "file".to_string();
+        }
+    }
+    safe
+}
+
 /// `.ts` and `.mts` are deliberately absent: they are source files here, and a read must not pay a
 /// probe. Each extension's MIME type lives beside it so a declared type and a container agree.
 const VIDEO_TYPES: &[(&str, &str)] = &[

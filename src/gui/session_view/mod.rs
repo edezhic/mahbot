@@ -13,18 +13,21 @@ mod render;
 
 pub(crate) use render::{MAX_TOOL_TOOLTIP_WIDTH, ToolBlockView, tool_block};
 
-/// A transcript body parsed for display: its markdown items and the attachments in body order
-/// (drawn as one block above the text, a file row's click revealing it).
+/// A transcript body parsed for display: its markdown items, the attachments in body order
+/// (drawn as one block above the text, a file row's click revealing it), and the plain-text
+/// rendition a collapsed preview measures without resolving the markers again on the render path.
 pub(crate) struct ParsedBody {
     pub items: Vec<markdown::Item>,
     pub attachments: Vec<media_markers::MediaAttachment>,
+    pub display_text: String,
 }
 
 /// Per-entry markdown parse: Message → content, ToolRound → narration; `None` = nothing to render;
-/// `workspace` roots the marker targets.
+/// `roots` anchor the marker targets and `admin` is the owning account's side of the marker rule.
 pub(crate) fn parse_entry_bodies(
     entries: &[SessionEntry],
-    workspace: Option<&std::path::Path>,
+    roots: &[std::path::PathBuf],
+    admin: bool,
 ) -> Vec<Option<ParsedBody>> {
     entries
         .iter()
@@ -33,8 +36,13 @@ pub(crate) fn parse_entry_bodies(
                 SessionEntry::Message { content, .. } => content.as_deref()?,
                 SessionEntry::ToolRound { narration, .. } => narration.as_deref()?,
             };
-            let (items, attachments) = media_markers::parse_body(display, workspace);
-            Some(ParsedBody { items, attachments })
+            let (items, attachments, display_text) =
+                media_markers::parse_body(display, roots, admin);
+            Some(ParsedBody {
+                items,
+                attachments,
+                display_text,
+            })
         })
         .collect()
 }

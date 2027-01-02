@@ -24,9 +24,8 @@ use crate::channels::contract::{
     DELIVERABLE_IMAGE_EXTENSIONS, DeliveryRef, IntakeJournal, MediaMarkerKind, MenuCommand,
     OutboundHttp, RefusedMarker, RelayMode, ReplyReference, SENDER_HANDLE_UNKNOWN, SendFailure,
     SendMessage, SendOutcome, SenderIdentity, UnwrapPoison, decode_html_entities, escape_html,
-    has_extension, is_http_url, is_video_extension, name_stem, neutralized_name,
-    normalize_reply_text, push_escaped, truncate_bytes, url_last_segment, video_extension,
-    with_block_in_place,
+    has_extension, is_http_url, is_video_extension, normalize_reply_text, push_escaped,
+    safe_file_name, url_last_segment, video_extension, with_block_in_place,
 };
 use crate::channels::markers::{UploadTooLarge, mb, parse_attachment_markers};
 use anyhow::Context;
@@ -819,35 +818,15 @@ fn normalize_video_filename(
 }
 
 /// Make a sender-supplied name safe as one path component under the Telegram temp root: only the
-/// final component survives, and the result fits [`MAX_ATTACHMENT_FILENAME_BYTES`].
+/// final component survives, sanitized by the shared [`safe_file_name`] to
+/// [`MAX_ATTACHMENT_FILENAME_BYTES`].
 fn sanitize_attachment_filename(name: &str, fallback: &str) -> String {
-    let mut cleaned = [name, fallback]
+    let component = [name, fallback]
         .into_iter()
-        .find_map(|name| {
-            // `Path::file_name` yields only a normal component: `None` for `""`, `.`, `..`.
-            let component = Path::new(name).file_name().and_then(|n| n.to_str())?;
-            Some(neutralized_name(component))
-        })
-        .unwrap_or_else(|| "file".to_string());
-    // Prefix before truncating, so the `_` counts toward the budget.
-    if cleaned.starts_with('.') {
-        cleaned.insert(0, '_');
-    }
-    if cleaned.len() > MAX_ATTACHMENT_FILENAME_BYTES {
-        // Split off the extension so truncating the stem never eats it.
-        let stem = name_stem(&cleaned);
-        let ext = &cleaned[stem.len()..];
-        let truncated = truncate_bytes(
-            stem,
-            MAX_ATTACHMENT_FILENAME_BYTES.saturating_sub(ext.len()),
-        );
-        cleaned = if truncated.is_empty() {
-            truncate_bytes(cleaned.as_str(), MAX_ATTACHMENT_FILENAME_BYTES).to_string()
-        } else {
-            format!("{truncated}{ext}")
-        };
-    }
-    cleaned
+        // `Path::file_name` yields only a normal component: `None` for `""`, `.`, `..`.
+        .find_map(|name| Path::new(name).file_name().and_then(|n| n.to_str()))
+        .unwrap_or("file");
+    safe_file_name(component, MAX_ATTACHMENT_FILENAME_BYTES)
 }
 
 /// Reduce a `getFile` extension to ASCII alphanumerics: it reaches the filename, where separators
@@ -1746,14 +1725,13 @@ impl TelegramChannel {
     fn resolve_attachments(
         &self,
         content: &str,
-        file_roots: &[PathBuf],
+        rule: crate::channels::marker_rule::MarkerRule<'_>,
     ) -> (String, Vec<TelegramAttachment>, Vec<RefusedMarker>) {
         let parsed = with_block_in_place(|| {
             parse_attachment_markers(
                 self.services.operations.as_ref(),
-                self.services.staging.as_ref(),
                 content,
-                file_roots,
+                &rule,
                 self.limits().upload,
             )
         });
@@ -3749,8 +3727,13 @@ impl Channel for TelegramChannel {
             };
         }
 
-        let (text_without_markers, attachments, refusals) =
-            self.resolve_attachments(content, &message.file_roots);
+        let (text_without_markers, attachments, refusals) = self.resolve_attachments(
+            content,
+            crate::channels::marker_rule::MarkerRule::new(
+                !message.confine_to_roots,
+                &message.file_roots,
+            ),
+        );
 
         // A refused marker leaves nothing in the delivered body — the conversation that wrote it is
         // told instead — so the owner gets no broken attachment.

@@ -499,6 +499,8 @@ pub(crate) enum HomeMessage {
     },
     ScrollChanged(scrollable::Viewport),
     LinkClicked(String),
+    /// A file attachment's label was clicked: reveal the head media object by id.
+    RevealMedia(String),
     FileRevealed(Result<(), String>),
     ClearChat,
     CopyMessage(String),
@@ -1039,6 +1041,7 @@ impl HomeState {
                         &part.md_items,
                         theme::markdown_settings(),
                         HomeMessage::LinkClicked,
+                        HomeMessage::RevealMedia,
                         // Nothing parsed: the raw part stands in.
                         || {
                             super::widgets::selectable_text(&part.text, theme::TEXT_PRIMARY)
@@ -1581,17 +1584,13 @@ impl HomeState {
                 Task::none()
             }
             HomeMessage::LinkClicked(url) => {
-                if let Some(media_id) = super::media_markers::file_link_target(&url) {
-                    let media_id = media_id.to_string();
-                    Task::perform(
-                        async move { crate::surface::link().open_media(media_id).await },
-                        HomeMessage::FileRevealed,
-                    )
-                } else {
-                    super::open_url(&url);
-                    Task::none()
-                }
+                super::open_url(&url);
+                Task::none()
             }
+            HomeMessage::RevealMedia(media_id) => Task::perform(
+                async move { crate::surface::link().open_media(media_id).await },
+                HomeMessage::FileRevealed,
+            ),
             HomeMessage::FileRevealed(result) => match result {
                 Ok(()) => Task::none(),
                 Err(error) => Task::done(HomeMessage::Toast(ToastMessage::Error(error))),

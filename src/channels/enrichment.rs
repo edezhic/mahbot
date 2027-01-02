@@ -10,8 +10,8 @@
 //! transport produced.
 
 use crate::channels::ChannelMessage;
+use crate::channels::MediaMarkerKind;
 use crate::channels::contract::media_target::{self, MediaTarget};
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
 use crate::document::{DocOutcome, INLINE_TEXT_MAX_CHARS, Request, convert_document_file};
 use crate::tools::chrome::ChromeTool;
 use crate::util::{ModelText, file_name_or_path, is_http_url};
@@ -959,20 +959,11 @@ impl EnrichmentBatch {
     }
 }
 
-/// Strip the AUDIO and VIDEO markers from one piece of text.
+/// Strip the AUDIO and VIDEO markers from one piece of text; code and escaped markers stay.
 fn strip_audio_video_markers(text: &str) -> String {
-    MEDIA_MARKER_RE
-        .replace_all(text, |caps: &regex::Captures| {
-            if matches!(
-                parse_media_marker(caps).0,
-                MediaMarkerKind::Audio | MediaMarkerKind::Video
-            ) {
-                String::new()
-            } else {
-                caps.get_match().as_str().to_string()
-            }
-        })
-        .into_owned()
+    crate::channels::marker_rule::map_markers(text, |marker| {
+        matches!(marker.kind, MediaMarkerKind::Audio | MediaMarkerKind::Video).then(String::new)
+    })
 }
 
 /// Prepend the annotations before the body: trusted `\n` joins between annotations and trusted
@@ -1056,13 +1047,13 @@ pub async fn enrich_message_into(
     let processing_bound = msg.attachment_limit;
     let mut cursor = 0usize;
 
-    for caps in MEDIA_MARKER_RE.captures_iter(&msg.content) {
-        let whole = caps.get_match();
-        let start = whole.start();
-        let end = whole.end();
+    for marker in crate::channels::marker_rule::markers_in_text(&msg.content) {
+        let start = marker.range.start;
+        let end = marker.range.end;
+        let whole = &msg.content[marker.range.clone()];
         body.push_untrusted(&msg.content[cursor..start]);
         display_body.push_str(&msg.content[cursor..start]);
-        let (kind, path) = parse_media_marker(&caps);
+        let (kind, path) = (marker.kind, marker.target);
         let path_obj = std::path::Path::new(path);
 
         // FILE queues its temp file inside `handle_file`.
@@ -1105,16 +1096,16 @@ pub async fn enrich_message_into(
                     display_body.push_str(&replacement.plain());
                     body.push(replacement);
                 } else {
-                    body.push_untrusted(whole.as_str());
-                    display_body.push_str(whole.as_str());
+                    body.push_untrusted(whole);
+                    display_body.push_str(whole);
                 }
             }
             MediaMarkerKind::Image => {
                 match handle_image(path, path_obj, uploads_dir.as_deref(), &staging_dirs).await {
                     ImageAction::Keep => {
                         // An HTTP/HTTPS URL — no local file to clean up.
-                        body.push_untrusted(whole.as_str());
-                        display_body.push_str(whole.as_str());
+                        body.push_untrusted(whole);
+                        display_body.push_str(whole);
                     }
                     ImageAction::Invalid { .. } => {
                         let replacement =
@@ -1160,8 +1151,8 @@ pub async fn enrich_message_into(
                 if let Some(notice) = notice {
                     batch.notices.push(notice);
                 }
-                body.push_untrusted(whole.as_str());
-                display_body.push_str(whole.as_str());
+                body.push_untrusted(whole);
+                display_body.push_str(whole);
             }
             MediaMarkerKind::Video => {
                 let VideoAction {

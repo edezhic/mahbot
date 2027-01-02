@@ -298,6 +298,11 @@ pub struct ChatSendRequest {
     /// The transport's bound for whole-file attachment processing, in bytes.
     #[serde(default)]
     pub attachment_limit: Option<u64>,
+    /// Resolve local-file attachment markers in the part text into head media attachments before
+    /// the send, under the account's marker rule (`mahbot chat send as`). Other clients upload
+    /// their files themselves and leave the markers as written.
+    #[serde(default)]
+    pub resolve_local_markers: bool,
 }
 
 /// The outcome of a chat send.

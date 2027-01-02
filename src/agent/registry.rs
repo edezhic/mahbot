@@ -51,6 +51,8 @@ pub(crate) struct AgentHandle {
     /// The custom role's name when this run is one: the `custom` token alone tells the owner
     /// nothing.
     pub role_name: Option<String>,
+    /// The owning account (the admin or a guest): the marker rule keys on it.
+    pub account: String,
     /// Filesystem path of the workspace the run works in.
     pub workspace_path: String,
     /// Workspace NAME — the identifier the board database and the dashboard use.
@@ -138,6 +140,7 @@ impl AgentRegistry {
         agent_id: String,
         role: String,
         role_name: Option<String>,
+        account: String,
         ws: &crate::Workspace,
         stop: Arc<crate::stop::Stop>,
         work: WorkUnit,
@@ -148,6 +151,7 @@ impl AgentRegistry {
             agent_id: agent_id.clone(),
             role,
             role_name,
+            account,
             workspace_path: ws.path.clone(),
             workspace_name: ws.name.clone(),
             work,
@@ -515,6 +519,7 @@ mod tests {
             id.to_string(),
             "worker".to_string(),
             None,
+            crate::users::ADMIN_USER_NAME.to_string(),
             &test_workspace(),
             Arc::clone(&stop),
             WorkUnit::Turn,
@@ -657,6 +662,7 @@ mod tests {
             "covered".to_string(),
             "worker".to_string(),
             None,
+            crate::users::ADMIN_USER_NAME.to_string(),
             &test_workspace(),
             stop(),
             WorkUnit::Turn,
@@ -666,6 +672,7 @@ mod tests {
             "other".to_string(),
             "worker".to_string(),
             None,
+            crate::users::ADMIN_USER_NAME.to_string(),
             &crate::workspace::test_ws_named("/tmp/registry-other-ws", "registry-other-ws"),
             stop(),
             WorkUnit::Turn,

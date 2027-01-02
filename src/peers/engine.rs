@@ -1966,8 +1966,10 @@ mod tests {
         } else {
             format!("{markers}\n{text}")
         };
+        let roots = [workspace.to_path_buf()];
+        let rule = crate::channels::marker_rule::MarkerRule::new(true, &roots);
         let sent = api
-            .send("Second", &message, &[workspace.to_path_buf()])
+            .send("Second", &message, &rule)
             .await
             .expect("send attachments");
         assert!(sent.contains("queued"), "{sent}");
@@ -2005,14 +2007,22 @@ mod tests {
             "{listed}"
         );
         let sent = first_api
-            .send("Second", "hello over the local beacon", &[])
+            .send(
+                "Second",
+                "hello over the local beacon",
+                &crate::channels::marker_rule::MarkerRule::new(true, &[]),
+            )
             .await
             .expect("send over the local beacon");
         assert!(sent.contains("queued"), "{sent}");
         wait_for_peer_text(&second, &first_fingerprint, "hello over the local beacon").await;
 
         let error = first_api
-            .send("Second", "[FILE:missing.txt]", &[])
+            .send(
+                "Second",
+                "[FILE:missing.txt]",
+                &crate::channels::marker_rule::MarkerRule::new(true, &[]),
+            )
             .await
             .expect_err("nothing left to send is refused");
         assert!(
@@ -2023,7 +2033,11 @@ mod tests {
         if local_direct_dial_possible() {
             drop(_beacon);
             let sent = first_api
-                .send("Second", "hello without the beacon", &[])
+                .send(
+                    "Second",
+                    "hello without the beacon",
+                    &crate::channels::marker_rule::MarkerRule::new(true, &[]),
+                )
                 .await
                 .expect("queue a direct message");
             assert!(sent.contains("queued"), "{sent}");
@@ -2094,7 +2108,11 @@ mod tests {
             .expect("grant messaging again");
         assert!(granted.contains("Granted"), "{granted}");
         let sent = first_api
-            .send("Second", "hello after grant", &[])
+            .send(
+                "Second",
+                "hello after grant",
+                &crate::channels::marker_rule::MarkerRule::new(true, &[]),
+            )
             .await
             .expect("send after grant");
         assert!(sent.contains("queued"), "{sent}");
@@ -2216,7 +2234,15 @@ mod tests {
         .expect("queue the literal-marker message");
         let inert_inbound = format!("peer-in:{first_fingerprint}:{}", envelope.wire_id());
         let (delivered_text, delivered_work) = wait_for_queued_row(&second, &inert_inbound).await;
-        assert_eq!(delivered_text, inert_text);
+        assert!(
+            crate::channels::marker_rule::markers_in_text(&delivered_text).is_empty(),
+            "peer text never becomes a live marker: {delivered_text}"
+        );
+        assert_eq!(
+            crate::channels::marker_rule::unescape_markers(&delivered_text).replace('\u{2061}', ""),
+            inert_text,
+            "the display reads as the peer wrote it"
+        );
         assert!(
             delivered_work.is_none(),
             "a text-only peer message carries no work or attachments"
@@ -2232,11 +2258,13 @@ mod tests {
             "x".repeat(mahbot_peers::peer::MAX_BODY_BYTES),
             report_path.display()
         );
+        let roots = [ws.path().to_path_buf()];
+        let rule = crate::channels::marker_rule::MarkerRule::new(true, &roots);
         let error = first_api
-            .send("Second", &oversized, &[ws.path().to_path_buf()])
+            .send("Second", &oversized, &rule)
             .await
             .expect_err("an over-limit message is refused");
-        assert!(error.to_string().contains("text limit"), "{error}");
+        assert!(error.to_string().contains("body limit"), "{error}");
         assert_eq!(
             std::fs::read_dir(&outgoing_root)
                 .map(|entries| entries.count())

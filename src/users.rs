@@ -901,17 +901,100 @@ pub(crate) async fn workspace_root(workspace_name: &str) -> Option<PathBuf> {
     }
 }
 
-/// The filesystem roots outbound media markers resolve against for a delivery to `user`: the
-/// resolved folders of `workspaces` in order, then the user's own personal workspace.
-pub(crate) async fn delivery_file_roots(user: &str, workspaces: &[String]) -> Vec<PathBuf> {
+/// The workspace keys `user`'s own tasks live in: every folder its conversations and their rows
+/// name, in name order. A failed read yields no keys — roots are best effort.
+async fn own_task_workspace_keys(user: &str) -> Vec<String> {
+    let Some(store) = crate::session::SESSIONS.get() else {
+        return Vec::new();
+    };
+    store
+        .conn
+        .query_map_strict(
+            "SELECT DISTINCT workspace FROM conversations WHERE account = ?1 AND workspace != '' \
+             UNION SELECT DISTINCT workspace FROM messages WHERE account = ?1 AND workspace != '' \
+             ORDER BY workspace",
+            crate::db::params![user],
+            |row| row.get::<String>(0),
+        )
+        .await
+        .unwrap_or_default()
+}
+
+/// The resolved folders of the workspaces `user`'s own tasks live in, skipping ones that no
+/// longer resolve.
+pub(crate) async fn own_task_workspace_roots(user: &str) -> Vec<PathBuf> {
     let mut roots = Vec::new();
-    for name in workspaces {
-        if let Some(root) = workspace_root(name).await {
+    for key in own_task_workspace_keys(user).await {
+        if let Some(root) = workspace_root(&key).await {
             push_unique_root(&mut roots, &root);
         }
     }
-    push_unique_root(&mut roots, &personal_workspace_path(user));
     roots
+}
+
+/// The account media-marker rules key on: an unattributed (empty) context is the admin's.
+pub(crate) fn marker_account(account: &str) -> &str {
+    if account.is_empty() {
+        ADMIN_USER_NAME
+    } else {
+        account
+    }
+}
+
+/// Whether markers in `account`'s text take the admin rule: the admin account and an unattributed
+/// context are unrestricted; every other account is a guest.
+pub(crate) fn marker_admin(account: &str) -> bool {
+    is_admin_name(marker_account(account))
+}
+
+/// The account's personal workspace root under the marker rule.
+pub(crate) fn marker_personal_root(user: &str) -> PathBuf {
+    personal_workspace_path(marker_account(user))
+}
+
+/// The one marker-root composition, in lookup order: `context` roots (where relative targets
+/// anchor), then the account's personal workspace, and for a guest its own task-workspace roots —
+/// the confinement set every guest surface shares. The admin side is not confined by it.
+pub(crate) fn compose_marker_roots(
+    account: &str,
+    context: &[PathBuf],
+    guest_task_roots: &[PathBuf],
+) -> Vec<PathBuf> {
+    let account = marker_account(account);
+    let mut roots = Vec::new();
+    for root in context {
+        push_unique_root(&mut roots, root);
+    }
+    push_unique_root(&mut roots, &personal_workspace_path(account));
+    if !is_admin_name(account) {
+        for root in guest_task_roots {
+            push_unique_root(&mut roots, root);
+        }
+    }
+    roots
+}
+
+/// Resolve `user`'s marker roots: `context` folders first, then the account's personal workspace
+/// and, for a guest, its own task-workspace roots read from the store.
+pub(crate) async fn marker_roots_for(user: &str, context: &[PathBuf]) -> Vec<PathBuf> {
+    let guest_task_roots = if marker_admin(user) {
+        Vec::new()
+    } else {
+        own_task_workspace_roots(marker_account(user)).await
+    };
+    compose_marker_roots(user, context, &guest_task_roots)
+}
+
+/// The filesystem roots outbound media markers resolve against for a delivery to `user`: the
+/// resolved folders of `workspaces` in order, then the account's own composition.
+pub(crate) async fn delivery_file_roots(user: &str, workspaces: &[String]) -> Vec<PathBuf> {
+    let mut context = Vec::new();
+    for name in workspaces {
+        if let Some(root) = workspace_root(name).await {
+            push_unique_root(&mut context, &root);
+        }
+    }
+    marker_roots_for(user, &context).await
 }
 
 pub(crate) fn push_unique_root(roots: &mut Vec<PathBuf>, root: &Path) {

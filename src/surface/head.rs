@@ -156,35 +156,47 @@ async fn chat_history(identity: &Identity, query: ChatHistoryQuery) -> Result<Su
             after: query.after,
             thread: query.thread,
         },
-        &roots,
+        chat_media_rule(&user, &roots),
     )
     .await?;
     spawn_onboarding_kickoff(&user);
     Ok(SurfaceResponse::ChatHistory { messages })
 }
 
-/// The roots a chat's local media markers resolve inside: the account's personal workspace, where
-/// relative targets anchor, plus every managed workspace (relayed artifacts).
+/// The roots a chat's local media markers resolve inside: the admin side also reaches every
+/// managed workspace (relayed artifacts), while a guest is confined to its own composition. The
+/// personal workspace anchors ambiguous relative targets ahead of the relayed workspaces.
 async fn chat_media_roots(user: &str) -> Result<Vec<PathBuf>> {
-    let mut roots = Vec::new();
-    crate::users::push_unique_root(&mut roots, &crate::users::personal_workspace_path(user));
-    for workspace in crate::users::managed_workspaces().await? {
-        if !workspace.path.is_empty() {
-            crate::users::push_unique_root(&mut roots, Path::new(&workspace.path));
+    let mut context = Vec::new();
+    if crate::users::marker_admin(user) {
+        crate::users::push_unique_root(&mut context, &crate::users::marker_personal_root(user));
+        for workspace in crate::users::managed_workspaces().await? {
+            if !workspace.path.is_empty() {
+                crate::users::push_unique_root(&mut context, Path::new(&workspace.path));
+            }
         }
     }
-    Ok(roots)
+    Ok(crate::users::marker_roots_for(user, &context).await)
+}
+
+/// The marker rule for a chat's display: the admin side is unrestricted, a guest stays inside its
+/// own roots.
+fn chat_media_rule<'a>(
+    user: &str,
+    roots: &'a [PathBuf],
+) -> crate::channels::marker_rule::MarkerRule<'a> {
+    crate::channels::marker_rule::MarkerRule::new(crate::users::marker_admin(user), roots)
 }
 
 /// Load one account's visible history as surface messages.
 async fn load_history_messages(
     query: crate::chat::HistoryQuery,
-    roots: &[PathBuf],
+    rule: crate::channels::marker_rule::MarkerRule<'_>,
 ) -> Result<Vec<ChatMessage>> {
     let entries = crate::chat::history(&query).await?;
     let mut messages = Vec::with_capacity(entries.len());
     for entry in entries {
-        messages.push(message_from_chat(entry, roots).await);
+        messages.push(message_from_chat(entry, rule).await);
     }
     Ok(messages)
 }
@@ -231,14 +243,14 @@ async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<Surf
     if !crate::users::account_exists(&user).await {
         return Ok(SurfaceResponse::ChatSend(ChatSendOutcome::UnknownAccount));
     }
-    let fallback_text = request
+    let mut fallback_text = request
         .parts
         .iter()
         .map(|part| part.text.as_str())
         .filter(|text| !text.trim().is_empty())
         .collect::<Vec<_>>()
         .join(crate::channels::GROUP_PART_SEPARATOR);
-    let fallback_media: Vec<MediaRef> = request
+    let mut fallback_media: Vec<MediaRef> = request
         .parts
         .iter()
         .flat_map(|part| part.media.clone())
@@ -283,38 +295,36 @@ async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<Surf
             notices: Vec::new(),
         }));
     }
-    let mut consumed: Vec<(String, PathBuf)> = Vec::new();
-    let mut send_parts = Vec::with_capacity(request.parts.len());
-    for part in &request.parts {
-        let mut attachments = Vec::new();
-        for media_ref in &part.media {
-            if !media_ref.is_head() {
-                anyhow::bail!(
-                    "only uploaded media can be sent ('{}' is not a head media object)",
-                    media_ref.name
-                );
-            }
-            let (stored, path) = media::resolve(&media_ref.id).await?;
-            let staging_dir = staged_dir(&path, &stored.name).await?;
-            consumed.push((stored.id.clone(), path.clone()));
-            attachments.push(crate::chat::SendAttachment {
-                kind: stored.kind,
-                path,
-                staging_dir,
-            });
-        }
-        send_parts.push(crate::chat::SendPart {
-            text: part.text.clone(),
-            attachments,
-            reply_reference: part.reply_reference.clone(),
-        });
-    }
-    // A failed surface send keeps its uploads staged and its enrichment copies so the client can
-    // retry with the same references; a channel re-stages from its ledger payload.
-    let result = crate::chat::send_chat(&crate::chat::SendRequest {
+    let local_roots = if request.resolve_local_markers {
+        chat_media_roots(&user).await?
+    } else {
+        Vec::new()
+    };
+    let local_rule = request.resolve_local_markers.then(|| {
+        crate::channels::marker_rule::MarkerRule::strict(
+            crate::users::marker_admin(&user),
+            &local_roots,
+        )
+    });
+    let mut prepared = match prepare_chat_send(&request.parts, local_rule.as_ref()).await {
+        Ok(prepared) => prepared,
+        Err(error) => return Err(error),
+    };
+    fallback_text = prepared
+        .parts
+        .iter()
+        .map(|part| part.text.as_str())
+        .filter(|text| !text.trim().is_empty())
+        .collect::<Vec<_>>()
+        .join(crate::channels::GROUP_PART_SEPARATOR);
+    fallback_media = std::mem::take(&mut prepared.media);
+    // A failed surface send keeps the client's uploads staged and its enrichment copies so the
+    // client can retry with the same references; locally resolved marker uploads are discarded
+    // because the client never learned their ids, and a channel re-stages from its ledger payload.
+    let result = match crate::chat::send_chat(&crate::chat::SendRequest {
         user: user.clone(),
         channel: channel.clone(),
-        parts: send_parts,
+        parts: std::mem::take(&mut prepared.parts),
         reply_to: request.reply_to,
         inbound_id,
         correlation: correlation.clone(),
@@ -324,13 +334,20 @@ async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<Surf
             crate::surface::ChatSendScope::Surface
         ),
     })
-    .await?;
+    .await
+    {
+        Ok(result) => result,
+        Err(error) => {
+            prepared.discard_local().await;
+            return Err(error);
+        }
+    };
     let (row_id, duplicate) = match result.outcome {
         crate::chat::SendOutcome::Accepted { row_id } => (row_id, false),
         crate::chat::SendOutcome::Duplicate { row_id } => (row_id, true),
     };
     // Acceptance consumed the uploads; clean them before the read-back so a failure cannot leak.
-    discard_uploads(consumed).await;
+    prepared.discard_all().await;
     let (message, resync) = accepted_message(
         row_id,
         &user,
@@ -347,6 +364,225 @@ async fn chat_send(identity: &Identity, request: ChatSendRequest) -> Result<Surf
         resync,
         notices: result.notices,
     }))
+}
+
+/// One upload a send resolved: its media id, staged path once resolved, and whether it came from
+/// a marker this send created (so a failed send may discard it but not the client's uploads).
+struct PreparedUpload {
+    id: String,
+    path: Option<PathBuf>,
+    local: bool,
+}
+
+/// A send prepared to be handed to the chat: its parts, media echo and uploads to clean up.
+struct PreparedSend {
+    parts: Vec<crate::chat::SendPart>,
+    media: Vec<MediaRef>,
+    uploads: Vec<PreparedUpload>,
+}
+
+impl PreparedSend {
+    async fn discard_local(&mut self) {
+        for upload in self.uploads.iter_mut().filter(|upload| upload.local) {
+            if let Some(path) = upload.path.take() {
+                crate::staging::remove_upload(&path).await;
+                media::remove_row(&upload.id).await;
+            } else {
+                media::discard_upload(&upload.id).await;
+            }
+        }
+    }
+
+    async fn discard_all(&mut self) {
+        for upload in &mut self.uploads {
+            if let Some(path) = upload.path.take() {
+                crate::staging::remove_upload(&path).await;
+            }
+            media::remove_row(&upload.id).await;
+        }
+    }
+}
+
+struct ResolvedAttachment {
+    path: PathBuf,
+    staging_dir: String,
+    kind: crate::surface::MediaKind,
+}
+
+async fn resolve_attachment(media_ref: &MediaRef) -> Result<ResolvedAttachment> {
+    anyhow::ensure!(
+        media_ref.is_head(),
+        "only uploaded media can be sent ('{}' is not a head media object)",
+        media_ref.name
+    );
+    let (stored, path) = media::resolve(&media_ref.id).await?;
+    let staging_dir = staged_dir(&path, &stored.name).await?;
+    Ok(ResolvedAttachment {
+        kind: stored.kind,
+        path,
+        staging_dir,
+    })
+}
+
+/// Resolve one send's local markers and uploaded media references into chat parts, discarding its
+/// own marker uploads when any step fails.
+async fn prepare_chat_send(
+    parts: &[super::types::ChatSendPart],
+    local_rule: Option<&crate::channels::marker_rule::MarkerRule<'_>>,
+) -> Result<PreparedSend> {
+    let mut prepared = PreparedSend {
+        parts: Vec::with_capacity(parts.len()),
+        media: Vec::new(),
+        uploads: Vec::new(),
+    };
+    for part in parts {
+        let (part_text, local_media) = match local_rule {
+            Some(rule) => match resolve_local_marker_uploads(&part.text, rule).await {
+                Ok(resolved) => resolved,
+                Err(error) => {
+                    prepared.discard_local().await;
+                    return Err(error);
+                }
+            },
+            None => (part.text.clone(), Vec::new()),
+        };
+        let mut attachments = Vec::with_capacity(part.media.len() + local_media.len());
+        for (media_ref, local) in part
+            .media
+            .iter()
+            .map(|media_ref| (media_ref, false))
+            .chain(local_media.iter().map(|media_ref| (media_ref, true)))
+        {
+            if let Err(error) =
+                attach_media(media_ref, local, &mut prepared, &mut attachments).await
+            {
+                prepared.discard_local().await;
+                return Err(error);
+            }
+        }
+        prepared.parts.push(crate::chat::SendPart {
+            text: part_text,
+            attachments,
+            reply_reference: part.reply_reference.clone(),
+        });
+    }
+    Ok(prepared)
+}
+
+/// Resolve one attachment into `attachments`, recording its upload for cleanup on failure.
+async fn attach_media(
+    media_ref: &MediaRef,
+    local: bool,
+    prepared: &mut PreparedSend,
+    attachments: &mut Vec<crate::chat::SendAttachment>,
+) -> Result<()> {
+    prepared.uploads.push(PreparedUpload {
+        id: media_ref.id.clone(),
+        path: None,
+        local,
+    });
+    let resolved = resolve_attachment(media_ref).await?;
+    let upload = prepared
+        .uploads
+        .last_mut()
+        .expect("the upload was recorded just above");
+    upload.path = Some(resolved.path.clone());
+    prepared.media.push(media_ref.clone());
+    attachments.push(crate::chat::SendAttachment {
+        kind: resolved.kind,
+        path: resolved.path,
+        staging_dir: resolved.staging_dir,
+    });
+    Ok(())
+}
+
+/// Resolve the local-file attachment markers in `text` into staged head media uploads under
+/// `rule`: each local marker naming a readable file becomes an upload and leaves the text; prose,
+/// remote addresses, inline payloads and code stay as written; a refused marker fails the send
+/// with the shared refusal text.
+async fn resolve_local_marker_uploads(
+    text: &str,
+    rule: &crate::channels::marker_rule::MarkerRule<'_>,
+) -> Result<(String, Vec<MediaRef>)> {
+    use crate::channels::marker_rule::{self, ResolvedMarker};
+    use crate::channels::marker_scan::Resolved;
+    let mut resolved = Vec::new();
+    for marker in marker_rule::markers_in_text(text) {
+        let target = marker.target.trim();
+        match marker_rule::resolve_marker(marker.kind, target, rule) {
+            ResolvedMarker::Local { path, .. } => {
+                resolved.push((marker.range, marker.kind, path, target.to_string()));
+            }
+            ResolvedMarker::Refused { reason, .. } => {
+                anyhow::bail!(marker_rule::refusal_text(marker.kind, target, reason));
+            }
+            ResolvedMarker::Literal
+            | ResolvedMarker::Remote { .. }
+            | ResolvedMarker::Inline { .. } => {}
+        }
+    }
+    if resolved.is_empty() {
+        return Ok((text.to_string(), Vec::new()));
+    }
+    let mut uploads: Vec<MediaRef> = Vec::with_capacity(resolved.len());
+    let mut edits = Vec::with_capacity(resolved.len());
+    for (range, kind, path, target) in resolved {
+        let upload = match read_upload_file(&path, kind, &target).await {
+            Ok(bytes) => {
+                media::upload(crate::surface::MediaUpload {
+                    kind: crate::surface::MediaKind::from_marker(kind),
+                    name: crate::util::file_name_or_path(&path.to_string_lossy()).to_string(),
+                    mime: None,
+                    bytes,
+                })
+                .await
+            }
+            Err(error) => Err(error),
+        };
+        let upload = match upload {
+            Ok(upload) => upload,
+            Err(error) => {
+                let ids: Vec<String> = uploads.iter().map(|upload| upload.id.clone()).collect();
+                discard_media_ids(&ids).await;
+                return Err(error);
+            }
+        };
+        uploads.push(upload);
+        edits.push((range, Resolved::Text(String::new())));
+    }
+    let (stripped, _) = crate::channels::marker_scan::apply_edits::<()>(text, edits);
+    Ok((stripped.trim().to_string(), uploads))
+}
+
+/// Read one local marker file for upload, refusing a file over the upload cap from metadata
+/// before any read.
+async fn read_upload_file(
+    path: &std::path::Path,
+    kind: crate::channels::MediaMarkerKind,
+    target: &str,
+) -> Result<Vec<u8>> {
+    use crate::channels::marker_rule;
+    use tokio::io::AsyncReadExt as _;
+    let unreadable = || anyhow::anyhow!(marker_rule::unreadable_refusal_text(kind, target));
+    let mut file = tokio::fs::File::open(path)
+        .await
+        .map_err(|_| unreadable())?;
+    let metadata = file.metadata().await.map_err(|_| unreadable())?;
+    anyhow::ensure!(
+        metadata.len() <= crate::util::FILE_MAX_BYTES,
+        "the file is too large to upload"
+    );
+    let mut bytes = Vec::new();
+    (&mut file)
+        .take(crate::util::FILE_MAX_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .await
+        .map_err(|_| unreadable())?;
+    anyhow::ensure!(
+        u64::try_from(bytes.len()).unwrap_or(u64::MAX) <= crate::util::FILE_MAX_BYTES,
+        "the file is too large to upload"
+    );
+    Ok(bytes)
 }
 
 /// Read an accepted message back; if the read-back fails the send still succeeded, so echo the
@@ -430,13 +666,14 @@ async fn surface_message_for_row(row_id: i64, user: &str) -> Result<Option<ChatM
     let Some(entry) = row.into_iter().next() else {
         return Ok(None);
     };
-    Ok(Some(message_from_chat(entry, &roots).await))
+    Ok(Some(
+        message_from_chat(entry, chat_media_rule(user, &roots)).await,
+    ))
 }
 
-async fn discard_uploads(uploads: Vec<(String, PathBuf)>) {
-    for (media_id, path) in uploads {
-        crate::staging::remove_upload(&path).await;
-        media::remove_row(&media_id).await;
+async fn discard_media_ids(media_ids: &[String]) {
+    for media_id in media_ids {
+        media::discard_upload(media_id).await;
     }
 }
 
@@ -732,13 +969,16 @@ async fn commit_diff(workspace: &str, commit_hash: &str) -> Result<CommitDiff> {
 
 /// Convert one visible chat row into the surface's message: structured parts with media
 /// references, no paths.
-async fn message_from_chat(entry: crate::chat::ChatMessage, roots: &[PathBuf]) -> ChatMessage {
+async fn message_from_chat(
+    entry: crate::chat::ChatMessage,
+    rule: crate::channels::marker_rule::MarkerRule<'_>,
+) -> ChatMessage {
     let direction = match entry.direction {
         crate::chat::DIRECTION_USER => crate::ChatDirection::User,
         crate::chat::DIRECTION_SYSTEM => crate::ChatDirection::System,
         _ => crate::ChatDirection::Agent,
     };
-    let parts = parts::parts_of(&entry.display, roots).await;
+    let parts = parts::parts_of(&entry.display, rule).await;
     ChatMessage {
         id: entry.id,
         direction,
@@ -787,7 +1027,7 @@ async fn subscribe_chat(identity: Identity) -> Result<SurfaceSubscription, Strin
             after: None,
             thread: None,
         },
-        &roots,
+        chat_media_rule(&user, &roots),
     )
     .await
     .map_err(|e| format!("{e:#}"))?;
@@ -881,7 +1121,7 @@ async fn surface_chat_event(
                     return Some(SurfaceEvent::ChatResync);
                 }
             };
-            let parts = parts::parts_of(&content, &roots).await;
+            let parts = parts::parts_of(&content, chat_media_rule(user, &roots)).await;
             let (thread, finished_at) = match crate::chat::row_metadata(message_id).await {
                 Ok((thread, finished_at)) => (thread, finished_at),
                 Err(error) => {
@@ -1241,7 +1481,11 @@ mod tests {
         let file = dir.join("report.txt");
         std::fs::write(&file, b"report body").unwrap();
         let text = format!("see [FILE:{}] please", file.display());
-        let parts = parts::parts_of(&text, std::slice::from_ref(&dir)).await;
+        let parts = parts::parts_of(
+            &text,
+            chat_media_rule(crate::users::ADMIN_USER_NAME, std::slice::from_ref(&dir)),
+        )
+        .await;
         assert_eq!(parts.len(), 1);
         assert!(parts[0].text.contains("see") && parts[0].text.contains("please"));
         assert!(
@@ -1258,7 +1502,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn message_parts_refuse_local_media_outside_the_workspace() {
+    async fn message_parts_follow_the_marker_rule_for_guests_and_the_admin() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let root = crate::util::test::test_root().join(format!("root_{}", crate::generate_id()));
         let outside =
@@ -1276,7 +1520,9 @@ mod tests {
             outside.display(),
             traversal.display()
         );
-        let parts = parts::parts_of(&text, std::slice::from_ref(&root)).await;
+        let guest = "surface_guest_probe";
+        let parts =
+            parts::parts_of(&text, chat_media_rule(guest, std::slice::from_ref(&root))).await;
         assert_eq!(parts.len(), 1);
         assert!(parts[0].media.is_empty(), "no outside path is registered");
         assert!(
@@ -1286,7 +1532,256 @@ mod tests {
             "no path in text: {}",
             parts[0].text
         );
-        assert!(parts[0].text.contains("📄"));
+        assert!(
+            parts[0].text.contains("Could not send")
+                && parts[0].text.contains("it is outside your workspace."),
+            "the refusal is displayed: {}",
+            parts[0].text
+        );
+
+        let admin = parts::parts_of(
+            &text,
+            chat_media_rule(crate::users::ADMIN_USER_NAME, std::slice::from_ref(&root)),
+        )
+        .await;
+        assert!(
+            !admin[0].media.is_empty(),
+            "the admin takes either readable file"
+        );
+        assert!(
+            !admin[0].text.contains("Could not send"),
+            "{}",
+            admin[0].text
+        );
+    }
+
+    #[tokio::test]
+    async fn local_marker_uploads_follow_the_shared_rule() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let dir =
+            crate::util::test::test_root().join(format!("cli_uploads_{}", crate::generate_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        let roots = vec![dir.clone()];
+        let rule = crate::channels::marker_rule::MarkerRule::strict(true, &roots);
+        let text = format!(
+            "look [FILE:{}] [VIDEO:https://example.com/c.mp4] [FILE:prose] `[FILE:{}]`",
+            file.display(),
+            file.display()
+        );
+        let (stripped, uploads) = resolve_local_marker_uploads(&text, &rule)
+            .await
+            .expect("resolve");
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0].name, "a.txt");
+        assert_eq!(uploads[0].kind, MediaKind::File);
+        assert_eq!(
+            stripped
+                .matches(&file.to_string_lossy().to_string())
+                .count(),
+            1,
+            "only the copy inside inline code stays: {stripped}"
+        );
+        assert!(
+            stripped.contains("[VIDEO:https://example.com/c.mp4]"),
+            "{stripped}"
+        );
+        assert!(stripped.contains("[FILE:prose]"), "{stripped}");
+        assert!(stripped.contains("`[FILE:"), "{stripped}");
+        let fetched = media::fetch(&uploads[0].id).await.expect("fetch");
+        assert_eq!(fetched.bytes, b"hi");
+
+        let missing = resolve_local_marker_uploads("[IMAGE:/no/such/file.png]", &rule)
+            .await
+            .expect_err("missing file");
+        assert!(
+            format!("{missing:#}").contains("file not found"),
+            "{missing:#}"
+        );
+        let address = resolve_local_marker_uploads("[FILE:https://example.com/a.txt]", &rule)
+            .await
+            .expect_err("an address is not a local file");
+        assert!(
+            format!("{address:#}").contains("an address is not a local file"),
+            "{address:#}"
+        );
+        let inline = resolve_local_marker_uploads("[AUDIO:data:audio/mpeg;base64,AAAA]", &rule)
+            .await
+            .expect_err("an inline payload is refused for a non-image kind");
+        assert!(
+            format!("{inline:#}").contains("inline payload"),
+            "{inline:#}"
+        );
+
+        // An explicit path must name the file it means: a misspelled directory is not repaired.
+        let uploads_dir = dir.join("uploads");
+        std::fs::create_dir(&uploads_dir).unwrap();
+        std::fs::write(uploads_dir.join("note.txt"), b"hi").unwrap();
+        let misspelled = dir.join("upload").join("note.txt");
+        let error =
+            resolve_local_marker_uploads(&format!("[FILE:{}]", misspelled.display()), &rule)
+                .await
+                .expect_err("a misspelled path is not repaired");
+        assert!(format!("{error:#}").contains("file not found"), "{error:#}");
+
+        // An over-cap file is refused from metadata before any read, and the already-staged
+        // uploads of the same message are discarded.
+        let count_media = || async {
+            crate::session::store()
+                .conn
+                .query_map_strict("SELECT COUNT(*) FROM media_objects", (), |row| {
+                    row.get::<i64>(0)
+                })
+                .await
+                .expect("count media objects")
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        };
+        let before = count_media().await;
+        let big = dir.join("big.bin");
+        std::fs::File::create(&big)
+            .unwrap()
+            .set_len(crate::util::FILE_MAX_BYTES + 1)
+            .unwrap();
+        let error = resolve_local_marker_uploads(
+            &format!("[FILE:{}] [FILE:{}]", file.display(), big.display()),
+            &rule,
+        )
+        .await
+        .expect_err("an over-cap file is refused");
+        assert!(format!("{error:#}").contains("too large"), "{error:#}");
+        assert_eq!(
+            count_media().await,
+            before,
+            "the earlier upload is discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_failed_local_marker_send_discards_its_staged_uploads() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let dir = crate::util::test::test_root()
+            .join(format!("cli_send_rollback_{}", crate::generate_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("a.txt");
+        std::fs::write(&file, b"hi").unwrap();
+        let count_media = || async {
+            crate::session::store()
+                .conn
+                .query_map_strict("SELECT COUNT(*) FROM media_objects", (), |row| {
+                    row.get::<i64>(0)
+                })
+                .await
+                .expect("count media objects")
+                .into_iter()
+                .next()
+                .unwrap_or_default()
+        };
+        let before = count_media().await;
+        let request = ChatSendRequest {
+            parts: vec![
+                ChatSendPart {
+                    text: format!("[FILE:{}]", file.display()),
+                    ..ChatSendPart::default()
+                },
+                ChatSendPart {
+                    text: "[FILE:https://example.com/a.txt]".to_string(),
+                    ..ChatSendPart::default()
+                },
+            ],
+            resolve_local_markers: true,
+            ..ChatSendRequest::default()
+        };
+        let error = call(SurfaceOp::ChatSend(request))
+            .await
+            .expect_err("the later refused marker fails the send");
+        assert!(error.contains("an address is not a local file"), "{error}");
+        assert_eq!(
+            count_media().await,
+            before,
+            "the earlier part's staged upload is discarded"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_guest_cli_send_resolves_files_in_its_own_task_workspace_only() {
+        let _guard = crate::util::test::lock_and_init_test_stores().await;
+        let guest = format!("cli_guest_{}", crate::generate_id());
+        crate::users::store()
+            .add_user(&guest)
+            .await
+            .expect("add guest");
+        let ws_path =
+            crate::util::test::test_root().join(format!("cli_task_{}", crate::generate_id()));
+        let ws_name = format!("cli_task_ws_{}", crate::generate_id());
+        std::fs::create_dir_all(&ws_path).unwrap();
+        let _ws =
+            crate::util::test::create_test_workspace(ws_path.to_string_lossy().as_ref(), &ws_name)
+                .await;
+        let file = ws_path.join("report.txt");
+        std::fs::write(&file, b"report").unwrap();
+        let assistant = crate::db::write_tx(&crate::session::store().conn, |tx| {
+            let guest = guest.clone();
+            Box::pin(
+                async move { crate::agent_messages::assistant_conversation_tx(tx, &guest).await },
+            )
+        })
+        .await
+        .expect("assistant conversation");
+        crate::agent_messages::send(
+            crate::agent_messages::NewMessage::new(
+                assistant.id.clone(),
+                crate::agent_messages::user_sender(&guest),
+                "task",
+            )
+            .request(true)
+            .terminal()
+            .workspace(&ws_name)
+            .account(&guest)
+            .channel("chat_api"),
+        )
+        .await
+        .expect("task row");
+
+        let send = |text: String| ChatSendRequest {
+            parts: vec![ChatSendPart {
+                text,
+                ..ChatSendPart::default()
+            }],
+            resolve_local_markers: true,
+            ..ChatSendRequest::default()
+        };
+        let outcome = call_as(
+            &guest,
+            SurfaceOp::ChatSend(send(format!("[FILE:{}]", file.display()))),
+        )
+        .await
+        .expect("guest send");
+        let SurfaceResponse::ChatSend(ChatSendOutcome::Accepted { message, .. }) = outcome else {
+            panic!("the guest send is accepted");
+        };
+        assert!(
+            message
+                .parts
+                .iter()
+                .flat_map(|part| part.media.iter())
+                .any(|media| media.name == "report.txt"),
+            "the file in the guest's own task workspace is attached: {}",
+            message.plain_text()
+        );
+
+        let outside =
+            crate::util::test::test_root().join(format!("cli_outside_{}", crate::generate_id()));
+        std::fs::write(&outside, b"secret").unwrap();
+        let error = call_as(
+            &guest,
+            SurfaceOp::ChatSend(send(format!("[FILE:{}]", outside.display()))),
+        )
+        .await
+        .expect_err("outside the guest's workspaces");
+        assert!(error.contains("outside your workspace"), "{error}");
     }
 
     #[tokio::test]
@@ -1305,7 +1800,11 @@ mod tests {
             format!("[FILE:{}]", file.display()),
             "[FILE:report.txt]".to_string(),
         ] {
-            let parts = parts::parts_of(&text, &roots).await;
+            let parts = parts::parts_of(
+                &text,
+                chat_media_rule(crate::users::ADMIN_USER_NAME, &roots),
+            )
+            .await;
             assert_eq!(parts[0].media.len(), 1, "{text}");
             assert_eq!(parts[0].media[0].name, "report.txt");
             assert!(parts[0].media[0].is_head());

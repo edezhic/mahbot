@@ -69,8 +69,10 @@
 //!   script grant as `custom:<script>`; `125` adds `messages.resumed`, marking a row returned to
 //!   `queued` after its work had already started; `126` adds the peer layer's tables
 //!   (`peer_storage`, `peers`, `peer_outgoing`, `peer_outcomes`, `peer_attempts`); `127` adds
-//!   `peer_outgoing.attachments`, the JSON of a queued message's durable attachment paths and kinds.
-//!   Next id: `128`.
+//!   `peer_outgoing.attachments`, the JSON of a queued message's durable attachment paths and kinds;
+//!   `128` defuses markers in peer messages stored before ingress defusing; `129` indexes the
+//!   account/workspace lookups of a guest's own tasks on `conversations` and `messages`. Next id:
+//!   `130`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -1142,6 +1144,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         target: TargetDb::Core,
         body: MigrationBody::Rust(add_peer_outgoing_attachments),
     },
+    Migration {
+        id: "128",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(defuse_legacy_peer_messages),
+    },
+    Migration {
+        id: "129",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(ACCOUNT_WORKSPACE_INDEXES),
+    },
 ];
 
 /// Apply the catalog to `conn` for one physical database. Each SQL entry's schema change and
@@ -1354,6 +1366,288 @@ fn add_peer_outgoing_attachments(conn: &Connection) -> BoxFuture<'_, anyhow::Res
         "attachments",
         "TEXT",
     ))
+}
+
+/// Entry `129`: the account/workspace lookups a guest's own task roots read.
+const ACCOUNT_WORKSPACE_INDEXES: &str =
+    "CREATE INDEX IF NOT EXISTS idx_conversations_account_workspace \
+ON conversations(account, workspace);
+CREATE INDEX IF NOT EXISTS idx_messages_account_workspace ON messages(account, workspace);";
+
+/// Entry `128`: markers in peer messages stored before ingress defusing are broken in place in
+/// `messages.text` and the untrusted parts of `messages.work`, so no surface reads them as
+/// attachments or file reveals while the display still shows the peer's text as written.
+fn defuse_legacy_peer_messages(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(run_defuse_legacy_peer_messages(conn))
+}
+
+async fn run_defuse_legacy_peer_messages(conn: &Connection) -> anyhow::Result<()> {
+    let tx = conn
+        .begin_tx()
+        .await
+        .context("Migration 128: failed to begin transaction")?;
+    let rows = tx
+        .query(
+            "SELECT id, text, work FROM messages WHERE sender LIKE 'peer:%'",
+            (),
+        )
+        .await
+        .context("Migration 128: read legacy peer messages")?;
+    let mut updates = Vec::new();
+    for row in rows {
+        let id = row.get::<i64>(0)?;
+        let text = row
+            .get::<Option<String>>(1)
+            .ok()
+            .flatten()
+            .unwrap_or_default();
+        let work = row.get::<Option<String>>(2).ok().flatten();
+        if let Some((text, work)) = defuse_peer_record(&text, work.as_deref()) {
+            updates.push((id, text, work));
+        }
+    }
+    for (id, text, work) in updates {
+        tx.execute(
+            "UPDATE messages SET text = ?1, work = ?2 WHERE id = ?3",
+            params![text, work, id],
+        )
+        .await
+        .with_context(|| format!("Migration 128: defuse legacy peer message {id}"))?;
+    }
+    tx.commit()
+        .await
+        .context("Migration 128: failed to commit")?;
+    Ok(())
+}
+
+/// The changed untrusted `(original, defused)` fragments, the trusted segments, and whether the
+/// model carried any untrusted segment, of one work part.
+struct PartDefuse {
+    fragments: Vec<(String, String)>,
+    trusted: Vec<String>,
+    has_untrusted: bool,
+}
+
+/// The defused `(text, work)` of one legacy peer row, or `None` when nothing changes. Every
+/// untrusted model segment is defused, and each changed segment is replaced where it appears in
+/// its part display and the row text, so trusted product markers and annotations stay live.
+fn defuse_peer_record(text: &str, work: Option<&str>) -> Option<(String, Option<String>)> {
+    use crate::channels::marker_rule::defuse_markers as defuse;
+    let Some(work_raw) = work else {
+        let defused = defuse(text);
+        return (defused != text).then_some((defused, None));
+    };
+    let Ok(mut work_value) = serde_json::from_str::<serde_json::Value>(work_raw) else {
+        let defused = defuse(text);
+        return (defused != text).then_some((defused, Some(work_raw.to_string())));
+    };
+    let Some(parts) = work_value
+        .get_mut("parts")
+        .and_then(serde_json::Value::as_array_mut)
+    else {
+        let defused = defuse(text);
+        return (defused != text).then_some((defused, Some(work_raw.to_string())));
+    };
+    let (part_defuses, work_changed) = defuse_work_parts(parts);
+    let fragments: Vec<(String, String)> = part_defuses
+        .iter()
+        .flat_map(|part| part.fragments.iter().cloned())
+        .collect();
+    let trusted: Vec<String> = part_defuses
+        .iter()
+        .flat_map(|part| part.trusted.iter().cloned())
+        .collect();
+    let any_untrusted = part_defuses.iter().any(|part| part.has_untrusted);
+    let defused_text = defuse_fragments(text, &fragments, &trusted, !any_untrusted);
+    if defused_text == text && !work_changed {
+        return None;
+    }
+    let work_json = if work_changed {
+        Some(serde_json::to_string(&work_value).expect("a parsed work document serializes"))
+    } else {
+        Some(work_raw.to_string())
+    };
+    Some((defused_text, work_json))
+}
+
+/// Defuse every untrusted segment of every work part's model and display. Returns each part's
+/// defusing record, in part order, and whether the work document changed. A part that carries no
+/// untrusted model segment still has its display defused around the trusted spans, so a legacy
+/// shape with no untrusted fragment cannot keep a live marker; a part with an untrusted segment is
+/// rewritten through its fragments, falling back to breaking what remains when a fragment is
+/// missing.
+fn defuse_work_parts(parts: &mut [serde_json::Value]) -> (Vec<PartDefuse>, bool) {
+    let mut outcomes = Vec::with_capacity(parts.len());
+    let mut work_changed = false;
+    for part in parts.iter_mut() {
+        let mut fragments = Vec::new();
+        let mut trusted = Vec::new();
+        let Some(object) = part.as_object_mut() else {
+            outcomes.push(PartDefuse {
+                fragments,
+                trusted,
+                has_untrusted: false,
+            });
+            continue;
+        };
+        let (model_changed, has_untrusted) =
+            object.get_mut("model").map_or((false, false), |model| {
+                defuse_model_untrusted(model, &mut fragments, &mut trusted)
+            });
+        if model_changed {
+            work_changed = true;
+        }
+        if let Some(display) = object
+            .get("display")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+        {
+            let defused_display = defuse_fragments(&display, &fragments, &trusted, !has_untrusted);
+            if defused_display != display {
+                object.insert(
+                    "display".to_string(),
+                    serde_json::Value::String(defused_display),
+                );
+                work_changed = true;
+            }
+        }
+        outcomes.push(PartDefuse {
+            fragments,
+            trusted,
+            has_untrusted,
+        });
+    }
+    (outcomes, work_changed)
+}
+
+/// Replace each changed untrusted fragment in `text`: a suffix match first (the peer text appended
+/// last), else its last occurrence, leaving any trusted text around it untouched. When a fragment
+/// is missing, or `defuse_rest` says the text has no untrusted source segment, break every live
+/// construct left around the trusted spans and already-defused regions.
+fn defuse_fragments(
+    text: &str,
+    fragments: &[(String, String)],
+    trusted: &[String],
+    defuse_rest: bool,
+) -> String {
+    let mut out = text.to_string();
+    let mut missing = false;
+    for (original, defused) in fragments.iter().rev() {
+        if original.is_empty() {
+            continue;
+        }
+        if let Some(prefix) = out.strip_suffix(original.as_str()) {
+            out = format!("{prefix}{defused}");
+        } else if let Some(at) = out.rfind(original.as_str()) {
+            out.replace_range(at..at + original.len(), defused);
+        } else {
+            missing = true;
+            break;
+        }
+    }
+    if missing || defuse_rest {
+        defuse_markers_around(&out, trusted)
+    } else {
+        out
+    }
+}
+
+/// Break every live marker, picture and annotation in `text` while leaving the `trusted` spans and
+/// already-defused regions as written, for a stored shape that cannot be split into its segments.
+/// A span that would split a live construct is not protected, so no live marker survives around a
+/// short trusted fragment.
+fn defuse_markers_around(text: &str, trusted: &[String]) -> String {
+    use crate::channels::marker_rule::{self, LiveConstruct};
+    let live = marker_rule::live_constructs(text);
+    let splits = |range: &std::ops::Range<usize>| {
+        live.iter().any(|construct: &LiveConstruct| {
+            construct.range.start < range.end
+                && range.start < construct.range.end
+                && !(range.start <= construct.range.start && construct.range.end <= range.end)
+        })
+    };
+    let mut protected: Vec<std::ops::Range<usize>> = marker_rule::defused_regions(text)
+        .into_iter()
+        .filter(|range| !splits(range))
+        .collect();
+    for trusted in trusted {
+        if trusted.is_empty() {
+            continue;
+        }
+        protected.extend(
+            text.match_indices(trusted.as_str())
+                .map(|(start, _)| start..start + trusted.len())
+                .filter(|range| !splits(range)),
+        );
+    }
+    protected.sort_by_key(|range| range.start);
+    let mut out = String::with_capacity(text.len());
+    let mut cursor = 0;
+    for range in protected {
+        if range.start < cursor {
+            continue;
+        }
+        out.push_str(&marker_rule::defuse_markers(&text[cursor..range.start]));
+        out.push_str(&text[range.clone()]);
+        cursor = range.end;
+    }
+    out.push_str(&marker_rule::defuse_markers(&text[cursor..]));
+    out
+}
+
+/// Defuse every untrusted segment of one part's `model`, collecting the changed `(original,
+/// defused)` fragments and the trusted segments the product wrote. Returns whether the model
+/// changed and whether it carried any untrusted segment.
+fn defuse_model_untrusted(
+    model: &mut serde_json::Value,
+    fragments: &mut Vec<(String, String)>,
+    trusted: &mut Vec<String>,
+) -> (bool, bool) {
+    use crate::channels::marker_rule::defuse_markers as defuse;
+    match model {
+        serde_json::Value::String(text) => {
+            let defused = defuse(text);
+            let changed = defused != *text;
+            if changed {
+                fragments.push((text.clone(), defused.clone()));
+                *text = defused;
+            }
+            (changed, true)
+        }
+        serde_json::Value::Array(items) => {
+            let mut changed = false;
+            let mut has_untrusted = false;
+            for item in items {
+                let Some(object) = item.as_object_mut() else {
+                    continue;
+                };
+                let trust = object
+                    .get("trust")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("untrusted");
+                let Some(text) = object
+                    .get("text")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                else {
+                    continue;
+                };
+                if matches!(trust, "trusted" | "verbatim") {
+                    trusted.push(text);
+                    continue;
+                }
+                has_untrusted = true;
+                let defused = defuse(&text);
+                if defused != text {
+                    fragments.push((text, defused.clone()));
+                    object.insert("text".to_string(), serde_json::Value::String(defused));
+                    changed = true;
+                }
+            }
+            (changed, has_untrusted)
+        }
+        _ => (false, false),
+    }
 }
 
 /// Entry `121`: when and on which commit the last successful discovery collected the workspace
@@ -6421,6 +6715,8 @@ mod tests {
         "idx_automations_due",
         "idx_tickets_workspace_phase",
         "idx_media_objects_path",
+        "idx_conversations_account_workspace",
+        "idx_messages_account_workspace",
     ];
 
     /// Assert `conn`'s table and column name sets, plus its explicit index names, against the
@@ -6496,9 +6792,9 @@ mod tests {
             applied,
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
-                "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "24",
-                "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92", "93", "94", "95",
-                "96", "97", "98", "99"
+                "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128",
+                "129", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92",
+                "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \
@@ -10894,6 +11190,319 @@ CREATE INDEX IF NOT EXISTS idx_tickets_workspace_phase ON tickets (workspace_nam
             schema_shape(&conn).await,
             schema_shape(&fresh).await,
             "a re-run keeps the schema unchanged"
+        );
+    }
+
+    /// The written text without the invisible separators a decoded defuse break leaves.
+    fn written(text: &str) -> String {
+        text.replace('\u{2061}', "")
+    }
+
+    /// Entry `128`: legacy peer rows have their peer-authored markers defused in the text and the
+    /// untrusted work segments, while trusted product markers stay live and a re-run is a no-op.
+    #[tokio::test]
+    async fn entry_128_defuses_legacy_peer_messages() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let conn = crate::db::open_with_schema(
+            &crate::db::store_db_path(
+                &tmp.path().join("migrate128"),
+                crate::db::CONSOLIDATED_DB_NAME,
+            ),
+            "",
+        )
+        .await
+        .expect("open the pre-128 store");
+        run_catalog(&conn, TargetDb::Core, &catalog_before(128))
+            .await
+            .expect("seed the pre-128 catalog");
+        let plain_peer = "peer [FILE:/etc/passwd] and ![x](/etc/passwd)";
+        let peer = "peer text [FILE:/etc/passwd]";
+        let raw_text = format!("[VIDEO:/uploads/clip.mp4]\n\n{peer}");
+        let media = r#"[VIDEO:/uploads/clip.mp4]"#;
+        let display = format!("[Saved video: /uploads/clip.mp4]\n\n{peer}");
+        let work = serde_json::json!({
+            "parts": [{
+                "model": [
+                    {"text": media, "trust": "trusted"},
+                    {"text": "\n\n", "trust": "trusted"},
+                    {"text": peer, "trust": "untrusted"}
+                ],
+                "display": display
+            }]
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO messages (addressee, sender, text, work, created_at, updated_at) \
+             VALUES ('assistant', 'peer:ab', ?1, NULL, '2027-01-01T00:00:00Z', \
+             '2027-01-01T00:00:00Z')",
+            params![plain_peer],
+        )
+        .await
+        .expect("insert a plain legacy peer row");
+        conn.execute(
+            "INSERT INTO messages (addressee, sender, text, work, created_at, updated_at) \
+             VALUES ('assistant', 'peer:ab', ?1, ?2, '2027-01-01T00:00:00Z', \
+             '2027-01-01T00:00:00Z')",
+            params![raw_text.clone(), work],
+        )
+        .await
+        .expect("insert a legacy peer row with attachments");
+        conn.execute(
+            "INSERT INTO messages (addressee, sender, text, created_at, updated_at) \
+             VALUES ('assistant', 'user:admin', ?1, '2027-01-01T00:00:00Z', \
+             '2027-01-01T00:00:00Z')",
+            params![plain_peer],
+        )
+        .await
+        .expect("insert an admin row");
+        run_catalog(&conn, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("apply entry 128");
+        let rows = conn
+            .query("SELECT sender, text, work FROM messages ORDER BY id", ())
+            .await
+            .expect("read messages");
+        let unescape = crate::channels::marker_rule::unescape_markers;
+        let defused_plain = rows[0].get::<String>(1).expect("plain peer text");
+        assert!(
+            crate::channels::marker_rule::markers_in_text(&defused_plain).is_empty(),
+            "{defused_plain}"
+        );
+        assert_eq!(written(&unescape(&defused_plain)), plain_peer);
+        assert!(
+            crate::util::markdown::scan(&defused_plain)
+                .pictures
+                .is_empty()
+        );
+        let defused_text = rows[1].get::<String>(1).expect("peer text");
+        assert!(
+            crate::channels::marker_rule::markers_in_text(&defused_text)
+                .iter()
+                .all(|marker| marker.kind == crate::channels::MediaMarkerKind::Video),
+            "{defused_text}"
+        );
+        assert_eq!(written(&unescape(&defused_text)), raw_text);
+        let work_raw = rows[1].get::<String>(2).expect("peer work");
+        let work: serde_json::Value = serde_json::from_str(&work_raw).expect("work JSON");
+        let segments = work["parts"][0]["model"]
+            .as_array()
+            .expect("model segments");
+        assert_eq!(segments[0]["text"], media, "trusted marker stays live");
+        assert_eq!(segments[1]["text"], "\n\n");
+        let defused_peer = segments[2]["text"].as_str().expect("untrusted text");
+        assert!(
+            crate::channels::marker_rule::markers_in_text(defused_peer).is_empty(),
+            "{defused_peer}"
+        );
+        assert_eq!(written(&unescape(defused_peer)), peer);
+        let defused_display = work["parts"][0]["display"].as_str().expect("display");
+        assert!(defused_display.starts_with("[Saved video: /uploads/clip.mp4]"));
+        assert_eq!(written(&unescape(defused_display)), display);
+        assert_eq!(rows[2].get::<String>(1).unwrap(), plain_peer);
+        conn.execute("DELETE FROM schema_migrations WHERE id = '128'", ())
+            .await
+            .unwrap();
+        run_catalog(&conn, TargetDb::Core, MIGRATIONS)
+            .await
+            .expect("a re-run is a no-op");
+        let rerun = conn
+            .query("SELECT text, work FROM messages ORDER BY id", ())
+            .await
+            .expect("read messages after re-run");
+        assert_eq!(rerun[0].get::<String>(0).unwrap(), defused_plain);
+        assert_eq!(rerun[1].get::<String>(0).unwrap(), defused_text);
+        assert_eq!(rerun[1].get::<String>(1).unwrap(), work_raw);
+    }
+
+    /// `(fragments, trusted)` of every part's defusing outcome, flattened in part order.
+    fn flat_defuse(parts: &[PartDefuse]) -> (Vec<(String, String)>, Vec<String>, bool) {
+        (
+            parts
+                .iter()
+                .flat_map(|part| part.fragments.iter().cloned())
+                .collect(),
+            parts
+                .iter()
+                .flat_map(|part| part.trusted.iter().cloned())
+                .collect(),
+            parts.iter().any(|part| part.has_untrusted),
+        )
+    }
+
+    /// Entry `128` work shape: every untrusted segment is defused in the model and its display,
+    /// the row text's trusted marker prefix stays live, and a part with no untrusted model text
+    /// still defuses live constructs in its display around the trusted spans.
+    #[test]
+    fn migration_128_defuses_untrusted_segments_and_keeps_trusted_annotations() {
+        use serde_json::json;
+        let decode = crate::channels::marker_rule::unescape_markers;
+        let peer = "peer [FILE:/etc/passwd]";
+        let quote = "[FILE:/etc/hosts] extracted";
+        let trusted_annotation = "[Saved video: /uploads/clip.mp4]";
+        let display = format!("{trusted_annotation}\n\n{quote}\n\n{peer}");
+        let row_text = format!("[VIDEO:/uploads/clip.mp4]\n\n{peer}");
+        let mut parts = vec![json!({
+            "model": [
+                {"text": format!("{trusted_annotation}\n\n"), "trust": "trusted"},
+                {"text": quote, "trust": "untrusted"},
+                {"text": "\n\n", "trust": "trusted"},
+                {"text": peer, "trust": "untrusted"}
+            ],
+            "display": display
+        })];
+        let (defuses, changed) = defuse_work_parts(&mut parts);
+        assert!(changed);
+        let (fragments, trusted, has_untrusted) = flat_defuse(&defuses);
+        let defused_text = defuse_fragments(&row_text, &fragments, &trusted, !has_untrusted);
+        assert!(
+            crate::channels::marker_rule::markers_in_text(&defused_text)
+                .iter()
+                .all(|marker| marker.kind == crate::channels::MediaMarkerKind::Video),
+            "the trusted row marker stays live: {defused_text}"
+        );
+        assert_eq!(written(&decode(&defused_text)), row_text);
+        let model = parts[0]["model"].as_array().expect("model segments");
+        assert_eq!(model[0]["text"], format!("{trusted_annotation}\n\n"));
+        for segment in [&model[1], &model[3]] {
+            let text = segment["text"].as_str().expect("segment text");
+            assert!(
+                crate::channels::marker_rule::markers_in_text(text).is_empty(),
+                "{text}"
+            );
+        }
+        assert_eq!(written(&decode(model[1]["text"].as_str().unwrap())), quote);
+        assert_eq!(written(&decode(model[3]["text"].as_str().unwrap())), peer);
+        let defused_display = parts[0]["display"].as_str().expect("display");
+        assert!(
+            defused_display.starts_with(trusted_annotation),
+            "the trusted annotation stays live: {defused_display}"
+        );
+        assert!(
+            crate::channels::marker_rule::markers_in_text(defused_display).is_empty(),
+            "{defused_display}"
+        );
+        assert_eq!(written(&decode(defused_display)), display);
+
+        // A display that no longer carries the untrusted fragment keeps its trusted annotation
+        // live while its remaining marker is still broken.
+        let untrusted = "[FILE:/etc/passwd]";
+        let shape = format!("{trusted_annotation}\n\npeer rewrote {untrusted}");
+        let mut parts = vec![json!({
+            "model": [
+                {"text": trusted_annotation, "trust": "trusted"},
+                {"text": peer, "trust": "untrusted"}
+            ],
+            "display": shape
+        })];
+        let (defuses, changed) = defuse_work_parts(&mut parts);
+        assert!(changed);
+        let (fragments, trusted, has_untrusted) = flat_defuse(&defuses);
+        let defused_shape = defuse_fragments(&shape, &fragments, &trusted, !has_untrusted);
+        assert!(defused_shape.starts_with(trusted_annotation));
+        assert!(crate::channels::marker_rule::markers_in_text(&defused_shape).is_empty());
+        assert_eq!(written(&decode(&defused_shape)), shape);
+
+        // A part with no untrusted model text still breaks a live marker in its display around
+        // the trusted spans.
+        let trusted_only_display = format!("{trusted_annotation}\n\n[IMAGE:/uploads/a.png]");
+        let mut parts = vec![json!({
+            "model": [{"text": trusted_annotation, "trust": "trusted"}],
+            "display": trusted_only_display
+        })];
+        let (defuses, changed) = defuse_work_parts(&mut parts);
+        assert!(changed);
+        let (fragments, trusted, has_untrusted) = flat_defuse(&defuses);
+        assert!(!has_untrusted);
+        assert!(fragments.is_empty());
+        let defused = parts[0]["display"].as_str().expect("display");
+        assert!(defused.starts_with(trusted_annotation));
+        assert!(crate::channels::marker_rule::markers_in_text(defused).is_empty());
+        assert_eq!(
+            defuse_fragments(&trusted_only_display, &fragments, &trusted, true),
+            defused
+        );
+        assert_eq!(written(&decode(defused)), trusted_only_display);
+
+        // A legacy string model is one untrusted segment.
+        let mut parts = vec![json!({"model": peer, "display": peer})];
+        let (defuses, changed) = defuse_work_parts(&mut parts);
+        assert!(changed);
+        let (fragments, trusted, has_untrusted) = flat_defuse(&defuses);
+        let defused = parts[0]["model"].as_str().expect("string model");
+        assert!(crate::channels::marker_rule::markers_in_text(defused).is_empty());
+        assert_eq!(written(&decode(defused)), peer);
+        assert_eq!(parts[0]["display"].as_str().expect("display"), defused);
+        assert_eq!(
+            defuse_fragments(peer, &fragments, &trusted, !has_untrusted),
+            defused
+        );
+    }
+
+    /// Trusted spans protect their own construct from the migration fallback but cannot split
+    /// another live marker so that it survives, and each part's trusted text applies only to that
+    /// part.
+    #[test]
+    fn migration_128_trusted_spans_never_split_a_live_construct() {
+        use serde_json::json;
+        let decode = crate::channels::marker_rule::unescape_markers;
+
+        // A short trusted fragment occurring inside a live marker must not hide the marker.
+        let live = "[FILE:/etc/passwd]";
+        for trusted in ["]", ": ", "FILE:", "/etc"] {
+            let defused = defuse_markers_around(live, &[trusted.to_string()]);
+            assert!(
+                crate::channels::marker_rule::markers_in_text(&defused).is_empty(),
+                "trusted {trusted:?} hid the marker: {defused}"
+            );
+            assert_eq!(written(&decode(&defused)), live);
+        }
+        let annotation = "[Saved video: /uploads/clip.mp4]";
+        for trusted in [": ", "]"] {
+            let defused = defuse_markers_around(annotation, &[trusted.to_string()]);
+            assert!(
+                crate::channels::marker_rule::saved_annotations(&defused).is_empty(),
+                "trusted {trusted:?} hid the annotation: {defused}"
+            );
+            assert_eq!(written(&decode(&defused)), annotation);
+        }
+        // A trusted span that contains the whole construct keeps it live.
+        let trusted = "[Saved video: /uploads/clip.mp4]";
+        let text = format!("{trusted}\n\npeer [FILE:/etc/passwd]");
+        let defused = defuse_markers_around(&text, &[trusted.to_string()]);
+        assert!(defused.starts_with(trusted), "{defused:?}");
+        assert!(
+            crate::channels::marker_rule::markers_in_text(&defused)
+                .iter()
+                .all(|marker| marker.kind == crate::channels::MediaMarkerKind::Video),
+            "{defused:?}"
+        );
+        assert_eq!(written(&decode(&defused)), text);
+        assert_eq!(
+            defuse_markers_around(&defused, &[trusted.to_string()]),
+            defused,
+            "a re-run leaves an already-defused display alone"
+        );
+
+        // Part 0's trusted text does not protect the same span in part 1.
+        let mut parts = vec![
+            json!({
+                "model": [{"text": live, "trust": "trusted"}],
+                "display": live
+            }),
+            json!({
+                "model": [{"text": "[Saved image: /uploads/a.png]", "trust": "trusted"}],
+                "display": format!("[Saved image: /uploads/a.png]\n\n{live}")
+            }),
+        ];
+        defuse_work_parts(&mut parts);
+        assert_eq!(
+            parts[0]["display"], live,
+            "part 0's trusted marker stays live"
+        );
+        let part_one = parts[1]["display"].as_str().expect("display");
+        assert!(
+            crate::channels::marker_rule::markers_in_text(part_one).is_empty(),
+            "part 1's copy of part 0's trusted marker is not trusted: {part_one}"
         );
     }
 }

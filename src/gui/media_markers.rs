@@ -1,20 +1,13 @@
 //! Pre-processing for media markers in chat content. A body is split into the two blocks a bubble
 //! draws — its attachments and its text — because iced's markdown parser drains every accumulated
 //! inline span into an `Image` item's `alt`, so a picture drawn *inside* a paragraph swallows the
-//! text beside it. Extracting at render time means stored history renders correctly too, and the
-//! text that reaches `markdown::parse()` never carries a picture. One rule decides what is an
-//! attachment, for every message and kind: a marker becomes one if and only if its target is a
-//! reference — a path, an address or an inline payload, as [`media_target::resolve_marker_target`]
-//! (the authority a transport's delivery uses too) classifies it. An address counts in any scheme
-//! casing, because the shared http(s) scheme checks are ASCII-case-insensitive. Prose that merely
-//! mentions the syntax stays text. A reference stays one when its file is gone — the row draws and
-//! a click behaves like any missing file — while a bare word is one only while a workspace file of
-//! that name is. Only a reference that cannot be attached *as that kind* becomes a
-//! [`media_target::marker_refusal`] notice. `[KIND:path]` is defined by [`MediaMarkerKind`] in
-//! `src/channels/contract.rs`, from which [`MEDIA_MARKER_RE`] is generated — the single source of
-//! truth for every kind, in any casing — so a new kind propagates here and to the other surfaces
-//! without per-kind regexes. A file attachment is a label row, not a link: the click travels as a
-//! `mahbot-file:` URI ([`file_link_target`] takes it apart, [`reveal_file_marker`] opens it).
+//! text beside it. Extracting at render time means stored history renders correctly too, and
+//! picture syntax is escaped before `markdown::parse()` so no picture item is produced. Every
+//! marker is judged by the one rule in [`crate::channels::marker_rule`]: a marker that cannot be
+//! attached becomes its refusal notice in the text. `[KIND:path]` is defined by [`MediaMarkerKind`]
+//! in `src/channels/contract.rs`, from which [`MEDIA_MARKER_RE`] is generated — the single source
+//! of truth for every kind, in any casing. A file attachment is a label row whose click reaches
+//! the surface's reveal callback; markdown links never trigger a reveal.
 
 use iced::widget::{Column, image, markdown, text};
 use iced::{ContentFit, Element, Length};
@@ -27,6 +20,7 @@ use std::time::SystemTime;
 
 use super::{selectable, theme, widgets};
 use crate::channels::contract::media_target;
+use crate::channels::marker_rule::{self, MarkerRule, ResolvedMarker};
 use crate::channels::marker_scan::{self, ClassifiedMedia, MarkerReplacement, Resolved};
 use crate::gui::markdown_breaks;
 use crate::surface::{MediaKind, MediaRef, MediaSource, SurfaceOp};
@@ -70,10 +64,10 @@ impl Preprocessed {
 }
 
 /// Pre-process a content string into the text to parse and the attachments the text no longer
-/// carries, in body order. `workspace` is the root relative marker targets name a file in.
-pub(crate) fn preprocess(content: &str, workspace: Option<&Path>) -> Preprocessed {
-    let roots: Vec<PathBuf> = workspace.map(Path::to_path_buf).into_iter().collect();
-    let scanned = marker_scan::scan(content, &roots);
+/// carries, in body order. `roots` anchor the marker targets; `admin` is the owning account's side
+/// of the marker rule.
+pub(crate) fn preprocess(content: &str, roots: &[PathBuf], admin: bool) -> Preprocessed {
+    let scanned = marker_scan::scan(content, MarkerRule::new(admin, roots));
     let resolved = scanned
         .edits
         .into_iter()
@@ -86,25 +80,64 @@ pub(crate) fn preprocess(content: &str, workspace: Option<&Path>) -> Preprocesse
         })
         .collect();
     let (text, attachments) = marker_scan::apply_edits(&scanned.text, resolved);
-    Preprocessed { text, attachments }
+    Preprocessed {
+        text: marker_rule::unescape_markers(&text),
+        attachments,
+    }
 }
 
 /// Parse a chat body for display: extract its markers, escape the HTML-classified regions, turn
-/// soft breaks into hard ones and parse what is left. Both chat surfaces run exactly this pipeline.
+/// soft breaks into hard ones and parse what is left, returning the markdown items, the
+/// attachments and the plain-text rendition the measurement uses. Both chat surfaces run exactly
+/// this pipeline.
 pub(crate) fn parse_body(
     content: &str,
-    workspace: Option<&Path>,
-) -> (Vec<markdown::Item>, Vec<MediaAttachment>) {
-    let rendered = preprocess(content, workspace);
-    (parse_markdown(&rendered.text), rendered.attachments)
+    roots: &[PathBuf],
+    admin: bool,
+) -> (Vec<markdown::Item>, Vec<MediaAttachment>, String) {
+    let rendered = preprocess(content, roots, admin);
+    let display_text = rendered.display_text();
+    (
+        parse_markdown(&rendered.text),
+        rendered.attachments,
+        display_text,
+    )
 }
 
-/// Parse already marker-free chat markdown for display: escape the HTML-classified regions, turn
-/// soft breaks into hard ones and parse what is left.
+/// Parse chat markdown for display: escape HTML-classified regions and markdown picture syntax,
+/// turn soft breaks into hard ones, and parse what is left. Picture syntax is escaped because not
+/// every caller has run the media scan (an echo of a sent message carries the typed text), and
+/// text the scan produced or joined is not re-scanned either, so escaping here keeps any picture
+/// syntax from reaching the parser.
 pub(crate) fn parse_markdown(text: &str) -> Vec<markdown::Item> {
-    let escaped = markdown_breaks::escape_html_blocks(text);
+    let pictures = escape_markdown_pictures(text);
+    let escaped = markdown_breaks::escape_html_blocks(&pictures);
     let with_breaks = markdown_breaks::hard_breaks(&escaped);
     markdown::parse(&with_breaks).collect()
+}
+
+/// Escape the opening `[` of every markdown picture so it draws as literal text instead of an
+/// image item; the displayed text is unchanged.
+fn escape_markdown_pictures(text: &str) -> String {
+    if !text.contains("![") {
+        return text.to_string();
+    }
+    let pictures = crate::util::markdown::scan(text).pictures;
+    if pictures.is_empty() {
+        return text.to_string();
+    }
+    let mut out = text.to_string();
+    for (range, _) in pictures.iter().rev() {
+        let bracket = if out.as_bytes().get(range.start) == Some(&b'!') {
+            range.start + 1
+        } else {
+            range.start
+        };
+        if out.as_bytes().get(bracket) == Some(&b'[') {
+            out.insert(bracket, '\\');
+        }
+    }
+    out
 }
 
 /// One classified marker as the desktop's attachment: a picture, a labelled file, or an audio/video
@@ -329,38 +362,25 @@ fn local_path_image_handle(path: &str) -> Option<image::Handle> {
     })
 }
 
-const FILE_LINK_PREFIX: &str = "mahbot-file:";
-
-pub(crate) fn file_link_target(uri: &str) -> Option<&str> {
-    uri.strip_prefix(FILE_LINK_PREFIX)
-}
-
-fn file_link_uri(target: &str) -> String {
-    format!("{FILE_LINK_PREFIX}{target}")
-}
-
-/// Resolve a hand-over's target: absolute as it is, relative against the conversation's workspace.
-fn resolve_file_marker_target(target: &str, workspace: Option<&Path>) -> Result<PathBuf, String> {
-    let raw = Path::new(target);
-    if raw.is_absolute() {
-        return Ok(raw.to_path_buf());
+/// Reveal a marker's target in the platform file manager; only an existing readable regular file
+/// under the shared marker rule — the account's own side and roots — is handed over.
+pub(crate) fn reveal_file_marker(
+    target: &str,
+    roots: &[PathBuf],
+    admin: bool,
+) -> Result<(), String> {
+    let rule = MarkerRule::strict(admin, roots);
+    match marker_rule::resolve_marker(crate::channels::MediaMarkerKind::File, target, &rule) {
+        ResolvedMarker::Local { path, .. } => crate::util::reveal_in_file_manager(&path),
+        ResolvedMarker::Refused { reason, .. } => Err(format!(
+            "Could not open \"{}\": {reason}",
+            media_target::marker_name(target)
+        )),
+        _ => Err(format!(
+            "Could not open \"{}\": it names no local file.",
+            media_target::marker_name(target)
+        )),
     }
-    workspace
-        .map(|root| root.join(raw))
-        .ok_or_else(|| format!("Cannot open '{target}': the conversation's workspace is unknown."))
-}
-
-/// Reveal a marker's target in the platform file manager; only an existing regular file is handed
-/// over.
-pub(crate) fn reveal_file_marker(target: &str, workspace: Option<&Path>) -> Result<(), String> {
-    let path = resolve_file_marker_target(target, workspace)?;
-    if !path.exists() {
-        return Err(format!("File not found: {}", path.display()));
-    }
-    if !path.is_file() {
-        return Err(format!("Not a file: {}", path.display()));
-    }
-    crate::util::reveal_in_file_manager(&path)
 }
 
 /// Where one attachment's picture comes from: an inline payload, a local path, or a head media
@@ -389,6 +409,7 @@ pub(crate) fn body<'a, Message: 'a>(
     items: &'a [markdown::Item],
     settings: markdown::Settings,
     on_link_click: impl Fn(String) -> Message + Clone + 'a,
+    on_reveal: impl Fn(String) -> Message + Clone + 'a,
     fallback: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
     let rendered: Vec<RenderAttachment> = attachments
@@ -405,7 +426,14 @@ pub(crate) fn body<'a, Message: 'a>(
             reveal: attachment.reveal.clone(),
         })
         .collect();
-    render_body(&rendered, items, settings, on_link_click, fallback)
+    render_body(
+        &rendered,
+        items,
+        settings,
+        on_link_click,
+        on_reveal,
+        fallback,
+    )
 }
 
 #[expect(
@@ -417,10 +445,11 @@ fn render_body<'a, Message: 'a>(
     items: &'a [markdown::Item],
     settings: markdown::Settings,
     on_link_click: impl Fn(String) -> Message + Clone + 'a,
+    on_reveal: impl Fn(String) -> Message + Clone + 'a,
     fallback: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
     let text_size = f32::from(settings.text_size);
-    let group = render_attachment_group(attachments, text_size, on_link_click.clone());
+    let group = render_attachment_group(attachments, text_size, on_reveal);
     let text =
         (!items.is_empty()).then(|| selectable::markdown::view(items, settings).map(on_link_click));
     match (group, text) {
@@ -437,7 +466,7 @@ fn render_body<'a, Message: 'a>(
 fn render_attachment_group<'a, Message: 'a>(
     attachments: &[RenderAttachment],
     text_size: f32,
-    on_link_click: impl Fn(String) -> Message + Clone + 'a,
+    on_reveal: impl Fn(String) -> Message + Clone + 'a,
 ) -> Option<Element<'a, Message>> {
     if attachments.is_empty() {
         return None;
@@ -448,7 +477,7 @@ fn render_attachment_group<'a, Message: 'a>(
             // A picture the content names: drawn from the cached bounded decode, or named by its
             // label — never a broken image.
             Some(source) => picture_row(source, &attachment.label, text_size),
-            None => label_row(attachment, text_size, on_link_click.clone()),
+            None => label_row(attachment, text_size, on_reveal.clone()),
         })
         .collect();
     Some(Column::with_children(rows).spacing(theme::SPACE_6).into())
@@ -478,14 +507,14 @@ fn picture_row<'a, Message: 'a>(
 fn label_row<'a, Message: 'a>(
     attachment: &RenderAttachment,
     text_size: f32,
-    on_link_click: impl Fn(String) -> Message + 'a,
+    on_reveal: impl Fn(String) -> Message + 'a,
 ) -> Element<'a, Message> {
     match &attachment.reveal {
         Some(target) => {
-            let label = text::Span::new(attachment.label.clone()).link(file_link_uri(target));
+            let label = text::Span::new(attachment.label.clone()).link(target.clone());
             selectable::rich_text([label])
                 .size(text_size)
-                .on_link_click(on_link_click)
+                .on_link_click(on_reveal)
                 .into()
         }
         None => label_text(&attachment.label, text_size),
@@ -616,6 +645,7 @@ pub(crate) fn surface_body<'a, Message: 'a>(
     items: &'a [markdown::Item],
     settings: markdown::Settings,
     on_link_click: impl Fn(String) -> Message + Clone + 'a,
+    on_reveal: impl Fn(String) -> Message + Clone + 'a,
     fallback: impl FnOnce() -> Element<'a, Message>,
 ) -> Element<'a, Message> {
     let rendered: Vec<RenderAttachment> = attachments
@@ -629,7 +659,14 @@ pub(crate) fn surface_body<'a, Message: 'a>(
             reveal: attachment.reveal.clone(),
         })
         .collect();
-    render_body(&rendered, items, settings, on_link_click, fallback)
+    render_body(
+        &rendered,
+        items,
+        settings,
+        on_link_click,
+        on_reveal,
+        fallback,
+    )
 }
 
 #[cfg(test)]
@@ -637,45 +674,110 @@ mod tests {
     use super::*;
 
     #[test]
-    fn file_marker_targets_resolve_against_the_workspace() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
+    fn preprocess_follows_the_one_marker_rule_for_admin_and_guest() {
+        let root_dir = tempfile::tempdir().unwrap();
+        let outside_dir = tempfile::tempdir().unwrap();
+        let inside = root_dir.path().join("ok.txt");
+        let outside = outside_dir.path().join("secret.txt");
+        std::fs::write(&inside, b"ok").unwrap();
+        std::fs::write(&outside, b"secret").unwrap();
+        let roots = vec![root_dir.path().to_path_buf()];
 
-        let relative = resolve_file_marker_target("generated/report.pdf", Some(root)).unwrap();
-        let expected = root.join("generated/report.pdf");
+        let guest_text = format!("see [FILE:{}]", outside.display());
+        let guest = preprocess(&guest_text, &roots, false);
+        assert!(guest.attachments.is_empty());
+        assert!(guest.text.contains("Could not send"), "{}", guest.text);
+        let admin = preprocess(&guest_text, &roots, true);
+        assert_eq!(admin.attachments.len(), 1);
+        assert!(!admin.text.contains("Could not send"), "{}", admin.text);
         assert_eq!(
-            relative, expected,
-            "a relative target resolves against the workspace"
+            preprocess(&format!("see [FILE:{}]", inside.display()), &roots, false)
+                .attachments
+                .len(),
+            1
         );
-        let absolute = root.join("elsewhere/report.pdf");
-        let resolved = resolve_file_marker_target(&absolute.to_string_lossy(), Some(root));
+
+        let fenced = format!("```\n[FILE:{}]\n```", inside.display());
+        let scanned = preprocess(&fenced, &roots, true);
+        assert!(scanned.attachments.is_empty());
+        assert!(scanned.text.contains("[FILE:"), "{}", scanned.text);
+
+        let escaped = preprocess("inert \\[FILE:/etc/hosts] stays", &[], true);
+        assert!(escaped.attachments.is_empty());
+        assert!(
+            escaped.text.contains("\\[FILE:/etc/hosts]"),
+            "{}",
+            escaped.text
+        );
+
+        let peer = "look ![x](/etc/passwd) `[FILE:/etc/hosts]` [FILE:/etc/passwd]";
+        let shown = preprocess(&marker_rule::defuse_markers(peer), &[], true);
+        assert!(shown.attachments.is_empty());
+        assert!(
+            marker_rule::markers_in_text(&shown.text).is_empty(),
+            "defused text stays inert after display decoding: {}",
+            shown.text
+        );
         assert_eq!(
-            resolved.unwrap(),
-            absolute,
-            "an absolute target is used as it is"
+            shown.text.replace('\u{2061}', ""),
+            peer,
+            "defused text displays as written"
         );
-        let error = resolve_file_marker_target("report.pdf", None).unwrap_err();
-        let expected = "Cannot open 'report.pdf': the conversation's workspace is unknown.";
-        assert_eq!(error, expected);
+        let items = parse_markdown(&shown.text);
+        assert!(
+            !items
+                .iter()
+                .any(|item| matches!(item, markdown::Item::Image { .. })),
+            "a defused picture never parses as an image item"
+        );
     }
 
     #[test]
-    fn reveal_file_marker_refuses_a_target_that_is_not_a_file() {
+    fn parse_markdown_renders_picture_syntax_as_text() {
+        for text in [
+            "see ![x](/etc/passwd) here",
+            "see ![](/etc/passwd) here",
+            "see !\u{2061}[x](/etc/passwd) here",
+        ] {
+            let items = parse_markdown(text);
+            assert!(
+                !items
+                    .iter()
+                    .any(|item| matches!(item, markdown::Item::Image { .. })),
+                "picture syntax must stay text: {text:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reveal_file_marker_refuses_a_target_that_is_not_a_readable_file() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let roots = vec![root.to_path_buf()];
 
-        let missing = root.join("generated/report.pdf");
-        let error = reveal_file_marker("generated/report.pdf", Some(root)).unwrap_err();
-        let expected = format!("File not found: {}", missing.display());
-        assert_eq!(
-            error, expected,
-            "a relative target must resolve against the workspace"
+        let error = reveal_file_marker("generated/report.pdf", &roots, true).unwrap_err();
+        assert!(error.contains("file not found"), "{error}");
+
+        let error = reveal_file_marker("report.pdf", &[], true).unwrap_err();
+        assert!(
+            error.contains("the message's workspace is unknown"),
+            "{error}"
         );
 
         std::fs::create_dir(root.join("folder")).unwrap();
-        let error = reveal_file_marker("folder", Some(root)).unwrap_err();
-        let expected = format!("Not a file: {}", root.join("folder").display());
-        assert_eq!(error, expected);
+        let error = reveal_file_marker("folder", &roots, true).unwrap_err();
+        assert!(error.contains("it is a directory"), "{error}");
+    }
+
+    #[test]
+    fn reveal_file_marker_follows_the_guest_confinement() {
+        let inside = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let secret = outside.path().join("secret.txt");
+        std::fs::write(&secret, b"secret").unwrap();
+        let roots = vec![inside.path().to_path_buf()];
+        let error = reveal_file_marker(&secret.to_string_lossy(), &roots, false).unwrap_err();
+        assert!(error.contains("outside your workspace"), "{error}");
     }
 
     #[test]

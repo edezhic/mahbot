@@ -1565,6 +1565,10 @@ mod tests {
             ],
             "the personal workspace and the relayed workspace both anchor the delivery"
         );
+        assert!(
+            sent[0].confine_to_roots,
+            "a guest's markers stay confined to its own workspace roots"
+        );
     }
 
     #[tokio::test]

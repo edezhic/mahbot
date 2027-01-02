@@ -58,41 +58,6 @@ pub(crate) fn mime_for_data_uri(uri: &str) -> Option<String> {
     (!declared.is_empty()).then(|| declared.to_string())
 }
 
-/// Whether `path` resolves inside `root`: traversal and symlink escapes are refused.
-fn is_within_root(path: &Path, root: &Path) -> bool {
-    let (Some(path), Some(root)) = (
-        resolved_for_containment(path),
-        resolved_for_containment(root),
-    ) else {
-        return false;
-    };
-    crate::util::is_within(&path, &root)
-}
-
-/// Canonicalize the deepest existing ancestor and fold the missing tail lexically, so a `..` in a
-/// path that does not exist yet cannot pass a containment check. A symlink in the folded tail is
-/// refused: it could not be resolved now (a dangling symlink) and might later point outside `root`.
-fn resolved_for_containment(path: &Path) -> Option<PathBuf> {
-    let (mut canonical, tail) = crate::util::canonical_ancestor_and_tail(path)?;
-    for component in tail.components() {
-        match component {
-            std::path::Component::CurDir => {}
-            std::path::Component::ParentDir => {
-                canonical.pop();
-            }
-            other => {
-                canonical.push(other.as_os_str());
-                if std::fs::symlink_metadata(&canonical)
-                    .is_ok_and(|meta| meta.file_type().is_symlink())
-                {
-                    return None;
-                }
-            }
-        }
-    }
-    Some(canonical)
-}
-
 crate::columns! {
     MEDIA_COLUMNS [MO] {
         ID   => "id",
@@ -206,20 +171,6 @@ pub(crate) async fn register_file(
         modified,
         source: MediaSource::Head,
     })
-}
-
-/// Register a workspace-local file as a head media object; a path outside every root in `roots`
-/// (including a traversal or symlink escape) is refused and returns `None`.
-pub(crate) async fn register_local(
-    path: &Path,
-    roots: &[PathBuf],
-    kind: MediaKind,
-    name: &str,
-) -> Result<Option<MediaRef>> {
-    if !roots.iter().any(|root| is_within_root(path, root)) || !path.is_file() {
-        return Ok(None);
-    }
-    register_file(path, kind, Some(name), None).await.map(Some)
 }
 
 /// Store uploaded bytes under a fresh staging directory and register the media object.
@@ -386,26 +337,6 @@ pub(crate) async fn sweep_missing_uploads() {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[cfg(unix)]
-    #[tokio::test]
-    async fn a_dangling_symlink_inside_the_workspace_is_refused() {
-        let root =
-            crate::util::test::test_root().join(format!("media_root_{}", crate::generate_id()));
-        let outside =
-            crate::util::test::test_root().join(format!("media_out_{}", crate::generate_id()));
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::create_dir_all(&outside).unwrap();
-        let link = root.join("link.txt");
-        std::os::unix::fs::symlink(outside.join("later.txt"), &link).unwrap();
-        assert!(
-            register_local(&link, &[root], MediaKind::File, "link.txt")
-                .await
-                .expect("containment check")
-                .is_none(),
-            "a dangling symlink must not be registered"
-        );
-    }
 
     #[tokio::test]
     async fn re_registering_a_file_keeps_its_modified_time() {

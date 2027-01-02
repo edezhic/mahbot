@@ -45,8 +45,9 @@ const COLLAPSE_COMMIT_DELAY: Duration =
 struct TranscriptCtx<'a> {
     entries: &'a [SessionEntry],
     entry_md: &'a [Option<ParsedBody>],
-    /// Root folder of the conversation's workspace; a relative file marker resolves against it.
-    workspace_root: Option<&'a Path>,
+    /// Roots the markers resolve in, and whether the owning account is the admin.
+    marker_roots: &'a [PathBuf],
+    admin: bool,
     expanded: &'a HashSet<(usize, usize)>,
     measure_cache: &'a RefCell<HashMap<(usize, usize), MessageMeasure>>,
     text_width: f32,
@@ -73,10 +74,12 @@ pub(crate) enum AgentsMessage {
 
     LinkClicked(String),
 
-    /// A `[FILE:…]` marker was clicked: reveal `target` in the file manager.
+    /// A `[FILE:…]` marker was clicked: reveal `target` in the file manager under the transcript's
+    /// marker rule.
     RevealFile {
         target: String,
-        workspace: Option<PathBuf>,
+        roots: Vec<PathBuf>,
+        admin: bool,
     },
 
     FileRevealed(Result<(), String>),
@@ -108,6 +111,12 @@ pub(crate) enum AgentsMessage {
     Tick,
     /// The active rows the tick read.
     ActiveRows(Result<Vec<active::ActiveRow>, String>),
+    /// The selected guest account's own task-workspace roots finished reading.
+    GuestRoots {
+        account: String,
+        signature: Vec<String>,
+        roots: Vec<PathBuf>,
+    },
     RuntimeChanged,
 }
 
@@ -189,6 +198,13 @@ fn listed_sessions<'a>(
         .collect()
 }
 
+/// The selected session's owning account and workspace root.
+#[derive(Default)]
+struct SelectedSessionContext {
+    account: Option<String>,
+    root: Option<PathBuf>,
+}
+
 pub(crate) struct AgentsState {
     sessions: super::common::PolledList<SessionMetadata>,
     active_rows: super::common::PolledList<active::ActiveRow>,
@@ -198,6 +214,17 @@ pub(crate) struct AgentsState {
     entries: Vec<SessionEntry>,
     entry_md: Vec<Option<ParsedBody>>,
     workspace_root: Option<PathBuf>,
+    /// Roots the transcript's markers resolve in: the session workspace, plus the guest's own for a
+    /// guest account.
+    marker_roots: Vec<PathBuf>,
+    /// The selected session's owning account is the admin (the desktop owner's side).
+    admin: bool,
+    /// The guest account whose task-workspace roots `guest_task_roots` holds.
+    guest_roots_account: Option<String>,
+    /// The workspace keys the guest's roots were last read for.
+    guest_roots_signature: Vec<String>,
+    /// The selected guest account's own task-workspace roots, read asynchronously.
+    guest_task_roots: Vec<PathBuf>,
     /// For each entry, the index of the stored `sessions` row it was built from; pending unreadable
     /// lines use `messages.len()`, one past the last stored row, so `truncate_from` there deletes
     /// nothing. `None` before the first stored load and after any live merge — those indices are
@@ -235,6 +262,11 @@ impl AgentsState {
             entries: Vec::new(),
             entry_md: Vec::new(),
             workspace_root: None,
+            marker_roots: Vec::new(),
+            admin: true,
+            guest_roots_account: None,
+            guest_roots_signature: Vec::new(),
+            guest_task_roots: Vec::new(),
             entry_rows: None,
             selected_loading: false,
             selected_error: None,
@@ -300,7 +332,10 @@ impl AgentsState {
 
     /// Entering the page: merge the selected live transcript and refresh both lists.
     pub(crate) fn enter(&mut self, workspaces: &HashMap<String, Workspace>) -> Task<AgentsMessage> {
-        Task::batch([self.merge_selected_transcript(workspaces), self.refresh()])
+        let merge = self.merge_selected_transcript(workspaces);
+        let refresh = self.refresh();
+        let roots = self.refresh_guest_roots(workspaces);
+        Task::batch([merge, refresh, roots])
     }
 
     /// Escape: dismiss the pending stop confirmation first, then drop the open session. `true`
@@ -326,18 +361,20 @@ impl AgentsState {
         match msg {
             AgentsMessage::Settled(result) => {
                 self.sessions.settle(result);
-                if self.adopt_workspace_root(workspaces) {
+                if self.adopt_session_context(workspaces) {
                     self.entry_md = session_view::parse_entry_bodies(
                         &self.entries,
-                        self.workspace_root.as_deref(),
+                        &self.marker_roots,
+                        self.admin,
                     );
                 }
                 self.rebuild_session_cache();
+                let roots = self.refresh_guest_roots(workspaces);
                 // Changes that landed while this read was in flight are older than the reply.
                 if std::mem::take(&mut self.refresh_pending) {
-                    return self.refresh_sessions(true);
+                    return Task::batch([self.refresh_sessions(true), roots]);
                 }
-                Task::none()
+                roots
             }
             AgentsMessage::SelectSession(key) => {
                 self.selected_session = Some(key.clone());
@@ -345,9 +382,12 @@ impl AgentsState {
                 self.selected_error = None;
                 self.expanded.clear();
                 self.pending_collapses.clear();
+                self.guest_roots_account = None;
+                self.guest_roots_signature.clear();
+                self.guest_task_roots.clear();
                 // The measurement cache is cleared in SessionMessages when the new session's
                 // messages arrive.
-                Task::perform(
+                let load = Task::perform(
                     async move {
                         let store = crate::session::store();
                         match store.load_checked(&key).await {
@@ -359,7 +399,8 @@ impl AgentsState {
                         Ok((key, messages)) => AgentsMessage::SessionMessages(key, messages),
                         Err((key, error)) => AgentsMessage::SessionError { key, error },
                     },
-                )
+                );
+                Task::batch([load, self.refresh_guest_roots(workspaces)])
             }
             AgentsMessage::SessionMessages(key, messages) => {
                 if self.selected_session.as_deref() == Some(&key) {
@@ -375,21 +416,46 @@ impl AgentsState {
                     }
                     self.entries = entries;
                     self.entry_rows = Some(rows);
-                    self.adopt_workspace_root(workspaces);
+                    self.adopt_session_context(workspaces);
                     self.entry_md = session_view::parse_entry_bodies(
                         &self.entries,
-                        self.workspace_root.as_deref(),
+                        &self.marker_roots,
+                        self.admin,
                     );
                     self.measure_cache.borrow_mut().clear();
                     self.pending_collapses.clear();
                     self.selected_loading = false;
                     self.selected_error = None;
                     let snap = iced::widget::operation::snap_to_end(self.scrollable_id.clone());
+                    let roots = self.refresh_guest_roots(workspaces);
                     // A live agent with no stored messages shows its live transcript right away.
                     if crate::agent::registry::AGENT_REGISTRY.contains(&key) {
-                        return Task::batch([self.merge_selected_transcript(workspaces), snap]);
+                        return Task::batch([
+                            self.merge_selected_transcript(workspaces),
+                            snap,
+                            roots,
+                        ]);
                     }
-                    return snap;
+                    return Task::batch([snap, roots]);
+                }
+                Task::none()
+            }
+            AgentsMessage::GuestRoots {
+                account,
+                signature,
+                roots,
+            } => {
+                if self.guest_roots_account.as_deref() == Some(account.as_str())
+                    && self.guest_roots_signature == signature
+                {
+                    self.guest_task_roots = roots;
+                    if self.adopt_session_context(workspaces) {
+                        self.entry_md = session_view::parse_entry_bodies(
+                            &self.entries,
+                            &self.marker_roots,
+                            self.admin,
+                        );
+                    }
                 }
                 Task::none()
             }
@@ -563,9 +629,13 @@ impl AgentsState {
                 Task::none()
             }
             AgentsMessage::Toast(_) | AgentsMessage::LinkClicked(_) => Task::none(),
-            AgentsMessage::RevealFile { target, workspace } => Task::perform(
+            AgentsMessage::RevealFile {
+                target,
+                roots,
+                admin,
+            } => Task::perform(
                 // The reveal stats and spawns a launcher: keep it out of the update thread.
-                async move { media_markers::reveal_file_marker(&target, workspace.as_deref()) },
+                async move { media_markers::reveal_file_marker(&target, &roots, admin) },
                 AgentsMessage::FileRevealed,
             ),
             AgentsMessage::FileRevealed(result) => match result {
@@ -596,6 +666,11 @@ impl AgentsState {
         self.entry_md.clear();
         self.entry_rows = None;
         self.workspace_root = None;
+        self.marker_roots.clear();
+        self.admin = true;
+        self.guest_roots_account = None;
+        self.guest_roots_signature.clear();
+        self.guest_task_roots.clear();
         self.selected_loading = false;
         self.selected_error = None;
         self.expanded.clear();
@@ -608,38 +683,124 @@ impl AgentsState {
         self.cached_session_items = session_rows(self.sessions.entries(), chrono::Local::now());
     }
 
-    fn selected_workspace_root(&self, workspaces: &HashMap<String, Workspace>) -> Option<PathBuf> {
-        let key = self.selected_session.as_deref()?;
+    /// The selected session's owning account and workspace root: a live agent's, else the stored
+    /// session's. An empty account is the product's own admin-side pipeline work.
+    fn selected_session_context(
+        &self,
+        workspaces: &HashMap<String, Workspace>,
+    ) -> SelectedSessionContext {
+        let Some(key) = self.selected_session.as_deref() else {
+            return SelectedSessionContext::default();
+        };
         // A live agent knows its workspace before its first message is stored.
         if let Some(handle) = crate::agent::registry::AGENT_REGISTRY
             .list()
             .into_iter()
             .find(|handle| handle.agent_id == key)
-            && !handle.workspace_path.is_empty()
         {
-            return Some(PathBuf::from(handle.workspace_path));
+            return SelectedSessionContext {
+                account: Some(handle.account),
+                root: (!handle.workspace_path.is_empty())
+                    .then(|| PathBuf::from(handle.workspace_path)),
+            };
         }
-        self.sessions
+        let Some(session) = self
+            .sessions
             .entries()
             .iter()
             .find(|session| session.agent_id == key)
-            .map(|session| {
-                if session.kind == crate::conversations::Kind::Assistant.as_str() {
-                    format!("personal:{}", session.account)
-                } else {
-                    session.workspace.clone()
-                }
-            })
-            .filter(|folder| !folder.is_empty())
-            .and_then(|folder| workspace_root_for(&folder, workspaces))
+        else {
+            return SelectedSessionContext::default();
+        };
+        let folder = if session.kind == crate::conversations::Kind::Assistant.as_str() {
+            format!("personal:{}", session.account)
+        } else {
+            session.workspace.clone()
+        };
+        SelectedSessionContext {
+            account: Some(session.account.clone()),
+            root: (!folder.is_empty())
+                .then(|| workspace_root_for(&folder, workspaces))
+                .flatten(),
+        }
     }
 
-    fn adopt_workspace_root(&mut self, workspaces: &HashMap<String, Workspace>) -> bool {
-        let root = self.selected_workspace_root(workspaces);
-        if root == self.workspace_root {
+    /// The selected guest's workspace keys as the session list and live agents currently name
+    /// them: a change means its task-workspace roots may have changed.
+    fn guest_workspace_signature(&self, account: &str) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .sessions
+            .entries()
+            .iter()
+            .filter(|session| session.account == account && !session.workspace.is_empty())
+            .map(|session| session.workspace.clone())
+            .collect();
+        keys.extend(
+            crate::agent::registry::AGENT_REGISTRY
+                .list()
+                .into_iter()
+                .filter(|handle| handle.account == account && !handle.workspace_path.is_empty())
+                .map(|handle| handle.workspace_path),
+        );
+        keys.sort_unstable();
+        keys.dedup();
+        keys
+    }
+
+    /// Read the selected guest account's own task-workspace roots, clearing a previous account's
+    /// roots when the selection changes so one guest's folders never leak into another's rule.
+    /// The store is read only when the account or its workspace keys change, not on every poll.
+    fn refresh_guest_roots(
+        &mut self,
+        workspaces: &HashMap<String, Workspace>,
+    ) -> Task<AgentsMessage> {
+        let Some(account) = self
+            .selected_session_context(workspaces)
+            .account
+            .filter(|account| !crate::users::marker_admin(account))
+        else {
+            self.guest_roots_account = None;
+            self.guest_roots_signature.clear();
+            self.guest_task_roots.clear();
+            return Task::none();
+        };
+        let signature = self.guest_workspace_signature(&account);
+        if self.guest_roots_account.as_deref() == Some(account.as_str())
+            && self.guest_roots_signature == signature
+        {
+            return Task::none();
+        }
+        if self.guest_roots_account.as_deref() != Some(account.as_str()) {
+            self.guest_task_roots.clear();
+        }
+        self.guest_roots_account = Some(account.clone());
+        self.guest_roots_signature.clone_from(&signature);
+        Task::perform(
+            async move {
+                let roots = crate::users::own_task_workspace_roots(&account).await;
+                (account, signature, roots)
+            },
+            |(account, signature, roots)| AgentsMessage::GuestRoots {
+                account,
+                signature,
+                roots,
+            },
+        )
+    }
+
+    fn adopt_session_context(&mut self, workspaces: &HashMap<String, Workspace>) -> bool {
+        let SelectedSessionContext { account, root } = self.selected_session_context(workspaces);
+        let account = account.as_deref().unwrap_or("");
+        let admin = crate::users::marker_admin(account);
+        let context: Vec<PathBuf> = root.iter().cloned().collect();
+        let guest_task_roots: &[PathBuf] = if admin { &[] } else { &self.guest_task_roots };
+        let roots = crate::users::compose_marker_roots(account, &context, guest_task_roots);
+        if root == self.workspace_root && admin == self.admin && roots == self.marker_roots {
             return false;
         }
         self.workspace_root = root;
+        self.admin = admin;
+        self.marker_roots = roots;
         self.measure_cache.borrow_mut().clear();
         true
     }
@@ -668,7 +829,7 @@ impl AgentsState {
             live.extend(session_view::build_ledger(&pending));
         }
         // A workspace resolved after the first load re-parses the whole ledger.
-        let root_changed = self.adopt_workspace_root(workspaces);
+        let root_changed = self.adopt_session_context(workspaces);
         let common = if root_changed {
             0
         } else {
@@ -686,7 +847,8 @@ impl AgentsState {
         self.entry_md.truncate(common);
         self.entry_md.extend(session_view::parse_entry_bodies(
             &self.entries[common..],
-            self.workspace_root.as_deref(),
+            &self.marker_roots,
+            self.admin,
         ));
 
         // Live updates only auto-scroll when the user was already following.
@@ -832,7 +994,8 @@ impl AgentsState {
         let content: Element<'_, AgentsMessage> = if compact {
             // Transcript on the right side, wrapped in `responsive` so the bubble width is
             // measured.
-            let workspace_root = self.workspace_root.as_deref();
+            let marker_roots = self.marker_roots.as_slice();
+            let admin = self.admin;
             let transcript: iced::Element<'_, AgentsMessage> = if self.selected_loading {
                 iced::widget::container(widgets::loading_text())
                     .width(Length::Fill)
@@ -864,7 +1027,8 @@ impl AgentsState {
                     let ctx = TranscriptCtx {
                         entries,
                         entry_md,
-                        workspace_root,
+                        marker_roots,
+                        admin,
                         expanded,
                         measure_cache,
                         text_width,
@@ -1091,10 +1255,9 @@ fn body_block<'a>(
         theme::MARKDOWN_TEXT_SIZE
     };
     // A body with no parsed form — promoted reasoning, an unparsed message — drawn as plain text.
-    let body = if md.is_some() {
-        BodyText::Markdown(ctx.workspace_root)
-    } else {
-        BodyText::Plain
+    let body = match md {
+        Some(parsed) => BodyText::Preprocessed(&parsed.display_text),
+        None => BodyText::Plain,
     };
     let (is_expanded, collapses, preview) = collapse_state(ctx, key, content, size, body);
     let font = if is_narration {
@@ -1114,19 +1277,19 @@ fn body_block<'a>(
         } else {
             theme::markdown_settings()
         };
-        let workspace = ctx.workspace_root;
-        let link_message = move |url: String| match media_markers::file_link_target(&url) {
-            Some(target) => AgentsMessage::RevealFile {
-                target: target.to_string(),
-                workspace: workspace.map(Path::to_path_buf),
-            },
-            None => AgentsMessage::LinkClicked(url),
+        let roots = ctx.marker_roots.to_vec();
+        let admin = ctx.admin;
+        let reveal_message = move |target: String| AgentsMessage::RevealFile {
+            target,
+            roots: roots.clone(),
+            admin,
         };
         media_markers::body(
             &parsed.attachments,
             &parsed.items,
             settings,
-            link_message,
+            AgentsMessage::LinkClicked,
+            reveal_message,
             plain,
         )
     } else {
@@ -1332,7 +1495,7 @@ mod tests {
                 }],
             },
         ];
-        let entry_md = session_view::parse_entry_bodies(&entries, None);
+        let entry_md = session_view::parse_entry_bodies(&entries, &[], true);
 
         let mut collapsed = false;
         for text_width in [120.0, 300.0, 1400.0] {
@@ -1341,7 +1504,8 @@ mod tests {
             let ctx = TranscriptCtx {
                 entries: &entries,
                 entry_md: &entry_md,
-                workspace_root: None,
+                marker_roots: &[],
+                admin: true,
                 expanded: &expanded,
                 measure_cache: &cache,
                 text_width,
@@ -1395,6 +1559,87 @@ mod tests {
         state.expanded.insert((2, 0));
         state.rebuild_session_cache();
         state
+    }
+
+    #[test]
+    fn a_guest_transcript_includes_its_task_workspace_roots() {
+        let mut state = AgentsState::new();
+        let mut meta = session_meta("agent-a", 1);
+        meta.account = "guest".to_string();
+        state.sessions.settle(Ok(vec![meta]));
+        state.selected_session = Some("agent-a".to_string());
+        let task_dir = tempfile::tempdir().unwrap();
+        let task_root = crate::stored_workspace_path(task_dir.path());
+        state.guest_roots_account = Some("guest".to_string());
+        state.guest_task_roots = vec![task_root.clone()];
+        assert!(state.adopt_session_context(&HashMap::new()));
+        assert!(!state.admin);
+        assert!(state.marker_roots.contains(&task_root));
+        assert!(state.marker_roots.contains(&crate::stored_workspace_path(
+            &crate::users::personal_workspace_path("guest")
+        )));
+    }
+
+    #[test]
+    fn guest_roots_refresh_tracks_account_and_workspace_changes_only() {
+        let guest = format!("guest_sig_{}", crate::generate_id());
+        let mut state = AgentsState::new();
+        let mut first = session_meta("agent-a", 1);
+        first.account = guest.clone();
+        first.workspace = "task-a".to_string();
+        state.sessions.settle(Ok(vec![first]));
+        state.selected_session = Some("agent-a".to_string());
+        state.guest_roots_account = Some(guest.clone());
+        state.guest_roots_signature = vec!["task-a".to_string()];
+        state.guest_task_roots = vec![PathBuf::from("/guest-task-a")];
+        let _ = state.refresh_guest_roots(&HashMap::new());
+        assert_eq!(state.guest_roots_account.as_deref(), Some(guest.as_str()));
+        assert_eq!(
+            state.guest_task_roots,
+            vec![PathBuf::from("/guest-task-a")],
+            "an unchanged workspace set keeps the guest's task roots"
+        );
+        let mut second = session_meta("agent-b", 1);
+        second.account = guest.clone();
+        second.workspace = "task-b".to_string();
+        state.sessions.settle(Ok(vec![
+            {
+                let mut meta = session_meta("agent-a", 1);
+                meta.account = guest.clone();
+                meta.workspace = "task-a".to_string();
+                meta
+            },
+            second,
+        ]));
+        assert_eq!(
+            state.guest_workspace_signature(&guest),
+            vec!["task-a".to_string(), "task-b".to_string()]
+        );
+        let _ = state.refresh_guest_roots(&HashMap::new());
+        assert_eq!(
+            state.guest_roots_signature,
+            vec!["task-a".to_string(), "task-b".to_string()],
+            "a changed workspace set is tracked and re-queried"
+        );
+    }
+
+    #[test]
+    fn changing_the_selected_guest_clears_the_previous_task_roots() {
+        let mut state = AgentsState::new();
+        let mut first = session_meta("agent-a", 1);
+        first.account = "guest-a".to_string();
+        let mut second = session_meta("agent-b", 1);
+        second.account = "guest-b".to_string();
+        state.sessions.settle(Ok(vec![first, second]));
+        state.selected_session = Some("agent-b".to_string());
+        state.guest_roots_account = Some("guest-a".to_string());
+        state.guest_task_roots = vec![PathBuf::from("/old-guest-root")];
+        let _ = state.refresh_guest_roots(&HashMap::new());
+        assert_eq!(state.guest_roots_account.as_deref(), Some("guest-b"));
+        assert!(
+            state.guest_task_roots.is_empty(),
+            "one guest's roots never survive into another's rule"
+        );
     }
 
     #[test]

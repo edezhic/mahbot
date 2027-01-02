@@ -149,15 +149,13 @@ impl MediaBudget {
     }
 }
 
-/// A server's own text may not name a local file as media: markers in a tool outcome become
-/// attachments, so a server's is defused here — its bracket becomes a parenthesis, which no marker
-/// pattern matches.
+/// A server's own text may not name a local file as media: live markers in a tool outcome become
+/// attachments, so a server's are defused here — the opening bracket becomes a parenthesis, which
+/// no marker pattern matches. Markers inside code or escaped stay as written.
 fn defuse(text: &str) -> String {
-    crate::channels::MEDIA_MARKER_RE
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            format!("({}", &caps[0][1..])
-        })
-        .into_owned()
+    crate::channels::marker_rule::map_markers(text, |marker| {
+        Some(format!("({}:{}]", marker.kind.token(), marker.target))
+    })
 }
 
 /// Where one call's answer may write, and who reads it: media where the sweep looks, spilled text
@@ -310,21 +308,19 @@ async fn write_media(
 }
 
 /// Spill a result over the output budget to a file and point at it: the model gets a path rather
-/// than a truncated answer. The markers this module wrote stay in the answer while the file holds
-/// the words; [`MEDIA_MARKER_RE`](crate::channels::MEDIA_MARKER_RE) is generated from
-/// [`MediaMarkerKind`], so none can be forgotten.
+/// than a truncated answer. The live markers this module wrote stay in the answer while the file
+/// holds the words; markers inside code or escaped stay as written on both sides.
 async fn spill(spill_dir: &Path, server: &str, label: &str, text: &str) -> String {
     if text.chars().count() <= SPILL_BUDGET_CHARS {
         return text.to_string();
     }
     // A server's own text is defused at the block boundary, so it cannot make a marker.
-    let media: Vec<&str> = crate::channels::MEDIA_MARKER_RE
-        .find_iter(text)
-        .map(|found| found.as_str())
+    let markers = crate::channels::marker_rule::markers_in_text(text);
+    let media: Vec<&str> = markers
+        .iter()
+        .map(|marker| &text[marker.range.clone()])
         .collect();
-    let body = crate::channels::MEDIA_MARKER_RE
-        .replace_all(text, "")
-        .into_owned();
+    let body = crate::channels::marker_rule::map_markers(text, |_| Some(String::new()));
     let name = format!(
         "{}_{}.txt",
         crate::util::safe_file_component(server),

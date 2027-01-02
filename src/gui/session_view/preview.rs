@@ -17,13 +17,11 @@
 //! Shaping is chunked per source line with early exit once the budget is exceeded; every preview
 //! line is capped to what fits the width, so the preview renders as at most 3 visual lines.
 
-use std::path::Path;
 use std::sync::Arc;
 
 use cosmic_text::{Attrs, AttrsList, BufferLine, Family, LineEnding, Shaping, Wrap};
 use iced::advanced::graphics::text::cosmic_text;
 
-use crate::gui::media_markers;
 use crate::gui::text_rendering::with_font_system;
 #[cfg(test)]
 use crate::gui::theme::MARKDOWN_TEXT_SIZE;
@@ -111,15 +109,16 @@ pub(crate) fn width_bucket(width: f32) -> u32 {
 
 #[derive(Clone, Copy)]
 pub(crate) enum BodyText<'a> {
-    Markdown(Option<&'a Path>),
+    /// An already-preprocessed markdown body's display text, measured without resolving markers
+    /// again on the render path.
+    Preprocessed(&'a str),
     Plain,
 }
 
 /// Measure the wrapped line count of a body at `width`, producing a [`MAX_PREVIEW_LINES`]-line
 /// plain-text preview when the message exceeds the budget. [`BodyText`] says how the text is drawn:
-/// a markdown body measures [`media_markers::Preprocessed::display_text`], a plain one its raw
-/// text. The source is owned as [`Arc<str>`] so a width-bucket change re-measures without copying
-/// it.
+/// a markdown body measures its preprocessed display text, a plain one its raw text. The source is
+/// owned as [`Arc<str>`] so a width-bucket change re-measures without copying it.
 pub(crate) fn measure_message(
     display_text: impl Into<Arc<str>>,
     body: BodyText<'_>,
@@ -128,9 +127,7 @@ pub(crate) fn measure_message(
 ) -> MessageMeasure {
     let source = display_text.into();
     let processed: Arc<str> = match body {
-        BodyText::Markdown(workspace) => media_markers::preprocess(&source, workspace)
-            .display_text()
-            .into(),
+        BodyText::Preprocessed(text) => text.into(),
         BodyText::Plain => source.clone(),
     };
     measure_processed(source, processed, width, font_size)
@@ -402,7 +399,7 @@ mod tests {
         ensure_fonts_loaded();
         measure_message(
             text,
-            BodyText::Markdown(None),
+            BodyText::Preprocessed(text),
             TEST_WIDTH,
             MARKDOWN_TEXT_SIZE,
         )

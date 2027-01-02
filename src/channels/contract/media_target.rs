@@ -1,19 +1,18 @@
-//! Shared semantics for `[KIND:…]` media-marker targets.
+//! Shared vocabulary for `[KIND:…]` media-marker targets: what a target names
+//! (`resolve_marker_target` — an http(s) address, an inline payload, a bare word of prose, or a
+//! local path whose relative targets resolve against the message's workspace), the directory
+//! repair of a typo ([`repaired_local_target`]), the remote kind rules ([`remote_marker`]), the
+//! refusal wording and the image decoding helpers. Which file a local target may name — the admin
+//! vs guest rule, the live-database carve-out, code-region exclusion and the file-kind check —
+//! belongs to the product's shared marker rule, the one place every surface resolves markers
+//! through; nothing here names it.
 //!
-//! [`resolve_marker_target`] is the single authority on what a target names — an http(s) address,
-//! an inline payload, a bare word of prose, or a local path (relative ones resolve against the
-//! message's workspace, as `[FILE:…]` does). An http(s) scheme counts in any ASCII casing. Only
-//! `[FILE:…]` is workspace-confined; the other kinds accept any location on disk. A missing local
-//! path gets [`repaired_local_target`]: one misspelled directory component is corrected, a file
-//! name never is.
-//!
-//! Refusals are worded here too, so the transport and the display layer say the same thing.
-//!
-//! A "real image" is decided by [`classify_media_image_target`] — an address by well-formedness,
-//! a local file by a real raster decode, memoized per canonical path and mtime, since a magic
-//! sniff would accept a corrupt file. The desktop render path and the provider's request scanner
-//! deliberately do not use it: a decode must not run on the render thread or during serialization.
-//! A `data:...` URI is not classified here: it is an inline payload behind [`is_native_data_uri`].
+//! A "real image" for inbound enrichment is decided by [`classify_media_image_target`] — an
+//! address by well-formedness, a local file by a real raster decode, memoized per canonical path
+//! and mtime, since a magic sniff would accept a corrupt file. The desktop render path and the
+//! provider's request scanner deliberately do not use it: a decode must not run on the render
+//! thread or during serialization. A `data:...` URI is not classified here: it is an inline
+//! payload behind [`is_native_data_uri`].
 
 use super::{INBOUND_IMAGE_MAX_INPUT_BYTES, MediaMarkerKind, UnwrapPoison};
 use base64::{
@@ -252,88 +251,26 @@ pub enum RemoteMarker {
     Refused(&'static str),
 }
 
-/// Judge an http(s) address for `kind`: a `[FILE:…]` address is never a local file, an `[IMAGE:…]`
-/// one must be well-formed.
+/// Judge an http(s) address for `kind`: a `[FILE:…]` address is never a local file, and a media
+/// address must be well-formed for every media kind alike.
 #[must_use]
 pub fn remote_marker(kind: MediaMarkerKind, target: &str) -> RemoteMarker {
-    let reason = match kind {
-        MediaMarkerKind::File => FILE_URL_REASON,
-        MediaMarkerKind::Image if !is_valid_remote_url(target) => INVALID_ADDRESS_REASON,
+    match kind {
+        MediaMarkerKind::File => RemoteMarker::Refused(FILE_URL_REASON),
         MediaMarkerKind::Image
         | MediaMarkerKind::Audio
         | MediaMarkerKind::Video
         | MediaMarkerKind::Voice => {
-            return RemoteMarker::Deliverable;
+            if is_valid_remote_url(target) {
+                RemoteMarker::Deliverable
+            } else {
+                RemoteMarker::Refused(INVALID_ADDRESS_REASON)
+            }
         }
-    };
-    RemoteMarker::Refused(reason)
-}
-
-#[must_use]
-pub fn inline_marker_refusal(kind: MediaMarkerKind) -> String {
-    marker_refusal(&kind.noun(), INLINE_PAYLOAD_REASON)
-}
-
-/// Why a resolved local target cannot be delivered as `kind`, or `None` when it can: an image must
-/// carry a native raster signature, any other kind only needs an existing regular file. Delivery
-/// only — the desktop display layer never asks this.
-#[must_use]
-pub fn local_refusal(kind: MediaMarkerKind, path: &Path) -> Option<&'static str> {
-    if kind == MediaMarkerKind::Image {
-        image_target_refusal(path)
-    } else {
-        local_target_refusal(path)
     }
 }
 
-/// Why a resolved local target cannot be handed over, or `None` when it is an existing regular
-/// file. A still-relative path names a file in a workspace the message has none of.
-#[must_use]
-fn local_target_refusal(path: &Path) -> Option<&'static str> {
-    if path.is_relative() {
-        return Some(NO_WORKSPACE_REASON);
-    }
-    match std::fs::metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(FILE_NOT_FOUND_REASON),
-        Err(_) => Some(UNREADABLE_REASON),
-        Ok(metadata) if metadata.is_dir() => Some(DIRECTORY_REASON),
-        Ok(metadata) if !metadata.is_file() => Some(NOT_A_FILE_REASON),
-        Ok(_) => None,
-    }
-}
-
-/// Why a local image target cannot be delivered: metadata plus a bounded head read, no decode. A
-/// file that passes the signature without decoding is still delivered as a document.
-#[must_use]
-fn image_target_refusal(path: &Path) -> Option<&'static str> {
-    use std::io::Read as _;
-    if let Some(reason) = local_target_refusal(path) {
-        return Some(reason);
-    }
-    let Ok(mut file) = std::fs::File::open(path) else {
-        return Some(UNREADABLE_REASON);
-    };
-    let mut head = [0_u8; 16];
-    let Ok(read) = file.read(&mut head) else {
-        return Some(UNREADABLE_REASON);
-    };
-    if matches!(
-        image::guess_format(&head[..read]),
-        Ok(image::ImageFormat::Png | image::ImageFormat::Jpeg | image::ImageFormat::WebP)
-    ) {
-        None
-    } else {
-        Some(NOT_AN_IMAGE_REASON)
-    }
-}
-
-pub const FILE_NOT_FOUND_REASON: &str = "file not found.";
-pub const DIRECTORY_REASON: &str = "it is a directory.";
-pub const NO_WORKSPACE_REASON: &str = "the message's workspace is unknown.";
-pub const UNREADABLE_REASON: &str = "it could not be read.";
 pub const INLINE_PAYLOAD_REASON: &str = "it carries an inline payload, not a file.";
-pub const NOT_AN_IMAGE_REASON: &str = "it is not an image.";
-pub const NOT_A_FILE_REASON: &str = "it is not a regular file.";
 pub const INVALID_ADDRESS_REASON: &str = "it is not a valid address.";
 pub const FILE_URL_REASON: &str = "an address is not a local file.";
 

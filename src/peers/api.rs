@@ -11,6 +11,7 @@ use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{MAX_BODY_BYTES, Machine, Recovery, Route};
 
 use crate::channels::contract::{MediaMarkerKind, RefusedMarker};
+use crate::channels::marker_rule::MarkerRule;
 use crate::channels::markers::{self, UploadTooLarge};
 use crate::db::Connection;
 use crate::util::with_block_in_place;
@@ -221,26 +222,30 @@ impl Api {
         &self,
         peer: &str,
         text: &str,
-        file_roots: &[PathBuf],
+        rule: &MarkerRule<'_>,
     ) -> Result<String> {
         if text.trim().is_empty() {
             bail!("the message text is empty");
         }
         let row = store::resolve_peer(&self.conn, peer).await?;
+        let peer_display = row.display();
         let fingerprint = parse_fingerprint(&row)?;
         let engine = self.require_engine()?;
         let machine = engine.ready_machine()?;
         let incoming_attachments_error = engine.incoming_attachments_unavailable();
         let reference = format!("{:032x}", rand::random::<u128>());
         let root = engine.storage_root().to_path_buf();
-        let parsed = parse_outgoing(text, file_roots, mahbot_peers::peer::MAX_FILE_BYTES);
+        let parsed = parse_outgoing(text, rule, mahbot_peers::peer::MAX_FILE_BYTES);
         let ParsedOutgoing {
             text: cleaned_text,
             attachments: resolved,
             refusals,
         } = parsed;
         if cleaned_text.len() > MAX_BODY_BYTES {
-            return Err(body_limit_error(cleaned_text.len()));
+            return Err(refused_error(
+                body_limit_error(cleaned_text.len()),
+                &refusals,
+            ));
         }
         let (copies, refusals) = copy_outgoing(
             &root,
@@ -251,14 +256,14 @@ impl Api {
         )
         .await;
         if cleaned_text.is_empty() && copies.is_empty() {
-            let mut answer = nothing_sent_answer(&row.display(), &refusals);
+            let mut answer = nothing_sent_answer(&peer_display, &refusals);
             append_incoming_attachments_warning(&mut answer, incoming_attachments_error.as_deref());
             return Err(anyhow!(answer));
         }
         let body = outgoing_body_len(&cleaned_text, &copies);
         if body > MAX_BODY_BYTES {
             attachments::remove_outgoing_dir(&root, &reference);
-            return Err(body_limit_error(body));
+            return Err(refused_error(body_limit_error(body), &refusals));
         }
         let stored: Vec<(String, MediaMarkerKind)> = copies
             .iter()
@@ -268,7 +273,7 @@ impl Api {
             store::insert_outgoing(&self.conn, &reference, &cleaned_text, &stored).await
         {
             attachments::remove_outgoing_dir(&root, &reference);
-            return Err(error);
+            return Err(refused_error(format!("{error:#}"), &refusals));
         }
         let sent = {
             let reference_task = reference.clone();
@@ -292,30 +297,21 @@ impl Api {
                         "the outgoing peer message was queued but its wire id was not recorded"
                     );
                 }
-                let mut answer = format!(
-                    "Message to {} queued for delivery (peer message id {}). Success means queued; \
-                     a terminal failure will arrive as a notice.",
-                    row.display(),
-                    envelope.wire_id()
-                );
-                if !copies.is_empty() {
-                    let _ = write!(answer, " Attached files: {}.", copies.len());
-                }
-                append_refusals(
-                    &mut answer,
-                    Some("Refused markers (stripped from the text, not attached):"),
+                Ok(queued_answer(
+                    &peer_display,
+                    &envelope.wire_id(),
+                    copies.len(),
                     &refusals,
-                );
-                append_incoming_attachments_warning(
-                    &mut answer,
                     incoming_attachments_error.as_deref(),
-                );
-                Ok(answer)
+                ))
             }
             Err(error) => {
                 let _ = store::mark_outgoing_failed(&self.conn, &reference).await;
                 attachments::remove_outgoing_dir(&root, &reference);
-                Err(anyhow!("sending to {} failed: {error}", row.display()))
+                Err(refused_error(
+                    format!("sending to {peer_display} failed: {error}"),
+                    &refusals,
+                ))
             }
         }
     }
@@ -379,7 +375,19 @@ fn outgoing_body_len(text: &str, copies: &[(PathBuf, MediaMarkerKind)]) -> usize
 }
 
 fn body_limit_error(len: usize) -> anyhow::Error {
-    anyhow!("the message is {len} bytes; the peer library's text limit is {MAX_BODY_BYTES} bytes")
+    anyhow!("the message is {len} bytes; the peer library's body limit is {MAX_BODY_BYTES} bytes")
+}
+
+/// Attach the refused-marker list to an error answer, so a send that fails still names every
+/// marker it stripped.
+fn refused_error(answer: impl std::fmt::Display, refusals: &[RefusedMarker]) -> anyhow::Error {
+    let mut answer = answer.to_string();
+    append_refusals(
+        &mut answer,
+        Some("Refused markers (stripped from the text, not attached):"),
+        refusals,
+    );
+    anyhow!(answer)
 }
 
 /// The refusal reason for a file that could not be attached: a size limit keeps its own wording,
@@ -473,13 +481,12 @@ struct ParsedOutgoing {
 /// Resolve `text`'s media markers into the attachment targets and refusals without copying or
 /// fetching any file; file markers still resolve and inspect their source paths, so the caller can
 /// check the body limit before paying for a copy or fetch.
-fn parse_outgoing(text: &str, file_roots: &[PathBuf], max_bytes: u64) -> ParsedOutgoing {
+fn parse_outgoing(text: &str, rule: &MarkerRule<'_>, max_bytes: u64) -> ParsedOutgoing {
     let parsed = with_block_in_place(|| {
         markers::parse_attachment_markers(
             crate::channels::product::operations(),
-            crate::channels::product::staging(),
             text,
-            file_roots,
+            rule,
             max_bytes,
         )
     });
@@ -548,6 +555,30 @@ fn append_refusals(answer: &mut String, header: Option<&str>, refusals: &[Refuse
     for refusal in refusals {
         let _ = write!(answer, "\n- {}: {}", refusal.marker, refusal.reason);
     }
+}
+
+/// The answer for a queued peer send: the message id, the attached count and every refused marker.
+fn queued_answer(
+    peer: &str,
+    wire_id: &str,
+    attached: usize,
+    refusals: &[RefusedMarker],
+    incoming_attachments_error: Option<&str>,
+) -> String {
+    let mut answer = format!(
+        "Message to {peer} queued for delivery (peer message id {wire_id}). Success means queued; \
+         a terminal failure will arrive as a notice."
+    );
+    if attached > 0 {
+        let _ = write!(answer, " Attached files: {attached}.");
+    }
+    append_refusals(
+        &mut answer,
+        Some("Refused markers (stripped from the text, not attached):"),
+        refusals,
+    );
+    append_incoming_attachments_warning(&mut answer, incoming_attachments_error);
+    answer
 }
 
 /// The answer when every marker was refused and the message leaves no text or attachment to send.
@@ -769,6 +800,16 @@ mod tests {
     }
 
     #[test]
+    fn an_error_answer_still_names_every_refused_marker() {
+        let refusals = vec![RefusedMarker::new("[FILE:missing.txt]", "file not found.")];
+        let error = refused_error("the message is 5 bytes", &refusals).to_string();
+        assert!(
+            error.contains("- [FILE:missing.txt]: file not found."),
+            "{error}"
+        );
+    }
+
+    #[test]
     fn accepted_attachment_kinds_count_toward_the_body_limit_but_refused_markers_do_not() {
         let metadata = attachments::kinds_metadata(&[MediaMarkerKind::File]).expect("metadata");
         let text = "x".repeat(MAX_BODY_BYTES - metadata.len() + 1);
@@ -795,7 +836,8 @@ mod tests {
         roots: &[PathBuf],
         max_bytes: u64,
     ) -> (String, Vec<(PathBuf, MediaMarkerKind)>, Vec<RefusedMarker>) {
-        let parsed = parse_outgoing(text, roots, max_bytes);
+        let rule = MarkerRule::new(true, roots);
+        let parsed = parse_outgoing(text, &rule, max_bytes);
         let (attachments, refusals) = copy_outgoing(
             root,
             reference,
@@ -889,7 +931,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn resolve_outgoing_refuses_missing_and_outside_root_file_markers_and_keeps_the_text() {
+    async fn resolve_outgoing_refuses_missing_markers_and_takes_any_readable_file() {
         let _guard = crate::util::test::lock_and_init_test_stores().await;
         let root = tempfile::TempDir::new().expect("peer root");
         let outside = workspace_fixture(&[("secret.txt", b"secret")]);
@@ -911,15 +953,20 @@ mod tests {
         assert_eq!(refusals[0].reason, "file not found.");
         assert!(!attachments::outgoing_dir(root.path(), reference).exists());
 
+        // The admin side takes any readable file, even outside its workspace roots.
         let reference = "ref-outside";
         let text = format!("[FILE:{}] inside", outside.1.join("secret.txt").display());
         let (cleaned, files, refusals) =
             resolve_for(root.path(), reference, &text, ws.clone()).await;
         assert_eq!(cleaned, "inside");
-        assert!(files.is_empty());
-        assert_eq!(refusals.len(), 1, "{refusals:?}");
-        assert_eq!(refusals[0].reason, "it is outside your workspace.");
-        assert!(!attachments::outgoing_dir(root.path(), reference).exists());
+        assert_eq!(files.len(), 1);
+        assert!(refusals.is_empty(), "{refusals:?}");
+
+        // A guest context stays confined to its own roots.
+        let guest_rule = MarkerRule::new(false, std::slice::from_ref(&ws));
+        let parsed = parse_outgoing(&text, &guest_rule, mahbot_peers::peer::MAX_FILE_BYTES);
+        assert_eq!(parsed.refusals.len(), 1, "{:?}", parsed.refusals);
+        assert_eq!(parsed.refusals[0].reason, "it is outside your workspace.");
     }
 
     #[tokio::test]

@@ -1374,7 +1374,7 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "grant",
-                "Grant the messaging right to a peer — the only right",
+                "Grant the messaging right (messages and attachments) to a peer.",
                 &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
             ),
             operation(
@@ -1385,8 +1385,10 @@ pub(crate) const FAMILIES: &[Family] = &[
             ),
             operation(
                 "send",
-                "Queue a message to a named peer — attachment markers in its text \
-                 ([IMAGE:…], [FILE:…], …) become real attachments; text up to 4 MiB",
+                "Text to send, with attachment markers (`[IMAGE:]`, `[AUDIO:]`, `[VIDEO:]`, \
+                 `[VOICE:]`, `[FILE:]`) — any readable regular file except the product's live \
+                 database files; markers in code are ignored and refused ones are named; text \
+                 plus accepted attachment kinds up to 4 MiB, files up to 1 GiB each and in total",
                 &[PEERS_PEER_FLAG, PEERS_TEXT_FLAG],
             ),
             operation(
@@ -1428,8 +1430,10 @@ const PEERS_DESCRIPTION_FLAG: Flag = flag(
 const PEERS_TEXT_FLAG: Flag = flag(
     "text",
     FlagKind::Value,
-    "The message text — [IMAGE:…]/[AUDIO:…]/[VIDEO:…]/[VOICE:…]/[FILE:…] markers in it \
-     become real attachments; up to 4 MiB",
+    "Text to send, with attachment markers (`[IMAGE:]`, `[AUDIO:]`, `[VIDEO:]`, `[VOICE:]`, \
+     `[FILE:]`) — any readable regular file except the product's live database files; markers \
+     in code are ignored and refused ones are named; text plus accepted attachment kinds up to \
+     4 MiB, files up to 1 GiB each and in total",
 );
 
 const PEERS_INVITATION_FLAG: Flag = flag(
@@ -1442,7 +1446,7 @@ const PEERS_INVITATION_FLAG: Flag = flag(
 const PEERS_RIGHT_FLAG: Flag = flag(
     "right",
     FlagKind::Value,
-    "The right to grant or revoke; optional — the only value is `messaging`",
+    "name of the right to grant or revoke: `messaging` (messages and attachments)",
 );
 
 const PEERS_ADDRESS_FLAG: Flag = flag(
@@ -2985,29 +2989,8 @@ fn ask_help() -> String {
 
 enum ChatTail {
     Surface(SurfaceRequest),
-    /// `send as`: a chat message whose local files upload as media before the send.
-    ChatSend(Box<ChatSendPlan>),
     /// `send to` stays outside the surface: a system note into a user's chat.
     Call(serde_json::Value),
-}
-
-/// A parsed `chat send as`: the text with local file markers removed, and the files to upload.
-struct ChatSendPlan {
-    identity: Identity,
-    text: String,
-    uploads: Vec<ChatUpload>,
-    reply_to: Option<i64>,
-    idempotency_key: Option<String>,
-    channel: Option<String>,
-    correlation: Option<String>,
-}
-
-/// One local file a `chat send as` marker named, to upload before the send.
-#[derive(Debug)]
-struct ChatUpload {
-    kind: crate::surface::MediaKind,
-    path: std::path::PathBuf,
-    name: String,
 }
 
 /// Run `mahbot update`, returning the process exit code: request a self-update of the running
@@ -3082,7 +3065,6 @@ pub async fn run_chat(args: &[String]) -> i32 {
                 render_chat_response,
             ))
         }
-        ChatTail::ChatSend(plan) => run_chat_send(&root, *plan).await,
         ChatTail::Call(args) => {
             let call = CallRequest {
                 tool: "chat".to_string(),
@@ -3096,121 +3078,6 @@ pub async fn run_chat(args: &[String]) -> i32 {
             report_verdict(decision)
         }
     }
-}
-
-/// Upload any local files a `chat send as` named, then send the one chat message.
-async fn run_chat_send(root: &std::path::Path, plan: ChatSendPlan) -> i32 {
-    let mut media = Vec::with_capacity(plan.uploads.len());
-    let mut uploaded_ids = Vec::with_capacity(plan.uploads.len());
-    for upload in plan.uploads {
-        let bytes = match upload_bytes(&upload).await {
-            Ok(bytes) => bytes,
-            Err(error) => {
-                discard_media(root, &plan.identity, &uploaded_ids).await;
-                return misuse("chat", &error);
-            }
-        };
-        let request = SurfaceRequest {
-            identity: plan.identity.clone(),
-            op: SurfaceOp::MediaUpload(crate::surface::MediaUpload {
-                kind: upload.kind,
-                name: upload.name,
-                mime: None,
-                bytes,
-            }),
-        };
-        let response = match call_surface_request("chat", root, &request).await {
-            Ok(response) => response,
-            Err(failure) => {
-                if failure.definite {
-                    discard_media(root, &plan.identity, &uploaded_ids).await;
-                }
-                return report_verdict(failure.verdict);
-            }
-        };
-        let SurfaceResponse::MediaUpload(reference) = response else {
-            discard_media(root, &plan.identity, &uploaded_ids).await;
-            return report_verdict(unexpected_answer_verdict());
-        };
-        uploaded_ids.push(reference.id.clone());
-        media.push(reference);
-    }
-    let request = SurfaceRequest {
-        identity: plan.identity.clone(),
-        op: SurfaceOp::ChatSend(ChatSendRequest {
-            parts: vec![crate::surface::ChatSendPart {
-                text: plan.text,
-                media,
-                ..crate::surface::ChatSendPart::default()
-            }],
-            reply_to: plan.reply_to,
-            idempotency_key: plan.idempotency_key,
-            channel: plan.channel,
-            correlation: plan.correlation,
-            ..ChatSendRequest::default()
-        }),
-    };
-    let response = match call_surface_request("chat", root, &request).await {
-        Ok(response) => response,
-        Err(failure) => {
-            if failure.definite {
-                discard_media(root, &plan.identity, &uploaded_ids).await;
-            }
-            return report_verdict(failure.verdict);
-        }
-    };
-    // Acceptance consumes the uploads; any other answer — an unknown account or an unexpected
-    // response — leaves them unsent, so discard them here.
-    if !matches!(
-        response,
-        SurfaceResponse::ChatSend(crate::surface::ChatSendOutcome::Accepted { .. })
-    ) {
-        discard_media(root, &plan.identity, &uploaded_ids).await;
-    }
-    let decision = match render_chat_response(response) {
-        Ok(answer) => Verdict {
-            answer: Some(answer),
-            diagnostic: None,
-            code: Exit::Ok,
-        },
-        Err(error) => Verdict {
-            answer: Some(error),
-            diagnostic: None,
-            code: Exit::Failed,
-        },
-    };
-    report_verdict(decision)
-}
-
-/// Best-effort discard of uploads that will not be consumed: after a local upload failure, a
-/// definite refusal, or any send outcome other than acceptance; one request for all.
-async fn discard_media(root: &std::path::Path, identity: &Identity, media_ids: &[String]) {
-    if media_ids.is_empty() {
-        return;
-    }
-    let request = SurfaceRequest {
-        identity: identity.clone(),
-        op: SurfaceOp::MediaDiscard {
-            media_ids: media_ids.to_vec(),
-        },
-    };
-    let _ = crate::db::ipc::ipc_surface_with_wait(root, &request).await;
-}
-
-async fn upload_bytes(upload: &ChatUpload) -> Result<Vec<u8>, String> {
-    let metadata = tokio::fs::metadata(&upload.path)
-        .await
-        .map_err(|error| format!("Could not attach {}: {error}", upload.name))?;
-    if metadata.len() > crate::util::FILE_MAX_BYTES {
-        return Err(format!(
-            "{} is too large to attach (maximum {} MB)",
-            upload.name,
-            crate::util::FILE_MAX_BYTES / (1024 * 1024)
-        ));
-    }
-    tokio::fs::read(&upload.path)
-        .await
-        .map_err(|error| format!("Could not attach {}: {error}", upload.name))
 }
 
 fn render_chat_response(response: SurfaceResponse) -> Result<String, String> {
@@ -3438,12 +3305,10 @@ fn parse_chat_send(
         );
     }
     let raw_text = text.join(" ");
+    let resolved_text = resolve_chat_media_paths(&raw_text);
     if action == "send_to" {
         let mut args = chat_args(action, &user);
-        args.insert(
-            "text".to_string(),
-            serde_json::json!(resolve_chat_media_paths(&raw_text)),
-        );
+        args.insert("text".to_string(), serde_json::json!(resolved_text));
         if let Some(value) = reply_to {
             args.insert("reply_to".to_string(), serde_json::json!(value));
         }
@@ -3452,49 +3317,20 @@ fn parse_chat_send(
         }
         return Ok(Some(ChatTail::Call(serde_json::Value::Object(args))));
     }
-    let (text, uploads) = split_local_uploads(&raw_text)?;
-    Ok(Some(ChatTail::ChatSend(Box::new(ChatSendPlan {
+    Ok(Some(ChatTail::Surface(SurfaceRequest {
         identity: Identity::for_account(user),
-        text,
-        uploads,
-        reply_to,
-        idempotency_key,
-        channel: Some(crate::chat::CHANNEL_CHAT_API.to_string()),
-        correlation: None,
-    }))))
-}
-
-/// Split the local-file media markers out of a send's text into uploads; URLs, inline payloads,
-/// prose mentions and code stay in the text for the head to classify.
-fn split_local_uploads(text: &str) -> Result<(String, Vec<ChatUpload>), String> {
-    use crate::channels::marker_scan::{ClassifiedMedia, MarkerEdit, MarkerReplacement, Resolved};
-    let mut uploads = Vec::new();
-    let mut removals: Vec<(std::ops::Range<usize>, Resolved<()>)> = Vec::new();
-    for MarkerEdit { range, replacement } in crate::channels::marker_scan::scan_markers(text, &[]) {
-        let MarkerReplacement::Media(ClassifiedMedia::Local { path, kind, name }) = replacement
-        else {
-            continue;
-        };
-        let resolved = std::path::PathBuf::from(resolve_against_cwd(&path.to_string_lossy()));
-        match std::fs::metadata(&resolved) {
-            Ok(metadata) if metadata.is_file() => {}
-            Ok(_) => return Err(format!("Cannot attach '{}': not a file", path.display())),
-            Err(_) => {
-                return Err(format!(
-                    "Cannot attach '{}': file not found",
-                    path.display()
-                ));
-            }
-        }
-        removals.push((range, Resolved::Text(String::new())));
-        uploads.push(ChatUpload {
-            kind: crate::surface::MediaKind::from_marker(kind),
-            path: resolved,
-            name,
-        });
-    }
-    let (out, _) = crate::channels::marker_scan::apply_edits(text, removals);
-    Ok((out.trim().to_string(), uploads))
+        op: SurfaceOp::ChatSend(ChatSendRequest {
+            parts: vec![crate::surface::ChatSendPart {
+                text: resolved_text,
+                ..crate::surface::ChatSendPart::default()
+            }],
+            reply_to,
+            idempotency_key,
+            channel: Some(crate::chat::CHANNEL_CHAT_API.to_string()),
+            resolve_local_markers: true,
+            ..ChatSendRequest::default()
+        }),
+    })))
 }
 
 fn chat_args(action: &str, user: &str) -> serde_json::Map<String, serde_json::Value> {
@@ -3511,21 +3347,19 @@ fn chat_number(flag: &str, value: &str, unit: &str) -> Result<i64, String> {
 }
 
 /// Resolve the relative local paths inside media markers in a message text against this command's
-/// directory, so the product reads them where the caller meant. URLs and absolute paths stay as
-/// written.
+/// directory, so the product reads them where the caller meant. URLs, inline payloads, absolute
+/// paths and markers inside code stay as written.
 fn resolve_chat_media_paths(text: &str) -> String {
-    crate::channels::MEDIA_MARKER_RE
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            let (_, path) = crate::channels::parse_media_marker(caps);
-            if crate::util::http::address_of(path).is_some()
-                || std::path::Path::new(path).is_absolute()
-            {
-                return caps[0].to_string();
-            }
-            let kind = caps.name("kind").map_or("", |matched| matched.as_str());
-            format!("[{kind}:{}]", resolve_against_cwd(path))
-        })
-        .into_owned()
+    use crate::channels::contract::media_target::{self, MarkerTarget};
+    use crate::channels::marker_rule;
+    marker_rule::map_markers(text, |marker| {
+        let target = marker.target.trim();
+        matches!(
+            media_target::resolve_marker_target(target, &[]),
+            MarkerTarget::Local(found) if found.is_relative()
+        )
+        .then(|| format!("[{}:{}]", marker.kind.token(), resolve_against_cwd(target)))
+    })
 }
 
 /// `mahbot chat -h`: the operations, their flags and the shared contract.
@@ -3718,14 +3552,6 @@ fn severed_verdict(word: &str, error: &anyhow::Error) -> Verdict {
     }
 }
 
-fn unexpected_answer_verdict() -> Verdict {
-    Verdict {
-        answer: Some(UNEXPECTED_ANSWER.to_string()),
-        diagnostic: None,
-        code: Exit::Failed,
-    }
-}
-
 /// Decode one answered surface reply, classifying an unreadable answer: a read reports the failure
 /// plainly, a command says its outcome could not be confirmed.
 fn decode_surface_reply(
@@ -3800,38 +3626,6 @@ fn surface_verdict(
         },
         SurfaceAttempt::NotServed(reason) => not_served_verdict(word, &reason),
         SurfaceAttempt::Severed(error) => severed_verdict(word, &error),
-    }
-}
-
-/// A failed surface call: whether the head answered it with an error (the request is no longer in
-/// flight, though the operation may have had partial side effects) or the outcome is unknown (the
-/// request may still be processed).
-struct SurfaceFailure {
-    verdict: Verdict,
-    definite: bool,
-}
-
-/// Run one surface request and decode its answer, or return the classified failure.
-async fn call_surface_request(
-    word: &str,
-    root: &std::path::Path,
-    request: &SurfaceRequest,
-) -> Result<SurfaceResponse, SurfaceFailure> {
-    let is_read = request.op.is_read();
-    match crate::db::ipc::ipc_surface_with_wait(root, request).await {
-        SurfaceAttempt::Answered(reply) => {
-            let definite = reply.definite_refusal;
-            decode_surface_reply(word, reply, is_read)
-                .map_err(|verdict| SurfaceFailure { verdict, definite })
-        }
-        SurfaceAttempt::NotServed(reason) => Err(SurfaceFailure {
-            verdict: not_served_verdict(word, &reason),
-            definite: false,
-        }),
-        SurfaceAttempt::Severed(error) => Err(SurfaceFailure {
-            verdict: severed_verdict(word, &error),
-            definite: false,
-        }),
     }
 }
 
@@ -5191,12 +4985,14 @@ mod tests {
         }
     }
 
-    /// The send plan one `chat send as` command line carries.
-    fn chat_send_plan(tokens: &[&str]) -> ChatSendPlan {
-        match parse_chat(&chat_tokens(tokens)) {
-            Ok(Some(ChatTail::ChatSend(plan))) => *plan,
-            _ => panic!("{tokens:?} must parse into a send plan"),
-        }
+    /// The surface request one `chat send as` command line carries.
+    fn chat_send_surface(tokens: &[&str]) -> SurfaceRequest {
+        let request = chat_surface(tokens);
+        assert!(
+            matches!(request.op, SurfaceOp::ChatSend(_)),
+            "{tokens:?} must parse into a ChatSend op"
+        );
+        request
     }
     /// The arguments one `chat send to` command line carries, read back as the instance reads them.
     fn chat_call(tokens: &[&str]) -> serde_json::Value {
@@ -5232,7 +5028,7 @@ mod tests {
         assert_eq!(state.identity.account, "bob");
         assert!(matches!(state.op, SurfaceOp::ChatState));
 
-        let send_as = chat_send_plan(&[
+        let send_as = chat_send_surface(&[
             "send",
             "as",
             "--user",
@@ -5245,14 +5041,15 @@ mod tests {
             "world",
         ]);
         assert_eq!(send_as.identity.account, "alice");
-        assert_eq!(send_as.text, "hello world");
-        assert!(send_as.uploads.is_empty());
-        assert_eq!(send_as.reply_to, Some(3));
-        assert_eq!(send_as.idempotency_key.as_deref(), Some("k1"));
-        assert_eq!(
-            send_as.channel.as_deref(),
-            Some(crate::chat::CHANNEL_CHAT_API)
-        );
+        let SurfaceOp::ChatSend(send) = send_as.op else {
+            panic!("send as must be a ChatSend op");
+        };
+        assert_eq!(send.parts.len(), 1);
+        assert_eq!(send.parts[0].text, "hello world");
+        assert!(send.resolve_local_markers);
+        assert_eq!(send.reply_to, Some(3));
+        assert_eq!(send.idempotency_key.as_deref(), Some("k1"));
+        assert_eq!(send.channel.as_deref(), Some(crate::chat::CHANNEL_CHAT_API));
 
         let send_to = chat_call(&["send", "to", "just", "this"]);
         assert_eq!(send_to["action"], "send_to");
@@ -5269,8 +5066,11 @@ mod tests {
         assert_eq!(query.limit, Some(0));
 
         // A leading `--` ends the flags, so a message may start with `--`.
-        let send_as = chat_send_plan(&["send", "as", "--", "--not-a-flag", "hi"]);
-        assert_eq!(send_as.text, "--not-a-flag hi");
+        let send_as = chat_send_surface(&["send", "as", "--", "--not-a-flag", "hi"]);
+        let SurfaceOp::ChatSend(send) = send_as.op else {
+            panic!("send as must be a ChatSend op");
+        };
+        assert_eq!(send.parts[0].text, "--not-a-flag hi");
     }
 
     #[test]
@@ -5340,49 +5140,28 @@ mod tests {
     }
 
     #[test]
-    fn chat_send_uploads_local_marker_files_and_leaves_urls_alone() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("a.txt");
-        std::fs::write(&file, b"hi").unwrap();
-        let text = format!(
-            "look [FILE:{}] [VIDEO:https://example.com/c.mp4]",
-            file.display()
-        );
-        let (text, uploads) = split_local_uploads(&text).expect("split");
-        assert_eq!(uploads.len(), 1);
-        assert_eq!(uploads[0].path, file);
-        assert_eq!(uploads[0].name, "a.txt");
-        assert_eq!(uploads[0].kind, crate::surface::MediaKind::File);
+    fn chat_resolves_relative_marker_paths_and_leaves_the_rest_as_written() {
+        let here = std::env::current_dir().expect("a working directory");
+        let expected = here.join("pics").join("a.png");
+        let text = "see [image:pics/a.png] and [FILE:/abs/report.txt] and \
+                    [VIDEO:https://example.com/c.mp4] and `[FILE:pics/code.png]`";
+        let resolved = resolve_chat_media_paths(text);
         assert!(
-            !text.contains(&file.to_string_lossy().to_string()),
-            "{text}"
+            resolved.contains(&format!("[IMAGE:{}]", expected.display())),
+            "{resolved}"
         );
-        assert!(text.contains("[VIDEO:https://example.com/c.mp4]"), "{text}");
-        let missing = split_local_uploads("[IMAGE:pics/none.png]").unwrap_err();
-        assert!(missing.contains("file not found"), "{missing}");
-        let subdir = dir.path().join("subdir");
-        std::fs::create_dir(&subdir).unwrap();
-        let not_file = split_local_uploads(&format!("[FILE:{}]", subdir.display())).unwrap_err();
-        assert!(not_file.contains("not a file"), "{not_file}");
-
-        // An explicit path must name the file it means: a misspelled directory is not repaired.
-        let uploads_dir = dir.path().join("uploads");
-        std::fs::create_dir(&uploads_dir).unwrap();
-        std::fs::write(uploads_dir.join("note.txt"), b"hi").unwrap();
-        let misspelled = dir.path().join("upload").join("note.txt");
-        let misspelled = split_local_uploads(&format!("[FILE:{}]", misspelled.display()))
-            .expect_err("a misspelled path is not repaired");
-        assert!(misspelled.contains("file not found"), "{misspelled}");
-
-        // Prose mentions and code are not uploads.
-        for text in [
+        assert!(resolved.contains("[FILE:/abs/report.txt]"), "{resolved}");
+        assert!(
+            resolved.contains("[VIDEO:https://example.com/c.mp4]"),
+            "{resolved}"
+        );
+        assert!(resolved.contains("`[FILE:pics/code.png]`"), "{resolved}");
+        for untouched in [
             "[FILE:report]",
             "```\n[IMAGE:pics/none.png]\n```",
             "inline `[FILE:pics/none.png]` stays text",
         ] {
-            let (left, uploads) = split_local_uploads(text).expect("not a file target");
-            assert!(uploads.is_empty(), "{text}");
-            assert_eq!(left, text);
+            assert_eq!(resolve_chat_media_paths(untouched), untouched);
         }
     }
 

@@ -126,15 +126,9 @@ impl IntakeJournal for Journal {
     }
 }
 
-/// Staging and its containment rule: one instance for the service bundle and every external
-/// caller.
+/// Staging and its containment rule: one instance for the service bundle.
 struct Files;
 static FILES: std::sync::LazyLock<Arc<dyn Staging>> = std::sync::LazyLock::new(|| Arc::new(Files));
-
-/// The product's staging rule, for a caller outside the channel service bundle.
-pub(crate) fn staging() -> &'static dyn Staging {
-    FILES.as_ref()
-}
 
 /// The product's control-plane answers, for a caller outside the channel service bundle.
 pub(crate) fn operations() -> &'static dyn Operations {

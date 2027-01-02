@@ -992,6 +992,7 @@ impl RunningAgent {
             agent_id.to_string(),
             role.to_string(),
             None,
+            crate::users::ADMIN_USER_NAME.to_string(),
             ws,
             Arc::new(crate::stop::Stop::default()),
             work,

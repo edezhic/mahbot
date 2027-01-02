@@ -1,12 +1,13 @@
-//! The shared scan that turns stored body text into marker-free text and ordered media. Both the
-//! head's message parts and the desktop renderer classify markers through this one pass under the
-//! one rule of [`media_target`]; each caller maps a [`ClassifiedMedia`] to its own media type.
+//! The shared display scan that turns stored body text into marker-free text and ordered media.
+//! Both the head's message parts and the desktop renderer classify markers through this one pass
+//! under the one rule of [`crate::channels::marker_rule`]; each caller maps a [`ClassifiedMedia`]
+//! to its own media type.
 
 use std::ops::Range;
 use std::path::PathBuf;
 
-use crate::channels::contract::media_target::{self, MarkerTarget};
-use crate::channels::{MEDIA_MARKER_RE, MediaMarkerKind, parse_media_marker};
+use crate::channels::contract::{MEDIA_MARKER_RE, MediaMarkerKind};
+use crate::channels::marker_rule::{self, MarkerRule, ResolvedMarker};
 use crate::util::file_name_or_path;
 
 /// One classified marker target, before a caller resolves it into its own media type.
@@ -69,9 +70,9 @@ pub(crate) struct ScannedText {
 }
 
 /// Scan one stored body: transcription annotations become their emoji, then saved annotations,
-/// markdown pictures and `[KIND:…]` markers become text or media edits. Relative targets resolve
-/// against the roots in order.
-pub(crate) fn scan(content: &str, roots: &[PathBuf]) -> ScannedText {
+/// markdown pictures and `[KIND:…]` markers become text or media edits under `rule`. A marker that
+/// cannot be attached becomes its refusal text; a bare word naming no file stays as written.
+pub(crate) fn scan(content: &str, rule: MarkerRule<'_>) -> ScannedText {
     let text = replace_transcription(content);
     if !MEDIA_MARKER_RE.is_match(&text) && !text.contains("![") && !text.contains("[Saved ") {
         return ScannedText {
@@ -86,13 +87,13 @@ pub(crate) fn scan(content: &str, roots: &[PathBuf]) -> ScannedText {
         let replacement = if dest.is_empty() {
             MarkerReplacement::Text(String::new())
         } else {
-            classify_marker(MediaMarkerKind::Image, dest, roots, true)
+            marker_replacement(MediaMarkerKind::Image, dest, &rule)
                 .unwrap_or_else(|| MarkerReplacement::Text(String::new()))
         };
         edits.push(MarkerEdit { range, replacement });
     }
-    edits.extend(saved_annotation_edits(&text));
-    edits.extend(markers_in(&text, &markdown.code, roots, true));
+    edits.extend(saved_annotation_edits(&text, &markdown.code, &rule));
+    edits.extend(markers_in(&text, &markdown.code, &rule));
     edits.sort_by_key(|edit| edit.range.start);
     let mut deduped: Vec<MarkerEdit> = Vec::with_capacity(edits.len());
     let mut end = 0usize;
@@ -109,35 +110,51 @@ pub(crate) fn scan(content: &str, roots: &[PathBuf]) -> ScannedText {
     }
 }
 
-/// Classify the `[KIND:…]` markers in `text` outside markdown code under the module's one rule,
-/// in body order. Unlike the display scan, a missing local target is not repaired to a similarly
-/// named sibling: an explicit upload path must name the file it means.
-pub(crate) fn scan_markers(text: &str, roots: &[PathBuf]) -> Vec<MarkerEdit> {
-    let code = crate::util::markdown::scan(text).code;
-    markers_in(text, &code, roots, false)
+fn markers_in(text: &str, code: &[Range<usize>], rule: &MarkerRule<'_>) -> Vec<MarkerEdit> {
+    marker_rule::markers_in_code(text, code)
+        .into_iter()
+        .filter_map(|marker| {
+            let replacement = marker_replacement(marker.kind, marker.target.trim(), rule)?;
+            Some(MarkerEdit {
+                range: marker.range,
+                replacement,
+            })
+        })
+        .collect()
 }
 
-fn markers_in(
-    text: &str,
-    code: &[Range<usize>],
-    roots: &[PathBuf],
-    repair: bool,
-) -> Vec<MarkerEdit> {
-    let mut edits = Vec::new();
-    for caps in MEDIA_MARKER_RE.captures_iter(text) {
-        let whole = caps.get_match();
-        if code.iter().any(|range| range.contains(&whole.start())) {
-            continue;
+/// The replacement one marker becomes, or `None` when it is prose naming no file (kept as written).
+fn marker_replacement(
+    kind: MediaMarkerKind,
+    target: &str,
+    rule: &MarkerRule<'_>,
+) -> Option<MarkerReplacement> {
+    match marker_rule::resolve_marker(kind, target, rule) {
+        ResolvedMarker::Literal => None,
+        ResolvedMarker::Local { path, .. } => {
+            let name = file_name_or_path(&path.to_string_lossy()).to_string();
+            Some(MarkerReplacement::Media(ClassifiedMedia::Local {
+                path,
+                kind,
+                name,
+            }))
         }
-        let (kind, target) = parse_media_marker(&caps);
-        if let Some(replacement) = classify_marker(kind, target, roots, repair) {
-            edits.push(MarkerEdit {
-                range: whole.range(),
-                replacement,
-            });
+        ResolvedMarker::Remote { url } => Some(MarkerReplacement::Media(ClassifiedMedia::Remote {
+            url,
+            kind,
+            name: file_name_or_path(target).to_string(),
+        })),
+        ResolvedMarker::Inline { data_uri } => {
+            Some(MarkerReplacement::Media(ClassifiedMedia::Inline {
+                data_uri,
+                kind,
+                name: "image".to_string(),
+            }))
         }
+        ResolvedMarker::Refused { reason, .. } => Some(MarkerReplacement::Text(
+            marker_rule::refusal_text(kind, target, reason),
+        )),
     }
-    edits
 }
 
 /// `[Audio transcription of …]` → 🔊, `[Video transcription of …]` → 🎬. Only rows persisted before
@@ -158,117 +175,40 @@ fn replace_transcription(s: &str) -> String {
 
 /// The `[Saved <kind>: path]` upload annotations from the channel enrichment layer — **not**
 /// `[KIND:path]` markers. `[Saved image: path]` is stripped (the image renders from its
-/// `[IMAGE:…]` marker) while video and audio become media objects of their kind.
-fn saved_annotation_edits(text: &str) -> Vec<MarkerEdit> {
-    static SAVED_IMAGE_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\n*\[Saved image: [^\]]*\]")
-            .expect("saved image annotation regex must compile")
-    });
-    static SAVED_MEDIA_RE: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
-        regex::Regex::new(r"\[Saved (video|audio): ([^\]]*)\]")
-            .expect("saved media annotation regex must compile")
-    });
+/// `[IMAGE:…]` marker); video and audio resolve as `[VIDEO:…]`/`[AUDIO:…]` markers under `rule`.
+/// An annotation inside code or escaped stays as written.
+fn saved_annotation_edits(
+    text: &str,
+    code: &[Range<usize>],
+    rule: &MarkerRule<'_>,
+) -> Vec<MarkerEdit> {
     let mut edits = Vec::new();
-    for found in SAVED_IMAGE_RE.find_iter(text) {
-        edits.push(MarkerEdit {
-            range: found.range(),
-            replacement: MarkerReplacement::Text(String::new()),
-        });
-    }
-    for caps in SAVED_MEDIA_RE.captures_iter(text) {
-        let whole = caps.get_match();
-        let kind = match caps.get(1).map(|m| m.as_str()) {
-            Some("video") => MediaMarkerKind::Video,
-            _ => MediaMarkerKind::Audio,
-        };
-        let path = caps.get(2).map_or("", |m| m.as_str()).trim();
-        if path.is_empty() {
+    for annotation in marker_rule::saved_annotations(text) {
+        if code.iter().any(|range| range.contains(&annotation.bracket))
+            || marker_rule::is_escaped(text, annotation.bracket)
+        {
             continue;
         }
-        edits.push(MarkerEdit {
-            range: whole.range(),
-            replacement: MarkerReplacement::Media(ClassifiedMedia::Local {
-                path: PathBuf::from(path),
-                kind,
-                name: file_name_or_path(path).to_string(),
+        match annotation.kind {
+            None => edits.push(MarkerEdit {
+                range: annotation.range,
+                replacement: MarkerReplacement::Text(String::new()),
             }),
-        });
-    }
-    edits
-}
-
-/// The replacement one marker becomes under the module's one rule.
-fn classify_marker(
-    kind: MediaMarkerKind,
-    target: &str,
-    roots: &[PathBuf],
-    repair: bool,
-) -> Option<MarkerReplacement> {
-    let target = referenced_target(target)?;
-    match media_target::resolve_marker_target(target, roots) {
-        MarkerTarget::NotAReference => None,
-        MarkerTarget::Inline => Some(match kind {
-            MediaMarkerKind::Image => MarkerReplacement::Media(ClassifiedMedia::Inline {
-                data_uri: target.to_string(),
-                kind,
-                name: "image".to_string(),
-            }),
-            MediaMarkerKind::Audio
-            | MediaMarkerKind::Video
-            | MediaMarkerKind::Voice
-            | MediaMarkerKind::File => {
-                MarkerReplacement::Text(media_target::inline_marker_refusal(kind))
+            Some(kind) => {
+                let path = annotation.path.trim();
+                if path.is_empty() {
+                    continue;
+                }
+                if let Some(replacement) = marker_replacement(kind, path, rule) {
+                    edits.push(MarkerEdit {
+                        range: annotation.range,
+                        replacement,
+                    });
+                }
             }
-        }),
-        MarkerTarget::Remote => Some(match media_target::remote_marker(kind, target) {
-            media_target::RemoteMarker::Refused(reason) => {
-                MarkerReplacement::Text(media_target::marker_refusal_for(target, reason))
-            }
-            media_target::RemoteMarker::Deliverable => {
-                MarkerReplacement::Media(ClassifiedMedia::Remote {
-                    url: target.to_string(),
-                    kind,
-                    name: file_name_or_path(target).to_string(),
-                })
-            }
-        }),
-        MarkerTarget::Local(path) => {
-            // The one repair delivery applies too, so a repaired marker shows the file it meant.
-            let path = if repair {
-                media_target::repaired_local_target(&path).unwrap_or(path)
-            } else {
-                path
-            };
-            Some(MarkerReplacement::Media(ClassifiedMedia::Local {
-                path,
-                kind,
-                name: file_name_or_path(target).to_string(),
-            }))
         }
     }
-}
-
-/// The target as this layer classifies it, or `None` when it names no reference: a scheme-written
-/// target is the address it spells, never a path, and a malformed address names nothing.
-fn referenced_target(target: &str) -> Option<&str> {
-    let target = target.trim();
-    if target.is_empty() {
-        return None;
-    }
-    if scheme_of(target).is_some() && !media_target::is_valid_remote_url(target) {
-        return None;
-    }
-    Some(target)
-}
-
-/// The scheme `target` is written with, if it is RFC-valid, so a `data:` payload holding `://` is
-/// not one.
-fn scheme_of(target: &str) -> Option<&str> {
-    let (scheme, _) = target.split_once("://")?;
-    let mut chars = scheme.chars();
-    (chars.next()?.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-    .then_some(scheme)
+    edits
 }
 
 /// What one resolved edit writes: literal text, or a caller's media object.
@@ -277,11 +217,13 @@ pub(crate) enum Resolved<T> {
     Media(T),
 }
 
-/// Apply the edits, sorted by where they begin, and collect the media in walk order.
+/// Apply the edits in body order, sorting them by where they begin, and collect the media in walk
+/// order.
 pub(crate) fn apply_edits<T>(
     text: &str,
-    edits: Vec<(Range<usize>, Resolved<T>)>,
+    mut edits: Vec<(Range<usize>, Resolved<T>)>,
 ) -> (String, Vec<T>) {
+    edits.sort_by_key(|(range, _)| range.start);
     let mut out = String::with_capacity(text.len());
     let mut media = Vec::new();
     let mut cursor = 0usize;

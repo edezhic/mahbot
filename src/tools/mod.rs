@@ -407,17 +407,16 @@ pub(crate) const fn tool_failure_envelope_chars(tool_name_chars: usize) -> usize
         + TOOL_FAILURE_ARGS_PREVIEW_CHARS
 }
 
-/// A provider's own words with media markers broken to their bare kind, so none becomes a file
-/// the tool never produced. The failure envelope applies this to every tool's reason, while the
-/// stored error text and logs keep the provider's words raw. `mcp::render::defuse` differs: it
-/// keeps the path and turns the bracket into a parenthesis for one-line server text.
+/// A provider's own words with live media markers broken to their bare kind, so none becomes a
+/// file the tool never produced; markers inside code or escaped stay as written. The failure
+/// envelope applies this to every tool's reason, while the stored error text and logs keep the
+/// provider's words raw. `mcp::render::defuse` differs: it keeps the path and turns the bracket
+/// into a parenthesis for one-line server text.
 #[must_use]
 pub(crate) fn neutralize_media_markers(text: &str) -> String {
-    crate::channels::MEDIA_MARKER_RE
-        .replace_all(text, |caps: &regex::Captures<'_>| {
-            format!("[{}]", &caps["kind"])
-        })
-        .into_owned()
+    crate::channels::marker_rule::map_markers(text, |marker| {
+        Some(format!("[{}]", marker.kind.token()))
+    })
 }
 
 /// The failure result the model reads. The reason is neutralised so a provider's reference to a
@@ -513,24 +512,35 @@ pub(crate) async fn with_image_payload<T: Tool + ?Sized>(
     }
 }
 
-/// The pictures a text's absolute `[IMAGE:path]` markers name, failing open per marker: a missing
-/// or non-raster path yields no payload, and the marker still stands.
-pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec<ImagePayload> {
+/// The pictures a text's live `[IMAGE:…]` markers name under `rule`, failing open per marker: a
+/// missing, refused or non-raster path yields no payload, and the marker still stands.
+pub(crate) async fn image_payloads_from_markers(
+    text: &str,
+    limit: usize,
+    rule: &crate::channels::marker_rule::MarkerRule<'_>,
+) -> Vec<ImagePayload> {
+    use crate::channels::MediaMarkerKind;
+    use crate::channels::marker_rule::{self, ResolvedMarker};
     // Cheap guard: skip the scan for a text carrying no image marker at all.
-    if !crate::channels::has_media_marker(text, crate::channels::MediaMarkerKind::Image) {
+    if !crate::channels::has_media_marker(text, MediaMarkerKind::Image) {
         return Vec::new();
     }
     let mut payloads = Vec::new();
-    for path in crate::channels::image_marker_targets(text) {
-        let path = std::path::Path::new(path);
-        if !path.is_absolute() {
+    for marker in marker_rule::markers_in_text(text) {
+        if marker.kind != MediaMarkerKind::Image {
             continue;
         }
-        let Ok(meta) = crate::util::local_image_to_compressed_data_uri_with_meta(path).await else {
+        let ResolvedMarker::Local { path, .. } =
+            marker_rule::resolve_marker(MediaMarkerKind::Image, marker.target.trim(), rule)
+        else {
+            continue;
+        };
+        let Ok(meta) = crate::util::local_image_to_compressed_data_uri_with_meta(&path).await
+        else {
             continue;
         };
         payloads.push(ImagePayload::from_compressed_meta(
-            path,
+            &path,
             meta,
             ImagePayloadSource::Generated,
         ));
@@ -545,10 +555,22 @@ pub(crate) async fn image_payloads_from_markers(text: &str, limit: usize) -> Vec
 /// one is decoded and re-encoded.
 const MAX_ANSWER_IMAGES: usize = 8;
 
+/// The marker context for text produced in the current tool call: the admin side is unrestricted,
+/// a guest is confined to its workspace roots.
+async fn tool_marker_context() -> crate::channels::marker_rule::MarkerContext {
+    crate::channels::marker_rule::MarkerContext::for_user(
+        &crate::agent::tool_user_name(),
+        &crate::agent::tool_workspaces(),
+    )
+    .await
+}
+
 /// A tool answer whose text IS the result, with the pictures its markers name attached beside it.
 pub(crate) async fn content_with_markers(text: String) -> ToolOutput {
+    let context = tool_marker_context().await;
     ToolOutput {
-        image_payloads: image_payloads_from_markers(&text, MAX_ANSWER_IMAGES).await,
+        image_payloads: image_payloads_from_markers(&text, MAX_ANSWER_IMAGES, &context.rule())
+            .await,
         text,
         text_is_content: true,
         preserve_text: false,
@@ -1209,6 +1231,51 @@ mod tests {
         );
         let once = neutralize_media_markers("[FILE:/tmp/x] and [VIDEO:/tmp/v]");
         assert_eq!(neutralize_media_markers(&once), once);
+        assert_eq!(
+            neutralize_media_markers(
+                "`[FILE:/tmp/code]`, \\[FILE:/tmp/escaped] and [FILE:/tmp/live]"
+            ),
+            "`[FILE:/tmp/code]`, \\[FILE:/tmp/escaped] and [FILE]"
+        );
+    }
+
+    #[tokio::test]
+    async fn image_payloads_from_markers_follow_the_shared_rule() {
+        let dir = tempfile::tempdir().unwrap();
+        let png = dir.path().join("a.png");
+        tokio::fs::write(&png, crate::util::test::solid_png(1, 1))
+            .await
+            .unwrap();
+        let admin = crate::channels::marker_rule::MarkerRule::new(true, &[]);
+        let text = format!(
+            "[IMAGE:{}]\n```\n[IMAGE:{}]\n```",
+            png.display(),
+            png.display()
+        );
+        assert_eq!(
+            image_payloads_from_markers(&text, 8, &admin).await.len(),
+            1,
+            "a marker inside code names no picture"
+        );
+        let guest_root = tempfile::tempdir().unwrap();
+        let guest_roots = [guest_root.path().to_path_buf()];
+        let guest = crate::channels::marker_rule::MarkerRule::new(false, &guest_roots);
+        assert!(
+            image_payloads_from_markers(&text, 8, &guest)
+                .await
+                .is_empty(),
+            "a guest marker outside its roots is refused"
+        );
+        let db = crate::config::storage_root()
+            .expect("the test root always resolves")
+            .join("db")
+            .join("core.db");
+        assert!(
+            image_payloads_from_markers(&format!("[IMAGE:{}]", db.display()), 8, &admin)
+                .await
+                .is_empty(),
+            "a live database file is refused before any open"
+        );
     }
 
     #[test]

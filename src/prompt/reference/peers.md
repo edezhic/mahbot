@@ -39,8 +39,8 @@ with `_` written `-` in the operation and field flags (`mahbot peers describe --
 - `describe` (fields: `peer`, `name`, `description`) — set or change the local name (short, unique
   on this machine) and/or the free-text description. Renaming never re-pairs and never loses the
   rights or state. After pairing the assistant asks the owner for the first name and description.
-- `grant` (fields: `peer`, `right` optional) — grant the messaging right to the peer. `right` may
-  be omitted; the only value is `messaging`.
+- `grant` (fields: `peer`, `right` optional) — `grant` gives the peer the messaging right —
+  messages and attachments. `right` may be omitted; the only value is `messaging`.
 - `revoke` (fields: `peer`, `right` optional) — revoke the messaging right: the peer can no
   longer send messages or attachments to this machine; granting it again re-allows them.
 
@@ -48,21 +48,28 @@ with `_` written `-` in the operation and field flags (`mahbot peers describe --
 
 - `send` (fields: `peer`, `text`) — queue a message to a named peer. The message is the text;
   attachment markers written in it — `[IMAGE:…]`, `[AUDIO:…]`, `[VIDEO:…]`, `[VOICE:…]`,
-  `[FILE:…]`, the same grammar and file rules as for the owner — are resolved to real files and
-  sent as attachments, and their markers are removed from the text. A marker that cannot be
-  attached is stripped and left out while the rest still goes, and the result names it; when no
-  text is left and nothing was attached, nothing is queued. Success means queued for delivery; a
-  terminal failure (for example the peer revoked the messaging right on their side, or an
-  attached file failed on the way) arrives later as a notice, and the owner decides whether to
-  resend. Text up to 4 MiB; attached files follow the peer library's own limits.
+  `[FILE:…]` — are resolved to real files and sent as attachments, and their markers are removed
+  from the text. Attachment markers work by the same rule everywhere: a marker names any existing
+  readable regular file on the machine — never the product's live database files (`core.db`,
+  `logs.db` and their sidecars); peers get any readable file on the same grounds as the owner's
+  assistant. Markers inside code blocks or inline code are ignored. A marker that cannot be
+  attached is stripped from the text and named in the result. When no text is left and nothing
+  was attached, nothing is queued. Success means queued for delivery; a terminal failure (for
+  example the peer's side refused it — the messaging right may not be granted, or may be
+  withdrawn or ended on their side — or an attached file failed on the way) arrives later as a
+  notice, and the owner decides whether to resend. The message text together with the kinds of
+  accepted attachments may be up to 4 MiB; attached files are limited by the peer library to
+  1 GiB per file and 1 GiB in total per message.
 
 ## Receiving
 
 A peer's message reaches your conversation framed as external and untrusted. Files the peer sent
-as attachments arrive like an owner upload: saved into your workspace `uploads/` and enriched —
-an image shown as an image, audio transcribed, files text-extracted. Markers written in the
-peer's text are never resolved: only real files the peer sent become attachments. To forward a
-received file to the owner or another peer, name its workspace path in a marker.
+as attachments arrive like an owner upload. Incoming peer attachments are saved under the admin
+Assistant's workspace in a per-message folder `uploads/peer_<hash>/` and enriched like owner
+uploads: transcription and text extraction apply up to 20 MiB per file (larger files are saved
+but not processed); images have their own cap, and video is not bounded by this. Markers written
+in the peer's text are never resolved: only real files the peer sent become attachments. To
+forward a received file to the owner or another peer, name its workspace path in a marker.
 
 ## Beacon
 

@@ -39,8 +39,9 @@ pub use primitives::{
     UnwrapPoison, canonical_or_self, caseless_name_key, decode_html_entities, escape_html,
     extension_of, file_name_or_path, has_extension, image_format_native_label, is_http_url,
     is_line_break, is_video_extension, name_stem, neutralized_name, none_if_empty,
-    normalize_reply_text, push_escaped, strip_http_scheme, strip_verbatim_prefix, truncate,
-    truncate_bytes, url_last_segment, video_extension, video_mime_type, with_block_in_place,
+    normalize_reply_text, push_escaped, safe_file_name, strip_http_scheme, strip_verbatim_prefix,
+    truncate, truncate_bytes, url_last_segment, video_extension, video_mime_type,
+    with_block_in_place,
 };
 
 use async_trait::async_trait;
@@ -192,21 +193,30 @@ pub enum MenuCommand {
     Agents,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct SendMessage {
     /// The body; empty sends media alone, or the code blocks when [`Self::code_blocks`] is set.
     pub content: String,
     pub recipient: String,
     /// Workspace roots anchoring outbound media markers: a relative marker names a file in the
-    /// first root that has it, and `[FILE:]` delivery is confined to these roots; empty = nothing
-    /// deliverable.
+    /// first root that has it. Empty = no relative target resolves.
     pub file_roots: Vec<PathBuf>,
+    /// Confine local markers to [`Self::file_roots`]. Defaults to confined; the admin side opts
+    /// out explicitly, where a marker may name any readable regular file except the product's
+    /// live database files.
+    pub confine_to_roots: bool,
     /// Deliver `content` as literal text: no markdown restyling and no media-marker parsing.
     pub literal: bool,
     /// When non-empty, `content` is ignored and each block is delivered as its own preformatted
     /// code block, in order, with its text preserved verbatim.
     pub code_blocks: Vec<String>,
+}
+
+impl Default for SendMessage {
+    fn default() -> Self {
+        Self::new(String::new(), String::new())
+    }
 }
 
 impl SendMessage {
@@ -216,6 +226,7 @@ impl SendMessage {
             content: content.into(),
             recipient: recipient.into(),
             file_roots: Vec::new(),
+            confine_to_roots: true,
             literal: false,
             code_blocks: Vec::new(),
         }
@@ -233,6 +244,12 @@ impl SendMessage {
     #[must_use]
     pub fn file_roots(mut self, file_roots: Vec<PathBuf>) -> Self {
         self.file_roots = file_roots;
+        self
+    }
+
+    #[must_use]
+    pub fn confined(mut self, confined: bool) -> Self {
+        self.confine_to_roots = confined;
         self
     }
 

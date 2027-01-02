@@ -697,17 +697,47 @@ fn is_within_ignoring_case(candidate: &Path, base: &Path) -> bool {
     }
 }
 
-/// Classify `path` as one of the product's store files — **by location and name only**, without
-/// case. Opening a file to decide what it is would break the live-store rule.
-fn store_file_at(root: &Path, path: &Path) -> Option<StoreFile> {
+/// A path's spelling normalised the way every store-path check compares it.
+fn store_candidate(path: &Path) -> PathBuf {
+    normalize_path(&crate::util::expand_tilde(&path.to_string_lossy()))
+}
+
+/// The store file `candidate` spells by location and name: inside `root`'s store directory — in
+/// its written or canonical spelling — under a store name. Location and name only; the file is
+/// not touched.
+fn store_file_by_location(root: &Path, candidate: &Path) -> Option<StoreFile> {
     let db_dir = crate::db::store_dir(root);
-    let candidate = normalize_path(&crate::util::expand_tilde(&path.to_string_lossy()));
-    let under = is_within_ignoring_case(&candidate, &db_dir)
-        || std::fs::canonicalize(&db_dir)
-            .is_ok_and(|canonical| is_within_ignoring_case(&candidate, &canonical));
-    if !under {
-        return None;
+    let in_store_dir = is_within_ignoring_case(candidate, &db_dir)
+        || is_within_ignoring_case(candidate, &crate::util::canonical_or_self(&db_dir));
+    in_store_dir.then(|| store_name_at(candidate)).flatten()
+}
+
+/// Classify `path` as one of the product's store files — by location and name, and by file
+/// identity so a hard link or symlink to a live store under another name is caught too. Location
+/// and name are checked lexically first; an existing path is canonicalised once, so a symlinked
+/// store directory or a symlink under another name is classified by what it really names, and a
+/// copy-shaped name that aliases a live store is still refused. Identity comes from `stat`/an
+/// attributes-only handle; the file is never opened for reading or writing.
+fn store_file_at(root: &Path, path: &Path) -> Option<StoreFile> {
+    let candidate = store_candidate(path);
+    let lexical = store_file_by_location(root, &candidate);
+    if lexical == Some(StoreFile::Live) {
+        return Some(StoreFile::Live);
     }
+    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+        return lexical;
+    };
+    let canonical = crate::util::strip_verbatim_prefix(&canonical);
+    let named = store_file_by_location(root, &canonical);
+    if named == Some(StoreFile::Live) || is_live_store_identity(root, &canonical) {
+        return Some(StoreFile::Live);
+    }
+    named.or(lexical)
+}
+
+/// The store file a path's location-independent name spells: only the two live stores and their
+/// journal tails are live; copies and retired families are [`StoreFile::Copy`].
+fn store_name_at(path: &Path) -> Option<StoreFile> {
     let name = path.file_name()?.to_str()?;
     let base = STORE_SIDECAR_SUFFIXES
         .iter()
@@ -730,6 +760,133 @@ fn store_file_at(root: &Path, path: &Path) -> Option<StoreFile> {
     crate::db::debug::parse_family_name(base).map(|_| StoreFile::Copy)
 }
 
+#[cfg(unix)]
+type FileIdentity = (u64, u64);
+#[cfg(windows)]
+type FileIdentity = (u32, u64);
+#[cfg(not(any(unix, windows)))]
+type FileIdentity = ();
+
+/// The filesystem identity and link count of `path`, or `None` when it does not exist. Read
+/// without opening the file for data: a `stat` on unix, an attributes-only shared handle on
+/// Windows.
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(FileIdentity, u64)> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = std::fs::metadata(path).ok()?;
+    Some(((meta.dev(), meta.ino()), meta.nlink()))
+}
+
+/// The filesystem identity and link count of `path`: volume serial and file index.
+#[cfg(windows)]
+fn file_identity(path: &Path) -> Option<(FileIdentity, u64)> {
+    use std::os::windows::ffi::OsStrExt as _;
+    use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_DELETE,
+        FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileInformationByHandle, OPEN_EXISTING,
+    };
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    // Zero desired access asks for attributes and identity only: no data is read or written and
+    // other handles keep their share access.
+    // SAFETY: `wide` is a NUL-terminated path alive for the call and the handle is closed below.
+    let handle = unsafe {
+        CreateFileW(
+            wide.as_ptr(),
+            0,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            std::ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            std::ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return None;
+    }
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: `handle` is valid and `info` is a writable `BY_HANDLE_FILE_INFORMATION`.
+    let ok = unsafe { GetFileInformationByHandle(handle, &mut info) };
+    // SAFETY: `handle` is valid and not used again.
+    unsafe { CloseHandle(handle) };
+    (ok != 0).then(|| {
+        (
+            (
+                info.dwVolumeSerialNumber,
+                (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+            ),
+            u64::from(info.nNumberOfLinks),
+        )
+    })
+}
+
+#[cfg(not(any(unix, windows)))]
+fn file_identity(_path: &Path) -> Option<(FileIdentity, u64)> {
+    None
+}
+
+/// Whether `candidate` is the same underlying file as one of the two live stores or a journal tail
+/// of one, reached by a hard link under another name. Symlinks are classified by canonical path.
+fn is_live_store_identity(root: &Path, candidate: &Path) -> bool {
+    let Some((identity, links)) = file_identity(candidate) else {
+        return false;
+    };
+    links >= 2 && live_store_identity_matches(root, identity)
+}
+
+/// Whether `identity` names one of the two live stores or a journal tail of one.
+fn live_store_identity_matches(root: &Path, candidate: FileIdentity) -> bool {
+    for name in [crate::db::CONSOLIDATED_DB_NAME, crate::db::LOG_DB_NAME] {
+        let db_path = crate::db::store_db_path(root, name);
+        for suffix in std::iter::once("").chain(STORE_SIDECAR_SUFFIXES.iter().copied()) {
+            let mut live = db_path.clone().into_os_string();
+            live.push(suffix);
+            if file_identity(Path::new(&live)).is_some_and(|(identity, _)| identity == candidate) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// The identity of an existing file reachable by another name — a hard link — from `metadata` the
+/// caller already read (a stat on Windows when the link count cannot be read from it), or `None`
+/// when the file has a single link and no hard link can name it.
+#[cfg(unix)]
+fn hard_link_identity(_path: &Path, metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+    (metadata.nlink() >= 2).then(|| (metadata.dev(), metadata.ino()))
+}
+
+#[cfg(windows)]
+fn hard_link_identity(path: &Path, _metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    file_identity(path).and_then(|(identity, links)| (links >= 2).then_some(identity))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn hard_link_identity(_path: &Path, _metadata: &std::fs::Metadata) -> Option<FileIdentity> {
+    None
+}
+
+/// Whether the existing canonical file at `path`, whose `metadata` the caller already read, is one
+/// of the live stores or a sidecar of one: by location and name, or by identity for a hard link
+/// under another name. Never opens the file.
+pub(crate) fn is_live_store_at(path: &Path, metadata: &std::fs::Metadata) -> bool {
+    let Some(root) = crate::config::storage_root() else {
+        return false;
+    };
+    let canonical = crate::util::strip_verbatim_prefix(path);
+    if store_file_by_location(&root, &canonical) == Some(StoreFile::Live) {
+        return true;
+    }
+    hard_link_identity(&canonical, metadata)
+        .is_some_and(|identity| live_store_identity_matches(&root, identity))
+}
+
 /// [`store_file_at`] against the running storage root; `None` when the root cannot be resolved.
 fn product_store_file(path: &Path) -> Option<StoreFile> {
     store_file_at(&crate::config::storage_root()?, path)
@@ -746,10 +903,25 @@ fn live_store_refusal(action: &str, path: &str) -> anyhow::Error {
     )
 }
 
+/// True when `path` names one of the two live stores or a sidecar of one, directly, through a
+/// symlink, or through a hard link under another name — by location, name and file identity; it
+/// never opens the file for reading or writing.
+pub(crate) fn is_live_store_path(path: &Path) -> bool {
+    matches!(product_store_file(path), Some(StoreFile::Live))
+}
+
+/// Whether `path`'s spelling alone places it at one of the live stores or a sidecar inside the
+/// store directory — no access to the file itself; catches a store path before it exists.
+pub(crate) fn is_live_store_spelling(path: &Path) -> bool {
+    let Some(root) = crate::config::storage_root() else {
+        return false;
+    };
+    store_file_by_location(&root, &store_candidate(path)) == Some(StoreFile::Live)
+}
+
 /// The same refusal for a caller that hands a local file to something else (the browser's attach).
 pub(crate) fn live_store_denial(path: &Path, action: &str) -> Option<anyhow::Error> {
-    matches!(product_store_file(path), Some(StoreFile::Live))
-        .then(|| live_store_refusal(action, &path.to_string_lossy()))
+    is_live_store_path(path).then(|| live_store_refusal(action, &path.to_string_lossy()))
 }
 
 /// Whether `path` exists once resolved as a read resolves it.
@@ -1806,6 +1978,43 @@ mod tests {
             store_file_at(root, &root.join("models/core.db")),
             None,
             "a store name outside the store directory is an ordinary file"
+        );
+    }
+
+    /// A hard link or symlink to a live store is the same file, whatever it is called.
+    #[cfg(unix)]
+    #[test]
+    fn a_live_store_is_refused_by_file_identity_under_another_name() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path();
+        std::fs::create_dir_all(root.join("db")).unwrap();
+        let db = root.join("db").join("core.db");
+        std::fs::write(&db, b"live").unwrap();
+        let hard_link = root.join("harmless.txt");
+        std::fs::hard_link(&db, &hard_link).unwrap();
+        assert_eq!(store_file_at(root, &hard_link), Some(StoreFile::Live));
+        let symlink = root.join("alias.txt");
+        std::os::unix::fs::symlink(&db, &symlink).unwrap();
+        assert_eq!(store_file_at(root, &symlink), Some(StoreFile::Live));
+        // A symlink inside the store directory under a non-store name and a copy-shaped name that
+        // aliases the live store are the same file.
+        let inner_link = root.join("db").join("inner-alias.txt");
+        std::os::unix::fs::symlink(&db, &inner_link).unwrap();
+        assert_eq!(store_file_at(root, &inner_link), Some(StoreFile::Live));
+        let copy_alias = root.join("db").join("core.db.rebuild-20260101T101010Z");
+        std::fs::hard_link(&db, &copy_alias).unwrap();
+        assert_eq!(store_file_at(root, &copy_alias), Some(StoreFile::Live));
+        let wal = root.join("db").join("logs.db-wal");
+        std::fs::write(&wal, b"wal").unwrap();
+        let wal_link = root.join("tail.txt");
+        std::fs::hard_link(&wal, &wal_link).unwrap();
+        assert_eq!(store_file_at(root, &wal_link), Some(StoreFile::Live));
+        let copy = root.join("copy.txt");
+        std::fs::write(&copy, b"live").unwrap();
+        assert_eq!(
+            store_file_at(root, &copy),
+            None,
+            "equal bytes are not the same file"
         );
     }
 

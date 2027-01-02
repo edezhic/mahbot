@@ -94,16 +94,20 @@ fn build_schema() -> serde_json::Value {
                  of communication."
             ),
             "text": string_property(
-                "(send) The message text — any `[IMAGE:…]`/`[AUDIO:…]`/`[VIDEO:…]`/`[VOICE:…]`/\
-                 `[FILE:…]` markers in it are resolved and sent as real attachments (the same rules \
-                 as to the owner) and stripped from the text; up to 4 MiB of text."
+                "(send) Message text. Attachment markers (`[IMAGE:…]`, `[AUDIO:…]`, `[VIDEO:…]`, \
+                 `[VOICE:…]`, `[FILE:…]`) name any existing readable regular file on the machine \
+                 — never the product's live database files — and are sent as attachments; markers \
+                 inside code blocks or inline code are ignored; a marker that cannot be attached \
+                 is stripped and named in the result. Text plus accepted attachment kinds may be \
+                 up to 4 MiB; files are limited by the peer library to 1 GiB each and 1 GiB in \
+                 total."
             ),
             "invitation": string_property(
                 "(accept) The whole `mahbot-invite:…` token the other owner sent you."
             ),
             "right": string_property(
-                "(grant / revoke) The right to grant or revoke; omit it — the only value is \
-                 `messaging`."
+                "(grant / revoke) the messaging right (messages and attachments); omit it — the \
+                 only value is `messaging`."
             ),
             "address": string_property(
                 "(beacon) The beacon document URL, or `default` to restore the built-in one; \
@@ -202,16 +206,8 @@ impl PeersTool {
             }
             Action::Send => {
                 let text = super::get_str(&args, "text")?;
-                let user = crate::agent::tool_user_name();
-                let user = if user.is_empty() {
-                    crate::users::ADMIN_USER_NAME.to_string()
-                } else {
-                    user
-                };
-                let roots =
-                    crate::users::delivery_file_roots(&user, &crate::agent::tool_workspaces())
-                        .await;
-                api.send(super::get_str(&args, "peer")?, text, &roots)
+                let context = super::tool_marker_context().await;
+                api.send(super::get_str(&args, "peer")?, text, &context.rule())
                     .await?
             }
             Action::Beacon => {

@@ -643,8 +643,8 @@ async fn outcome_notice_content(
 fn reason_phrase(spelling: &str) -> String {
     match spelling {
         "product" => "the peer's product refused the message".to_string(),
-        "rights" => "the peer's side refused it — the peer may have revoked the messaging right \
-             on their side"
+        "rights" => "the peer's side refused it — the messaging right may not be granted, or \
+             may be withdrawn or ended on their side"
             .to_string(),
         "not-supplied" => "the peer does not accept messages".to_string(),
         "floor" => "the peer's policy refused the message".to_string(),

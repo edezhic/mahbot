@@ -338,34 +338,28 @@ impl ChatCompletionRequest {
 
 /// Parse `[IMAGE:…]` markers into cleaned text plus native image payloads.
 ///
-/// Only data-URI payloads decoding to a jpeg/png/webp raster become [`MessagePart::ImageUrl`] and
-/// are stripped — gated by the decode-validated
+/// Only live (outside code, not escaped) data-URI payloads decoding to a jpeg/png/webp raster
+/// become [`MessagePart::ImageUrl`] and are stripped — gated by the decode-validated
 /// [`is_native_data_uri`](crate::channels::contract::media_target::is_native_data_uri), because
 /// [`classify_media_image_target`](crate::channels::contract::media_target::classify_media_image_target)
 /// would read a local file during serialization. Remote URLs, local paths, prose, fake or truncated
 /// data URIs and empty `[IMAGE:]` stay inert text.
 #[must_use]
 fn parse_image_markers(content: &str) -> (String, Vec<String>) {
+    use crate::channels::MediaMarkerKind;
     let mut refs: Vec<String> = Vec::new();
-
-    let cleaned = crate::channels::MEDIA_MARKER_RE
-        .replace_all(content, |caps: &regex::Captures| {
-            let (kind, path) = crate::channels::parse_media_marker(caps);
-            let path = path.trim();
-
-            if kind == crate::channels::MediaMarkerKind::Image
-                && crate::channels::contract::media_target::is_native_data_uri(path)
-            {
-                refs.push(path.to_string());
-                // Native IMAGE payloads are stripped — they become image parts.
-                String::new()
-            } else {
-                // Non-native IMAGE markers, and every AUDIO/VIDEO/FILE marker, stay verbatim.
-                caps.get_match().as_str().to_string()
-            }
+    let cleaned = crate::channels::marker_rule::map_markers(content, |marker| {
+        let path = marker.target.trim();
+        (marker.kind == MediaMarkerKind::Image
+            && crate::channels::contract::media_target::is_native_data_uri(path))
+        .then(|| {
+            refs.push(path.to_string());
+            String::new()
         })
-        .to_string();
-
+    });
+    if refs.is_empty() {
+        return (content.trim().to_string(), refs);
+    }
     (cleaned.trim().to_string(), refs)
 }
 

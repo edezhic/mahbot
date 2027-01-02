@@ -77,6 +77,9 @@ pub(crate) async fn accept_inbound(
     files: Vec<IncomingFile>,
     metadata: Option<&str>,
 ) -> Result<Accepted> {
+    // Untrusted peer text never spells a live marker: an escaped marker is displayed as written
+    // but no surface attaches it.
+    let text = crate::channels::marker_rule::defuse_markers(&text);
     let inbound_id = format!("peer-in:{sender}:{wire_id}");
     let upload_subdir = peer_upload_subdir(&inbound_id);
     let peer = crate::agent_messages::peer_sender(sender);
@@ -1137,9 +1140,16 @@ mod tests {
         assert!(plain.contains("[IMAGE:data:image/png;base64,"), "{plain}");
         assert!(
             plain.ends_with(&peer_text)
-                && plain.contains("[FILE:/etc/hosts]")
-                && plain.contains("[IMAGE:/etc/hosts]"),
+                && crate::channels::marker_rule::unescape_markers(&peer_text)
+                    .replace('\u{2061}', "")
+                    .contains("[FILE:/etc/hosts]"),
             "{plain}"
+        );
+        assert!(
+            crate::channels::marker_rule::markers_in_text(&plain)
+                .iter()
+                .all(|marker| !marker.target.contains("/etc/hosts")),
+            "peer markers never become live: {plain}"
         );
         let uploads = crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
             .join(crate::users::UPLOADS_DIR);
@@ -1169,9 +1179,13 @@ mod tests {
         assert!(file_copy.starts_with(&peer_dir) && image_copy.starts_with(&peer_dir));
         assert!(
             model.segments().iter().any(|segment| {
-                segment.trust == Trust::Untrusted && segment.text.contains("[FILE:/etc/hosts]")
+                segment.trust == Trust::Untrusted
+                    && crate::channels::marker_rule::markers_in_text(&segment.text).is_empty()
+                    && crate::channels::marker_rule::unescape_markers(&segment.text)
+                        .replace('\u{2061}', "")
+                        == "hello from peer [FILE:/etc/hosts] and [IMAGE:/etc/hosts]"
             }),
-            "peer marker stays untrusted text"
+            "peer marker stays untrusted and inert text"
         );
         assert!(
             !std::fs::read_dir(&peer_dir)
@@ -1592,7 +1606,10 @@ mod tests {
             "{framed}"
         );
         assert!(framed.contains("hello"), "{framed}");
-        assert!(framed.contains("&#91;FILE:/etc/hosts]"), "{framed}");
+        assert!(
+            framed.contains("&#91;\u{200b}\u{2060}FILE:/etc/hosts]"),
+            "{framed}"
+        );
         assert!(
             framed.contains("report &lt;tag&gt; &#91;FILE:/etc/shadow]"),
             "extracted document text is untrusted and escaped: {framed}"

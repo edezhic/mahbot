@@ -12,7 +12,7 @@ use anyhow::{Context, anyhow};
 use futures_util::StreamExt as _;
 use tokio::io::AsyncWriteExt as _;
 
-use crate::channels::contract::{MediaMarkerKind, truncate_bytes, url_last_segment};
+use crate::channels::contract::{MediaMarkerKind, url_last_segment};
 use crate::channels::markers::UploadTooLarge;
 use serde::{Deserialize, Serialize};
 
@@ -29,9 +29,6 @@ const PEERS_DIR: &str = "peers";
 const INCOMING_DIR: &str = "attachments";
 /// The directory holding one durable copy per queued outgoing message.
 const OUTGOING_DIR: &str = "outgoing";
-/// The name the library gives its own temporary attachment files; a stored attachment name must
-/// never collide with one.
-const SENTINEL_PREFIX: &str = ".mahbot-attachment-";
 /// The longest stored attachment name, in bytes; kept below the library's own component ceiling.
 const MAX_STORED_NAME_BYTES: usize = 200;
 
@@ -241,47 +238,11 @@ pub(crate) fn sweep_outgoing_dirs(root: &Path, live: &HashSet<String>, known: &H
 }
 
 /// A file name the peer library accepts as a bare path component and that cannot break a
-/// `[KIND:path]` marker: marker, frame and path characters and line-breaking/reordering characters
-/// become `_`, trailing dots and spaces are dropped, a reserved library prefix is avoided, and the
-/// result is bounded.
+/// `[KIND:path]` marker: the shared [`crate::util::safe_file_name`] bounded by this library's
+/// component ceiling.
 #[must_use]
 pub(crate) fn safe_attachment_name(name: &str) -> String {
-    let neutralized = crate::util::neutralized_name(name);
-    let mapped: String = neutralized
-        .chars()
-        .map(|character| {
-            if matches!(character, ':' | '*' | '?' | '"' | '|') || reorders_a_line(character) {
-                '_'
-            } else {
-                character
-            }
-        })
-        .collect();
-    let mut safe = mapped.trim_end_matches(['.', ' ']).to_string();
-    if safe.is_empty() {
-        safe = "file".to_string();
-    }
-    if safe.to_ascii_lowercase().starts_with(SENTINEL_PREFIX) {
-        safe = format!("file-{safe}");
-    }
-    if safe.len() > MAX_STORED_NAME_BYTES {
-        safe = truncate_bytes(&safe, MAX_STORED_NAME_BYTES)
-            .trim_end_matches(['.', ' '])
-            .to_string();
-        if safe.is_empty() {
-            safe = "file".to_string();
-        }
-    }
-    safe
-}
-
-/// Characters that break or reorder a line beyond what [`crate::util::neutralized_name`] maps, as
-/// the library's own folder rules refuse them.
-fn reorders_a_line(character: char) -> bool {
-    matches!(
-        character,
-        '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
-    )
+    crate::util::safe_file_name(name, MAX_STORED_NAME_BYTES)
 }
 
 /// The name an attachment fetched from `url` is stored under: the URL path's last segment,
@@ -555,6 +516,10 @@ pub(crate) fn parse_kinds(metadata: Option<&str>, count: usize) -> Vec<MediaMark
 mod tests {
     use super::*;
 
+    /// The name the library gives its own temporary attachment files; a stored attachment name
+    /// must never collide with one.
+    const SENTINEL_PREFIX: &str = ".mahbot-attachment-";
+
     #[test]
     fn kinds_metadata_round_trips_all_kinds_and_defaults_malformed_entries() {
         let kinds = [
@@ -621,7 +586,14 @@ mod tests {
                     character,
                     '/' | '\\' | ':' | '<' | '>' | '"' | '|' | '?' | '*' | '[' | ']' | '\n' | '\r'
                 ) || character.is_control()
-                    || reorders_a_line(character)),
+                    || matches!(
+                        character,
+                        '\u{061c}'
+                            | '\u{200e}'
+                            | '\u{200f}'
+                            | '\u{202a}'..='\u{202e}'
+                            | '\u{2066}'..='\u{2069}'
+                    )),
                 "{case:?}: {safe:?}"
             );
             assert!(

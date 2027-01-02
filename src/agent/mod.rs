@@ -230,10 +230,13 @@ fn session_image_marker_count(history: &[ChatMessage]) -> usize {
 }
 
 /// An [`ImagePayload`] derived from a real on-disk `[IMAGE:path]` marker in a successful tool
-/// output that supplied none. It fails open for a missing or non-raster path (e.g. an SVG), and the
-/// marker still stands in the tool result.
-async fn derive_image_payload_from_marker(output: &str) -> Option<ImagePayload> {
-    crate::tools::image_payloads_from_markers(output, 1)
+/// output that supplied none. It fails open for a missing, refused or non-raster path (e.g. an
+/// SVG), and the marker still stands in the tool result.
+async fn derive_image_payload_from_marker(
+    output: &str,
+    rule: &crate::channels::marker_rule::MarkerRule<'_>,
+) -> Option<ImagePayload> {
+    crate::tools::image_payloads_from_markers(output, 1, rule)
         .await
         .pop()
 }
@@ -251,6 +254,7 @@ async fn tool_result_content(
     outcome: ToolExecutionOutcome,
     seen: &mut Option<std::collections::HashSet<String>>,
     history: &[ChatMessage],
+    rule: &crate::channels::marker_rule::MarkerRule<'_>,
 ) -> (String, Vec<ImagePayload>) {
     let formatted = if outcome.preserve_text {
         outcome.output.clone()
@@ -266,7 +270,7 @@ async fn tool_result_content(
     // payload.
     let mut payloads: Vec<ImagePayload> = outcome.image_payloads;
     if payloads.is_empty() && !outcome.text_is_content && outcome.success {
-        payloads.extend(derive_image_payload_from_marker(&outcome.output).await);
+        payloads.extend(derive_image_payload_from_marker(&outcome.output, rule).await);
     }
     if payloads.is_empty() {
         return (formatted, Vec::new());
@@ -470,6 +474,7 @@ impl Agent {
             agent_id.clone(),
             role.to_string(),
             role_name,
+            user_name.clone(),
             ws,
             Arc::clone(&stop),
             work.clone(),
@@ -1093,6 +1098,8 @@ impl Agent {
             // Fresh images of the resumed round, injected as ONE message after the loop.
             let mut fresh_images: Vec<ImagePayload> = Vec::new();
             let mut seen_data_uris: Option<std::collections::HashSet<String>> = None;
+            let context = self.tool_marker_context().await;
+            let rule = context.rule();
 
             for call in calls {
                 let settled = if call.name == "sleep"
@@ -1144,6 +1151,7 @@ impl Agent {
                         outcome,
                         &mut seen_data_uris,
                         self.session.history(),
+                        &rule,
                     )
                     .await;
                     fresh_images.extend(fresh_payloads);
@@ -1322,6 +1330,16 @@ impl Agent {
 
             tool_rounds += 1;
         }
+    }
+
+    /// The marker context for this turn's tool output: the admin side is unrestricted, a guest is
+    /// confined to its workspace roots.
+    async fn tool_marker_context(&self) -> crate::channels::marker_rule::MarkerContext {
+        let workspaces = crate::agent_messages::turn_media_workspaces(
+            &self.conversation,
+            self.running_rows.iter().map(|row| row.workspace.as_str()),
+        );
+        crate::channels::marker_rule::MarkerContext::for_user(&self.user_name, &workspaces).await
     }
 
     /// Execute a batch of tool calls: every call starts at the same time.
@@ -1812,6 +1830,8 @@ impl Agent {
         outcomes: Vec<ToolExecutionOutcome>,
     ) -> anyhow::Result<()> {
         let tools = &self.tools;
+        let context = self.tool_marker_context().await;
+        let rule = context.rule();
 
         let mut seen_data_uris: Option<std::collections::HashSet<String>> = None;
 
@@ -1828,6 +1848,7 @@ impl Agent {
                 outcome,
                 &mut seen_data_uris,
                 self.session.history(),
+                &rule,
             )
             .await;
             fresh_image_payloads.extend(fresh_payloads);

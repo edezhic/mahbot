@@ -754,6 +754,7 @@ mod tests {
             agent_id: agent_id.to_string(),
             role: "worker".to_string(),
             role_name: None,
+            account: crate::users::ADMIN_USER_NAME.to_string(),
             workspace_path: "/ws".to_string(),
             workspace_name: "ws".to_string(),
             work: crate::work_unit::WorkUnit::Turn,
