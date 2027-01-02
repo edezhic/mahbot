@@ -26,12 +26,13 @@ enum Action {
     Describe,
     Grant,
     Revoke,
+    Forget,
     Send,
     Beacon,
 }
 
 impl Action {
-    const ALL: [Self; 11] = [
+    const ALL: [Self; 12] = [
         Self::Invite,
         Self::Accept,
         Self::Confirm,
@@ -41,6 +42,7 @@ impl Action {
         Self::Describe,
         Self::Grant,
         Self::Revoke,
+        Self::Forget,
         Self::Send,
         Self::Beacon,
     ];
@@ -56,6 +58,7 @@ impl Action {
             Self::Describe => "describe",
             Self::Grant => "grant",
             Self::Revoke => "revoke",
+            Self::Forget => "forget",
             Self::Send => "send",
             Self::Beacon => "beacon",
         }
@@ -82,9 +85,10 @@ fn build_schema() -> serde_json::Value {
                                 action and field in full."
             },
             "peer": string_property(
-                "(confirm / decline / unlock / describe / grant / revoke / send) The peer's \
-                 local name; on `confirm`, `decline` and `unlock` a fingerprint or a unique \
-                 prefix, omitted to answer the pending or most recent attempt."
+                "(confirm / decline / unlock / describe / grant / revoke / forget / send) The \
+                 peer's local name or fingerprint; on `confirm`, `decline` and `unlock` a \
+                 fingerprint or a unique prefix, omitted to answer the pending or most recent \
+                 attempt."
             ),
             "name": string_property(
                 "(describe) The peer's new local name — short and unique on this machine."
@@ -204,6 +208,7 @@ impl PeersTool {
                 let right = super::get_opt_str_strict(&args, "right")?;
                 api.revoke(super::get_str(&args, "peer")?, right).await?
             }
+            Action::Forget => api.forget(super::get_str(&args, "peer")?).await?,
             Action::Send => {
                 let text = super::get_str(&args, "text")?;
                 let context = super::tool_marker_context().await;
@@ -236,7 +241,7 @@ mod tests {
             .collect();
         for action in [
             "invite", "accept", "confirm", "decline", "unlock", "list", "describe", "grant",
-            "revoke", "send", "beacon",
+            "revoke", "forget", "send", "beacon",
         ] {
             assert!(actions.contains(&action), "schema lacks action '{action}'");
         }

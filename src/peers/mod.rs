@@ -13,6 +13,7 @@ pub(crate) mod api;
 pub(crate) mod attachments;
 pub(crate) mod bridge;
 pub(crate) mod engine;
+pub(crate) mod forget;
 pub(crate) mod inbound;
 pub(crate) mod pairing;
 pub(crate) mod rights;
@@ -40,7 +41,8 @@ pub(crate) async fn recover_pending_inbound() {
         return;
     };
     let wake = Wake::silent(handle);
-    if let Err(error) = inbound::recover_pending(&store.conn, &wake).await {
+    let fence = engine::service_fence();
+    if let Err(error) = inbound::recover_pending(&store.conn, &wake, &fence).await {
         tracing::warn!(%error, "recovering unfinished incoming peer attachments failed");
     }
 }

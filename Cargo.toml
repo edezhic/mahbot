@@ -81,7 +81,7 @@ aws-lc-rs = { version = "1", features = ["prebuilt-nasm"] }
 
 # Peer-to-peer messaging between mahbot instances: identity, QUIC transport, pairing and
 # rights. Exact-pinned: protocol/format version 1 has no compatibility negotiation.
-mahbot-peers = "=0.2.0"
+mahbot-peers = "=0.2.1"
 # Named directly only for its Tokio runtime and UDP socket wrapper; features are the union of
 # what mahbot-peers already enables.
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
@@ -318,7 +318,7 @@ tray-icon = { version = "0.29", default-features = false }
 [dev-dependencies]
 http = "1.5"
 # Test-only: lets the local beacon server used by the pairing tests build its wire frames.
-mahbot-peers = { version = "=0.2.0", features = ["internals"] }
+mahbot-peers = { version = "=0.2.1", features = ["internals"] }
 serial_test = "4"
 
 [patch.crates-io]

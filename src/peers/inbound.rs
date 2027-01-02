@@ -7,6 +7,7 @@
 //! is always untrusted: only the real files the library published are ever read, copied or resolved.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use crate::agent::conversation_loop::RowPreparationGuard;
@@ -20,6 +21,7 @@ use futures_util::FutureExt as _;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use super::engine::{ForgetTicket, PeerFence};
 use super::{PEER_CHANNEL, Wake, attachments, store};
 
 /// One file the library published for an incoming peer message.
@@ -46,23 +48,66 @@ pub(crate) struct StagedInbound {
 }
 
 /// One accepted incoming message waiting for its preparation step to queue it and wake the
-/// assistant. `staging` is `None` for a text-only message.
+/// assistant.
 pub(crate) struct PendingInbound {
+    pub(crate) content: PendingContent,
+    accepted: AcceptedDelivery,
+}
+
+/// The content one incoming message needs prepared; recovery builds it directly for a row whose
+/// acceptance already happened before a crash.
+pub(crate) struct PendingContent {
     pub(crate) conversation: String,
     pub(crate) row_id: i64,
     pub(crate) peer_text: String,
+    /// `None` for a text-only message.
     pub(crate) staging: Option<StagedInbound>,
     pub(crate) upload_subdir: String,
     pub(crate) guard: RowPreparationGuard,
 }
 
+/// The peer and forget sequence one accepted delivery started at.
+struct AcceptedDelivery {
+    peer: String,
+    ticket: ForgetTicket,
+}
+
 /// What accepting one incoming peer message settled on.
 pub(crate) enum Accepted {
+    /// The sender is not a paired peer (or was just forgotten): the delivery is refused.
+    UnknownPeer,
     /// The wire id was already recorded; nothing new was inserted.
     Duplicate,
     /// A row was inserted `running`; its preparation is queued on the service runtime and holds
     /// `guard` until it settles the row.
     Pending(PendingInbound),
+}
+
+/// How a sender fingerprint stands relative to this machine's paired peers.
+enum PeerRelation {
+    /// Paired, or a fresh pairing with it is in flight: its deliveries are accepted.
+    Known,
+    /// A forget removed it or its cleanup still owes a pass.
+    Forgotten,
+    /// No product row and no pairing in flight; recovery preserves its staged data because a
+    /// crash between library pairing and row creation also looks like this.
+    Unknown,
+}
+
+/// Classify a sender once for both inbound acceptance and crash recovery, so the two never drift.
+async fn peer_relation(
+    conn: &Connection,
+    fence: &PeerFence,
+    peer: &str,
+    started: u64,
+) -> Result<PeerRelation> {
+    if fence.forgotten_since(peer, started) || store::forget_cleanup(conn, peer).await?.is_some() {
+        return Ok(PeerRelation::Forgotten);
+    }
+    if store::peer_by_fingerprint(conn, peer).await?.is_some() || fence.pairing_with(peer) {
+        return Ok(PeerRelation::Known);
+    }
+    Ok(PeerRelation::Unknown)
 }
 
 /// Accept one incoming peer message. Dedupe runs before any copy; every message is inserted
@@ -76,57 +121,74 @@ pub(crate) async fn accept_inbound(
     text: String,
     files: Vec<IncomingFile>,
     metadata: Option<&str>,
+    fence: &PeerFence,
 ) -> Result<Accepted> {
     // Untrusted peer text never spells a live marker: an escaped marker is displayed as written
     // but no surface attaches it.
     let text = crate::channels::marker_rule::defuse_markers(&text);
+    let ticket = fence.begin_work();
     let inbound_id = format!("peer-in:{sender}:{wire_id}");
     let upload_subdir = peer_upload_subdir(&inbound_id);
     let peer = crate::agent_messages::peer_sender(sender);
-    if store::row_by_inbound(conn, &inbound_id).await?.is_some() {
-        remove_published_files(&files).await;
-        return Ok(Accepted::Duplicate);
-    }
-    let staging = if files.is_empty() {
-        None
-    } else {
-        match stage_files(&files, metadata).await {
-            Ok(staging) => Some(staging),
-            Err(error) => {
-                remove_published_files(&files).await;
-                return Err(error);
+    // A forget holds the write side of this fence across its cleanup; try only the read side so
+    // a delivery arriving during a forget is refused instead of blocking the bridge worker that
+    // the forget's library callbacks wait on. The read guard is held through staging and insert
+    // so an acceptance that started first finishes before cleanup collects its row.
+    let accept_gate = fence.accept_gate(sender);
+    let mut staging = None;
+    let result = async {
+        let Ok(_accept) = accept_gate.try_read_owned() else {
+            return Ok(Accepted::UnknownPeer);
+        };
+        match peer_relation(conn, fence, sender, ticket.started()).await? {
+            PeerRelation::Known => {}
+            // A delivery callback already in transit at forget, or from an unknown peer, must
+            // not land as an accepted message. Without a row the sender is either unknown or one
+            // a forget removed, except while a fresh pairing of it is completing.
+            PeerRelation::Forgotten | PeerRelation::Unknown => {
+                return Ok(Accepted::UnknownPeer);
             }
         }
-    };
-    let work = staging.as_ref().map(pending_work_value);
-    match store::insert_peer_inbound(conn, peer, text.clone(), work, inbound_id).await {
-        Ok(Some(inserted)) => {
-            let store::InsertedInbound {
-                row_id,
-                conversation,
-            } = inserted;
-            // Take the guard before any await: once the row is `running` it must be visibly being
-            // prepared so the orphan sweep cannot claim it while this acceptance finishes.
-            let guard = RowPreparationGuard::new(row_id, &conversation);
-            remove_published_files(&files).await;
-            Ok(Accepted::Pending(PendingInbound {
+        if store::row_by_inbound(conn, &inbound_id).await?.is_some() {
+            return Ok(Accepted::Duplicate);
+        }
+        if !files.is_empty() {
+            staging = Some(stage_files(&files, metadata).await?);
+        }
+        let work = staging.as_ref().map(pending_work_value);
+        let Some(inserted) =
+            store::insert_peer_inbound(conn, peer, text.clone(), work, inbound_id).await?
+        else {
+            return Ok(Accepted::Duplicate);
+        };
+        let store::InsertedInbound {
+            row_id,
+            conversation,
+        } = inserted;
+        // Take the guard before any await: once the row is `running` it must be visibly being
+        // prepared so the orphan sweep cannot claim it while this acceptance finishes.
+        let guard = RowPreparationGuard::new(row_id, &conversation);
+        Ok(Accepted::Pending(PendingInbound {
+            content: PendingContent {
                 conversation,
                 row_id,
                 peer_text: text,
-                staging,
+                staging: staging.take(),
                 upload_subdir,
                 guard,
-            }))
-        }
-        Ok(None) => {
-            discard_accepted(staging.as_ref(), &files).await;
-            Ok(Accepted::Duplicate)
-        }
-        Err(error) => {
-            discard_accepted(staging.as_ref(), &files).await;
-            Err(error)
-        }
+            },
+            accepted: AcceptedDelivery {
+                peer: sender.to_string(),
+                ticket,
+            },
+        }))
     }
+    .await;
+    match &result {
+        Ok(Accepted::Pending(_)) => remove_published_files(&files).await,
+        _ => discard_accepted(staging.as_ref(), &files).await,
+    }
+    result
 }
 
 /// Copy the published files into one fresh staging directory under sanitized names and their
@@ -164,6 +226,7 @@ pub(crate) async fn run_prepare_queue(
     conn: Connection,
     mut queue: tokio::sync::mpsc::UnboundedReceiver<PendingInbound>,
     wake: Wake,
+    fence: Arc<PeerFence>,
 ) {
     let mut recovery = tokio::time::interval(INBOUND_RECOVERY);
     recovery.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -173,18 +236,18 @@ pub(crate) async fn run_prepare_queue(
             () = shutdown.cancelled() => break,
             pending = queue.recv() => {
                 let Some(pending) = pending else { break };
-                let row_id = pending.row_id;
-                if let Err(error) = recover_before(&conn, &wake, row_id).await {
+                let row_id = pending.content.row_id;
+                if let Err(error) = recover_before(&conn, &wake, row_id, &fence).await {
                     tracing::warn!(
                         row_id,
                         error = %error,
                         "recovering an older incoming peer message failed"
                     );
                 }
-                prepare_on_lane(&conn, pending, &wake).await;
+                prepare_on_lane(&conn, pending, &wake, &fence).await;
             }
             _ = recovery.tick() => {
-                if let Err(error) = recover_orphaned(&conn, &wake).await {
+                if let Err(error) = recover_orphaned(&conn, &wake, &fence).await {
                     tracing::warn!(
                         error = %error,
                         "recovering orphaned incoming peer attachments failed"
@@ -196,10 +259,15 @@ pub(crate) async fn run_prepare_queue(
 }
 
 /// Prepare one message on the lane, recovering its row in place when preparation panics.
-async fn prepare_on_lane(conn: &Connection, pending: PendingInbound, wake: &Wake) {
-    let conversation = pending.conversation.clone();
-    let row_id = pending.row_id;
-    let prepared = std::panic::AssertUnwindSafe(prepare_inbound(conn, pending, wake))
+async fn prepare_on_lane(
+    conn: &Connection,
+    pending: PendingInbound,
+    wake: &Wake,
+    fence: &PeerFence,
+) {
+    let conversation = pending.content.conversation.clone();
+    let row_id = pending.content.row_id;
+    let prepared = std::panic::AssertUnwindSafe(prepare_inbound(conn, pending, wake, fence))
         .catch_unwind()
         .await;
     if prepared.is_err() {
@@ -209,7 +277,7 @@ async fn prepare_on_lane(conn: &Connection, pending: PendingInbound, wake: &Wake
             "preparing an incoming peer message panicked; recovering its row"
         );
         let settled = match preparing_row_by_id(conn, row_id).await {
-            Ok(Some(row)) => recover_isolated(conn, &row, wake).await,
+            Ok(Some(row)) => recover_isolated(conn, &row, wake, fence).await,
             Ok(None) => true,
             Err(error) => {
                 tracing::warn!(
@@ -238,7 +306,7 @@ struct PreparedContent {
 /// The workspace uploads folder holding one peer message's copies: a per-message folder named
 /// from its inbound id, so a crash-recovered preparation finds and replaces the copies its
 /// previous attempt made from the same staged files instead of adding duplicates.
-fn peer_upload_subdir(inbound_id: &str) -> String {
+pub(crate) fn peer_upload_subdir(inbound_id: &str) -> String {
     use sha2::{Digest as _, Sha256};
     let digest = Sha256::digest(inbound_id.as_bytes());
     format!("peer_{}", crate::util::hex_string(&digest[..8]))
@@ -252,15 +320,23 @@ fn peer_uploads_dir(subdir: &str) -> PathBuf {
 
 /// Remove whatever an earlier preparation attempt of this message saved into its uploads folder.
 async fn clear_peer_uploads(subdir: &str) {
-    let dir = peer_uploads_dir(subdir);
-    if let Err(error) = tokio::fs::remove_dir_all(&dir).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
+    if let Err(error) = try_clear_peer_uploads(subdir).await {
         tracing::warn!(
-            path = %dir.display(),
+            path = %peer_uploads_dir(subdir).display(),
             error = %error,
             "failed to clear a peer message's workspace uploads folder"
         );
+    }
+}
+
+/// Remove one peer message's workspace uploads folder, reporting real failures (an absent folder
+/// is already clear).
+pub(crate) async fn try_clear_peer_uploads(subdir: &str) -> std::io::Result<()> {
+    let dir = peer_uploads_dir(subdir);
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -307,19 +383,32 @@ pub(crate) async fn prepare_inbound(
     conn: &Connection,
     pending: PendingInbound,
     wake: &Wake,
+    fence: &PeerFence,
 ) -> bool {
-    let PendingInbound {
+    let PendingInbound { content, accepted } = pending;
+    let gate = fence.gate(&accepted.peer);
+    let _guard = gate.lock().await;
+    if fence.forgotten_since(&accepted.peer, accepted.ticket.started()) {
+        // The peer was forgotten after this message was accepted: keep the message as history,
+        // but never write its attachments into a folder cleanup just removed.
+        return settle_pending_plain(conn, content, wake).await;
+    }
+    prepare_pending(conn, content, wake).await
+}
+
+/// Enrich and queue one message whose peer was not forgotten, under the caller's forget gate.
+async fn prepare_pending(conn: &Connection, content: PendingContent, wake: &Wake) -> bool {
+    let PendingContent {
         conversation,
         row_id,
         peer_text,
         staging,
         upload_subdir,
         guard,
-    } = pending;
+    } = content;
     let Some(staging) = staging else {
         return settle_plain(conn, &conversation, row_id, &peer_text, None, guard, wake).await;
     };
-
     clear_peer_uploads(&upload_subdir).await;
     let PreparedContent { raw, work_json } =
         enrich_inbound(&upload_subdir, &peer_text, &staging).await;
@@ -366,15 +455,19 @@ pub(crate) async fn prepare_inbound(
 
 /// Queue one accepted message that could not enter the preparation lane as its safe plain peer
 /// text: its staged attachments are discarded first.
-pub(crate) async fn settle_pending_plain(conn: &Connection, pending: PendingInbound, wake: &Wake) {
-    let PendingInbound {
+pub(crate) async fn settle_pending_plain(
+    conn: &Connection,
+    content: PendingContent,
+    wake: &Wake,
+) -> bool {
+    let PendingContent {
         conversation,
         row_id,
         peer_text,
         staging,
         upload_subdir,
         guard,
-    } = pending;
+    } = content;
     let uploads = staging.as_ref().map(|_| upload_subdir.as_str());
     if let Some(staging) = &staging {
         discard_staged(staging).await;
@@ -388,7 +481,7 @@ pub(crate) async fn settle_pending_plain(conn: &Connection, pending: PendingInbo
         guard,
         wake,
     )
-    .await;
+    .await
 }
 
 /// Settle one `running` row holding only its safe peer text, or a row whose attachments were lost:
@@ -602,20 +695,29 @@ async fn preparing_row_by_id(conn: &Connection, row_id: i64) -> Result<Option<Pr
 
 /// Complete any peer attachment preparation a crash left unfinished, before the boot sweep can
 /// requeue those rows. Rows whose staged files are gone fall back to their plain peer text.
-pub(crate) async fn recover_pending(conn: &Connection, wake: &Wake) -> Result<usize> {
+pub(crate) async fn recover_pending(
+    conn: &Connection,
+    wake: &Wake,
+    fence: &PeerFence,
+) -> Result<usize> {
     let rows = preparing_rows(conn).await?;
-    Ok(recover_rows(conn, wake, rows).await)
+    Ok(recover_rows(conn, wake, rows, fence).await)
 }
 
 /// Re-drive preparing rows whose in-process preparation is gone (an acceptance or preparation
 /// panic left them `running`): a row with a live preparation is left to its own preparation.
-pub(crate) async fn recover_orphaned(conn: &Connection, wake: &Wake) -> Result<usize> {
+pub(crate) async fn recover_orphaned(
+    conn: &Connection,
+    wake: &Wake,
+    fence: &PeerFence,
+) -> Result<usize> {
     let rows = preparing_rows(conn).await?;
     Ok(recover_unguarded(
         conn,
         wake,
         rows,
         Some(chrono::Duration::seconds(ORPHAN_GRACE_SECS)),
+        fence,
     )
     .await)
 }
@@ -623,13 +725,18 @@ pub(crate) async fn recover_orphaned(conn: &Connection, wake: &Wake) -> Result<u
 /// Re-drive orphaned rows inserted before `row_id`, so an older recovered message is prepared
 /// before a newer one already queued on the lane. These rows are strictly older than the one the
 /// lane is about to prepare, so no acceptance grace applies to them.
-async fn recover_before(conn: &Connection, wake: &Wake, row_id: i64) -> Result<usize> {
+async fn recover_before(
+    conn: &Connection,
+    wake: &Wake,
+    row_id: i64,
+    fence: &PeerFence,
+) -> Result<usize> {
     let rows: Vec<PreparingRow> = preparing_rows(conn)
         .await?
         .into_iter()
         .filter(|row| row.id < row_id)
         .collect();
-    Ok(recover_unguarded(conn, wake, rows, None).await)
+    Ok(recover_unguarded(conn, wake, rows, None, fence).await)
 }
 
 /// How old an orphaned preparing row must be before periodic recovery claims it: a freshly
@@ -641,6 +748,7 @@ async fn recover_unguarded(
     wake: &Wake,
     rows: Vec<PreparingRow>,
     grace: Option<chrono::Duration>,
+    fence: &PeerFence,
 ) -> usize {
     let cutoff = grace.map(|grace| chrono::Utc::now() - grace);
     let rows: Vec<PreparingRow> = rows
@@ -654,13 +762,18 @@ async fn recover_unguarded(
             })
         })
         .collect();
-    recover_rows(conn, wake, rows).await
+    recover_rows(conn, wake, rows, fence).await
 }
 
-async fn recover_rows(conn: &Connection, wake: &Wake, rows: Vec<PreparingRow>) -> usize {
+async fn recover_rows(
+    conn: &Connection,
+    wake: &Wake,
+    rows: Vec<PreparingRow>,
+    fence: &PeerFence,
+) -> usize {
     let mut recovered = 0;
     for row in rows {
-        if recover_isolated(conn, &row, wake).await {
+        if recover_isolated(conn, &row, wake, fence).await {
             recovered += 1;
         }
     }
@@ -669,8 +782,13 @@ async fn recover_rows(conn: &Connection, wake: &Wake, rows: Vec<PreparingRow>) -
 
 /// Re-drive one preparing row, catching a panic: a preparation that panics while recovering fails
 /// its row and leaves the caller free to continue. Returns whether the row was settled.
-async fn recover_isolated(conn: &Connection, row: &PreparingRow, wake: &Wake) -> bool {
-    if let Ok(settled) = std::panic::AssertUnwindSafe(recover_row_content(conn, row, wake))
+async fn recover_isolated(
+    conn: &Connection,
+    row: &PreparingRow,
+    wake: &Wake,
+    fence: &PeerFence,
+) -> bool {
+    if let Ok(settled) = std::panic::AssertUnwindSafe(recover_row_content(conn, row, wake, fence))
         .catch_unwind()
         .await
     {
@@ -697,13 +815,54 @@ async fn recover_isolated(conn: &Connection, row: &PreparingRow, wake: &Wake) ->
 
 /// Finish one running row's preparation from its persisted pending work (or settle it plain when
 /// its staged files are gone). Returns whether the row was settled.
-async fn recover_row_content(conn: &Connection, row: &PreparingRow, wake: &Wake) -> bool {
+async fn recover_row_content(
+    conn: &Connection,
+    row: &PreparingRow,
+    wake: &Wake,
+    fence: &PeerFence,
+) -> bool {
     let upload_subdir = peer_upload_subdir(row.inbound_id.as_deref().unwrap_or_default());
     let guard = RowPreparationGuard::new(row.id, &row.conversation);
-    if let Some(staging) = recover_staging(&row.work).await {
-        prepare_inbound(
+    let peer = row.inbound_id.as_deref().and_then(inbound_peer);
+    let mut forgotten = false;
+    let _gate = match peer {
+        Some(peer) => {
+            let ticket = fence.begin_work();
+            let gate = fence.gate(peer).lock_owned().await;
+            match peer_relation(conn, fence, peer, ticket.started()).await {
+                Ok(relation) => forgotten = matches!(relation, PeerRelation::Forgotten),
+                Err(error) => {
+                    tracing::warn!(
+                        peer,
+                        error = %error,
+                        "checking a recovered peer message's peer row failed; leaving it for retry"
+                    );
+                    return false;
+                }
+            }
+            Some(gate)
+        }
+        None => None,
+    };
+    if forgotten {
+        if let Some(pending) = pending_files(&row.work) {
+            discard_staging_dir(&pending.staging_dir).await;
+        }
+        return settle_plain(
             conn,
-            PendingInbound {
+            &row.conversation,
+            row.id,
+            &row.peer_text,
+            Some(&upload_subdir),
+            guard,
+            wake,
+        )
+        .await;
+    }
+    if let Some(staging) = recover_staging(&row.work).await {
+        prepare_pending(
+            conn,
+            PendingContent {
                 conversation: row.conversation.clone(),
                 row_id: row.id,
                 peer_text: row.peer_text.clone(),
@@ -728,6 +887,13 @@ async fn recover_row_content(conn: &Connection, row: &PreparingRow, wake: &Wake)
     }
 }
 
+/// The peer fingerprint an inbound message id was accepted from.
+fn inbound_peer(inbound_id: &str) -> Option<&str> {
+    let rest = inbound_id.strip_prefix("peer-in:")?;
+    let (peer, wire_id) = rest.split_once(':')?;
+    (!peer.is_empty() && !wire_id.is_empty()).then_some(peer)
+}
+
 /// Remove what a failed preparation attempt saved: its workspace uploads copies and staging dir.
 async fn discard_row_artifacts(row: &PreparingRow) {
     let upload_subdir = peer_upload_subdir(row.inbound_id.as_deref().unwrap_or_default());
@@ -742,6 +908,12 @@ fn pending_files(work: &Value) -> Option<PendingFiles> {
     let pending: PendingFiles =
         serde_json::from_value(work.get(PREPARING_WORK_KEY)?.clone()).ok()?;
     crate::staging::is_dir_name(&pending.staging_dir).then_some(pending)
+}
+
+/// The safe staging directory name an unfinished preparation's work JSON records, if any.
+pub(crate) fn staging_dir_from_work(raw: Option<&str>) -> Option<String> {
+    let work: Value = serde_json::from_str(raw?).ok()?;
+    pending_files(&work).map(|pending| pending.staging_dir)
 }
 
 /// The staged files a pending row names, when every file still exists in its staging directory.
@@ -807,18 +979,25 @@ async fn discard_staged(staging: &StagedInbound) {
 
 /// Remove one staging directory, best-effort, when its name is a safe staged component.
 async fn discard_staging_dir(dir_name: &str) {
-    if !crate::staging::is_dir_name(dir_name) {
-        return;
-    }
-    let dir = crate::staging::root().join(dir_name);
-    if let Err(error) = tokio::fs::remove_dir_all(&dir).await
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
+    if let Err(error) = try_discard_staging_dir(dir_name).await {
         tracing::warn!(
-            path = %dir.display(),
+            path = %crate::staging::root().join(dir_name).display(),
             error = %error,
             "failed to discard a peer message staging directory"
         );
+    }
+}
+
+/// Remove one staging directory, reporting real failures (an absent directory is already gone).
+pub(crate) async fn try_discard_staging_dir(dir_name: &str) -> std::io::Result<()> {
+    if !crate::staging::is_dir_name(dir_name) {
+        return Ok(());
+    }
+    let dir = crate::staging::root().join(dir_name);
+    match tokio::fs::remove_dir_all(&dir).await {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 
@@ -844,12 +1023,23 @@ mod tests {
         files: Vec<IncomingFile>,
         metadata: Option<&str>,
     ) -> PendingInbound {
-        match accept_inbound(conn, sender, wire_id, text.to_string(), files, metadata)
+        crate::peers::store::ensure_peer_row(conn, sender)
             .await
-            .expect("accept")
+            .expect("ensure peer row");
+        match accept_inbound(
+            conn,
+            sender,
+            wire_id,
+            text.to_string(),
+            files,
+            metadata,
+            &PeerFence::default(),
+        )
+        .await
+        .expect("accept")
         {
             Accepted::Pending(pending) => pending,
-            Accepted::Duplicate => panic!("expected pending"),
+            Accepted::UnknownPeer | Accepted::Duplicate => panic!("expected pending"),
         }
     }
 
@@ -966,10 +1156,10 @@ mod tests {
             None,
         )
         .await;
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
         assert!(
-            pending.staging.is_none(),
+            pending.content.staging.is_none(),
             "a text-only message stages nothing"
         );
         assert!(crate::agent::conversation_loop::has_preparing_rows(
@@ -982,7 +1172,7 @@ mod tests {
         assert!(work.is_none());
 
         let (wake, recorded) = recording_wake();
-        prepare_inbound(&store.conn, pending, &wake).await;
+        prepare_inbound(&store.conn, pending, &wake, &PeerFence::default()).await;
         let (status, text, work) = row_state(&store, row_id).await;
         assert_eq!(status, "queued");
         assert_eq!(text, " hello owner ");
@@ -999,6 +1189,7 @@ mod tests {
             " hello owner ".to_string(),
             Vec::new(),
             None,
+            &PeerFence::default(),
         )
         .await
         .expect("redeliver text");
@@ -1011,20 +1202,20 @@ mod tests {
             .conn
             .execute(
                 "UPDATE messages SET status = 'done' WHERE id = ?1",
-                db::params![late.row_id],
+                db::params![late.content.row_id],
             )
             .await
             .expect("mark the row settled elsewhere");
         let (wake, recorded) = recording_wake();
-        assert!(!prepare_inbound(&store.conn, late, &wake).await);
+        assert!(!prepare_inbound(&store.conn, late, &wake, &PeerFence::default()).await);
         assert!(recorded.lock().unwrap().is_empty());
 
         // An empty peer message with no attachments is failed with its own reason, not as lost
         // attachments.
         let empty = accept_pending(&store.conn, &fp, "", Vec::new(), None).await;
-        let empty_row = empty.row_id;
+        let empty_row = empty.content.row_id;
         let (wake, _recorded) = recording_wake();
-        prepare_inbound(&store.conn, empty, &wake).await;
+        prepare_inbound(&store.conn, empty, &wake, &PeerFence::default()).await;
         let rows = store
             .conn
             .query(
@@ -1052,21 +1243,32 @@ mod tests {
             .expect("write");
         let fp = "22".repeat(32);
         let wire_id = crate::generate_id();
+        crate::peers::store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
         let files = || {
             vec![IncomingFile {
                 name: name.clone(),
                 path: path.clone(),
             }]
         };
-        let accepted = accept_inbound(&store.conn, &fp, &wire_id, String::new(), files(), None)
-            .await
-            .expect("accept attachments");
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &wire_id,
+            String::new(),
+            files(),
+            None,
+            &PeerFence::default(),
+        )
+        .await
+        .expect("accept attachments");
         let Accepted::Pending(pending) = accepted else {
             panic!("an attachments-only delivery is accepted as pending");
         };
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
-        let staging = pending.staging.clone().expect("staging");
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
+        let staging = pending.content.staging.clone().expect("staging");
         assert!(crate::agent::conversation_loop::has_preparing_rows(
             &conversation
         ));
@@ -1086,9 +1288,17 @@ mod tests {
             1,
             "the first delivery staged one copy"
         );
-        let again = accept_inbound(&store.conn, &fp, &wire_id, String::new(), files(), None)
-            .await
-            .expect("accept redelivery");
+        let again = accept_inbound(
+            &store.conn,
+            &fp,
+            &wire_id,
+            String::new(),
+            files(),
+            None,
+            &PeerFence::default(),
+        )
+        .await
+        .expect("accept redelivery");
         assert!(matches!(again, Accepted::Duplicate));
         assert_eq!(
             crate::peers::staged_files_named(&name).len(),
@@ -1099,7 +1309,7 @@ mod tests {
             inbound_count(&store, &format!("peer-in:{fp}:{wire_id}")).await,
             1
         );
-        drop(pending.guard);
+        drop(pending.content.guard);
         assert!(!crate::agent::conversation_loop::has_preparing_rows(
             &conversation
         ));
@@ -1122,15 +1332,15 @@ mod tests {
             metadata.as_deref(),
         )
         .await;
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
-        let peer_text = pending.peer_text.clone();
-        let upload_subdir = pending.upload_subdir.clone();
-        let staging = pending.staging.clone().expect("staging");
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
+        let peer_text = pending.content.peer_text.clone();
+        let upload_subdir = pending.content.upload_subdir.clone();
+        let staging = pending.content.staging.clone().expect("staging");
         let staged_paths: Vec<PathBuf> =
             staging.files.iter().map(|file| file.path.clone()).collect();
         let (wake, recorded) = recording_wake();
-        prepare_inbound(&store.conn, pending, &wake).await;
+        prepare_inbound(&store.conn, pending, &wake, &PeerFence::default()).await;
         let (status, row_text, work) = row_state(&store, row_id).await;
         assert_eq!(status, "queued");
         assert!(row_text.contains("hello from peer"), "{row_text}");
@@ -1232,12 +1442,12 @@ mod tests {
             None,
         )
         .await;
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
-        let staged_path = pending.staging.as_ref().expect("staging").files[0]
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
+        let staged_path = pending.content.staging.as_ref().expect("staging").files[0]
             .path
             .clone();
-        let upload_subdir = pending.upload_subdir.clone();
+        let upload_subdir = pending.content.upload_subdir.clone();
         // Someone else already moved the row out of `running`: preparation must not touch it.
         store
             .conn
@@ -1250,7 +1460,7 @@ mod tests {
         let uploads = crate::users::personal_workspace_path(crate::users::ADMIN_USER_NAME)
             .join(crate::users::UPLOADS_DIR);
         let (wake, recorded) = recording_wake();
-        prepare_inbound(&store.conn, pending, &wake).await;
+        prepare_inbound(&store.conn, pending, &wake, &PeerFence::default()).await;
         let rows = store
             .conn
             .query(
@@ -1292,10 +1502,10 @@ mod tests {
             metadata.as_deref(),
         )
         .await;
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
-        let upload_subdir = pending.upload_subdir.clone();
-        let staging = pending.staging.clone().expect("staging");
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
+        let upload_subdir = pending.content.upload_subdir.clone();
+        let staging = pending.content.staging.clone().expect("staging");
         // Simulate a crash: the preparation never ran, its guard is gone, and a previous attempt
         // left a stale copy in the row's uploads folder.
         let stale = peer_uploads_dir(&upload_subdir).join("stale-previous-copy.txt");
@@ -1308,7 +1518,7 @@ mod tests {
         drop(pending);
         let (wake, recorded) = recording_wake();
         assert_eq!(
-            recover_pending(&store.conn, &wake)
+            recover_pending(&store.conn, &wake, &PeerFence::default())
                 .await
                 .expect("recover pending"),
             1
@@ -1382,17 +1592,21 @@ mod tests {
             None,
         )
         .await;
-        let fallback_row = fallback.row_id;
-        let only_row = attachment_only.row_id;
-        let fallback_staging = fallback.staging.clone().expect("fallback staging");
-        let only_staging = attachment_only.staging.clone().expect("only staging");
+        let fallback_row = fallback.content.row_id;
+        let only_row = attachment_only.content.row_id;
+        let fallback_staging = fallback.content.staging.clone().expect("fallback staging");
+        let only_staging = attachment_only
+            .content
+            .staging
+            .clone()
+            .expect("only staging");
         drop(fallback);
         drop(attachment_only);
         discard_staged(&fallback_staging).await;
         discard_staged(&only_staging).await;
         let (wake, recorded) = recording_wake();
         assert_eq!(
-            recover_pending(&store.conn, &wake)
+            recover_pending(&store.conn, &wake, &PeerFence::default())
                 .await
                 .expect("recover missing staging"),
             2
@@ -1427,15 +1641,15 @@ mod tests {
         let fp = "55".repeat(32);
         let first = accept_one_file(&store.conn, &fp, "orphan first", source.path()).await;
         let second = accept_one_file(&store.conn, &fp, "live second", source.path()).await;
-        let first_row = first.row_id;
-        let first_conversation = first.conversation.clone();
-        let second_row = second.row_id;
-        let first_subdir = first.upload_subdir.clone();
-        let second_subdir = second.upload_subdir.clone();
-        let second_staging = second.staging.clone().expect("second staging");
+        let first_row = first.content.row_id;
+        let first_conversation = first.content.conversation.clone();
+        let second_row = second.content.row_id;
+        let first_subdir = first.content.upload_subdir.clone();
+        let second_subdir = second.content.upload_subdir.clone();
+        let second_staging = second.content.staging.clone().expect("second staging");
         let (wake, recorded) = recording_wake();
         assert_eq!(
-            recover_orphaned(&store.conn, &wake)
+            recover_orphaned(&store.conn, &wake, &PeerFence::default())
                 .await
                 .expect("recover while guarded"),
             0,
@@ -1444,7 +1658,7 @@ mod tests {
         // A panic between insert and lane handoff drops the guard while the row stays running.
         drop(first);
         assert_eq!(
-            recover_orphaned(&store.conn, &wake)
+            recover_orphaned(&store.conn, &wake, &PeerFence::default())
                 .await
                 .expect("recover an unguarded fresh row"),
             0,
@@ -1454,7 +1668,7 @@ mod tests {
         // the older orphaned first row.
         backdate_row(&store, first_row).await;
         assert_eq!(
-            recover_orphaned(&store.conn, &wake)
+            recover_orphaned(&store.conn, &wake, &PeerFence::default())
                 .await
                 .expect("recover orphan beside a live preparation"),
             1
@@ -1495,11 +1709,11 @@ mod tests {
             None,
         )
         .await;
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
-        let staging = pending.staging.clone().expect("staging");
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
+        let staging = pending.content.staging.clone().expect("staging");
         let (wake, recorded) = recording_wake();
-        settle_pending_plain(&store.conn, pending, &wake).await;
+        settle_pending_plain(&store.conn, pending.content, &wake).await;
         let (status, text, work) = row_state(&store, row_id).await;
         assert_eq!(status, "queued");
         assert_eq!(text, "handoff text");
@@ -1526,21 +1740,26 @@ mod tests {
         let fp = "96".repeat(32);
         let older = accept_one_file(&store.conn, &fp, "older orphan", source.path()).await;
         let newer = accept_one_file(&store.conn, &fp, "newer pending", source.path()).await;
-        let older_row = older.row_id;
-        let older_subdir = older.upload_subdir.clone();
-        let newer_subdir = newer.upload_subdir.clone();
-        let newer_staging = newer.staging.clone().expect("newer staging");
+        let older_row = older.content.row_id;
+        let older_subdir = older.content.upload_subdir.clone();
+        let newer_subdir = newer.content.upload_subdir.clone();
+        let newer_staging = newer.content.staging.clone().expect("newer staging");
         drop(older);
         let (wake, recorded) = recording_wake();
         assert_eq!(
-            recover_before(&store.conn, &wake, newer.row_id)
-                .await
-                .expect("recover before"),
+            recover_before(
+                &store.conn,
+                &wake,
+                newer.content.row_id,
+                &PeerFence::default()
+            )
+            .await
+            .expect("recover before"),
             1,
             "the older orphan is recovered immediately, before the newer message is prepared"
         );
         assert_eq!(row_state(&store, older_row).await.0, "queued");
-        assert_eq!(row_state(&store, newer.row_id).await.0, "running");
+        assert_eq!(row_state(&store, newer.content.row_id).await.0, "running");
         wait_for_wakes(&recorded, 1).await;
         drop(newer);
         discard_staged(&newer_staging).await;
@@ -1585,11 +1804,11 @@ mod tests {
             metadata.as_deref(),
         )
         .await;
-        let conversation = pending.conversation.clone();
-        let row_id = pending.row_id;
-        let upload_subdir = pending.upload_subdir.clone();
+        let conversation = pending.content.conversation.clone();
+        let row_id = pending.content.row_id;
+        let upload_subdir = pending.content.upload_subdir.clone();
         let (wake, _recorded) = recording_wake();
-        prepare_inbound(&store.conn, pending, &wake).await;
+        prepare_inbound(&store.conn, pending, &wake, &PeerFence::default()).await;
         let row = crate::agent_messages::get(&store.conn, row_id)
             .await
             .expect("read row")
@@ -1629,5 +1848,310 @@ mod tests {
             "trusted upload marker stays intact: {framed}"
         );
         clear_peer_uploads(&upload_subdir).await;
+    }
+
+    #[tokio::test]
+    async fn a_delivery_for_an_unknown_or_forgotten_peer_is_refused() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = peers_store(&tmp).await;
+        let source = tempfile::TempDir::new().unwrap();
+        let name = format!("refused-{}.txt", crate::generate_id());
+        let path = source.path().join(&name);
+        tokio::fs::write(&path, b"body").await.expect("write");
+        let fp = "55".repeat(32);
+
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &crate::generate_id(),
+            "hello".to_string(),
+            vec![IncomingFile {
+                name: name.clone(),
+                path: path.clone(),
+            }],
+            None,
+            &PeerFence::default(),
+        )
+        .await
+        .expect("refuse an unknown peer");
+        assert!(matches!(accepted, Accepted::UnknownPeer));
+        assert!(!path.exists(), "the published copy is removed on refusal");
+
+        crate::peers::store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
+        store
+            .conn
+            .execute(
+                "DELETE FROM peers WHERE fingerprint = ?1",
+                db::params![fp.clone()],
+            )
+            .await
+            .expect("simulate the purge of the peer row");
+        let wire_id = crate::generate_id();
+        tokio::fs::write(&path, b"body").await.expect("write again");
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &wire_id,
+            "hello".to_string(),
+            vec![IncomingFile {
+                name,
+                path: path.clone(),
+            }],
+            None,
+            &PeerFence::default(),
+        )
+        .await
+        .expect("refuse a delivery after the peer was forgotten");
+        assert!(matches!(accepted, Accepted::UnknownPeer));
+        assert!(!path.exists());
+        assert_eq!(
+            inbound_count(&store, &format!("peer-in:{fp}:{wire_id}")).await,
+            0,
+            "no message row is inserted for a refused delivery"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_delivery_during_a_fresh_pairing_is_accepted_before_its_row_exists() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = peers_store(&tmp).await;
+        let fp = "56".repeat(32);
+        let fence = PeerFence::default();
+        let ticket = fence.begin_work();
+        let session = fence.pairing_session(ticket.started());
+        fence.track_pairing_peer(session.id(), &fp);
+
+        let wire_id = crate::generate_id();
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &wire_id,
+            "first message before the row".to_string(),
+            Vec::new(),
+            None,
+            &fence,
+        )
+        .await
+        .expect("accept a delivery for a pairing in flight");
+        assert!(matches!(accepted, Accepted::Pending(_)));
+        assert_eq!(
+            inbound_count(&store, &format!("peer-in:{fp}:{wire_id}")).await,
+            1
+        );
+        drop(accepted);
+
+        drop(session);
+        let second_wire = crate::generate_id();
+        let refused = accept_inbound(
+            &store.conn,
+            &fp,
+            &second_wire,
+            "after the pairing session".to_string(),
+            Vec::new(),
+            None,
+            &fence,
+        )
+        .await
+        .expect("refuse once no pairing is in flight and no row exists");
+        assert!(matches!(refused, Accepted::UnknownPeer));
+    }
+
+    #[tokio::test]
+    async fn a_stale_pairing_session_cannot_accept_a_forgotten_peers_delivery() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = peers_store(&tmp).await;
+        let fp = "57".repeat(32);
+        let fence = PeerFence::default();
+        let stale_ticket = fence.begin_work();
+        let stale = fence.pairing_session(stale_ticket.started());
+        fence.track_pairing_peer(stale.id(), &fp);
+        fence.mark_forgotten(&fp).commit();
+        assert!(
+            !fence.pairing_with(&fp),
+            "a ceremony started before the forget is stale"
+        );
+        let wire_id = crate::generate_id();
+        let refused = accept_inbound(
+            &store.conn,
+            &fp,
+            &wire_id,
+            "from a forgotten peer".to_string(),
+            Vec::new(),
+            None,
+            &fence,
+        )
+        .await
+        .expect("refuse a stale pairing's delivery");
+        assert!(matches!(refused, Accepted::UnknownPeer));
+        assert_eq!(
+            inbound_count(&store, &format!("peer-in:{fp}:{wire_id}")).await,
+            0
+        );
+        drop(stale);
+        drop(stale_ticket);
+
+        // A ceremony started after the forget is a genuinely new pair and may accept its first
+        // message before the product row exists.
+        let fresh_ticket = fence.begin_work();
+        let fresh = fence.pairing_session(fresh_ticket.started());
+        fence.track_pairing_peer(fresh.id(), &fp);
+        assert!(fence.pairing_with(&fp));
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &crate::generate_id(),
+            "first message of a fresh pair".to_string(),
+            Vec::new(),
+            None,
+            &fence,
+        )
+        .await
+        .expect("accept a fresh pairing's delivery");
+        assert!(matches!(accepted, Accepted::Pending(_)));
+        drop(accepted);
+        drop(fresh);
+        drop(fresh_ticket);
+    }
+
+    #[tokio::test]
+    async fn a_delivery_during_a_forget_fence_is_refused_without_blocking() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = peers_store(&tmp).await;
+        let source = tempfile::TempDir::new().unwrap();
+        let name = format!("fenced-{}.txt", crate::generate_id());
+        let path = source.path().join(&name);
+        tokio::fs::write(&path, b"body").await.expect("write");
+        let fp = "54".repeat(32);
+        crate::peers::store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
+        let fence = PeerFence::default();
+        let gate = fence.accept_gate(&fp);
+        let _write = gate.write().await;
+        let wire_id = crate::generate_id();
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &wire_id,
+            "hello".to_string(),
+            vec![IncomingFile {
+                name,
+                path: path.clone(),
+            }],
+            None,
+            &fence,
+        )
+        .await
+        .expect("refuse a delivery while forget holds the write fence");
+        assert!(matches!(accepted, Accepted::UnknownPeer));
+        assert!(!path.exists(), "the published copy is removed on refusal");
+        assert_eq!(
+            inbound_count(&store, &format!("peer-in:{fp}:{wire_id}")).await,
+            0,
+            "no message row is inserted while the peer is being forgotten"
+        );
+    }
+
+    #[tokio::test]
+    async fn crash_recovery_after_a_forget_settles_plain_without_uploads() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = peers_store(&tmp).await;
+        let source = tempfile::TempDir::new().unwrap();
+        let name = format!("forgotten-{}.txt", crate::generate_id());
+        let path = source.path().join(&name);
+        tokio::fs::write(&path, b"body").await.expect("write");
+        let fp = "77".repeat(32);
+        let pending = accept_pending(
+            &store.conn,
+            &fp,
+            "plain after forget",
+            vec![IncomingFile { name, path }],
+            None,
+        )
+        .await;
+        let row_id = pending.content.row_id;
+        let upload_subdir = pending.content.upload_subdir.clone();
+        let staging_dir = crate::staging::root()
+            .join(&pending.content.staging.as_ref().expect("staging").dir_name);
+        drop(pending);
+        let fence = PeerFence::default();
+        crate::peers::store::mark_forget_cleanup(
+            &store.conn,
+            &fp,
+            crate::peers::store::ForgetCleanup::Product,
+        )
+        .await
+        .expect("record the durable forget cleanup marker");
+        store
+            .conn
+            .execute(
+                "DELETE FROM peers WHERE fingerprint = ?1",
+                db::params![fp.clone()],
+            )
+            .await
+            .expect("simulate the peer purge");
+        let (wake, _recorded) = recording_wake();
+        assert_eq!(
+            recover_pending(&store.conn, &wake, &fence)
+                .await
+                .expect("recover the forgotten peer's row"),
+            1
+        );
+        let (status, text, work) = row_state(&store, row_id).await;
+        assert_eq!(status, "queued");
+        assert_eq!(text, "plain after forget");
+        assert!(work.is_none(), "no stale preparing work is left");
+        assert!(!staging_dir.exists(), "the staging directory is discarded");
+        assert!(
+            !peer_uploads_dir(&upload_subdir).exists(),
+            "no upload folder is written for a forgotten peer"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_message_accepted_before_a_forgetting_prepares_without_upload_files() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = peers_store(&tmp).await;
+        let source = tempfile::TempDir::new().unwrap();
+        let name = format!("late-{}.txt", crate::generate_id());
+        let path = source.path().join(&name);
+        tokio::fs::write(&path, b"body").await.expect("write");
+        let fp = "66".repeat(32);
+        let fence = PeerFence::default();
+        crate::peers::store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
+        let accepted = accept_inbound(
+            &store.conn,
+            &fp,
+            &crate::generate_id(),
+            "hello".to_string(),
+            vec![IncomingFile { name, path }],
+            None,
+            &fence,
+        )
+        .await
+        .expect("accept");
+        let Accepted::Pending(pending) = accepted else {
+            panic!("expected pending");
+        };
+        let row_id = pending.content.row_id;
+        let upload_subdir = pending.content.upload_subdir.clone();
+        let staging_dir = crate::staging::root()
+            .join(&pending.content.staging.as_ref().expect("staging").dir_name);
+        fence.mark_forgotten(&fp).commit();
+        let (wake, _recorded) = recording_wake();
+        assert!(prepare_inbound(&store.conn, pending, &wake, &fence).await);
+        let (status, text, work) = row_state(&store, row_id).await;
+        assert_eq!(status, "queued");
+        assert_eq!(text, "hello");
+        assert!(work.is_none(), "no stale preparing work is left");
+        assert!(!staging_dir.exists(), "the staging directory is discarded");
+        assert!(
+            !peer_uploads_dir(&upload_subdir).exists(),
+            "no upload folder is written after the peer was forgotten"
+        );
     }
 }

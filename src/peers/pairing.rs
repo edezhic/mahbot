@@ -31,6 +31,10 @@ struct OwnerPerson {
     engine: Arc<PeersEngine>,
     attempted: Arc<AtomicBool>,
     token: String,
+    /// The engine's forget sequence when this ceremony started.
+    started: u64,
+    /// This ceremony's pairing session id.
+    session: u64,
 }
 
 impl Person for OwnerPerson {
@@ -42,10 +46,12 @@ impl Person for OwnerPerson {
         self.engine.mark_invitation_consumed(&self.token);
         let engine = self.engine.clone();
         let token = self.token.clone();
+        let started = self.started;
+        let session = self.session;
         let handle = self
             .engine
             .service
-            .spawn(async move { ask_owner(engine, token, confirmation).await });
+            .spawn(async move { ask_owner(engine, token, confirmation, started, session).await });
         ServiceAsk { handle }
     }
 }
@@ -124,8 +130,21 @@ impl Drop for ResponderGuard {
     }
 }
 
-async fn ask_owner(engine: Arc<PeersEngine>, token: String, confirmation: Confirmation) -> bool {
+async fn ask_owner(
+    engine: Arc<PeersEngine>,
+    token: String,
+    confirmation: Confirmation,
+    started: u64,
+    session: u64,
+) -> bool {
     let fingerprint = confirmation.other().to_string();
+    let gate = engine.fence().gate(&fingerprint);
+    let fence = gate.lock().await;
+    // A ceremony that began before or while the peer was forgotten is declined: nothing may
+    // recreate the pair while a forget is cleaning it up.
+    if engine.fence().forgotten_since(&fingerprint, started) {
+        return false;
+    }
     let symbols = confirmation.comparison().to_string();
     let id = engine.next_confirmation_id.fetch_add(1, Ordering::SeqCst);
     let (sender, receiver) = tokio::sync::oneshot::channel();
@@ -138,6 +157,7 @@ async fn ask_owner(engine: Arc<PeersEngine>, token: String, confirmation: Confir
                 symbols: symbols.clone(),
                 token,
                 sender,
+                pairing_session: session,
             },
         );
     }
@@ -156,6 +176,7 @@ async fn ask_owner(engine: Arc<PeersEngine>, token: String, confirmation: Confir
     if let Err(error) = engine.notice(content, None).await {
         tracing::warn!(peer = %fingerprint, error = %error, "failed to insert a pairing confirmation notice");
     }
+    drop(fence);
     receiver.await.unwrap_or(false)
 }
 
@@ -182,14 +203,20 @@ fn spawn_ceremony(
     initiating: Option<engine::InitiatingGuard>,
 ) -> tokio::task::JoinHandle<()> {
     let attempted = Arc::new(AtomicBool::new(false));
+    let ticket = engine.fence().begin_work();
+    let started = ticket.started();
+    let pairing = engine.fence().pairing_session(started);
     let person = OwnerPerson {
         engine: engine.clone(),
         attempted: attempted.clone(),
         token: token.clone(),
+        started,
+        session: pairing.id(),
     };
     let active = ActiveGuard::new(engine);
     let task_engine = engine.clone();
     engine.library_handle().spawn(async move {
+        let _work = ticket;
         let _active = active;
         let _responder = responder;
         let _initiating = initiating;
@@ -206,7 +233,10 @@ fn spawn_ceremony(
         let service = task_engine.service.clone();
         let _ = service
             .spawn(async move {
-                task_engine.pairing_finished(&machine, result, report).await;
+                let _pairing = pairing;
+                task_engine
+                    .pairing_finished(&machine, result, report, started)
+                    .await;
             })
             .await;
     })
@@ -429,6 +459,14 @@ fn answer_pending(engine: &PeersEngine, selector: Option<&str>, confirmed: bool)
         return Ok(NOTHING_PENDING.to_string());
     };
     let symbols = entry.symbols.clone();
+    if confirmed {
+        // Track the peer before the library resumes its ceremony: the library records the pair
+        // right after this signal returns and may deliver its first message before the product
+        // row is reconciled.
+        engine
+            .fence()
+            .track_pairing_peer(entry.pairing_session, &fingerprint);
+    }
     let _ = entry.sender.send(confirmed);
     if confirmed {
         Ok(format!(
@@ -531,6 +569,7 @@ mod tests {
                 symbols: symbols.to_string(),
                 token: "test-token".to_string(),
                 sender,
+                pairing_session: 0,
             },
         );
         receiver

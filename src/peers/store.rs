@@ -1,7 +1,7 @@
 //! The peer layer's product-side data: the rows of `peers`, `peer_outgoing`, `peer_outcomes`,
-//! `peer_attempts`, and the `peer_storage` table behind the library's synchronous `Storage`
-//! interface (sealed at rest by `bridge`). Every function works on the shared domain connection or
-//! a transaction guard; none holds a transaction across a library call.
+//! `peer_attempts`, `peer_forget_cleanup`, and the `peer_storage` table behind the library's
+//! synchronous `Storage` interface (sealed at rest by `bridge`). Every function works on the shared
+//! domain connection or a transaction guard; none holds a transaction across a library call.
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashSet;
@@ -177,14 +177,19 @@ pub(crate) async fn find_peer(conn: &Connection, selector: &str) -> Result<Optio
     }
 }
 
+/// The error every peer selector gives when it matches no paired peer.
+pub(crate) fn no_paired_peer(selector: &str) -> anyhow::Error {
+    anyhow!(
+        "no paired peer '{selector}' — `peers list` shows the paired peers by name and \
+         fingerprint"
+    )
+}
+
 /// Resolve a paired peer argument, failing when nothing matches.
 pub(crate) async fn resolve_peer(conn: &Connection, selector: &str) -> Result<PeerRow> {
-    find_peer(conn, selector).await?.ok_or_else(|| {
-        anyhow!(
-            "no paired peer '{selector}' — `peers list` shows the paired peers by name and \
-             fingerprint"
-        )
-    })
+    find_peer(conn, selector)
+        .await?
+        .ok_or_else(|| no_paired_peer(selector))
 }
 
 /// Ensure a paired peer has a product row; returns whether the row was created now.
@@ -399,10 +404,12 @@ impl OutgoingRow {
 /// queues it; `attachments` is stored as one JSON array, or NULL when there are none.
 pub(crate) async fn insert_outgoing(
     conn: &Connection,
+    peer: &str,
     id: &str,
     text: &str,
     attachments: &[(String, MediaMarkerKind)],
 ) -> Result<()> {
+    let peer = peer.to_string();
     let id = id.to_string();
     let text = text.to_string();
     let attachments = if attachments.is_empty() {
@@ -416,21 +423,325 @@ pub(crate) async fn insert_outgoing(
     };
     let now = db::now();
     crate::db::write_tx(conn, move |tx| {
+        let peer = peer.clone();
         let id = id.clone();
         let text = text.clone();
         let attachments = attachments.clone();
         let now = now.clone();
         Box::pin(async move {
             tx.execute(
-                "INSERT INTO peer_outgoing (id, text, attachments, state, created_at) \
-                 VALUES (?1, ?2, ?3, 'queued', ?4)",
-                db::params![id, text, attachments, now],
+                "INSERT INTO peer_outgoing (id, peer, text, attachments, state, created_at) \
+                 VALUES (?1, ?2, ?3, ?4, 'queued', ?5)",
+                db::params![id, peer, text, attachments, now],
             )
             .await?;
             Ok(())
         })
     })
     .await
+}
+
+/// What product-side forget cleanup a peer still owes, kept durably across restarts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ForgetCleanup {
+    /// The library pair is gone; its product records and files still need removal.
+    Product,
+    /// A stale ceremony recorded a library pair after the forget: erase the pair and its product
+    /// records, and never reconcile it.
+    ErasePair,
+}
+
+impl ForgetCleanup {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Product => "product",
+            Self::ErasePair => "erase_pair",
+        }
+    }
+
+    fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "product" => Ok(Self::Product),
+            "erase_pair" => Ok(Self::ErasePair),
+            other => Err(anyhow!("unknown peer forget cleanup kind '{other}'")),
+        }
+    }
+}
+
+/// Record the cleanup a forgotten peer still owes.
+pub(crate) async fn mark_forget_cleanup(
+    conn: &Connection,
+    fingerprint: &str,
+    cleanup: ForgetCleanup,
+) -> Result<()> {
+    let fingerprint = fingerprint.to_string();
+    let kind = cleanup.as_str();
+    crate::db::write_tx(conn, move |tx| {
+        let fingerprint = fingerprint.clone();
+        Box::pin(async move {
+            tx.upsert_row(
+                "UPDATE peer_forget_cleanup SET cleanup = ?2 WHERE fingerprint = ?1",
+                || db::params![fingerprint.clone(), kind],
+                "INSERT INTO peer_forget_cleanup (fingerprint, cleanup) VALUES (?1, ?2) \
+                 ON CONFLICT(fingerprint) DO NOTHING",
+                db::params![fingerprint.clone(), kind],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Drop a forgotten peer's cleanup marker once the cleanup finished.
+#[cfg(test)]
+pub(crate) async fn clear_forget_cleanup(conn: &Connection, fingerprint: &str) -> Result<()> {
+    let fingerprint = fingerprint.to_string();
+    crate::db::write_tx(conn, move |tx| {
+        let fingerprint = fingerprint.clone();
+        Box::pin(async move {
+            tx.execute(
+                "DELETE FROM peer_forget_cleanup WHERE fingerprint = ?1",
+                db::params![fingerprint],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// The cleanup a forgotten peer still owes, if any.
+pub(crate) async fn forget_cleanup(
+    conn: &Connection,
+    fingerprint: &str,
+) -> Result<Option<ForgetCleanup>> {
+    let rows = conn
+        .query(
+            "SELECT cleanup FROM peer_forget_cleanup WHERE fingerprint = ?1",
+            db::params![fingerprint],
+        )
+        .await?;
+    let Some(raw) = rows.first().map(|row| row.get::<String>(0)).transpose()? else {
+        return Ok(None);
+    };
+    Ok(Some(ForgetCleanup::parse(&raw)?))
+}
+
+/// Every peer that still has a durable forget cleanup marker, paired in the library or not.
+pub(crate) async fn forget_cleanup_fingerprints(conn: &Connection) -> Result<Vec<String>> {
+    let rows = conn
+        .query("SELECT fingerprint FROM peer_forget_cleanup", ())
+        .await?;
+    let mut fingerprints = Vec::with_capacity(rows.len());
+    for row in rows {
+        fingerprints.push(row.get::<String>(0)?);
+    }
+    Ok(fingerprints)
+}
+
+/// What [`peer_forget_plan`] found for one peer: the ids whose files and outgoing rows belong to
+/// it, for the caller's file cleanup and the purge transaction.
+pub(crate) struct ForgetPlan {
+    /// Outgoing row ids, including those referenced only by the peer's outcome rows.
+    pub outgoing_ids: Vec<String>,
+    /// The peer's incoming message `inbound_id`s, whose workspace uploads folders belong to it.
+    pub inbound_ids: Vec<String>,
+    /// Staging directories named by the peer's unfinished incoming preparations.
+    pub staging_dirs: Vec<String>,
+}
+
+/// Attribute pre-130 queued rows that have no peer recorded to `fingerprint` when their wire id
+/// is still in its library queue, so the forget plan finds their rows and attachment folders.
+pub(crate) async fn adopt_legacy_outgoing(
+    conn: &Connection,
+    fingerprint: &str,
+    wire_ids: &HashSet<String>,
+) -> Result<()> {
+    if wire_ids.is_empty() {
+        return Ok(());
+    }
+    let rows = conn
+        .query(
+            "SELECT id, envelope_id FROM peer_outgoing \
+             WHERE peer IS NULL AND envelope_id IS NOT NULL",
+            (),
+        )
+        .await?;
+    let mut adopt = Vec::new();
+    for row in rows {
+        let id: String = row.get(0)?;
+        let envelope_id: Option<String> = row.get(1)?;
+        if envelope_id.is_some_and(|wire| wire_ids.contains(&wire)) {
+            adopt.push(id);
+        }
+    }
+    if adopt.is_empty() {
+        return Ok(());
+    }
+    let fingerprint = fingerprint.to_string();
+    crate::db::write_tx(conn, move |tx| {
+        let fingerprint = fingerprint.clone();
+        let adopt = adopt.clone();
+        Box::pin(async move {
+            for id in adopt {
+                tx.execute(
+                    "UPDATE peer_outgoing SET peer = ?2 WHERE id = ?1 AND peer IS NULL",
+                    db::params![id, fingerprint.clone()],
+                )
+                .await?;
+            }
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Collect the ids and directories whose files belong to one peer, without deleting anything.
+/// The caller removes the files before erasing the rows, so a file failure leaves them for a retry.
+pub(crate) async fn peer_forget_plan(conn: &Connection, fingerprint: &str) -> Result<ForgetPlan> {
+    let mut outgoing_ids = Vec::new();
+    let mut seen_outgoing = HashSet::new();
+    let rows = conn
+        .query(
+            "SELECT id FROM peer_outgoing WHERE peer = ?1",
+            db::params![fingerprint],
+        )
+        .await?;
+    for row in rows {
+        let id: String = row.get(0)?;
+        if seen_outgoing.insert(id.clone()) {
+            outgoing_ids.push(id);
+        }
+    }
+    let rows = conn
+        .query(
+            "SELECT reference FROM peer_outcomes WHERE peer = ?1",
+            db::params![fingerprint],
+        )
+        .await?;
+    for row in rows {
+        let reference: String = row.get(0)?;
+        if seen_outgoing.insert(reference.clone()) {
+            outgoing_ids.push(reference);
+        }
+    }
+    let sender = crate::agent_messages::peer_sender(fingerprint);
+    let rows = conn
+        .query(
+            "SELECT inbound_id, work FROM messages WHERE sender = ?1 AND inbound_id IS NOT NULL",
+            db::params![sender],
+        )
+        .await?;
+    let mut inbound_ids = Vec::new();
+    let mut staging_dirs = Vec::new();
+    for row in rows {
+        let inbound_id: String = row.get(0)?;
+        inbound_ids.push(inbound_id);
+        if let Some(staging_dir) =
+            super::inbound::staging_dir_from_work(row.get::<Option<String>>(1)?.as_deref())
+        {
+            staging_dirs.push(staging_dir);
+        }
+    }
+    Ok(ForgetPlan {
+        outgoing_ids,
+        inbound_ids,
+        staging_dirs,
+    })
+}
+
+/// Whether any product-side record of `fingerprint` remains that a forget still owes a cleanup
+/// pass for: its contact row, queued outgoing messages and delivery outcomes, or the earlier
+/// pairing notice's dedupe id. Pairing attempts are not counted: every ceremony records one before
+/// its owner confirms, so a brand-new pair always has an attempt row of its own.
+pub(crate) async fn peer_has_records(conn: &Connection, fingerprint: &str) -> Result<bool> {
+    let rows = conn
+        .query(
+            "SELECT (SELECT COUNT(*) FROM peers WHERE fingerprint = ?1) \
+                  + (SELECT COUNT(*) FROM peer_outgoing WHERE peer = ?1) \
+                  + (SELECT COUNT(*) FROM peer_outcomes WHERE peer = ?1) \
+                  + (SELECT COUNT(*) FROM messages WHERE inbound_id = ?2)",
+            db::params![fingerprint, format!("peer-paired:{fingerprint}")],
+        )
+        .await?;
+    let count = rows
+        .first()
+        .ok_or_else(|| anyhow!("the peer record check returned no row"))?
+        .get::<i64>(0)?;
+    Ok(count > 0)
+}
+
+/// Clear the earlier pairing notice's dedupe id so a later pairing of `fingerprint` announces
+/// again, while keeping the earlier notice in history.
+pub(crate) async fn clear_pairing_notice_dedupe(
+    conn: &Connection,
+    fingerprint: &str,
+) -> Result<()> {
+    let fingerprint = fingerprint.to_string();
+    crate::db::write_tx(conn, move |tx| {
+        let fingerprint = fingerprint.clone();
+        Box::pin(async move {
+            tx.execute(
+                "UPDATE messages SET inbound_id = NULL WHERE inbound_id = ?1",
+                db::params![format!("peer-paired:{fingerprint}")],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
+/// Erase every product-side record of one peer and its forget cleanup marker in one transaction:
+/// its contact row, the outgoing rows and outcome references `plan` collected, delivery outcomes
+/// and attempt row; the peer's conversation history and earlier pairing notice stay (its dedupe
+/// id is cleared separately). Erasing the rows and clearing the marker together means a retry can
+/// never observe the rows gone while the marker still claims cleanup is owed.
+pub(crate) async fn purge_peer(
+    conn: &Connection,
+    fingerprint: &str,
+    plan: &ForgetPlan,
+) -> Result<()> {
+    let fingerprint = fingerprint.to_string();
+    let outgoing_ids = plan.outgoing_ids.clone();
+    crate::db::write_tx(conn, move |tx| {
+        let fingerprint = fingerprint.clone();
+        let outgoing_ids = outgoing_ids.clone();
+        Box::pin(async move { purge_peer_tx(tx, &fingerprint, &outgoing_ids).await })
+    })
+    .await
+}
+
+async fn purge_peer_tx(tx: &TxGuard<'_>, fingerprint: &str, outgoing_ids: &[String]) -> Result<()> {
+    for id in outgoing_ids {
+        tx.execute(
+            "DELETE FROM peer_outgoing WHERE id = ?1",
+            db::params![id.clone()],
+        )
+        .await?;
+    }
+    tx.execute(
+        "DELETE FROM peer_outcomes WHERE peer = ?1",
+        db::params![fingerprint],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM peer_attempts WHERE peer = ?1",
+        db::params![fingerprint],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM peers WHERE fingerprint = ?1",
+        db::params![fingerprint],
+    )
+    .await?;
+    tx.execute(
+        "DELETE FROM peer_forget_cleanup WHERE fingerprint = ?1",
+        db::params![fingerprint],
+    )
+    .await?;
+    Ok(())
 }
 
 /// Record the wire id the library minted for a queued message.
@@ -765,6 +1076,25 @@ pub(crate) async fn enqueue_outcome(
     .await
 }
 
+/// Delete one outcome row that will never produce a notice.
+pub(crate) async fn delete_outcome(conn: &Connection, peer: &str, wire_id: &str) -> Result<()> {
+    let peer = peer.to_string();
+    let wire_id = wire_id.to_string();
+    crate::db::write_tx(conn, move |tx| {
+        let peer = peer.clone();
+        let wire_id = wire_id.clone();
+        Box::pin(async move {
+            tx.execute(
+                "DELETE FROM peer_outcomes WHERE peer = ?1 AND wire_id = ?2",
+                db::params![peer, wire_id],
+            )
+            .await?;
+            Ok(())
+        })
+    })
+    .await
+}
+
 /// Every outcome still awaiting its notice, oldest first.
 pub(crate) async fn pending_outcomes(conn: &Connection) -> Result<Vec<PendingOutcome>> {
     let rows = conn
@@ -1063,7 +1393,7 @@ mod tests {
                 MediaMarkerKind::File,
             ),
         ];
-        insert_outgoing(&store.conn, "ref-1", "hi", &attached)
+        insert_outgoing(&store.conn, &"aa".repeat(32), "ref-1", "hi", &attached)
             .await
             .unwrap();
         let fields = outgoing_fields(&store.conn, "ref-1")

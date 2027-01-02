@@ -33,6 +33,7 @@ use super::attachments;
 use super::bridge::{PeerCallbacks, PeerStorage, PeersBridge, SystemMoment};
 use super::rights::{self, MessagingRightState};
 use super::store;
+use super::store::ForgetCleanup;
 
 /// How long between supervisor inspections of the beacon address and listener health.
 const TICK: Duration = Duration::from_secs(2);
@@ -48,6 +49,20 @@ const SWEEP_EVERY: Duration = Duration::from_secs(3600);
 const OUTCOME_DRAIN: Duration = Duration::from_secs(10);
 
 static ENGINE: OnceLock<Arc<PeersEngine>> = OnceLock::new();
+
+/// How many weak gate entries may accumulate before dead ones are pruned.
+const GATE_PRUNE_THRESHOLD: usize = 64;
+
+/// The process-wide forget fence shared by boot-time inbound recovery and the peer service, so a
+/// forget also fences work accepted before the service started.
+static SERVICE_FENCE: OnceLock<Arc<PeerFence>> = OnceLock::new();
+
+#[must_use]
+pub(crate) fn service_fence() -> Arc<PeerFence> {
+    SERVICE_FENCE
+        .get_or_init(|| Arc::new(PeerFence::default()))
+        .clone()
+}
 
 /// The dedicated thread and single-threaded runtime the library's futures run on: a synchronous
 /// library callback blocks this thread while the storage bridge answers it, never the service's
@@ -166,7 +181,13 @@ pub(crate) fn start_service() -> impl std::future::Future<Output = ()> + Send + 
             return None;
         };
         let wake = Wake::production(handle.clone());
-        let bridge = match PeersBridge::spawn(store.conn.clone(), root.clone(), wake.clone()) {
+        let fence = service_fence();
+        let bridge = match PeersBridge::spawn_with_fence(
+            store.conn.clone(),
+            root.clone(),
+            wake.clone(),
+            fence.clone(),
+        ) {
             Ok(bridge) => bridge,
             Err(error) => {
                 tracing::error!(error = %error, "peer operations are unavailable");
@@ -183,6 +204,7 @@ pub(crate) fn start_service() -> impl std::future::Future<Output = ()> + Send + 
         let engine = Arc::new(PeersEngine::new(
             store.conn.clone(),
             bridge,
+            fence,
             handle,
             wake,
             library,
@@ -198,6 +220,329 @@ pub(crate) fn start_service() -> impl std::future::Future<Output = ()> + Send + 
     }
 }
 
+/// Per-peer forget fencing: a gate serializes a forget with that peer's reconcile, pairing and
+/// preparation work, an accept gate fences incoming acceptance during cleanup without blocking the
+/// bridge worker's library callbacks, and a sequence number fences work that started before a
+/// forget. Per-peer entries are held weakly and stale forget marks are pruned once no tracked work
+/// started before them remains, so the maps do not grow with peer churn.
+#[derive(Clone)]
+pub(crate) struct PeerFence {
+    inner: Arc<PeerFenceInner>,
+}
+
+struct PeerFenceInner {
+    gates: Mutex<HashMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>>,
+    accept_gates: Mutex<HashMap<String, std::sync::Weak<tokio::sync::RwLock<()>>>>,
+    seq: AtomicU64,
+    /// How many tracked pieces of work started at each sequence; zero entries are removed.
+    active: Mutex<HashMap<u64, usize>>,
+    forgotten_at: Mutex<HashMap<String, u64>>,
+    /// Pairing ceremonies in flight, keyed by a unique session id.
+    pairings: Mutex<HashMap<u64, PairingEntry>>,
+    /// Next pairing session id.
+    pairing_seq: AtomicU64,
+}
+
+struct PairingEntry {
+    /// The forget sequence when the ceremony started.
+    started: u64,
+    /// The peer the ceremony is pairing with, once the owner confirmed it.
+    peer: Option<String>,
+}
+
+impl Default for PeerFence {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(PeerFenceInner {
+                gates: Mutex::new(HashMap::new()),
+                accept_gates: Mutex::new(HashMap::new()),
+                seq: AtomicU64::new(0),
+                active: Mutex::new(HashMap::new()),
+                forgotten_at: Mutex::new(HashMap::new()),
+                pairings: Mutex::new(HashMap::new()),
+                pairing_seq: AtomicU64::new(0),
+            }),
+        }
+    }
+}
+
+/// The per-peer forget gate held across a cleanup: the guard is the proof that the peer's forget
+/// gate is held, so cleanup entry points cannot be called without it.
+pub(crate) struct ForgetGate {
+    peer: String,
+    _guard: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl ForgetGate {
+    #[track_caller]
+    pub(crate) fn check_peer(&self, fp: &str) {
+        assert_eq!(
+            self.peer, fp,
+            "the peer forget gate is held for another peer"
+        );
+    }
+}
+
+impl PeerFence {
+    /// The per-peer async gate: held across a forget and across that peer's other work.
+    #[must_use]
+    pub(crate) fn gate(&self, fp: &str) -> Arc<tokio::sync::Mutex<()>> {
+        Self::shared_gate(&self.inner.gates, fp, || tokio::sync::Mutex::new(()))
+    }
+
+    /// Hold the per-peer forget gate for one operation.
+    pub(crate) async fn lock_forget_gate(&self, fp: &str) -> ForgetGate {
+        let gate = self.gate(fp);
+        let guard = gate.lock_owned().await;
+        ForgetGate {
+            peer: fp.to_string(),
+            _guard: guard,
+        }
+    }
+
+    /// The per-peer fence between incoming acceptance and forget: acceptance holds a read guard
+    /// across staging and its row insert, while forget holds the write guard across cleanup.
+    #[must_use]
+    pub(crate) fn accept_gate(&self, fp: &str) -> Arc<tokio::sync::RwLock<()>> {
+        Self::shared_gate(
+            &self.inner.accept_gates,
+            fp,
+            || tokio::sync::RwLock::new(()),
+        )
+    }
+
+    /// Record a pairing ceremony started at `started` and get the guard that clears the record
+    /// when the ceremony's work ends.
+    pub(crate) fn pairing_session(&self, started: u64) -> PairingSession {
+        let id = self.inner.pairing_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.inner.pairings.lock().unwrap_poison().insert(
+            id,
+            PairingEntry {
+                started,
+                peer: None,
+            },
+        );
+        PairingSession {
+            fence: self.clone(),
+            id,
+        }
+    }
+
+    /// Note the peer the ceremony with session id `session` is pairing with.
+    pub(crate) fn track_pairing_peer(&self, session: u64, fp: &str) {
+        if let Some(entry) = self.inner.pairings.lock().unwrap_poison().get_mut(&session) {
+            entry.peer = Some(fp.to_string());
+        }
+    }
+
+    /// Whether a pairing ceremony with `fp` that started after its last forget is in flight.
+    /// A ceremony that began before a forget is stale and cannot accept a zero-row delivery.
+    #[must_use]
+    pub(crate) fn pairing_with(&self, fp: &str) -> bool {
+        let started: Vec<u64> = self
+            .inner
+            .pairings
+            .lock()
+            .unwrap_poison()
+            .values()
+            .filter(|entry| entry.peer.as_deref() == Some(fp))
+            .map(|entry| entry.started)
+            .collect();
+        started
+            .into_iter()
+            .any(|started| !self.forgotten_since(fp, started))
+    }
+
+    /// Whether any pairing ceremony with `fp` is still in flight, stale or fresh. Reconcile leaves
+    /// the peer to the ceremony's outcome instead of racing it.
+    #[must_use]
+    pub(crate) fn pairing_for(&self, fp: &str) -> bool {
+        self.inner
+            .pairings
+            .lock()
+            .unwrap_poison()
+            .values()
+            .any(|entry| entry.peer.as_deref() == Some(fp))
+    }
+
+    /// One weak per-peer gate entry, created on first use and pruned at the threshold.
+    fn shared_gate<T>(
+        gates: &Mutex<HashMap<String, std::sync::Weak<T>>>,
+        fp: &str,
+        make: impl FnOnce() -> T,
+    ) -> Arc<T> {
+        let mut gates = gates.lock().unwrap_poison();
+        if let Some(gate) = gates.get(fp).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        if gates.len() >= GATE_PRUNE_THRESHOLD {
+            gates.retain(|_, gate| gate.strong_count() > 0);
+        }
+        let gate = Arc::new(make());
+        gates.insert(fp.to_string(), Arc::downgrade(&gate));
+        gate
+    }
+
+    /// Start one piece of work whose later forget check must not be missed while it runs. The
+    /// ticket keeps forget marks it started before alive until it drops.
+    #[must_use]
+    pub(crate) fn begin_work(&self) -> ForgetTicket {
+        // Lock active before reading the sequence: prune_forgotten finds the earliest active start
+        // under the same lock, so a work item that reads a pre-forget sequence is registered
+        // before its forget mark can be pruned.
+        let mut active = self.inner.active.lock().unwrap_poison();
+        let started = self.inner.seq.load(Ordering::SeqCst);
+        *active.entry(started).or_insert(0) += 1;
+        drop(active);
+        ForgetTicket {
+            fence: self.clone(),
+            started,
+        }
+    }
+
+    /// Record that `fp` was forgotten now; the guard restores the previous mark unless committed.
+    pub(crate) fn mark_forgotten<'a>(&'a self, fp: &str) -> ForgottenMark<'a> {
+        let seq = self.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let previous = self
+            .inner
+            .forgotten_at
+            .lock()
+            .unwrap_poison()
+            .insert(fp.to_string(), seq);
+        ForgottenMark {
+            fence: self,
+            fp: fp.to_string(),
+            previous,
+            committed: false,
+        }
+    }
+
+    /// Whether `fp` was forgotten after a piece of work that started at `started`.
+    #[must_use]
+    pub(crate) fn forgotten_since(&self, fp: &str, started: u64) -> bool {
+        self.inner
+            .forgotten_at
+            .lock()
+            .unwrap_poison()
+            .get(fp)
+            .is_some_and(|forgotten| *forgotten > started)
+    }
+
+    fn restore_forgotten(&self, fp: &str, previous: Option<u64>) {
+        let mut forgotten = self.inner.forgotten_at.lock().unwrap_poison();
+        if let Some(seq) = previous {
+            forgotten.insert(fp.to_string(), seq);
+        } else {
+            forgotten.remove(fp);
+        }
+    }
+
+    /// Drop marks no tracked work can still observe: a mark at or before the earliest active
+    /// start is only visible to work that started no later than it, and none such is alive.
+    fn prune_forgotten(&self) {
+        let earliest = self
+            .inner
+            .active
+            .lock()
+            .unwrap_poison()
+            .keys()
+            .min()
+            .copied();
+        let mut forgotten = self.inner.forgotten_at.lock().unwrap_poison();
+        if let Some(earliest) = earliest {
+            forgotten.retain(|_, seq| *seq > earliest);
+        } else {
+            forgotten.clear();
+        }
+    }
+}
+
+/// A tracked start: dropping it releases the start so stale forget marks can be pruned.
+pub(crate) struct ForgetTicket {
+    fence: PeerFence,
+    started: u64,
+}
+
+/// Clears a pairing ceremony's in-flight record on drop, so a panic cannot leave it behind.
+pub(crate) struct PairingSession {
+    fence: PeerFence,
+    id: u64,
+}
+
+impl PairingSession {
+    /// This ceremony's unique session id, for tracking the peer it pairs with.
+    #[must_use]
+    pub(crate) fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for PairingSession {
+    fn drop(&mut self) {
+        self.fence
+            .inner
+            .pairings
+            .lock()
+            .unwrap_poison()
+            .remove(&self.id);
+    }
+}
+
+impl ForgetTicket {
+    /// The forget sequence when this work started.
+    #[must_use]
+    pub(crate) fn started(&self) -> u64 {
+        self.started
+    }
+}
+
+impl Drop for ForgetTicket {
+    fn drop(&mut self) {
+        {
+            let mut active = self.fence.inner.active.lock().unwrap_poison();
+            if let Some(count) = active.get_mut(&self.started) {
+                *count -= 1;
+                if *count == 0 {
+                    active.remove(&self.started);
+                }
+            }
+        }
+        self.fence.prune_forgotten();
+    }
+}
+
+/// A forget mark that restores the previous fencing state when dropped uncommitted.
+pub(crate) struct ForgottenMark<'a> {
+    fence: &'a PeerFence,
+    fp: String,
+    previous: Option<u64>,
+    committed: bool,
+}
+
+impl ForgottenMark<'_> {
+    /// Keep the new mark: the peer really was forgotten. Advancing the sequence past the forget
+    /// window also fences work that started while the forget was running.
+    pub(crate) fn commit(mut self) {
+        let seq = self.fence.inner.seq.fetch_add(1, Ordering::SeqCst) + 1;
+        self.fence
+            .inner
+            .forgotten_at
+            .lock()
+            .unwrap_poison()
+            .insert(self.fp.clone(), seq);
+        self.committed = true;
+        self.fence.prune_forgotten();
+    }
+}
+
+impl Drop for ForgottenMark<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.fence.restore_forgotten(&self.fp, self.previous);
+        }
+    }
+}
+
 /// One pending owner confirmation: the six-symbol code shown to the owner and the channel that
 /// resolves the library's `Person::ask`.
 pub(crate) struct PendingConfirmation {
@@ -206,6 +551,8 @@ pub(crate) struct PendingConfirmation {
     /// The invitation token of the ceremony this confirmation belongs to.
     pub(crate) token: String,
     pub(crate) sender: tokio::sync::oneshot::Sender<bool>,
+    /// The pairing session that will track this peer once the owner confirms.
+    pub(crate) pairing_session: u64,
 }
 
 /// The shared engine state.
@@ -213,7 +560,9 @@ pub(crate) struct PeersEngine {
     pub(crate) conn: Connection,
     /// The storage root the engine keeps its peer files under.
     root: PathBuf,
-    bridge: Arc<PeersBridge>,
+    pub(crate) bridge: Arc<PeersBridge>,
+    /// The shared per-peer forget fence.
+    fence: Arc<PeerFence>,
     storage: Arc<PeerStorage>,
     callbacks: Arc<PeerCallbacks>,
     pub(crate) service: tokio::runtime::Handle,
@@ -239,6 +588,9 @@ pub(crate) struct PeersEngine {
     consumed_invitations: Mutex<HashMap<String, Instant>>,
     /// Peers whose product row and initial right were reconciled in this process.
     reconciled: Mutex<HashSet<String>>,
+    /// Serializes machine opens; a temporary machine holds it until it is dropped so a concurrent
+    /// listener open cannot create a second live machine over the same identity and storage.
+    machine_open: Arc<tokio::sync::Mutex<()>>,
     /// Nudges the reconcile loop after a pairing completes.
     notify: tokio::sync::Notify,
 }
@@ -306,6 +658,7 @@ impl PeersEngine {
     fn new(
         conn: Connection,
         bridge: Arc<PeersBridge>,
+        fence: Arc<PeerFence>,
         service: tokio::runtime::Handle,
         wake: Wake,
         library: Arc<LibraryRuntime>,
@@ -317,6 +670,7 @@ impl PeersEngine {
             conn,
             root,
             bridge,
+            fence,
             storage,
             callbacks,
             service,
@@ -341,6 +695,7 @@ impl PeersEngine {
             initiating: Mutex::new(HashSet::new()),
             consumed_invitations: Mutex::new(HashMap::new()),
             reconciled: Mutex::new(HashSet::new()),
+            machine_open: Arc::new(tokio::sync::Mutex::new(())),
             notify: tokio::sync::Notify::new(),
         }
     }
@@ -359,6 +714,24 @@ impl PeersEngine {
     #[must_use]
     pub(crate) fn storage_root(&self) -> &Path {
         &self.root
+    }
+
+    /// The shared forget fence.
+    #[must_use]
+    pub(crate) fn fence(&self) -> &PeerFence {
+        &self.fence
+    }
+
+    /// Resolve any pending confirmation for `fp` negatively; a stale ceremony must not write.
+    pub(crate) fn cancel_pending_for(&self, fp: &str) {
+        if let Some(entry) = self.pending.lock().unwrap_poison().remove(fp) {
+            let _ = entry.sender.send(false);
+        }
+    }
+
+    /// Drop `fp` from the reconciled set so pairing it again reconciles from scratch.
+    pub(crate) fn clear_reconciled(&self, fp: &str) {
+        self.reconciled.lock().unwrap_poison().remove(fp);
     }
 
     /// The running machine, or a clear "peers unavailable" error.
@@ -682,8 +1055,36 @@ impl PeersEngine {
             let paired = tokio::task::spawn_blocking(move || paired_fingerprints(&state_machine))
                 .await
                 .unwrap_or_default();
+            let paired_strings: HashSet<String> = paired.iter().map(ToString::to_string).collect();
+            self.retry_orphan_cleanups(&machine, &paired_strings).await;
             for fingerprint in paired {
                 let fingerprint_string = fingerprint.to_string();
+                let cleanup = match store::forget_cleanup(&self.conn, &fingerprint_string).await {
+                    Ok(cleanup) => cleanup,
+                    Err(error) => {
+                        tracing::warn!(
+                            peer = %fingerprint_string,
+                            error = %error,
+                            "reading a peer's forget cleanup failed"
+                        );
+                        continue;
+                    }
+                };
+                if self.fence().pairing_for(&fingerprint_string) {
+                    // The ceremony that records this pair is still running; it reconciles a fresh
+                    // pair itself and erases a stale one, so reconcile must not race it. A pending
+                    // product cleanup still retries now instead of waiting for the ceremony's
+                    // confirmation timeout; a stale erase waits for the ceremony's outcome.
+                    if cleanup == Some(ForgetCleanup::Product) {
+                        self.retry_pending_cleanup(&machine, &fingerprint).await;
+                    }
+                    continue;
+                }
+                if cleanup == Some(ForgetCleanup::ErasePair) {
+                    // A stale library pair recorded after a forget: erase it and never reconcile.
+                    self.retry_pending_cleanup(&machine, &fingerprint).await;
+                    continue;
+                }
                 if !running.values().any(|fp| fp == &fingerprint_string) {
                     let runner_machine = machine.clone();
                     let fp = fingerprint_string.clone();
@@ -709,6 +1110,40 @@ impl PeersEngine {
         runners.abort_all();
     }
 
+    /// Retry durable cleanups whose peer is no longer paired in the library, so a product cleanup
+    /// interrupted after the library forgot the peer still converges.
+    async fn retry_orphan_cleanups(&self, machine: &Arc<Machine>, paired: &HashSet<String>) {
+        let markers = match store::forget_cleanup_fingerprints(&self.conn).await {
+            Ok(markers) => markers,
+            Err(error) => {
+                tracing::warn!(
+                    error = %error,
+                    "reading pending peer forget cleanups failed"
+                );
+                return;
+            }
+        };
+        for fingerprint_string in markers {
+            if paired.contains(&fingerprint_string) {
+                continue;
+            }
+            let Some(fingerprint) = Fingerprint::from_hex(&fingerprint_string) else {
+                continue;
+            };
+            self.retry_pending_cleanup(machine, &fingerprint).await;
+        }
+    }
+
+    /// Retry a pending forget cleanup under the peer's forget gate; the marker stays for the next
+    /// pass when the retry fails.
+    async fn retry_pending_cleanup(&self, machine: &Arc<Machine>, fingerprint: &Fingerprint) {
+        let gate = self
+            .fence()
+            .lock_forget_gate(&fingerprint.to_string())
+            .await;
+        super::forget::retry_cleanup_locked(self, machine, fingerprint, &gate).await;
+    }
+
     /// Ensure a paired peer has its product row, the default messaging right when it was never
     /// granted, and (when `announce_name`) the naming ask when the peer is still unnamed. Runs
     /// once per peer per process (idempotent in the database, so a crash between pairing and this
@@ -719,7 +1154,36 @@ impl PeersEngine {
         fingerprint: &Fingerprint,
         announce_name: bool,
     ) -> Result<()> {
+        let gate = self
+            .fence()
+            .lock_forget_gate(&fingerprint.to_string())
+            .await;
+        self.reconcile_peer_guarded(machine, fingerprint, announce_name, &gate)
+            .await
+    }
+
+    /// Reconcile one peer under the forget gate the caller holds.
+    async fn reconcile_peer_guarded(
+        &self,
+        machine: &Arc<Machine>,
+        fingerprint: &Fingerprint,
+        announce_name: bool,
+        gate: &ForgetGate,
+    ) -> Result<()> {
         let fp = fingerprint.to_string();
+        if let Some(cleanup) = store::forget_cleanup(&self.conn, &fp).await? {
+            if cleanup == ForgetCleanup::ErasePair && self.fence().pairing_for(&fp) {
+                return Ok(());
+            }
+            // A forgotten peer awaiting cleanup: retry it and leave reconcile for a later pass
+            // when it failed. A stale pair is never reconciled; a re-paired peer continues from a
+            // clean product slate once its cleanup finishes.
+            let cleaned =
+                super::forget::run_cleanup_locked(self, machine, fingerprint, cleanup, gate).await;
+            if !cleaned || cleanup == ForgetCleanup::ErasePair {
+                return Ok(());
+            }
+        }
         {
             let mut reconciled = self.reconciled.lock().unwrap_poison();
             if reconciled.contains(&fp) {
@@ -743,7 +1207,6 @@ impl PeersEngine {
         fp: &str,
         announce_name: bool,
     ) -> Result<()> {
-        store::ensure_peer_row(&self.conn, fp).await?;
         let machine = machine.clone();
         let fp_parsed = *fingerprint;
         let live = tokio::task::spawn_blocking(move || -> Result<bool> {
@@ -760,6 +1223,7 @@ impl PeersEngine {
         })
         .await
         .map_err(|error| anyhow!("the peer rights task failed: {error}"))??;
+        store::ensure_peer_row(&self.conn, fp).await?;
         store::set_peer_messaging(&self.conn, fp, live).await?;
         if announce_name
             && let Some(row) = store::peer_by_fingerprint(&self.conn, fp).await?
@@ -775,23 +1239,113 @@ impl PeersEngine {
         Ok(())
     }
 
+    /// Mark a freshly re-paired peer for any leftover product cleanup from an earlier forget, or
+    /// when it already has product records. The earlier pairing notice's dedupe id is cleared then
+    /// so it cannot swallow this pairing's notice.
+    async fn mark_leftover_cleanup(&self, fp: &str) {
+        let marker_pending = match store::forget_cleanup(&self.conn, fp).await {
+            Ok(cleanup) => cleanup.is_some(),
+            Err(error) => {
+                tracing::warn!(
+                    peer = %fp,
+                    error = %error,
+                    "reading a re-paired peer's forget cleanup failed"
+                );
+                true
+            }
+        };
+        let leftover = marker_pending
+            || store::peer_has_records(&self.conn, fp)
+                .await
+                .unwrap_or(true);
+        if leftover
+            && let Err(error) =
+                store::mark_forget_cleanup(&self.conn, fp, ForgetCleanup::Product).await
+        {
+            tracing::warn!(
+                peer = %fp,
+                error = %error,
+                "marking a re-paired peer's leftover cleanup failed"
+            );
+        }
+    }
+
+    /// Finish a pending erase cleanup for a peer whose ceremony found it already paired; returns
+    /// whether one was pending.
+    async fn finish_pending_erase(
+        &self,
+        machine: &Arc<Machine>,
+        peer: &Fingerprint,
+        gate: &ForgetGate,
+    ) -> bool {
+        let fp = peer.to_string();
+        if !matches!(
+            store::forget_cleanup(&self.conn, &fp).await,
+            Ok(Some(ForgetCleanup::ErasePair))
+        ) {
+            return false;
+        }
+        super::forget::run_cleanup_locked(self, machine, peer, ForgetCleanup::ErasePair, gate)
+            .await;
+        true
+    }
+
     /// Called after a pairing ceremony reaches a terminal outcome or error.
     pub(crate) async fn pairing_finished(
         self: &Arc<Self>,
         machine: &Arc<Machine>,
         result: Result<mahbot_peers::peer::Outcome, mahbot_peers::peer::PairError>,
         report_error: bool,
+        started: u64,
     ) {
         use mahbot_peers::peer::Outcome;
+        let named_peer = pairing_result_peer(&result);
+        let gate = match named_peer {
+            Some(peer) => {
+                let fp = peer.to_string();
+                let gate = self.fence().lock_forget_gate(&fp).await;
+                if self.fence().forgotten_since(&fp, started) {
+                    // The ceremony recorded its library pair after the owner forgot the peer:
+                    // erase the stale pair and its product state, keeping the marker for reconcile
+                    // when the erase fails.
+                    super::forget::run_cleanup_locked(
+                        self,
+                        machine,
+                        &peer,
+                        ForgetCleanup::ErasePair,
+                        &gate,
+                    )
+                    .await;
+                    return;
+                }
+                Some(gate)
+            }
+            None => None,
+        };
         match result {
             Ok(Outcome::Paired { peer, .. }) => {
-                if let Err(error) = self.reconcile_peer(machine, &peer, true).await {
+                let gate = gate.as_ref().expect("a paired outcome names its peer");
+                self.mark_leftover_cleanup(&peer.to_string()).await;
+                if let Err(error) = self
+                    .reconcile_peer_guarded(machine, &peer, true, gate)
+                    .await
+                {
                     tracing::warn!(peer = %peer, error = %error, "failed to reconcile the newly paired peer");
                 }
                 self.notify.notify_waiters();
             }
             Ok(Outcome::AlreadyPaired { peer }) => {
-                if let Err(error) = self.reconcile_peer(machine, &peer, false).await {
+                let gate = gate.as_ref().expect("a paired outcome names its peer");
+                // A pending erase means a forget of this peer is still unfinished: finish it
+                // instead of reporting the pair it is about to erase as unchanged.
+                if self.finish_pending_erase(machine, &peer, gate).await {
+                    self.notify.notify_waiters();
+                    return;
+                }
+                if let Err(error) = self
+                    .reconcile_peer_guarded(machine, &peer, false, gate)
+                    .await
+                {
                     tracing::warn!(peer = %peer, error = %error, "failed to reconcile the paired peer");
                 }
                 self.pair_outcome_notice(format!(
@@ -819,42 +1373,49 @@ impl PeersEngine {
             }
             Ok(_) => {}
             Err(error) => {
-                if matches!(
-                    &error,
-                    mahbot_peers::peer::PairError::Beacon(_)
-                        | mahbot_peers::peer::PairError::NoBeacon
-                ) {
-                    self.note_beacon_failure(&error.to_string());
-                }
-                if let Some(peer) = pair_error_peer(&error) {
-                    let _ = store::record_peer_attempt(&self.conn, &peer.to_string()).await;
-                }
-                if report_error {
-                    let outcome = match &error {
-                        mahbot_peers::peer::PairError::InvitationSpent
-                        | mahbot_peers::peer::PairError::InvitationExpired => {
-                            "The invitation is no \
-                         longer valid — it was already used or expired; nothing new is paired. \
-                         If it already completed, the existing pair and its rights are unchanged."
-                                .to_string()
-                        }
-                        error => {
-                            let hint =
-                                if matches!(error, mahbot_peers::peer::PairError::Closed { .. }) {
-                                    " Clear the pairing lock with the `peers` tool action `unlock` \
-                                 and try again."
-                                } else {
-                                    ""
-                                };
-                            format!("Pairing did not complete: {error}. Nothing is paired.{hint}")
-                        }
-                    };
-                    self.pair_outcome_notice(outcome).await;
-                } else {
-                    tracing::info!(error = %error, "the invitation ended without a pairing attempt");
-                }
+                self.report_pair_failure(error, named_peer, report_error)
+                    .await;
             }
         }
+    }
+
+    /// Report a finished ceremony's error: beacon state, attempt row, and the owner notice when
+    /// this side reports failures.
+    async fn report_pair_failure(
+        &self,
+        error: mahbot_peers::peer::PairError,
+        named_peer: Option<Fingerprint>,
+        report_error: bool,
+    ) {
+        if matches!(
+            &error,
+            mahbot_peers::peer::PairError::Beacon(_) | mahbot_peers::peer::PairError::NoBeacon
+        ) {
+            self.note_beacon_failure(&error.to_string());
+        }
+        if let Some(peer) = named_peer {
+            let _ = store::record_peer_attempt(&self.conn, &peer.to_string()).await;
+        }
+        if !report_error {
+            tracing::info!(error = %error, "the invitation ended without a pairing attempt");
+            return;
+        }
+        let outcome = match &error {
+            mahbot_peers::peer::PairError::InvitationSpent
+            | mahbot_peers::peer::PairError::InvitationExpired => "The invitation is no \
+                 longer valid — it was already used or expired; nothing new is paired. If it \
+                 already completed, the existing pair and its rights are unchanged."
+                .to_string(),
+            error => {
+                let hint = if matches!(error, mahbot_peers::peer::PairError::Closed { .. }) {
+                    " Clear the pairing lock with the `peers` tool action `unlock` and try again."
+                } else {
+                    ""
+                };
+                format!("Pairing did not complete: {error}. Nothing is paired.{hint}")
+            }
+        };
+        self.pair_outcome_notice(outcome).await;
     }
 
     async fn pair_outcome_notice(&self, outcome: String) {
@@ -943,7 +1504,41 @@ impl PeersEngine {
         status.beacon_error = error;
     }
 
+    /// Open a listener machine and publish its attachment state, for tests that drive the
+    /// supervisor's open directly.
+    #[cfg(test)]
     pub(crate) async fn open_machine(&self, beacon: Option<BeaconConfig>) -> Result<Arc<Machine>> {
+        let _open = self.machine_open.lock().await;
+        self.open_machine_locked(beacon, true).await
+    }
+
+    /// The running listener's machine, or a temporary one opened under the machine-open lock
+    /// while no listener runs. A temporary machine holds that lock until dropped, so a listener
+    /// opening meanwhile waits instead of creating a second live machine over the same identity
+    /// and storage, and its open never publishes over the listener's attachment state.
+    pub(crate) async fn local_machine(&self) -> Result<LocalMachine> {
+        if let Ok(machine) = self.ready_machine() {
+            return Ok(LocalMachine::Running(machine));
+        }
+        let open = self.machine_open.clone().lock_owned().await;
+        if let Ok(machine) = self.ready_machine() {
+            return Ok(LocalMachine::Running(machine));
+        }
+        tracing::info!(
+            "the peer listener is not running; opening a temporary machine for a local operation"
+        );
+        let machine = self.open_machine_locked(None, false).await?;
+        Ok(LocalMachine::Temporary(TemporaryMachine {
+            machine,
+            _open: open,
+        }))
+    }
+
+    async fn open_machine_locked(
+        &self,
+        beacon: Option<BeaconConfig>,
+        publish_status: bool,
+    ) -> Result<Arc<Machine>> {
         let storage = self.storage.clone();
         let callbacks = self.callbacks.clone();
         let rights = rights::rights_config()?;
@@ -960,10 +1555,12 @@ impl PeersEngine {
                 (None, Some(error.to_string()))
             }
         };
-        self.status
-            .lock()
-            .unwrap_poison()
-            .incoming_attachments_error = attachments_error;
+        if publish_status {
+            self.status
+                .lock()
+                .unwrap_poison()
+                .incoming_attachments_error = attachments_error;
+        }
         self.library
             .handle()
             .spawn(async move {
@@ -989,6 +1586,37 @@ impl PeersEngine {
             .unwrap_poison()
             .incoming_attachments_error
             .clone()
+    }
+}
+
+/// A machine to run one local operation against: the listener's running machine when there is
+/// one, otherwise a temporary machine holding the machine-open lock until it is dropped.
+pub(crate) enum LocalMachine {
+    Running(Arc<Machine>),
+    Temporary(TemporaryMachine),
+}
+
+impl LocalMachine {
+    #[must_use]
+    pub(crate) fn machine(&self) -> &Arc<Machine> {
+        match self {
+            Self::Running(machine) => machine,
+            Self::Temporary(temporary) => temporary.machine(),
+        }
+    }
+}
+
+/// A temporary machine kept alive together with the machine-open lock it was opened under; its
+/// fields drop in order, so the machine closes before the lock is released.
+pub(crate) struct TemporaryMachine {
+    machine: Arc<Machine>,
+    _open: tokio::sync::OwnedMutexGuard<()>,
+}
+
+impl TemporaryMachine {
+    #[must_use]
+    fn machine(&self) -> &Arc<Machine> {
+        &self.machine
     }
 }
 
@@ -1172,48 +1800,55 @@ impl Supervisor {
             return;
         }
         let has_beacon = beacon.is_some();
-        match self.engine.open_machine(beacon).await {
-            Ok(machine) => {
-                self.serial += 1;
-                let generation = self.serial;
-                self.generation = generation;
-                self.engine
-                    .set_machine(machine.clone(), generation, url, has_beacon);
-                self.open_attempted_at = None;
-                let engine = self.engine.clone();
-                let running = machine.clone();
-                let library = self.engine.library_handle().clone();
-                self.tasks.spawn_on(
-                    async move {
-                        let _stopped = ListenerStop {
-                            engine: engine.clone(),
-                            generation,
-                        };
-                        running.run().await;
-                        tracing::warn!("the peer listener stopped");
-                    },
-                    &library,
-                );
-                let engine = self.engine.clone();
-                self.tasks.spawn(async move {
-                    let _stopped = ListenerStop {
-                        engine: engine.clone(),
-                        generation,
-                    };
-                    engine.reconcile_loop(machine).await;
-                });
-                tracing::info!(
+        let (machine, generation) = {
+            // Hold the machine-open lock through publication so a local temporary open cannot
+            // see no running machine between this open and set_machine.
+            let _open = self.engine.machine_open.lock().await;
+            match self.engine.open_machine_locked(beacon, true).await {
+                Ok(machine) => {
+                    self.serial += 1;
+                    let generation = self.serial;
+                    self.generation = generation;
+                    self.engine
+                        .set_machine(machine.clone(), generation, url, has_beacon);
+                    self.open_attempted_at = None;
+                    (machine, generation)
+                }
+                Err(error) => {
+                    let detail = format!("{error:#}");
+                    tracing::warn!(error = %detail, "the peer listener failed to open");
+                    self.engine.set_machine_unavailable(&detail);
+                    return;
+                }
+            }
+        };
+        let engine = self.engine.clone();
+        let running = machine.clone();
+        let library = self.engine.library_handle().clone();
+        self.tasks.spawn_on(
+            async move {
+                let _stopped = ListenerStop {
+                    engine: engine.clone(),
                     generation,
-                    beacons = has_beacon,
-                    "the peer listener is running"
-                );
-            }
-            Err(error) => {
-                let detail = format!("{error:#}");
-                tracing::warn!(error = %detail, "the peer listener failed to open");
-                self.engine.set_machine_unavailable(&detail);
-            }
-        }
+                };
+                running.run().await;
+                tracing::warn!("the peer listener stopped");
+            },
+            &library,
+        );
+        let engine = self.engine.clone();
+        self.tasks.spawn(async move {
+            let _stopped = ListenerStop {
+                engine: engine.clone(),
+                generation,
+            };
+            engine.reconcile_loop(machine).await;
+        });
+        tracing::info!(
+            generation,
+            beacons = has_beacon,
+            "the peer listener is running"
+        );
     }
 
     async fn stop(mut self) {
@@ -1376,6 +2011,23 @@ fn outgoing_dir_liveness(
     (live, known)
 }
 
+/// The peer a pairing result names, when it names one.
+fn pairing_result_peer(
+    result: &Result<mahbot_peers::peer::Outcome, mahbot_peers::peer::PairError>,
+) -> Option<Fingerprint> {
+    use mahbot_peers::peer::Outcome;
+    match result {
+        Ok(
+            Outcome::Paired { peer, .. }
+            | Outcome::AlreadyPaired { peer }
+            | Outcome::Rejected { peer }
+            | Outcome::PeerRejected { peer },
+        ) => Some(*peer),
+        Ok(_) => None,
+        Err(error) => pair_error_peer(error),
+    }
+}
+
 fn pair_error_peer(error: &mahbot_peers::peer::PairError) -> Option<Fingerprint> {
     use mahbot_peers::peer::PairError;
     match error {
@@ -1435,11 +2087,17 @@ pub(crate) async fn test_engine() -> (Arc<PeersEngine>, tempfile::TempDir) {
     let handle = tokio::runtime::Handle::current();
     let wake = Wake::recording(handle.clone(), Arc::new(Mutex::new(Vec::new())));
     let root = tmp.path().to_path_buf();
-    let bridge = PeersBridge::spawn(store.conn.clone(), root.clone(), wake.clone())
-        .expect("spawn the storage bridge");
+    let fence = Arc::new(PeerFence::default());
+    let bridge = PeersBridge::spawn_with_fence(
+        store.conn.clone(),
+        root.clone(),
+        wake.clone(),
+        fence.clone(),
+    )
+    .expect("spawn the storage bridge");
     let library = LibraryRuntime::spawn().expect("spawn the library runtime");
     let engine = Arc::new(PeersEngine::new(
-        store.conn, bridge, handle, wake, library, root,
+        store.conn, bridge, fence, handle, wake, library, root,
     ));
     (engine, tmp)
 }
@@ -1528,6 +2186,7 @@ mod tests {
                 &machine,
                 Err(mahbot_peers::peer::PairError::NoBeacon),
                 false,
+                0,
             )
             .await;
         let reason = engine.beacon_unavailable_reason().expect("unavailable");
@@ -1619,6 +2278,7 @@ mod tests {
                 symbols: "ABCDEF".to_string(),
                 token: "token-a".to_string(),
                 sender,
+                pairing_session: 0,
             },
         );
         assert!(engine.invitation_confirmation_pending());
@@ -1937,6 +2597,104 @@ mod tests {
         (beacon, paired)
     }
 
+    async fn invite_and_confirm_again(
+        first: &BeaconSide,
+        first_api: &crate::peers::api::Api,
+        second: &BeaconSide,
+        second_api: &crate::peers::api::Api,
+    ) {
+        let invitation = first_api.invite(true).await.expect("fresh invitation");
+        let token = invitation
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("mahbot-invite:"))
+            .expect("the fresh invitation token")
+            .to_string();
+        second_api
+            .accept(&token)
+            .expect("accept the fresh invitation");
+        wait_for("both owners to be asked to confirm again", || {
+            !first.engine.pending.lock().unwrap_poison().is_empty()
+                && !second.engine.pending.lock().unwrap_poison().is_empty()
+        })
+        .await;
+        assert!(
+            first_api
+                .confirm(None)
+                .expect("confirm first")
+                .contains("Confirmed")
+        );
+        assert!(
+            second_api
+                .confirm(None)
+                .expect("confirm second")
+                .contains("Confirmed")
+        );
+    }
+
+    async fn wait_for_fresh_pairing(
+        first: &BeaconSide,
+        first_api: &crate::peers::api::Api,
+        second_fingerprint: &Fingerprint,
+        old_notice: i64,
+    ) {
+        let listed = wait_until(
+            "the re-paired peer listed fresh with messaging on",
+            Duration::from_secs(10),
+            async || {
+                let listed = first_api.list().await.expect("list after re-pairing");
+                (listed.contains(&second_fingerprint.to_string())
+                    && listed.contains("unnamed peer")
+                    && listed.contains(&format!("{MESSAGING_RIGHT}: on")))
+                .then_some(listed)
+            },
+        )
+        .await;
+        assert!(
+            !listed.contains("Second"),
+            "the stale row was cleaned before reconciling the fresh pair: {listed}"
+        );
+        let fresh = store::peer_by_fingerprint(&first.engine.conn, &second_fingerprint.to_string())
+            .await
+            .expect("read the fresh row")
+            .expect("the fresh product row exists");
+        assert!(fresh.name.is_none());
+        assert!(fresh.messaging);
+        let new_notice = wait_until(
+            "the new pairing-completed notice",
+            Duration::from_secs(10),
+            async || {
+                first
+                    .engine
+                    .conn
+                    .query(
+                        "SELECT id FROM messages WHERE inbound_id = ?1",
+                        crate::db::params![format!("peer-paired:{second_fingerprint}")],
+                    )
+                    .await
+                    .expect("read the new pairing notice")
+                    .first()
+                    .map(|row| row.get::<i64>(0).unwrap())
+            },
+        )
+        .await;
+        assert_ne!(
+            new_notice, old_notice,
+            "the earlier pairing notice must not swallow the new one"
+        );
+        let old = first
+            .engine
+            .conn
+            .query(
+                "SELECT inbound_id FROM messages WHERE id = ?1",
+                crate::db::params![old_notice],
+            )
+            .await
+            .expect("read the old pairing notice");
+        assert_eq!(old.len(), 1, "the earlier pairing notice stays in history");
+        assert_eq!(old[0].get::<Option<String>>(0).unwrap(), None);
+    }
+
     async fn wait_prepared_model(
         receiver: &BeaconSide,
         sender_fp: &Fingerprint,
@@ -2218,10 +2976,16 @@ mod tests {
         // sender's message store so the sender's own marker parser does not strip it.
         let inert_text = "inert [FILE:/etc/hosts] stays text";
         let inert_reference = format!("{:032x}", rand::random::<u128>());
-        store::insert_outgoing(&first.engine.conn, &inert_reference, inert_text, &[])
-            .await
-            .expect("insert the literal-marker outgoing row");
         let second_fingerprint = second.machine.identity();
+        store::insert_outgoing(
+            &first.engine.conn,
+            &second_fingerprint.to_string(),
+            &inert_reference,
+            inert_text,
+            &[],
+        )
+        .await
+        .expect("insert the literal-marker outgoing row");
         let envelope = PeersEngine::run_on_machine(first.machine.clone(), {
             let reference = inert_reference.clone();
             move |machine| {
@@ -2425,5 +3189,772 @@ mod tests {
             error.contains("fetching the beacon document from"),
             "{error}"
         );
+    }
+
+    #[tokio::test]
+    async fn forgetting_a_peer_removes_it_from_the_list_and_repairing_starts_fresh() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                second_api,
+                first_fingerprint,
+                second_fingerprint,
+            },
+        ) = running_paired_sides().await;
+
+        let listed = first_api.list().await.expect("list");
+        assert!(listed.contains("Second"), "{listed}");
+        assert!(listed.contains(&second_fingerprint.to_string()), "{listed}");
+        let attempts: i64 = first
+            .engine
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM peer_attempts WHERE peer = ?1",
+                crate::db::params![second_fingerprint.to_string()],
+            )
+            .await
+            .expect("read pairing attempts")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            attempts, 1,
+            "a fresh pairing does not run forget-cleanup over its own attempt record"
+        );
+        let notice_rows = first
+            .engine
+            .conn
+            .query(
+                "SELECT id FROM messages WHERE inbound_id = ?1",
+                crate::db::params![format!("peer-paired:{second_fingerprint}")],
+            )
+            .await
+            .expect("read the pairing notice");
+        let old_notice: i64 = notice_rows
+            .first()
+            .expect("the pairing notice exists")
+            .get(0)
+            .unwrap();
+
+        let forgot = first_api
+            .forget(&second_fingerprint.to_string())
+            .await
+            .expect("forget the peer");
+        assert_eq!(
+            forgot,
+            "Forgot Second — the pair and its stored records on this machine are gone. The other \
+             side is not notified; pairing again later starts fresh."
+        );
+
+        let listed = first_api.list().await.expect("list after forget");
+        assert!(
+            !listed.contains(&second_fingerprint.to_string()),
+            "{listed}"
+        );
+        assert!(!listed.contains("Second"), "{listed}");
+
+        let rule = crate::channels::marker_rule::MarkerRule::new(true, &[]);
+        let error = first_api
+            .send("Second", "hello after forget", &rule)
+            .await
+            .expect_err("a forgotten peer is an unknown peer");
+        assert!(
+            error.to_string().contains("no paired peer 'Second'"),
+            "{error}"
+        );
+
+        let sent = second_api
+            .send(&first_fingerprint.to_string(), "after forget", &rule)
+            .await
+            .expect("the far side still queues a message");
+        assert!(sent.contains("queued"), "{sent}");
+        let second_list = second_api
+            .list()
+            .await
+            .expect("the far side keeps its record");
+        assert!(
+            second_list.contains(&first_fingerprint.to_string()),
+            "{second_list}"
+        );
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        let received: i64 = first
+            .engine
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE text = ?1",
+                crate::db::params!["after forget"],
+            )
+            .await
+            .expect("read incoming messages")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            received, 0,
+            "an incoming message from a forgotten peer is refused"
+        );
+        // The far side keeps its record and is not notified: pairing the same peer again from
+        // this side alone must still start a fresh pair here.
+        invite_and_confirm_again(&first, &first_api, &second, &second_api).await;
+        wait_for_fresh_pairing(&first, &first_api, &second_fingerprint, old_notice).await;
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    async fn a_failed_stale_pairing_erase_is_retried_without_resurrection() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                second_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+        let fp = second_fingerprint.to_string();
+        let ticket = first.engine.fence().begin_work();
+        let started = ticket.started();
+        first.engine.fence().mark_forgotten(&fp).commit();
+        first
+            .engine
+            .conn
+            .execute(
+                "DELETE FROM peers WHERE fingerprint = ?1",
+                crate::db::params![fp.clone()],
+            )
+            .await
+            .expect("simulate the product purge");
+        store::clear_pairing_notice_dedupe(&first.engine.conn, &fp)
+            .await
+            .expect("clear the old notice dedupe");
+        first
+            .engine
+            .conn
+            .execute("DROP TABLE peer_storage", ())
+            .await
+            .expect("break the library's storage");
+
+        first
+            .engine
+            .pairing_finished(
+                &first.machine,
+                Ok(mahbot_peers::peer::Outcome::Paired {
+                    peer: second_fingerprint,
+                    address: None,
+                    role: mahbot_peers::peer::Role::Initiator,
+                }),
+                false,
+                started,
+            )
+            .await;
+        assert_eq!(
+            store::forget_cleanup(&first.engine.conn, &fp)
+                .await
+                .unwrap(),
+            Some(ForgetCleanup::ErasePair),
+            "a failed library erase leaves a durable erase marker for reconcile"
+        );
+        let machine = first.engine.ready_machine().expect("ready machine");
+        first
+            .engine
+            .reconcile_peer(&machine, &second_fingerprint, true)
+            .await
+            .expect("reconcile skips the failed erase instead of failing");
+        assert!(
+            store::peer_by_fingerprint(&first.engine.conn, &fp)
+                .await
+                .expect("read peer row")
+                .is_none(),
+            "reconcile never recreates the forgotten peer's product row"
+        );
+        assert_eq!(
+            pairing_notice_count(&first, &fp).await,
+            0,
+            "reconcile never inserts a pairing notice for the forgotten peer"
+        );
+
+        first
+            .engine
+            .conn
+            .execute(
+                "CREATE TABLE peer_storage (key TEXT PRIMARY KEY NOT NULL, value BLOB NOT NULL)",
+                (),
+            )
+            .await
+            .expect("restore the library's storage");
+        first
+            .engine
+            .reconcile_peer(&machine, &second_fingerprint, true)
+            .await
+            .expect("the retried erase succeeds");
+        drop(ticket);
+        assert!(
+            store::forget_cleanup(&first.engine.conn, &fp)
+                .await
+                .unwrap()
+                .is_none(),
+            "the retried erase finished"
+        );
+        assert!(
+            store::peer_by_fingerprint(&first.engine.conn, &fp)
+                .await
+                .expect("read peer row")
+                .is_none(),
+            "no product row is resurrected by the retry"
+        );
+        assert_eq!(
+            pairing_notice_count(&first, &fp).await,
+            0,
+            "no pairing notice is resurrected by the retry"
+        );
+        let fresh = first
+            .engine
+            .open_machine(None)
+            .await
+            .expect("open a fresh machine");
+        assert!(
+            !fresh
+                .state()
+                .peers
+                .iter()
+                .any(|peer| peer.peer == second_fingerprint),
+            "the retried erase removes the stale library pair"
+        );
+        drop(fresh);
+        drop(machine);
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    async fn pairing_notice_count(side: &BeaconSide, fp: &str) -> i64 {
+        side.engine
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE inbound_id = ?1",
+                crate::db::params![format!("peer-paired:{fp}")],
+            )
+            .await
+            .expect("read pairing notice count")
+            .first()
+            .expect("count row")
+            .get(0)
+            .expect("count")
+    }
+
+    #[tokio::test]
+    async fn forgetting_without_a_listener_erases_the_library_pair() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                second_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+        first
+            .engine
+            .status
+            .lock()
+            .unwrap_poison()
+            .stop_listener("the peer listener is not running");
+        assert!(first.engine.ready_machine().is_err());
+
+        let answer = first_api
+            .forget(&second_fingerprint.to_string())
+            .await
+            .expect("forget the peer without a listener");
+        assert!(answer.starts_with("Forgot Second"), "{answer}");
+        assert!(
+            store::peer_by_fingerprint(&first.engine.conn, &second_fingerprint.to_string())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let machine = first
+            .engine
+            .open_machine(None)
+            .await
+            .expect("open a fresh machine");
+        assert!(
+            !machine
+                .state()
+                .peers
+                .iter()
+                .any(|peer| peer.peer == second_fingerprint),
+            "the library pair was erased through the temporary machine"
+        );
+        assert_eq!(
+            machine.identity(),
+            first.machine.identity(),
+            "the machine identity is untouched"
+        );
+        drop(machine);
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    async fn a_live_pair_survives_a_library_storage_failure_during_forget_and_retries() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                second_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+        let fp = second_fingerprint.to_string();
+        first
+            .engine
+            .conn
+            .execute("ALTER TABLE peer_storage RENAME TO peer_storage_hidden", ())
+            .await
+            .expect("hide the library's storage");
+
+        let error = first_api
+            .forget(&fp)
+            .await
+            .expect_err("a library storage failure refuses the forget")
+            .to_string();
+        assert!(error.contains("could not forget Second"), "{error}");
+        assert!(
+            store::peer_by_fingerprint(&first.engine.conn, &fp)
+                .await
+                .expect("read peer row")
+                .is_some(),
+            "the product side stays for the retry"
+        );
+
+        first
+            .engine
+            .conn
+            .execute("ALTER TABLE peer_storage_hidden RENAME TO peer_storage", ())
+            .await
+            .expect("restore the library's storage");
+        let answer = first_api.forget(&fp).await.expect("retry forget");
+        assert!(answer.starts_with("Forgot Second"), "{answer}");
+        assert!(
+            store::peer_by_fingerprint(&first.engine.conn, &fp)
+                .await
+                .expect("read peer row")
+                .is_none()
+        );
+        let machine = first
+            .engine
+            .open_machine(None)
+            .await
+            .expect("open a fresh machine");
+        assert!(
+            !machine
+                .state()
+                .peers
+                .iter()
+                .any(|peer| peer.peer == second_fingerprint),
+            "the retry erased the library pair"
+        );
+        drop(machine);
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    async fn concurrent_forget_and_reconcile_never_resurrect_a_peer() {
+        let (
+            _beacon,
+            PairedSides {
+                first,
+                second,
+                first_api,
+                second_fingerprint,
+                ..
+            },
+        ) = running_paired_sides().await;
+        let fp = second_fingerprint.to_string();
+        first.engine.reconciled.lock().unwrap_poison().remove(&fp);
+        let machine = first.engine.ready_machine().expect("ready machine");
+        let (forgot, _) = tokio::join!(
+            first_api.forget(&fp),
+            first
+                .engine
+                .reconcile_peer(&machine, &second_fingerprint, true)
+        );
+        let forgot = forgot.expect("forget the peer");
+        assert!(forgot.starts_with("Forgot Second"), "{forgot}");
+        let _ = first
+            .engine
+            .reconcile_peer(&machine, &second_fingerprint, true)
+            .await;
+        assert!(
+            store::peer_by_fingerprint(&first.engine.conn, &fp)
+                .await
+                .expect("read peer row")
+                .is_none(),
+            "reconcile never recreates a forgotten peer's row"
+        );
+        assert_eq!(
+            pairing_notice_count(&first, &fp).await,
+            0,
+            "reconcile never recreates a forgotten peer's pairing notice"
+        );
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[tokio::test]
+    async fn forgetting_suppresses_delivery_failed_notices_for_queued_messages() {
+        let beacon = crate::peers::test_beacon::spawn();
+        let url = "http://127.0.0.1/beacon.json";
+        let PairedSides {
+            first,
+            second,
+            first_api,
+            second_fingerprint,
+            ..
+        } = pair_sides(&beacon, url).await;
+        let rule = crate::channels::marker_rule::MarkerRule::new(true, &[]);
+        let sent = first_api
+            .send(
+                &second_fingerprint.to_string(),
+                "queued before forget",
+                &rule,
+            )
+            .await
+            .expect("queue a message without a peer runner");
+        assert!(sent.contains("queued"), "{sent}");
+        let queued: i64 = first
+            .engine
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM peer_outgoing WHERE peer = ?1",
+                crate::db::params![second_fingerprint.to_string()],
+            )
+            .await
+            .expect("read outgoing rows")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(queued, 1);
+        // A pre-130 row has no peer recorded; its wire id still links it to this peer's queue.
+        let legacy_ref: String = first
+            .engine
+            .conn
+            .query(
+                "SELECT id FROM peer_outgoing WHERE peer = ?1",
+                crate::db::params![second_fingerprint.to_string()],
+            )
+            .await
+            .expect("read the queued row")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        first
+            .engine
+            .conn
+            .execute(
+                "UPDATE peer_outgoing SET peer = NULL WHERE id = ?1",
+                crate::db::params![legacy_ref.clone()],
+            )
+            .await
+            .expect("clear the recorded peer");
+        let legacy_dir = attachments::create_outgoing_dir(first.engine.storage_root(), &legacy_ref)
+            .expect("legacy outgoing dir");
+        std::fs::write(legacy_dir.join("file.txt"), b"legacy").expect("write legacy attachment");
+
+        let forgot = first_api
+            .forget(&second_fingerprint.to_string())
+            .await
+            .expect("forget the peer");
+        assert!(forgot.starts_with("Forgot "), "{forgot}");
+        let remaining: i64 = first
+            .engine
+            .conn
+            .query("SELECT COUNT(*) FROM peer_outgoing", ())
+            .await
+            .expect("read outgoing rows after forget")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(remaining, 0, "the legacy NULL-peer queued row is removed");
+        assert!(!legacy_dir.exists(), "its attachment folder is removed");
+        first
+            .engine
+            .bridge
+            .drain_outcomes()
+            .await
+            .expect("drain outcomes after forget");
+        let outcomes: i64 = first
+            .engine
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE inbound_id LIKE ?1",
+                crate::db::params![format!("peer-outcome:{second_fingerprint}:%")],
+            )
+            .await
+            .expect("read outcome notices")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            outcomes, 0,
+            "a forgotten peer's dropped queued message emits no failure notice"
+        );
+        let pending: i64 = first
+            .engine
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM peer_outcomes WHERE peer = ?1",
+                crate::db::params![second_fingerprint.to_string()],
+            )
+            .await
+            .expect("read outcome rows")
+            .first()
+            .unwrap()
+            .get(0)
+            .unwrap();
+        assert_eq!(pending, 0);
+        first.engine.shutdown_now();
+        second.engine.shutdown_now();
+    }
+
+    #[test]
+    fn an_uncommitted_forget_mark_is_rolled_back_on_drop() {
+        let fence = PeerFence::default();
+        let ticket = fence.begin_work();
+        let started = ticket.started();
+        {
+            let _mark = fence.mark_forgotten("aa");
+            assert!(fence.forgotten_since("aa", started));
+        }
+        assert!(!fence.forgotten_since("aa", started));
+        fence.mark_forgotten("aa").commit();
+        assert!(
+            fence.forgotten_since("aa", started),
+            "active work keeps the mark"
+        );
+        drop(ticket);
+        assert!(
+            !fence.forgotten_since("aa", started),
+            "the mark is pruned once no work older than it remains"
+        );
+    }
+
+    #[tokio::test]
+    async fn reconcile_retries_an_orphaned_cleanup_whose_peer_is_not_paired() {
+        let (engine, tmp) = test_engine().await;
+        let machine = engine
+            .open_machine(None)
+            .await
+            .expect("open the machine without a beacon");
+        engine.set_machine(
+            machine.clone(),
+            1,
+            "https://example.invalid/beacon.json",
+            false,
+        );
+        let product = "d1".repeat(32);
+        store::ensure_peer_row(&engine.conn, &product)
+            .await
+            .expect("insert peer row");
+        let reference = "outgoing-orphan";
+        store::insert_outgoing(&engine.conn, &product, reference, "hi", &[])
+            .await
+            .expect("insert outgoing");
+        let outgoing = attachments::create_outgoing_dir(engine.storage_root(), reference)
+            .expect("outgoing dir");
+        std::fs::write(outgoing.join("file.txt"), b"x").expect("write attachment");
+        store::mark_forget_cleanup(&engine.conn, &product, ForgetCleanup::Product)
+            .await
+            .expect("mark the orphaned product cleanup");
+
+        let erase = "d2".repeat(32);
+        store::ensure_peer_row(&engine.conn, &erase)
+            .await
+            .expect("insert peer row");
+        store::mark_forget_cleanup(&engine.conn, &erase, ForgetCleanup::ErasePair)
+            .await
+            .expect("mark the orphaned erase cleanup");
+
+        engine
+            .retry_orphan_cleanups(&machine, &HashSet::new())
+            .await;
+        assert!(
+            store::peer_by_fingerprint(&engine.conn, &product)
+                .await
+                .expect("read peer row")
+                .is_none(),
+            "the orphaned product cleanup removes its row"
+        );
+        assert!(!outgoing.exists());
+        assert!(
+            store::forget_cleanup(&engine.conn, &product)
+                .await
+                .expect("read cleanup marker")
+                .is_none()
+        );
+        assert!(
+            store::peer_by_fingerprint(&engine.conn, &erase)
+                .await
+                .expect("read peer row")
+                .is_none(),
+            "an orphaned erase cleanup converges on a library pair already gone"
+        );
+        assert!(
+            store::forget_cleanup(&engine.conn, &erase)
+                .await
+                .expect("read cleanup marker")
+                .is_none()
+        );
+        engine.shutdown_now();
+        drop(engine);
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_stale_cleanup_marker_cannot_purge_a_freshly_repaired_peer() {
+        let (engine, tmp) = test_engine().await;
+        let machine = engine
+            .open_machine(None)
+            .await
+            .expect("open the machine without a beacon");
+        engine.set_machine(
+            machine.clone(),
+            1,
+            "https://example.invalid/beacon.json",
+            false,
+        );
+        let fp = "d4".repeat(32);
+        store::mark_forget_cleanup(&engine.conn, &fp, ForgetCleanup::Product)
+            .await
+            .expect("mark the stale cleanup");
+        let guard = engine.fence().lock_forget_gate(&fp).await;
+        let runner = {
+            let engine = engine.clone();
+            let machine = machine.clone();
+            let fingerprint = Fingerprint::from_hex(&fp).expect("fingerprint");
+            tokio::spawn(async move {
+                engine.retry_pending_cleanup(&machine, &fingerprint).await;
+            })
+        };
+        tokio::task::yield_now().await;
+        store::clear_forget_cleanup(&engine.conn, &fp)
+            .await
+            .expect("clear the stale marker");
+        store::ensure_peer_row(&engine.conn, &fp)
+            .await
+            .expect("insert the fresh peer row");
+        store::update_peer(&engine.conn, &fp, Some("Fresh"), None)
+            .await
+            .expect("name the fresh peer");
+        drop(guard);
+        runner.await.expect("join the retry");
+
+        let row = store::peer_by_fingerprint(&engine.conn, &fp)
+            .await
+            .expect("read peer row")
+            .expect("the fresh peer row stays");
+        assert_eq!(row.name.as_deref(), Some("Fresh"));
+        engine.shutdown_now();
+        drop(engine);
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_stale_erase_marker_waits_for_a_fresh_pairing_ceremony() {
+        let (engine, tmp) = test_engine().await;
+        let machine = engine
+            .open_machine(None)
+            .await
+            .expect("open the machine without a beacon");
+        engine.set_machine(
+            machine.clone(),
+            1,
+            "https://example.invalid/beacon.json",
+            false,
+        );
+        let fp = "d5".repeat(32);
+        store::ensure_peer_row(&engine.conn, &fp)
+            .await
+            .expect("insert peer row");
+        store::mark_forget_cleanup(&engine.conn, &fp, ForgetCleanup::ErasePair)
+            .await
+            .expect("mark the stale erase");
+        let ticket = engine.fence().begin_work();
+        let session = engine.fence().pairing_session(ticket.started());
+        engine.fence().track_pairing_peer(session.id(), &fp);
+        let fingerprint = Fingerprint::from_hex(&fp).expect("fingerprint");
+        engine.retry_pending_cleanup(&machine, &fingerprint).await;
+        assert_eq!(
+            store::forget_cleanup(&engine.conn, &fp)
+                .await
+                .expect("read cleanup marker"),
+            Some(ForgetCleanup::ErasePair),
+            "the erase waits for the in-flight pairing"
+        );
+        assert!(
+            store::peer_by_fingerprint(&engine.conn, &fp)
+                .await
+                .expect("read peer row")
+                .is_some(),
+            "the fresh pairing's row is not purged"
+        );
+        engine.mark_leftover_cleanup(&fp).await;
+        assert_eq!(
+            store::forget_cleanup(&engine.conn, &fp)
+                .await
+                .expect("read cleanup marker"),
+            Some(ForgetCleanup::Product),
+            "a fresh pair downgrades the stale erase to product cleanup"
+        );
+        drop(session);
+        drop(ticket);
+        engine.shutdown_now();
+        drop(engine);
+        drop(tmp);
+    }
+
+    #[tokio::test]
+    async fn a_temporary_machine_holds_the_open_lock_and_leaves_the_live_attachment_state() {
+        let (engine, tmp) = test_engine().await;
+        engine
+            .status
+            .lock()
+            .unwrap_poison()
+            .incoming_attachments_error = Some("the listener's reason".to_string());
+        let machine = engine
+            .local_machine()
+            .await
+            .expect("open a temporary machine");
+        assert!(matches!(&machine, LocalMachine::Temporary(_)));
+        assert!(
+            engine.machine_open.try_lock().is_err(),
+            "a temporary machine holds the machine-open lock until it is dropped"
+        );
+        assert_eq!(
+            engine.incoming_attachments_unavailable().as_deref(),
+            Some("the listener's reason"),
+            "a temporary open leaves the live attachment state alone"
+        );
+        drop(machine);
+        assert!(
+            engine.machine_open.try_lock().is_ok(),
+            "dropping the temporary machine releases the machine-open lock"
+        );
+        engine.shutdown_now();
+        drop(engine);
+        drop(tmp);
     }
 }

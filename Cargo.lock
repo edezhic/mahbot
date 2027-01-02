@@ -4114,9 +4114,9 @@ dependencies = [
 
 [[package]]
 name = "mahbot-peers"
-version = "0.2.0"
+version = "0.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "21b45a2e5ac1cbdebcb588d2f2f52f1e8f15bb3546303bee535da688a81e6395"
+checksum = "76a5f31f9d496b06cf38e90f00d7c4116df8190f9c9b656460cba823d209d912"
 dependencies = [
  "aws-lc-rs",
  "libc",

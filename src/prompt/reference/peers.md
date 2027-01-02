@@ -43,6 +43,9 @@ with `_` written `-` in the operation and field flags (`mahbot peers describe --
   messages and attachments. `right` may be omitted; the only value is `messaging`.
 - `revoke` (fields: `peer`, `right` optional) — revoke the messaging right: the peer can no
   longer send messages or attachments to this machine; granting it again re-allows them.
+- `forget` (field: `peer`) — permanently remove a paired peer and all its records on this machine; the other side is not notified.
+
+`forget` removes the pair and everything this machine kept for it: its local name and description, the messaging right, queued messages and their attachment copies, attachment files already delivered from that peer, and its delivery bookkeeping. It is permanent and one-sided — the other peer is not notified and keeps its own record. The conversation history with that peer stays in the transcript, and this machine's identity and other pairs are untouched. Pairing with the same peer again starts from a clean slate: new name, new description, and the messaging right granted again at pairing.
 
 ## Sending
 

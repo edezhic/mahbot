@@ -25,9 +25,9 @@ use mahbot_peers::peer::{
     MessageOutcomeReason, MessageProvider, Moment, Outcomes, Storage, StorageError, Timestamp,
 };
 
-use crate::db::Connection;
-
+use super::engine::PeerFence;
 use super::{Wake, attachments, inbound, store};
+use crate::db::Connection;
 
 const BLOB_VERSION: u8 = 1;
 const NONCE_LEN: usize = 12;
@@ -81,6 +81,10 @@ enum Request {
     DrainOutcomes {
         reply: Reply<std::result::Result<Vec<String>, String>>,
     },
+    PurgePeer {
+        peer: String,
+        reply: Reply<()>,
+    },
 }
 
 /// The handle every library callback holds: the worker's request channel.
@@ -89,9 +93,20 @@ pub(crate) struct PeersBridge {
 }
 
 impl PeersBridge {
-    /// Start the dedicated worker thread over `conn`, sealing records under `root`'s peer key, and
-    /// the ordered preparation lane on the service runtime.
+    /// Start the test worker with its own fence.
+    #[cfg(test)]
     pub(crate) fn spawn(conn: Connection, root: PathBuf, wake: Wake) -> Result<Arc<Self>> {
+        Self::spawn_with_fence(conn, root, wake, Arc::new(PeerFence::default()))
+    }
+
+    /// Start the worker over `conn` with a caller-supplied fence, so boot-time recovery and the
+    /// service share one fence.
+    pub(crate) fn spawn_with_fence(
+        conn: Connection,
+        root: PathBuf,
+        wake: Wake,
+        fence: Arc<PeerFence>,
+    ) -> Result<Arc<Self>> {
         let runtime = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -99,18 +114,20 @@ impl PeersBridge {
                 anyhow::anyhow!("starting the peers storage worker runtime failed: {error}")
             })?;
         let (requests, receiver) = std_mpsc::channel::<Request>();
+        let queue_fence = fence.clone();
+        let worker_fence = fence;
         let (prepare, prepare_queue) =
             tokio::sync::mpsc::unbounded_channel::<inbound::PendingInbound>();
         let queue_conn = conn.clone();
         let queue_wake = wake.clone();
         wake.handle().spawn(async move {
-            inbound::run_prepare_queue(queue_conn, prepare_queue, queue_wake).await;
+            inbound::run_prepare_queue(queue_conn, prepare_queue, queue_wake, queue_fence).await;
         });
         let worker_prepare = prepare.clone();
         std::thread::Builder::new()
             .name("mahbot-peers-store".to_string())
             .spawn(move || {
-                let mut worker = Worker::new(conn, root, wake, worker_prepare);
+                let mut worker = Worker::new(conn, root, wake, worker_prepare, worker_fence);
                 for request in receiver {
                     let handled = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         worker.handle(request, &runtime);
@@ -124,6 +141,17 @@ impl PeersBridge {
                 anyhow::anyhow!("starting the peers storage worker failed: {error}")
             })?;
         Ok(Arc::new(Self { requests }))
+    }
+
+    /// Drop the worker's held outcomes for `peer` (called after the library forget succeeded).
+    pub(crate) fn purge_peer(&self, peer: &str) {
+        self.call(
+            |reply| Request::PurgePeer {
+                peer: peer.to_string(),
+                reply,
+            },
+            || {},
+        );
     }
 
     /// Queue one request and wait for its reply. Every request is idempotent, so when the worker
@@ -371,6 +399,8 @@ struct Worker {
     prepare: tokio::sync::mpsc::UnboundedSender<inbound::PendingInbound>,
     /// Outcomes the database could not take yet; kept here until a later drain records them.
     held_outcomes: Vec<store::PendingOutcome>,
+    /// The shared per-peer forget fence.
+    fence: Arc<PeerFence>,
 }
 
 impl Worker {
@@ -379,6 +409,7 @@ impl Worker {
         root: PathBuf,
         wake: Wake,
         prepare: tokio::sync::mpsc::UnboundedSender<inbound::PendingInbound>,
+        fence: Arc<PeerFence>,
     ) -> Self {
         Self {
             conn,
@@ -387,6 +418,7 @@ impl Worker {
             wake,
             prepare,
             held_outcomes: Vec::new(),
+            fence,
         }
     }
 
@@ -460,7 +492,15 @@ impl Worker {
                     text,
                     attachments,
                     metadata.as_deref(),
+                    &self.fence,
                 )) {
+                    Ok(inbound::Accepted::UnknownPeer) => {
+                        tracing::info!(
+                            peer = %sender,
+                            "refused an incoming peer message from an unknown or forgotten peer"
+                        );
+                        let _ = reply.send(false);
+                    }
                     Ok(inbound::Accepted::Duplicate) => {
                         let _ = reply.send(true);
                     }
@@ -473,7 +513,9 @@ impl Worker {
                                  without enrichment"
                             );
                             runtime.block_on(inbound::settle_pending_plain(
-                                &self.conn, error.0, &self.wake,
+                                &self.conn,
+                                error.0.content,
+                                &self.wake,
                             ));
                         }
                         let _ = reply.send(true);
@@ -491,56 +533,50 @@ impl Worker {
                 reason,
                 reply,
             } => {
-                self.handle_outcome(peer, wire_id, reference, reason.as_str(), runtime);
+                self.handle_outcome(peer, wire_id, reference, reason, runtime);
                 let _ = reply.send(());
             }
             Request::DrainOutcomes { reply } => {
                 let _ = reply.send(self.flush_outcomes(runtime));
             }
+            Request::PurgePeer { peer, reply } => {
+                self.held_outcomes.retain(|outcome| outcome.peer != peer);
+                let _ = reply.send(());
+            }
         }
     }
 
-    /// Record one terminal outcome, then settle every queued one. An outcome the database
-    /// cannot take now is held in memory and offered again on the next drain.
+    /// Hold one terminal outcome, then settle every held and queued one. An outcome the database
+    /// cannot take now stays held for the next drain.
     fn handle_outcome(
         &mut self,
         peer: String,
         wire_id: String,
         reference: String,
-        reason: &str,
+        reason: MessageOutcomeReason,
         runtime: &tokio::runtime::Runtime,
     ) {
-        let outcome = store::PendingOutcome {
-            peer,
-            wire_id,
-            reference,
-            reason: reason.to_string(),
-        };
-        match runtime.block_on(store::enqueue_outcome(
-            &self.conn,
-            &outcome.peer,
-            &outcome.wire_id,
-            &outcome.reference,
-            &outcome.reason,
-        )) {
-            Ok(()) => match self.flush_outcomes(runtime) {
-                Ok(wakes) => self.wake.wake_all(wakes),
-                Err(error) => tracing::warn!(
-                    peer = %outcome.peer,
-                    error = %error,
-                    "a recorded peer message outcome could not be settled yet; it stays queued \
-                     for the next drain"
-                ),
+        if matches!(reason, MessageOutcomeReason::Forgotten) {
+            // A forgotten pair's dropped messages are a deliberate owner removal: never record them
+            // or emit a delivery-failed notice, even if the library forget later fails and the peer
+            // row is still there when a drain runs.
+            return;
+        }
+        hold_outcome(
+            &mut self.held_outcomes,
+            store::PendingOutcome {
+                peer,
+                wire_id,
+                reference,
+                reason: reason.as_str().to_string(),
             },
-            Err(error) => {
-                tracing::warn!(
-                    peer = %outcome.peer,
-                    error = %error,
-                    "a peer message outcome could not be recorded yet; it is held for the next \
-                     drain"
-                );
-                hold_outcome(&mut self.held_outcomes, outcome);
-            }
+        );
+        match self.flush_outcomes(runtime) {
+            Ok(wakes) => self.wake.wake_all(wakes),
+            Err(error) => tracing::warn!(
+                error = %error,
+                "settling a peer message outcome failed; it stays queued for the next drain"
+            ),
         }
     }
 
@@ -552,6 +588,27 @@ impl Worker {
     ) -> std::result::Result<Vec<String>, String> {
         let mut still_held = Vec::new();
         for outcome in self.held_outcomes.drain(..) {
+            // A peer whose forget gate is held is being forgotten: hold its outcomes and settle
+            // nothing for it until the forget finishes.
+            let Ok(_forget) = self.fence.gate(&outcome.peer).try_lock_owned() else {
+                hold_outcome(&mut still_held, outcome);
+                continue;
+            };
+            let paired = match runtime.block_on(peer_still_paired(&self.conn, &outcome.peer)) {
+                Ok(paired) => paired,
+                Err(error) => {
+                    tracing::warn!(
+                        peer = %outcome.peer,
+                        error = %error,
+                        "a held peer message outcome could not be checked yet; it stays held"
+                    );
+                    hold_outcome(&mut still_held, outcome);
+                    continue;
+                }
+            };
+            if !paired {
+                continue;
+            }
             let recorded = runtime.block_on(store::enqueue_outcome(
                 &self.conn,
                 &outcome.peer,
@@ -570,7 +627,7 @@ impl Worker {
         }
         self.held_outcomes = still_held;
         runtime
-            .block_on(settle_queued_outcomes(&self.conn, &self.root))
+            .block_on(settle_queued_outcomes(&self.conn, &self.root, &self.fence))
             .map_err(|error| error.to_string())
     }
 
@@ -582,6 +639,17 @@ impl Worker {
         self.key = Some(key);
         Ok(key)
     }
+}
+
+/// Whether a peer still has its paired product row and no pending forget cleanup. The caller
+/// holds the peer's forget gate so a forget cannot start between this check and the outcome being
+/// recorded or settled. A late callback for a peer that was forgotten must not recreate
+/// bookkeeping or a notice.
+async fn peer_still_paired(conn: &Connection, peer: &str) -> Result<bool> {
+    if store::forget_cleanup(conn, peer).await?.is_some() {
+        return Ok(false);
+    }
+    Ok(store::peer_by_fingerprint(conn, peer).await?.is_some())
 }
 
 /// Keep an outcome the database refused, deduplicated by `(peer, wire_id)` and capped so a
@@ -606,10 +674,24 @@ fn hold_outcome(held: &mut Vec<store::PendingOutcome>, outcome: store::PendingOu
 }
 
 /// Deliver every queued terminal outcome: settle its outgoing row and deduplicated owner notice.
-/// Returns the conversations to wake; a failed row stays queued for the next pass.
-async fn settle_queued_outcomes(conn: &Connection, root: &Path) -> Result<Vec<String>> {
+/// Returns the conversations to wake; a failed row stays queued for the next pass. Each peer's
+/// forget gate is held across the check and commit, so a concurrent forget can never race a
+/// notice into existence for the peer it is forgetting.
+async fn settle_queued_outcomes(
+    conn: &Connection,
+    root: &Path,
+    fence: &PeerFence,
+) -> Result<Vec<String>> {
     let mut wakes = Vec::new();
     for outcome in store::pending_outcomes(conn).await? {
+        let Ok(_forget) = fence.gate(&outcome.peer).try_lock_owned() else {
+            continue;
+        };
+        if !peer_still_paired(conn, &outcome.peer).await? {
+            store::delete_outcome(conn, &outcome.peer, &outcome.wire_id).await?;
+            attachments::remove_outgoing_dir(root, &outcome.reference);
+            continue;
+        }
         let content = outcome_notice_content(conn, &outcome).await?;
         let inbound_id = format!("peer-outcome:{}:{}", outcome.peer, outcome.wire_id);
         if let Some(conversation) =
@@ -945,6 +1027,12 @@ mod tests {
             .expect("spawn bridge");
         let fp = "aa".repeat(32);
         let other = "cc".repeat(32);
+        store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
+        store::ensure_peer_row(&store.conn, &other)
+            .await
+            .expect("ensure other peer row");
         assert!(
             request_delivery(&bridge, &fp, "wire-1", "hello owner", Vec::new(), None),
             "first delivery is accepted"
@@ -1013,13 +1101,16 @@ mod tests {
             .await
             .expect("open peers store");
         let fp = "bb".repeat(32);
-        store::insert_outgoing(&store.conn, "ref-1", "hi peer", &[])
+        store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
+        store::insert_outgoing(&store.conn, &fp, "ref-1", "hi peer", &[])
             .await
             .expect("insert outgoing");
         store::enqueue_outcome(&store.conn, &fp, "wire-2", "ref-1", "rights")
             .await
             .expect("queue outcome");
-        let first = settle_queued_outcomes(&store.conn, tmp.path())
+        let first = settle_queued_outcomes(&store.conn, tmp.path(), &PeerFence::default())
             .await
             .expect("drain");
         assert_eq!(
@@ -1030,7 +1121,7 @@ mod tests {
         store::enqueue_outcome(&store.conn, &fp, "wire-2", "ref-1", "rights")
             .await
             .expect("repeat outcome");
-        let second = settle_queued_outcomes(&store.conn, tmp.path())
+        let second = settle_queued_outcomes(&store.conn, tmp.path(), &PeerFence::default())
             .await
             .expect("repeat drain");
         assert!(second.is_empty(), "the notice is deduplicated");
@@ -1069,13 +1160,16 @@ mod tests {
             .await
             .expect("open peers store");
         let fp = "ee".repeat(32);
-        store::insert_outgoing(&store.conn, "ref-att", "with photo", &[])
+        store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
+        store::insert_outgoing(&store.conn, &fp, "ref-att", "with photo", &[])
             .await
             .expect("insert outgoing");
         store::enqueue_outcome(&store.conn, &fp, "wire-att", "ref-att", "attachment")
             .await
             .expect("queue outcome");
-        let _ = settle_queued_outcomes(&store.conn, tmp.path())
+        let _ = settle_queued_outcomes(&store.conn, tmp.path(), &PeerFence::default())
             .await
             .expect("drain");
         let notices = store
@@ -1116,6 +1210,9 @@ mod tests {
         let bridge = PeersBridge::spawn(store.conn.clone(), tmp.path().join("root"), wake)
             .expect("spawn bridge");
         let fp = "dd".repeat(32);
+        store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("ensure peer row");
         let metadata = attachments::kinds_metadata(&[
             crate::channels::MediaMarkerKind::Image,
             crate::channels::MediaMarkerKind::File,
@@ -1219,6 +1316,7 @@ mod tests {
             .expect("copy attachment");
         store::insert_outgoing(
             &store.conn,
+            &"ff".repeat(32),
             "ref-restart",
             "with photo",
             &[(saved.to_string_lossy().into_owned(), MediaMarkerKind::Image)],
@@ -1248,5 +1346,143 @@ mod tests {
         assert!(saved.is_file(), "the durable attachment copy still exists");
         drop(bridge);
         drop(reopened);
+    }
+
+    #[tokio::test]
+    async fn a_late_outcome_for_a_forgotten_peer_creates_no_bookkeeping_or_notice() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::peers::store::PeersStore::open(tmp.path())
+            .await
+            .expect("open peers store");
+        let fp = "ab".repeat(32);
+        let (wake, _recorded) = crate::peers::recording_wake();
+        let bridge = PeersBridge::spawn(store.conn.clone(), tmp.path().to_path_buf(), wake)
+            .expect("spawn bridge");
+        bridge.outcome(
+            &fp,
+            "wire-late",
+            "ref-late",
+            MessageOutcomeReason::Forgotten,
+        );
+        bridge.drain_outcomes().await.expect("drain late outcome");
+        let outcomes: i64 = store
+            .conn
+            .query("SELECT COUNT(*) FROM peer_outcomes", ())
+            .await
+            .expect("count outcomes")[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(
+            outcomes, 0,
+            "no outcome row is recreated for an unknown peer"
+        );
+        let notices: i64 = store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE inbound_id LIKE 'peer-outcome:%'",
+                (),
+            )
+            .await
+            .expect("count notices")[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(notices, 0, "no notice mentions the forgotten peer");
+        drop(bridge);
+    }
+
+    #[tokio::test]
+    async fn forgotten_and_orphan_outcomes_leave_no_rows_and_no_notices() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let store = crate::peers::store::PeersStore::open(tmp.path())
+            .await
+            .expect("open peers store");
+        let fp = "ac".repeat(32);
+        store::ensure_peer_row(&store.conn, &fp)
+            .await
+            .expect("insert a peer row");
+        let (wake, _recorded) = crate::peers::recording_wake();
+        let bridge = PeersBridge::spawn(store.conn.clone(), tmp.path().to_path_buf(), wake)
+            .expect("spawn bridge");
+
+        // A forgotten message's outcome is never a delivery-failed notice, even while the peer row
+        // still exists (as it can after a failed library forget).
+        bridge.outcome(
+            &fp,
+            "wire-dropped",
+            "ref-dropped",
+            MessageOutcomeReason::Forgotten,
+        );
+        bridge.drain_outcomes().await.expect("drain the outcome");
+
+        // An outcome row whose peer row is gone is removed instead of being re-read forever.
+        let orphan = "ad".repeat(32);
+        store::ensure_peer_row(&store.conn, &orphan)
+            .await
+            .expect("insert the orphan's peer row");
+        store::enqueue_outcome(&store.conn, &orphan, "wire-orphan", "ref-orphan", "rights")
+            .await
+            .expect("enqueue an outcome");
+        let orphan_dir =
+            attachments::create_outgoing_dir(tmp.path(), "ref-orphan").expect("outgoing dir");
+        std::fs::write(orphan_dir.join("file.txt"), b"orphan").expect("write orphan file");
+        store
+            .conn
+            .execute(
+                "DELETE FROM peers WHERE fingerprint = ?1",
+                crate::db::params![orphan],
+            )
+            .await
+            .expect("remove the peer row");
+        bridge.drain_outcomes().await.expect("drain the orphan");
+        bridge.drain_outcomes().await.expect("drain again");
+
+        // A peer with a pending forget cleanup marker is treated as forgotten even while its
+        // product row still waits for a retried cleanup.
+        let marked = "af".repeat(32);
+        store::ensure_peer_row(&store.conn, &marked)
+            .await
+            .expect("insert the marked peer's row");
+        store::enqueue_outcome(&store.conn, &marked, "wire-marked", "ref-marked", "rights")
+            .await
+            .expect("enqueue the marked peer's outcome");
+        let marked_dir =
+            attachments::create_outgoing_dir(tmp.path(), "ref-marked").expect("outgoing dir");
+        std::fs::write(marked_dir.join("file.txt"), b"marked").expect("write marked file");
+        store::mark_forget_cleanup(&store.conn, &marked, store::ForgetCleanup::Product)
+            .await
+            .expect("record the cleanup marker");
+        bridge
+            .drain_outcomes()
+            .await
+            .expect("drain the marked outcome");
+        assert!(
+            !marked_dir.exists(),
+            "an outcome of a forgotten peer removes its outgoing directory"
+        );
+
+        let outcomes: i64 = store
+            .conn
+            .query("SELECT COUNT(*) FROM peer_outcomes", ())
+            .await
+            .expect("count outcomes")[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(outcomes, 0, "no outcome row survives");
+        let notices: i64 = store
+            .conn
+            .query(
+                "SELECT COUNT(*) FROM messages WHERE inbound_id LIKE 'peer-outcome:%'",
+                (),
+            )
+            .await
+            .expect("count notices")[0]
+            .get(0)
+            .unwrap();
+        assert_eq!(notices, 0, "no notice mentions a forgotten peer");
+        assert!(
+            !orphan_dir.exists(),
+            "an orphan outcome removes its outgoing attachment directory"
+        );
+        drop(bridge);
     }
 }

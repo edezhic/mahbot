@@ -18,7 +18,8 @@ use crate::util::with_block_in_place;
 
 use super::MESSAGING_RIGHT;
 use super::attachments;
-use super::engine::{self, PeersEngine};
+use super::engine::{self, ForgetGate, PeersEngine};
+use super::forget::{self, ForgetOutcome};
 use super::pairing;
 use super::rights::{self, MessagingRightState};
 use super::store::{self, PeerRow};
@@ -138,6 +139,13 @@ impl Api {
             bail!("give a name or a description to set for the peer");
         }
         let row = store::resolve_peer(&self.conn, peer).await?;
+        let (row, _gate) = match &self.engine {
+            Some(engine) => {
+                let (row, guard) = self.lock_peer(peer, row, engine).await?;
+                (row, Some(guard))
+            }
+            None => (row, None),
+        };
         let updated = store::update_peer(&self.conn, &row.fingerprint, name, description).await?;
         Ok(format!(
             "Peer {} is now: name {}; description: {}",
@@ -151,8 +159,9 @@ impl Api {
     pub(crate) async fn grant(&self, peer: &str, right: Option<&str>) -> Result<String> {
         rights::validate_right_selector(right)?;
         let row = store::resolve_peer(&self.conn, peer).await?;
-        let fingerprint = parse_fingerprint(&row)?;
         let engine = self.require_engine()?;
+        let (row, _gate) = self.lock_peer(peer, row, &engine).await?;
+        let fingerprint = parse_fingerprint(&row)?;
         engine
             .with_machine(move |machine| {
                 let pair_rights = machine.rights();
@@ -171,8 +180,9 @@ impl Api {
     pub(crate) async fn revoke(&self, peer: &str, right: Option<&str>) -> Result<String> {
         rights::validate_right_selector(right)?;
         let row = store::resolve_peer(&self.conn, peer).await?;
-        let fingerprint = parse_fingerprint(&row)?;
         let engine = self.require_engine()?;
+        let (row, _gate) = self.lock_peer(peer, row, &engine).await?;
+        let fingerprint = parse_fingerprint(&row)?;
         let was_live = engine
             .with_machine(move |machine| {
                 let pair_rights = machine.rights();
@@ -201,6 +211,25 @@ impl Api {
         }
     }
 
+    /// Forget a paired peer: remove the pair and its stored records on this machine. The other
+    /// side is not notified, and pairing again later starts fresh.
+    pub(crate) async fn forget(&self, peer: &str) -> Result<String> {
+        let row = store::resolve_peer(&self.conn, peer).await?;
+        let engine = self.require_engine()?;
+        let (row, gate) = self.lock_peer(peer, row, &engine).await?;
+        let fingerprint = parse_fingerprint(&row)?;
+        let display = row.display();
+        match forget::forget_peer(&engine, &fingerprint, gate).await {
+            ForgetOutcome::Forgotten => Ok(format!(
+                "Forgot {display} — the pair and its stored records on this machine are gone. The \
+                 other side is not notified; pairing again later starts fresh."
+            )),
+            ForgetOutcome::StorageFailure => Err(anyhow!(
+                "could not forget {display} — storage failure; try `forget` again."
+            )),
+        }
+    }
+
     /// Update the product-side mirror of the messaging right after the library already changed
     /// it: a failed mirror write is logged, not reported as failure of the already-applied change.
     async fn update_messaging_mirror(&self, row: &PeerRow, messaging: bool, change: &str) {
@@ -216,6 +245,25 @@ impl Api {
         }
     }
 
+    /// Lock one peer's forget gate, then re-read its row under the gate so a forget or re-pair
+    /// that completed while waiting is observed instead of acting on a stale row. Re-resolving
+    /// the selector only happens if the row disappeared while waiting.
+    async fn lock_peer(
+        &self,
+        selector: &str,
+        mut row: PeerRow,
+        engine: &Arc<PeersEngine>,
+    ) -> Result<(PeerRow, ForgetGate)> {
+        loop {
+            let gate = engine.fence().lock_forget_gate(&row.fingerprint).await;
+            if let Some(current) = store::peer_by_fingerprint(&self.conn, &row.fingerprint).await? {
+                return Ok((current, gate));
+            }
+            drop(gate);
+            row = store::resolve_peer(&self.conn, selector).await?;
+        }
+    }
+
     /// Send a text message and any media-marker attachments to a paired peer; success means
     /// queued for delivery.
     pub(crate) async fn send(
@@ -228,9 +276,10 @@ impl Api {
             bail!("the message text is empty");
         }
         let row = store::resolve_peer(&self.conn, peer).await?;
+        let engine = self.require_engine()?;
+        let (row, _gate) = self.lock_peer(peer, row, &engine).await?;
         let peer_display = row.display();
         let fingerprint = parse_fingerprint(&row)?;
-        let engine = self.require_engine()?;
         let machine = engine.ready_machine()?;
         let incoming_attachments_error = engine.incoming_attachments_unavailable();
         let reference = format!("{:032x}", rand::random::<u128>());
@@ -269,8 +318,14 @@ impl Api {
             .iter()
             .map(|(path, kind)| (path.to_string_lossy().into_owned(), *kind))
             .collect();
-        if let Err(error) =
-            store::insert_outgoing(&self.conn, &reference, &cleaned_text, &stored).await
+        if let Err(error) = store::insert_outgoing(
+            &self.conn,
+            &row.fingerprint,
+            &reference,
+            &cleaned_text,
+            &stored,
+        )
+        .await
         {
             attachments::remove_outgoing_dir(&root, &reference);
             return Err(refused_error(format!("{error:#}"), &refusals));

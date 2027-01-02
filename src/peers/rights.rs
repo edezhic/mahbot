@@ -4,7 +4,8 @@
 use anyhow::{Result, anyhow, bail};
 use mahbot_peers::identity::Fingerprint;
 use mahbot_peers::peer::{
-    Binding, Label, Machine, Operation, Pair, PersonName, Right, RightName, Rights, RightsConfig,
+    Binding, Label, Machine, Operation, Pair, PersonName, Refusal, Right, RightName, Rights,
+    RightsConfig, RightsError,
 };
 
 use super::{MESSAGING_RIGHT, PAIR_BINDING_LABEL};
@@ -54,6 +55,15 @@ pub(crate) fn withdraw_messaging_right(rights: &Rights, pair: &Pair) -> Result<(
         .withdraw(pair, right, by)
         .map(|_| ())
         .map_err(|error| anyhow!("revoking the messaging right failed: {error}"))
+}
+
+/// Erase the library's records for one peer. A peer the library already holds nothing for is the
+/// convergence case of a retried forget, so it succeeds too.
+pub(crate) fn forget_pair(rights: &Rights, peer: &Fingerprint) -> Result<()> {
+    match rights.forget(peer) {
+        Ok(()) | Err(RightsError::Refused(Refusal::NotPaired)) => Ok(()),
+        Err(error) => Err(anyhow!("{error}")),
+    }
 }
 
 /// The rights declaration: the one right, guarding both received messages and their attachments.

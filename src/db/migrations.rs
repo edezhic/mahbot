@@ -71,8 +71,9 @@
 //!   (`peer_storage`, `peers`, `peer_outgoing`, `peer_outcomes`, `peer_attempts`); `127` adds
 //!   `peer_outgoing.attachments`, the JSON of a queued message's durable attachment paths and kinds;
 //!   `128` defuses markers in peer messages stored before ingress defusing; `129` indexes the
-//!   account/workspace lookups of a guest's own tasks on `conversations` and `messages`. Next id:
-//!   `130`.
+//!   account/workspace lookups of a guest's own tasks on `conversations` and `messages`; `130` adds
+//!   `peer_outgoing.peer`, the peer each queued outbound message belongs to; `131` adds
+//!   `peer_forget_cleanup`, the forget cleanup each peer still owes across restarts. Next id: `132`.
 //!
 //! Retired, and never to be reused: the 0.4.2→0.5.x chain (`1`–`23`, with its named `00x_*` and
 //! `consolidate_*` entries); `25`, `27`–`68`, `70`–`78` (the collapse to the current-shape
@@ -757,6 +758,14 @@ CREATE TABLE IF NOT EXISTS peer_attempts (
     last_at TEXT NOT NULL
 );";
 
+/// Entry `131`: the product-side cleanup a forgotten peer still owes, kept durably so a failed
+/// stale-pair erase or interrupted product cleanup is retried after a restart and the forgotten
+/// peer is never reconciled back into existence.
+const PEER_FORGET_CLEANUP_TABLE: &str = "CREATE TABLE IF NOT EXISTS peer_forget_cleanup (
+    fingerprint TEXT PRIMARY KEY NOT NULL,
+    cleanup     TEXT NOT NULL
+);";
+
 /// The delivery position for the trace file's panic and crash records: its own rows in the logs
 /// store, so clearing the issues view cannot move them. `key` is `position` or `anchor` (the
 /// file's head, so a rewrite is a reset).
@@ -1154,6 +1163,16 @@ pub(crate) const MIGRATIONS: &[Migration] = &[
         target: TargetDb::Core,
         body: MigrationBody::Sql(ACCOUNT_WORKSPACE_INDEXES),
     },
+    Migration {
+        id: "130",
+        target: TargetDb::Core,
+        body: MigrationBody::Rust(add_peer_outgoing_peer),
+    },
+    Migration {
+        id: "131",
+        target: TargetDb::Core,
+        body: MigrationBody::Sql(PEER_FORGET_CLEANUP_TABLE),
+    },
 ];
 
 /// Apply the catalog to `conn` for one physical database. Each SQL entry's schema change and
@@ -1373,6 +1392,12 @@ const ACCOUNT_WORKSPACE_INDEXES: &str =
     "CREATE INDEX IF NOT EXISTS idx_conversations_account_workspace \
 ON conversations(account, workspace);
 CREATE INDEX IF NOT EXISTS idx_messages_account_workspace ON messages(account, workspace);";
+
+/// Entry `130`: the peer a queued outgoing message belongs to, so forgetting a peer drops its
+/// queued rows; NULL on legacy rows.
+fn add_peer_outgoing_peer(conn: &Connection) -> BoxFuture<'_, anyhow::Result<()>> {
+    Box::pin(add_column_if_missing(conn, "peer_outgoing", "peer", "TEXT"))
+}
 
 /// Entry `128`: markers in peer messages stored before ingress defusing are broken in place in
 /// `messages.text` and the untrusted parts of `messages.work`, so no surface reads them as
@@ -6633,6 +6658,7 @@ mod tests {
             ],
         ),
         ("peer_attempts", &["peer", "last_at"]),
+        ("peer_forget_cleanup", &["fingerprint", "cleanup"]),
         (
             "peer_outgoing",
             &[
@@ -6643,6 +6669,7 @@ mod tests {
                 "created_at",
                 "settled_at",
                 "attachments",
+                "peer",
             ],
         ),
         (
@@ -6793,8 +6820,8 @@ mod tests {
             [
                 "100", "102", "103", "104", "106", "107", "108", "109", "110", "111", "115", "116",
                 "117", "118", "119", "120", "121", "122", "123", "124", "125", "126", "127", "128",
-                "129", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89", "91", "92",
-                "93", "94", "95", "96", "97", "98", "99"
+                "129", "130", "131", "24", "79", "80", "81", "82", "83", "85", "87", "88", "89",
+                "91", "92", "93", "94", "95", "96", "97", "98", "99"
             ]
             .map(String::from),
             "fresh core applies the baseline and every upgrade entry exactly, with the retired \

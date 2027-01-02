@@ -83,18 +83,26 @@ fn ensure_peers_dir(root: &Path) -> anyhow::Result<()> {
 
 /// Remove one queued message's durable attachment directory, best-effort.
 pub(crate) fn remove_outgoing_dir(root: &Path, reference: &str) {
-    if !is_plain_component(reference) {
-        return;
-    }
-    let dir = outgoing_path(root, reference);
-    if let Err(error) = std::fs::remove_dir_all(&dir)
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
+    if let Err(error) = try_remove_outgoing_dir(root, reference) {
         tracing::debug!(
             reference,
             error = %error,
             "removing an outgoing peer attachment directory failed"
         );
+    }
+}
+
+/// Remove one queued message's durable attachment directory, reporting real failures (an absent
+/// directory is already removed).
+pub(crate) fn try_remove_outgoing_dir(root: &Path, reference: &str) -> std::io::Result<()> {
+    if !is_plain_component(reference) {
+        return Ok(());
+    }
+    let dir = outgoing_path(root, reference);
+    match std::fs::remove_dir_all(&dir) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
     }
 }
 

@@ -76,9 +76,9 @@ Usage:
   mahbot peers <operation> [flags]
                          Pair with another owner's MahBot instance and message its
                          assistant — invite, accept, confirm, decline, unlock, list,
-                         describe, grant or revoke the messaging right, send messages, and show
-                         or change the beacon address; 'mahbot peers reference' lists
-                         every action and field
+                         describe, grant or revoke the messaging right, forget a peer,
+                         send messages, and show or change the beacon address;
+                         'mahbot peers reference' lists every action and field
   mahbot edit <operation> [flags]
                          Write plain text and produce a document with the RUNNING
                          product's edit tool — create, replace, fill a template,
@@ -1332,7 +1332,8 @@ pub(crate) const FAMILIES: &[Family] = &[
         reference: Some("reference/peers.md"),
         purpose: "Pair with another owner's MahBot instance and message its assistant — \
          invite, accept, confirm, decline, unlock, list, describe, grant or revoke \
-         the messaging right, send messages, and show or change the beacon address",
+         the messaging right, forget a peer, send messages, and show or change the beacon \
+         address",
         surface: Surface::Operations(&[
             operation(
                 "invite",
@@ -1382,6 +1383,11 @@ pub(crate) const FAMILIES: &[Family] = &[
                 "Revoke the messaging right from a peer; granting it again re-allows messages and \
                  attachments",
                 &[PEERS_PEER_FLAG, PEERS_RIGHT_FLAG],
+            ),
+            operation(
+                "forget",
+                "Permanently remove a paired peer and its records on this machine — the other side is not notified",
+                &[PEERS_PEER_FLAG],
             ),
             operation(
                 "send",
